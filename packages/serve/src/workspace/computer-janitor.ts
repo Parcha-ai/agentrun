@@ -711,7 +711,15 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   const once = (): Promise<void> =>
     alone(async (secrets) => {
       await keptPass(secrets);
-      for (const { provider, swept, terminalRecovery } of await sweepServerComputers(deps, cut.signal, scopedCursor, secrets)) {
+      // An empty disk scan shouldn't keep a finished provider sweep open through the next tick.
+      // Start both together and wait for both even if one fails, so passes never overlap.
+      const [disks, boxes] = await Promise.allSettled([
+        sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets),
+        sweepServerComputers(deps, cut.signal, scopedCursor, secrets),
+      ]);
+      if (disks.status === "rejected" && !cut.signal.aborted) deps.log(`the computer janitor could not sweep unused Archil disks: ${redactedProviderText(disks.reason, [...secrets])}`);
+      if (boxes.status === "rejected") throw boxes.reason;
+      for (const { provider, swept, terminalRecovery } of boxes.value) {
         // A sweep the close cut says nothing more.
         if (cut.signal.aborted) break;
         if (!swept.ok) {
@@ -724,7 +732,6 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
         if (swept.value.deleted.length > 0) deps.log(`the computer janitor ended ${provider}'s computers ${terminalRecovery ? "of terminal runs" : "past their deadline"}: ${swept.value.deleted.join(", ")}`);
         if ((swept.value.leftovers ?? []).length > 0) deps.log(`the computer janitor removed what ${provider}'s computers left behind: ${(swept.value.leftovers ?? []).join(", ")}`);
       }
-      await sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets);
       await importKeepers();
     });
   const first = once();
