@@ -12,7 +12,8 @@ import { falQuote, type FalQuote, type MediaReader } from "./fal-price.js";
 /** The largest body a quote takes (`limits.fal_quote_max_body_bytes`), over every other route's MAX_BODY: a job's input
  *  may carry its media inline, as data URIs under keys fal names its own way (`images`, `reference_images`, a keyframe's
  *  `url`), and fal takes data URIs of up to about 15 MB for some models. 32 MiB of base64 is about 24 MiB of media. Past
- *  it the body is read to its end and dropped, not kept, and the answer is 413 `payload_too_large` as on every route. */
+ *  it the body is read to its end and dropped, not kept, and the answer is 413 `payload_too_large` naming this limit
+ *  (`details.limit` `fal_quote_max_body_bytes`). */
 export const FAL_QUOTE_MAX_BODY = 32 * 1024 * 1024;
 
 /** The longest unit a quote takes: fal's units are a word or two ("megapixels", "1000 characters"). */

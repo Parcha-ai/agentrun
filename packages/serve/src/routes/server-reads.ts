@@ -25,7 +25,7 @@ interface ServerReadDeps {
   wrappedWaitMs(): number | undefined;
   runningViews(): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
-  bodyOf(req: IncomingMessage, max?: number): Promise<Json>;
+  bodyOf(req: IncomingMessage, max?: number, limit?: string): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
@@ -95,8 +95,8 @@ export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedW
     // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
     // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
     if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
-    // Its own limit (FAL_QUOTE_MAX_BODY), read only once the request is the operator's.
-    const body = await bodyOf(req, FAL_QUOTE_MAX_BODY);
+    // Its own limit (FAL_QUOTE_MAX_BODY), read only once the request is the operator's; a 413 names its own field.
+    const body = await bodyOf(req, FAL_QUOTE_MAX_BODY, "fal_quote_max_body_bytes");
     const done = abortOnClose(res);
     // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
     const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));

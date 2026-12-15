@@ -5310,7 +5310,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   Limits: {
-    fal_quote_max_body_bytes: { type: "integer", minimum: 1, description: `The largest body \`POST /v2/fal/quote\` takes, ${FAL_QUOTE_MAX_BODY} bytes (32 MiB), so a job's input can carry its media inline as data URIs. \`max_body_bytes\` is every other route's. Over it, 413 \`payload_too_large\` naming \`max_body_bytes\`, as on every route.`, "x-agentrun-serve": "falquote/2" },
+    fal_quote_max_body_bytes: { type: "integer", minimum: 1, description: `The largest body \`POST /v2/fal/quote\` takes, ${FAL_QUOTE_MAX_BODY} bytes (32 MiB), so a job's input can carry its media inline as data URIs. \`max_body_bytes\` is every other route's. Over it, 413 \`payload_too_large\` with \`details.limit\` \`fal_quote_max_body_bytes\`.`, "x-agentrun-serve": "falquote/2" },
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {

@@ -48,7 +48,9 @@ test("the quote's boundary: exactly FAL_QUOTE_MAX_BODY bytes is priced, one byte
   assert.equal(at.status, 200);
   assert.equal(at.json.usd, 0.15);
   const over = await post(server, "/fal/quote", sized(job({ images: [png(1_000_000)] }), FAL_QUOTE_MAX_BODY + 1));
-  assert.deepEqual([over.status, over.json.error.code, over.json.error.details], [413, "payload_too_large", { limit: "max_body_bytes" }]);
+  // The 413 names the quote's own limit, the capabilities field that states it, never every other route's.
+  assert.deepEqual([over.status, over.json.error.code, over.json.error.details], [413, "payload_too_large", { limit: "fal_quote_max_body_bytes" }]);
+  assert.equal(over.json.error.message, `the body is over ${FAL_QUOTE_MAX_BODY} bytes`);
 });
 
 test("every other route keeps 1 MiB, and the capabilities say both limits", { timeout: 60_000 }, async (t) => {
@@ -69,9 +71,16 @@ test("a quote body far past its limit is drained, not kept, and the server goes 
   const server = await hosted(t);
   const chunk = Buffer.alloc(MiB, 0x20);
   const total = 3 * FAL_QUOTE_MAX_BODY;
-  const held = [];
   gc();
   const before = process.memoryUsage().arrayBuffers;
+  /** What this process holds over its start, after a full collection. Client and server share it: the client's one chunk is
+   *  written again and again, so what grows with the body is the server's. */
+  const held = () => (gc(), process.memoryUsage().arrayBuffers - before);
+  // Sampled while the body waits at twice the limit: until what is held falls under 8 MiB, or 20 s go by. The server reads
+  // the body as fast as its process lets it (slower on a loaded machine) and a freed buffer is let go by a background sweep,
+  // so one sample at a fixed time can come too early; a server that kept the body up to its limit (32 MiB, until the body
+  // ends) never falls under it.
+  let lowest = Infinity;
   const over = await new Promise((resolve, reject) => {
     const headers = { "content-type": "application/json", authorization: `Bearer ${OPERATOR}`, "content-length": String(total) };
     const req = request(new URL(`${server.url}/v2/fal/quote`), { method: "POST", headers }, (res) => {
@@ -80,24 +89,22 @@ test("a quote body far past its limit is drained, not kept, and the server goes 
       res.on("end", () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(parts).toString("utf8")) }));
     });
     req.on("error", reject);
-    // Twice the limit sent, then what the process holds is read, then the rest.
     (async () => {
       for (let sent = MiB; sent <= total; sent += MiB) {
         await new Promise((done) => req.write(chunk, done));
-        if (sent === 2 * FAL_QUOTE_MAX_BODY) {
-          await new Promise((done) => setTimeout(done, 300));
-          gc();
-          held.push(process.memoryUsage().arrayBuffers - before);
+        if (sent !== 2 * FAL_QUOTE_MAX_BODY) continue;
+        for (const until = Date.now() + 20_000; Date.now() < until && lowest >= 8 * MiB; ) {
+          await new Promise((done) => setTimeout(done, 250));
+          lowest = Math.min(lowest, held());
         }
       }
       req.end();
     })().catch(reject);
   });
-  assert.deepEqual([over.status, over.json.error.code], [413, "payload_too_large"]);
-  assert.equal(held.length, 1);
-  // Past the limit the body's bytes are let go as they come: what is held is a few chunks in flight, not the 64 MiB sent
-  // nor the 32 MiB it was kept up to.
-  assert.ok(held[0] < 8 * MiB, `${Math.round(held[0] / MiB)} MiB held with 64 MiB of an over-limit body read`);
+  assert.deepEqual([over.status, over.json.error.code, over.json.error.details], [413, "payload_too_large", { limit: "fal_quote_max_body_bytes" }]);
+  // Past the limit the body's bytes are let go as they come: what is held falls to a few chunks in flight, not the 64 MiB
+  // sent nor the 32 MiB it was kept up to.
+  assert.ok(lowest < 8 * MiB, `${Math.round(lowest / MiB)} MiB held at the least, with 64 MiB of an over-limit body sent`);
   // The server goes on: the next quote is priced.
   const next = await post(server, "/fal/quote", JSON.stringify(job({ images: [png(1_600_000)] })));
   assert.equal(next.status, 200);
@@ -116,6 +123,6 @@ test("a quote body past 1 MiB nested thousands of levels deep is priced, not 413
   assert.equal(answer.json.usd, 0.15);
   // The same nesting past the quote's limit is 413, as any body is, and the next quote is priced.
   const over = await post(server, "/fal/quote", body + " ".repeat(FAL_QUOTE_MAX_BODY - Buffer.byteLength(body) + 1));
-  assert.deepEqual([over.status, over.json.error.code], [413, "payload_too_large"]);
+  assert.deepEqual([over.status, over.json.error.code, over.json.error.details], [413, "payload_too_large", { limit: "fal_quote_max_body_bytes" }]);
   assert.equal((await post(server, "/fal/quote", JSON.stringify(job({ images: [png(1_600_000)] })))).status, 200);
 });
