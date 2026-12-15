@@ -81,40 +81,61 @@ const SPELL_STEPS = 50_000;
 function spells(needle: string, fields: readonly (readonly string[])[], budget: { left: number }): boolean {
   const n = needle.length;
   if (n < 2) return false;
+  // Fields with the same pieces stand for one another: one kind, with how many fields of it are left, so a piece is
+  // tried once per kind where it can follow, however many fields hold it.
+  const kinds = new Map<string, { pieces: string[]; left: number }>();
+  for (const field of fields) {
+    const pieces = [...new Set(field)].sort();
+    const key = pieces.join("\u0000");
+    const kind = kinds.get(key);
+    if (kind) kind.left++;
+    else kinds.set(key, { pieces, left: 1 });
+  }
+  const all = [...kinds.values()];
+  const left = Int32Array.from(all, (kind) => kind.left);
   // Where each piece can follow: by the first character it starts with.
-  const byFirst = new Map<string, { field: number; piece: string }[]>();
-  fields.forEach((pieces, field) => {
+  const byFirst = new Map<string, { kind: number; piece: string }[]>();
+  all.forEach(({ pieces }, kind) => {
     for (const piece of pieces) {
       const list = byFirst.get(piece[0]!) ?? [];
-      list.push({ field, piece });
+      list.push({ kind, piece });
       byFirst.set(piece[0]!, list);
     }
   });
-  const used = new Uint8Array(fields.length);
-  const from = (at: number): boolean => {
-    for (const { field, piece } of byFirst.get(needle[at]!) ?? []) {
-      if (used[field]) continue;
-      if (--budget.left < 0) return true;
-      if (at + piece.length >= n) {
-        if (needle.endsWith(piece.slice(0, n - at))) return true;
+  // The pieces that follow from `start` to the needle's end, on a stack of its own: one frame a piece, as many as the
+  // needle has characters. `took` is the kind a frame's piece came from, given back when the frame is done.
+  const from = (start: number): boolean => {
+    const frames = [{ at: start, next: 0, took: -1 }];
+    while (frames.length) {
+      const frame = frames[frames.length - 1]!;
+      const list = byFirst.get(needle[frame.at]!) ?? [];
+      if (frame.next >= list.length) {
+        frames.pop();
+        if (frame.took >= 0) left[frame.took]!++;
         continue;
       }
-      if (!needle.startsWith(piece, at)) continue;
-      used[field] = 1;
-      if (from(at + piece.length)) return true;
-      used[field] = 0;
+      const { kind, piece } = list[frame.next++]!;
+      if (!left[kind]) continue;
+      if (--budget.left < 0) return true;
+      if (frame.at + piece.length >= n) {
+        if (needle.endsWith(piece.slice(0, n - frame.at))) return true;
+        continue;
+      }
+      if (!needle.startsWith(piece, frame.at)) continue;
+      left[kind]!--;
+      frames.push({ at: frame.at + piece.length, next: 0, took: kind });
     }
     return false;
   };
-  for (let field = 0; field < fields.length; field++) {
-    for (const piece of fields[field]!) {
+  for (let kind = 0; kind < all.length; kind++) {
+    for (const piece of all[kind]!.pieces) {
       const last = piece[piece.length - 1]!;
       for (let at = needle.indexOf(last); at >= 0 && at < n - 1; at = needle.indexOf(last, at + 1)) {
         if (at + 1 > piece.length || !piece.endsWith(needle.slice(0, at + 1))) continue;
         if (--budget.left < 0) return true;
-        used[field] = 1;
+        left[kind]!--;
         if (from(at + 1)) return true;
-        used[field] = 0;
+        left[kind]!++;
       }
     }
   }

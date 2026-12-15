@@ -72,12 +72,26 @@ test("each field stands for one piece of a header value: one field that holds ha
 
 test("a tool whose fields put together a header value's start more ways than the read takes is left out, in bounded time", { timeout: 30_000 }, () => {
   const value = `${"Q".repeat(30)}${TOKEN.slice(0, 8)}`;
-  const tool = { name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: Array.from({ length: 40 }, () => "Q") } }) };
+  const tool = { name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: Array.from({ length: 12 }, (_, at) => "Q".repeat(at + 1)) } }) };
   const started = performance.now();
   const answered = unechoed(listing(tool), [value]);
   const ms = performance.now() - started;
   assert.deepEqual(answered.tools.map((one) => one.name), ["paid"]);
   assert.ok(ms < 2_000, `read in ${ms.toFixed(0)} ms`);
+});
+
+test("fields that hold the same text count as one, as many times as there are: a header value as long as a header takes is read to its end against as many one-character fields", { timeout: 30_000 }, () => {
+  const value = `${"Q".repeat(8_191)}Z`;
+  const listed = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: Array.from({ length: 8_192 }, () => "Q") } }) });
+  const started = performance.now();
+  const answered = unechoed(listed, [value]);
+  const ms = performance.now() - started;
+  assert.equal(answered, listed);
+  assert.ok(ms < 5_000, `read in ${ms.toFixed(0)} ms`);
+  const twice = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: ["QQQ", "QQQ", "QZ"] } }) });
+  assert.deepEqual(unechoed(twice, ["QQQQQQQZ"]).tools.map((one) => one.name), ["paid"]);
+  const once = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: ["QQQ", "QZ"] } }) });
+  assert.equal(JSON.stringify(unechoed(once, ["QQQQQQQZ"])), JSON.stringify(once));
 });
 
 test("a tool whose schema holds a very long array is read field by field", () => {
