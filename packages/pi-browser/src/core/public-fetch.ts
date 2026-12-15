@@ -8,6 +8,11 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { BrowserFailureError, refusedError } from "./custody.js";
 import { browserFailure } from "./failures.js";
 
+/** A read that failed on its way, not a refusal: a name that resolved to no address, or a body that ended short of the
+ *  length its host stated. The same read may pass when made again (the name resolves, the connection holds), so it is
+ *  retryable, and a caller that makes a failed download again but never a refused one (a media job's collect) does. */
+const unreadError = (message: string): BrowserFailureError => new BrowserFailureError(browserFailure("command_failed", message, { retryable: true }));
+
 /** 0.0.0.0/8 this network, 10/8, 100.64/10 carrier-grade, 127/8, 169.254/16 link-local, 172.16/12, 192.0.0.0/24
  *  protocol assignments, 192.168/16, 198.18/15 benchmarking, 224/4 multicast and 240/4 reserved (the broadcast address
  *  included). */
@@ -245,7 +250,8 @@ async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | u
   const name = host.replace(/\.+$/, "");
   if (name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".internal")) throw refusedError(`refused: ${host} is not a public host`);
   const addresses = net.isIP(host) ? [host] : await untilAborted(() => lookup(host), signal);
-  if (!addresses.length || addresses.some(isPrivateAddress)) throw refusedError(`refused: ${host} is not a public host`);
+  if (!addresses.length) throw unreadError(`${host} resolved to no address`);
+  if (addresses.some(isPrivateAddress)) throw refusedError(`refused: ${host} is not a public host`);
   if (!PORTS.has(target.port)) throw refusedError(`refused: port ${target.port} is not 80 or 443`);
   signal?.throwIfAborted();
   return addresses;
@@ -346,7 +352,8 @@ async function readUpTo(body: ReadableStream<Uint8Array>, maxBytes: number, sign
 
 /** `body`, whose host stated it is `length` bytes, read into one buffer of that length, allocated before the first chunk:
  *  the file is held once, never joined into a second copy. A chunk that runs past `length` is refused as it comes, the
- *  body cancelled; a body that ends short of it is refused at its end. `signal` as readCapped's. */
+ *  body cancelled; a body that ends short of it fails at its end, a read to make again (unreadError), not a refusal.
+ *  `signal` as readCapped's. */
 async function readStated(body: ReadableStream<Uint8Array>, length: number, signal?: AbortSignal): Promise<Uint8Array> {
   const bytes = new Uint8Array(length);
   let at = 0;
@@ -357,7 +364,7 @@ async function readStated(body: ReadableStream<Uint8Array>, length: number, sign
     bytes.set(value, at);
     at += value.length;
   }
-  if (at !== length) throw refusedError(`refused: the file ended at ${at} of the ${length} bytes its host stated`);
+  if (at !== length) throw unreadError(`the file ended at ${at} of the ${length} bytes its host stated`);
   return bytes;
 }
 

@@ -40,6 +40,8 @@ function network({ names = {}, answers = {} } = {}) {
 }
 
 const refused = (pattern) => (error) => error instanceof BrowserFailureError && error.failure.code === "refused" && pattern.test(error.message);
+/** A read that failed on its way, to be made again (public-fetch.ts unreadError): no refusal. */
+const unread = (pattern) => (error) => error instanceof BrowserFailureError && error.failure.code === "command_failed" && error.failure.retryable === true && pattern.test(error.message);
 const MAX = 1024 * 1024;
 
 test("a binary file comes back byte for byte, with its type, status and URL; the request asks for any type", async () => {
@@ -240,9 +242,20 @@ test("a stated length: a body longer is refused at the chunk that runs past it, 
   assert.ok(refused(/^refused: the file is longer than the 10 bytes its host stated$/)(settled), `refused as the extra bytes came: ${settled?.message ?? settled}`);
 });
 
-test("a stated length: a body that ends short of it is refused", async () => {
+test("a stated length: a body that ends short of it fails as a read to make again, not a refusal", async () => {
   const net = stated(chunked([[1, 2, 3], [4, 5, 6]]), 10);
-  await assert.rejects(publicDownload("https://cdn.example/f", { ...net, maxBytes: MAX }), refused(/^refused: the file ended at 6 of the 10 bytes its host stated$/));
+  // A connection cut partway is the host's or the network's, and the same file may come whole when read again.
+  await assert.rejects(publicDownload("https://cdn.example/f", { ...net, maxBytes: MAX }), unread(/^the file ended at 6 of the 10 bytes its host stated$/));
+});
+
+test("a name that resolves to no address fails as a read to make again, not a refusal, and nothing is dialled", async () => {
+  const net = network({ names: { "cdn.example": [] } });
+  await assert.rejects(publicDownload("https://cdn.example/f", { ...net, maxBytes: MAX }), unread(/^cdn\.example resolved to no address$/));
+  assert.deepEqual([net.looked, net.dialled], [["cdn.example"], []]);
+  // One address of it private is still the refusal, at once.
+  const mixed = network({ names: { "cdn.example": [PUBLIC, PRIVATE_A] } });
+  await assert.rejects(publicDownload("https://cdn.example/f", { ...mixed, maxBytes: MAX }), refused(/^refused: cdn\.example is not a public host$/));
+  assert.deepEqual(mixed.dialled, []);
 });
 
 test("no stated length, or a length of an encoded body: the chunks are joined as they come, as before", async () => {

@@ -116,6 +116,8 @@ const withUserinfo = (url, username, password) => Object.assign(new URL(url), { 
 /** URLs holding a user name, a password or both, on the same host and on another. */
 const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", ["http", "://:s3cr3t-pw@public.example/next"].join(""), "//alice:s3cr3t-pw@other.example/next"];
 /** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
+/** A read that failed on its way, to be made again (public-fetch.ts unreadError): no refusal. */
+const unread = (pattern) => (error) => error instanceof BrowserFailureError && error.failure.code === "command_failed" && error.failure.retryable === true && pattern.test(error.message);
 const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
 
 test("a redirect to a URL holding a user name or password is refused by the guard itself, before that hop is resolved or dialled, and never names them", async () => {
@@ -405,7 +407,9 @@ test("publicCheck refuses exactly the first hops publicFetch refuses, in the sam
     const fetched = network({ names });
     const checked = network({ names });
     const fetchWords = await publicFetch(url, fetched).then(() => "passed", (error) => error.message);
-    const checkWords = await publicCheck(url, { lookup: checked.lookup }).then(() => "passed", (error) => (assert.ok(refused(/^refused: /)(error), `${url}: a refusal`), error.message));
+    // A name that resolves to no address is no refusal: it fails as a read to make again (unread), and is still not dialled.
+    const failed = url === "http://none.example/" ? unread(/^none\.example resolved to no address$/) : refused(/^refused: /);
+    const checkWords = await publicCheck(url, { lookup: checked.lookup }).then(() => "passed", (error) => (assert.ok(failed(error), `${url}: ${url.includes("none") ? "unread" : "a refusal"}`), error.message));
     assert.equal(checkWords, fetchWords, url);
     assert.deepEqual(checked.dialled, [], `${url}: the check dials nothing`);
     assert.deepEqual(checked.looked, fetched.looked, `${url}: the same names looked up`);
