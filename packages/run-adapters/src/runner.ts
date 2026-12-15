@@ -9,6 +9,8 @@ import { randomUUID } from "node:crypto";
 import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
+import { amendment, overHold } from "./kernel/cap/ledger.js";
+import { reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -298,6 +300,7 @@ export type RateOf = (provider: string | undefined) => number;
  *  provider is named for at `rateOf(undefined)`. Never written and never reported: what is booked stays its provider's
  *  dollars, and only the cap's readers (ratedSessions) read these. */
 export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, servedBy?: (host: string) => string | undefined): SessionRecord[] {
+  records = reportedTurns(records);
   const chargers = chargersOf(records, servedBy);
   const numbered = new Map<SessionRecord, number>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
@@ -319,6 +322,8 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
 
 /** A session's booking of paid model requests: the adapter's model port, and what it has counted. */
 export interface ModelBooking {
+  /** A provider's first report for an already settled, unpriced paid step. */
+  amend: AmendCharge;
   /** The port the adapter's session reports every paid request to (`SessionIO.models`). */
   readonly models: ModelPort;
   /** The host is going to send a request admitted with deferRequestReady. */
@@ -368,6 +373,7 @@ export async function modelPortFor(writer: SessionWriter, options: ModelPortOpti
  *  one charged has no figure. `openHolds`: the hold-only steps still open; `pending`: the pending paid steps still open
  *  (ModelRequest.paid.pending: their call returned, a later call settles them), each counted in `spentUsd` at its hold. */
 export function sessionSpendOf(records: readonly SessionRecord[]): { turns: number[]; held: Map<number, number>; hosts: Map<number, string>; answered: Set<number>; openHolds: Set<number>; pending: Set<number>; spentUsd: number | null; chargedUsd: number | null; figures: { turn: number; usd: number | null }[]; cost: SessionCost } {
+  records = reportedTurns(records);
   const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown; reserve?: unknown; pending?: unknown });
   const turns = requests.map((data, i) => data.turn ?? i + 1);
   // Hold-only steps (ModelRequest.paid.hold): money reserved, never spent. One still open is no spend here: the process
@@ -862,6 +868,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
+      if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
+      if (usage.awaitingCharge && paidTurns.has(turn) && usage.usd === null && !booking) data.awaitingCharge = usage.awaitingCharge;
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
       if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
@@ -1093,8 +1101,43 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     const holds = open.filter((flight) => !flight.stays).map((flight) => flight.holdUsd! * rate(flight.turn));
     return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
   };
+  // Claims fence writers. Within a claim, serialize two collectors of the same receipt
+  // and read the durable answer before changing the running totals.
+  let reporting = Promise.resolve();
+  const amend: AmendCharge = (key, price) => {
+    const report = reporting.then(async () => {
+      const records = reportedTurns(await writer.read());
+      for (const record of records) {
+        if (record.kind !== RUNNER_RECORDS.turn) continue;
+        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | null;
+        if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
+        const turn = data.turn;
+        if (!paidTurns.has(turn) || data.usd !== null) return;
+        const previous = held.get(turn);
+        const report = amendment(data.awaitingCharge.key, key, price(data.awaitingCharge.unitUsd) ?? NaN, previous);
+        if (!report) return;
+        const { usd } = report;
+        const update = { kind: "runner.charge", data: { turn, key, ...report } };
+        await append([update]);
+        if (previous === undefined) {
+          // An uncapped step may have no hold. Re-read its previously unknown total.
+          const settled = [...records, update];
+          spentUsd = sessionSpendOf(settled).chargedUsd;
+          if (rateOf) capSpentUsd = sessionSpendOf(ratedRecords(settled, rateOf, options.servedBy)).chargedUsd;
+        } else {
+          if (spentUsd !== null) spentUsd += usd - previous;
+          if (capSpentUsd !== null) capSpentUsd += (usd - previous) * rateFor(turn);
+        }
+        await writer.sync();
+        return usd;
+      }
+    });
+    reporting = report.then(() => {}, () => {});
+    return report;
+  };
   return {
     models,
+    amend,
     requestReady: (turn) => { pending.delete(turn); },
     withdrawRequest,
     async withdrawPending() {

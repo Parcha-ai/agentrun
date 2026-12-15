@@ -36,7 +36,7 @@ import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
-import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
+import { LEFT_OPEN, paidLedger, paidStep, trackOverage, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
 import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
@@ -77,6 +77,8 @@ export type McpQuote = {
   basis: string;
   unpriceable?: string;
   unpricedJobs?: number;
+  /** Per-unit price for a single job when its result states billable units. */
+  unitUsd?: number;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
@@ -937,7 +939,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let jobs: McpOpenJob[] | undefined;
     const fee = falAdmission(quote.holdUsd, quote.basis, options.capped === false ? 0 : quote.unpricedJobs);
     const unknown = (quote.unpricedJobs ?? 0) + (quote.estimates ?? 0);
-    const stepped = await paidStep(onLedger, callId ?? name, { name, ...fee, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
+    const metered = trackOverage(onLedger);
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
@@ -945,7 +948,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if ("refused" in stepped) return said(stepped.refused, true);
     // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.
     await readEndings();
-    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, onLedger, jobs);
+    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, metered, jobs);
     return stepped.result;
   };
 

@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { reportedTurns, sessionSpendOf } from "@parcha/agentrun-kernel";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { createCap, memoryMarks, openCap, runCap, spendOf, TOOL_SESSION } from "../dist/kernel/cap/index.js";
+
+test("a later charge replaces just its original paid hold, including in a rated cap after restart", async () => {
+  const sessions = memorySessionStore();
+  const open = async () => runCap({
+    sessions, capUsd: () => 10, modelOf: () => undefined, rateOf: (who) => who === "video" ? 2 : 1,
+  }).tools(await sessions.open(TOOL_SESSION));
+  const first = await open();
+  for (const id of ["one", "two"]) {
+    await first.admit({ id, name: "render", holdUsd: 2, basis: "estimate", chargedBy: "video" });
+    await first.settle(id, null, { awaitingCharge: { key: id, unitUsd: 0.25 } });
+  }
+  assert.equal(first.capSpentUsd(), 8);
+  assert.equal(await first.amend("one", () => NaN), undefined);
+  assert.equal(await first.amend("two", (price) => 3 * price), 0.75);
+  assert.equal(first.capSpentUsd(), 5.5);
+  const next = await open();
+  assert.equal(next.capSpentUsd(), 5.5);
+  assert.equal(await next.amend("two", () => 42), undefined);
+  assert.equal(await next.amend("one", () => 5), 5);
+  assert.equal(next.spentUsd(), 5.75);
+  assert.equal(next.capSpentUsd(), 11.5);
+  const rows = await sessions.read(TOOL_SESSION);
+  assert.equal(sessionSpendOf(rows).chargedUsd, 5.75);
+  assert.deepEqual(reportedTurns(rows).filter((r) => r.kind === "runner.turn").map((r) => r.data.usd), [5, 0.75]);
+  assert.equal(rows.filter((r) => r.kind === "runner.charge").length, 2);
+  assert.equal((await open()).capSpentUsd(), 11.5);
+  assert.equal(rows.find((r) => r.kind === "runner.charge" && r.data.key === "one").data.overHoldUsd, 3);
+  await assert.rejects(next.admit({ id: "three", name: "render", holdUsd: 0.01, basis: "estimate", chargedBy: "video" }));
+});
+
+test("the step ledger amends the matched unknown charge once, before the next admission", async () => {
+  const job = { kind: "tool", name: "render", holdUsd: 1, basis: "estimate" };
+  for (const amount of [0.25, 1.25]) {
+    const marks = memoryMarks();
+    const options = { marks, capUsd: () => 1 };
+    const ledger = createCap(options);
+    await ledger.admit({ ...job, id: "one" });
+    const end = { end: "charged", usd: null, receiptKey: "first" };
+    await ledger.settle("one", end);
+    assert.equal(ledger.spentUsd(), 1);
+    assert.equal(spendOf(marks.all()).reportedUsd, null);
+    assert.equal(await ledger.amend("one", "wrong", amount), undefined);
+    assert.equal(await ledger.amend("two", "first", amount), undefined);
+    marks.failNext();
+    await assert.rejects(ledger.amend("one", "first", amount));
+    assert.equal(ledger.spentUsd(), 1);
+    assert.equal(await ledger.amend("one", "first", amount), amount);
+    assert.equal(await ledger.settle("one", end), amount);
+    assert.equal(await ledger.amend("one", "first", 9), undefined);
+    assert.equal(ledger.spentUsd(), amount);
+    const recovered = await openCap(options);
+    assert.equal(recovered.spentUsd(), amount);
+    assert.equal(await recovered.amend("one", "first", 9), undefined);
+    assert.equal(spendOf(marks.all()).reportedUsd, amount);
+    const reports = marks.all().filter((m) => m.kind === "charge");
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].overHoldUsd, amount > 1 ? 0.25 : undefined);
+    const next = ledger.admit({ ...job, id: "two", holdUsd: 0.75 });
+    if (amount > 1) await assert.rejects(next);
+    else await next;
+  }
+});
+
+test("uncapped receipt recovery does not change a known step or another step with a reused id", async () => {
+  const options = { marks: memoryMarks(), capUsd: () => undefined };
+  const first = createCap(options);
+  const job = { kind: "tool", id: "one", name: "render", holdUsd: 1, basis: "estimate" };
+  await first.admit(job);
+  await first.settle("one", { end: "charged", usd: null, receiptKey: "first" });
+  const next = await openCap(options);
+  assert.equal(next.spentUsd(), null);
+  assert.equal(await next.amend("one", "first", 0.5), 0.5);
+  await next.admit(job);
+  await next.settle("one", { end: "charged", usd: 0.25, receiptKey: "second" });
+  assert.equal(await next.amend("one", "first", 2), undefined);
+  assert.equal(await next.amend("one", "second", 2), undefined);
+  assert.equal(next.spentUsd(), 0.75);
+  assert.equal((await openCap(options)).spentUsd(), 0.75);
+});
+
+test("a receipt on an uncapped run can turn an unknown total into a known cost", async () => {
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => undefined, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  await paid.admit({ id: "one", name: "render", holdUsd: 3, basis: "estimate" });
+  await paid.settle("one", null, { awaitingCharge: { key: "one" } });
+  assert.equal(paid.spentUsd(), null);
+  await paid.amend("one", () => 0.125);
+  assert.equal(paid.spentUsd(), 0.125);
+});

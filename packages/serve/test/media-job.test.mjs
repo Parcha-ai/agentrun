@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+
 const model = "fal-ai/flux/schnell";
 const request_id = "request-12345";
 
@@ -109,6 +113,45 @@ test("with estimates off an unpriced media job submits, logs and books once acro
   assert.equal(f.actions.length, 2);
   assert.equal(f.actions[1].usd, null);
   assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
+});
+
+test("a wake amends only the unknown job, once across claims, at the reported amount", async () => {
+  for (const [body, stated, expected] of [
+    [{ usage: { cost: 0.125 } }, undefined, 0.125],
+    [{ usage: { cost: 1.25 } }, undefined, 1.25],
+    [{ usage: { cost: "0.125" } }, undefined, null],
+    [{}, undefined, null],
+    [{ usage: { cost: 0.125 } }, "0.4", 0.4],
+  ]) {
+    const f = fixture();
+    const store = memorySessionStore();
+    const open = async () => runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+    const gateway = f.job.gateway;
+    delete gateway.prices;
+    gateway.lengths = { sizeFor: async () => ({ why: "no default" }) };
+    const fetch = gateway.fetch;
+    gateway.fetch = async (url, init) => {
+      if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+      if (url.endsWith(request_id)) return Response.json(body, { headers: { "x-litellm-response-cost": "0", "x-fal-billable-units": "3" } });
+      const reply = await fetch(url, init);
+      if (init.method === "POST") reply.headers.set("x-litellm-response-cost", stated ?? "0");
+      return reply;
+    };
+    f.job.paid = await open();
+    assert.equal((await f.claim()).state, "parked");
+    assert.equal(f.job.paid.spentUsd(), stated ? Number(stated) : 1);
+    for (const at of [7000, 9500]) {
+      f.job.paid = await open();
+      assert.equal((await f.claim(at)).state, "complete");
+      assert.equal(f.job.paid.spentUsd(), expected ?? 1);
+      body.usage = { cost: expected === null ? null : 9 };
+    }
+    const records = await store.read(TOOL_SESSION);
+    assert.equal(sessionSpendOf(records).spentUsd, expected ?? 1);
+    assert.equal(records.filter((e) => e.kind === "runner.turn").length, 1);
+    assert.equal(records.filter((e) => e.kind === "runner.charge").length, stated || expected === null ? 0 : 1);
+    assert.equal(f.events.filter((e) => e === "submit").length, 1);
+  }
 });
 
 test("one admission and receipt, then each wake uses only the recorded request", async () => {

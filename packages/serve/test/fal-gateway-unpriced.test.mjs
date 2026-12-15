@@ -7,6 +7,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_PRICING_PATH, FAL_UNPRICED_HOLD_USD, falJob } from "../dist/fal-gateway.js";
@@ -80,6 +83,60 @@ test("an unpriced job the gateway states no charge for is booked as unknown, nev
   const answer = await job(book, base, gw.fetch);
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(book.settles, [null]);
+});
+
+test("only the original unknown receipt can accept a report, even with concurrent collects", async () => {
+  for (const route of ["gateway", "direct"]) {
+    const base = baseOf();
+    const store = memorySessionStore();
+    const paid = await runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+    const submit = route === "gateway" ? base + "/fal-submit" : base;
+    const path = route === "gateway" ? base + "/fal-requests" : base;
+    const result = path + "/" + APP + "/requests/";
+    const headers = { [FAL_COST_HEADER]: "0", "x-fal-billable-units": "2" };
+    const routes = {
+      ["POST " + submit + "/" + MODEL]: json({ request_id: REQ }, 200, { [FAL_COST_HEADER]: "0" }),
+      ["GET " + result + REQ + "/status"]: json({ status: "COMPLETED" }),
+      ["GET " + result + REQ]: json({ seed: 7 }, 200, headers),
+    };
+    const gw = gateway(routes);
+    const answer = await job({ paid }, base, gw.fetch, { route, estimate: false });
+    assert.ok(answer.ok, JSON.stringify(answer));
+    assert.equal(paid.spentUsd(), 1, "units without a price and GET zero leave the hold in place");
+    const collect = (id) => bookedIn({ call: "collect", paid }, () => falJob({ model: MODEL, request_id: id }, {
+      base, route, key: () => KEY, fetch: gw.fetch, work: work(), models: [MODEL],
+    }));
+    routes["GET " + result + REQ + "-other/status"] = json({ status: "COMPLETED" });
+    routes["GET " + result + REQ + "-other"] = json({ usage: { cost: 0.8 } }, 200, headers);
+    await collect(REQ + "-other");
+    assert.equal(paid.spentUsd(), 1);
+    routes["GET " + result + REQ] = json({ usage: { cost: 0.2 } }, 200, headers);
+    await Promise.all([collect(REQ), collect(REQ)]);
+    assert.ok(Math.abs(paid.spentUsd() - 0.2) < 1e-9);
+    const records = await store.read(TOOL_SESSION);
+    assert.equal(sessionSpendOf(records).spentUsd, 0.2);
+    assert.equal(records.filter((e) => e.kind === "runner.charge").length, 1);
+    assert.equal(JSON.stringify(records).includes(REQ), false);
+    assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
+    await paid.admit({ id: "next", name: "next", holdUsd: 0.8, basis: "price" });
+  }
+});
+
+test("the gateway's billed units use the known rate even if its input length could not be measured", async () => {
+  const model = "fal-ai/whisper";
+  const base = baseOf();
+  const store = memorySessionStore();
+  const paid = await runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const gw = gateway({
+    [`GET ${pricing(base, model)}`]: json({ prices: [{ endpoint_id: model, unit_price: 0.02, unit: "compute seconds", currency: "USD" }] }),
+    [`POST ${base}/fal-submit/${model}`]: json({ request_id: REQ }),
+    [`GET ${base}/fal-requests/${model}/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${base}/fal-requests/${model}/requests/${REQ}`]: json({ text: "words" }, 200, { [FAL_COST_HEADER]: "0", "x-fal-billable-units": "3" }),
+  });
+  const answer = await job({ paid }, base, gw.fetch, { model, input: { audio_url: "https://media.example/sample.mp3" }, estimate: false });
+  assert.ok(answer.ok, JSON.stringify(answer));
+  assert.equal(answer.usd, 0.06);
+  assert.equal(sessionSpendOf(await store.read(TOOL_SESSION)).spentUsd, 0.06);
 });
 
 test("an unpriced job whose submit answer is a 5xx (it may have run) is booked as unknown, not its hold", async () => {

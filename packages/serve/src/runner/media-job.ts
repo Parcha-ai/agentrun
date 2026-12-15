@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
@@ -87,7 +87,9 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   if (typeof turn !== "number" || answered.has(turn)) return;
   const receipt = "request_id" in state ? receiptOf(state, state) : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
-  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd }, { turn });
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd,
+    ...(receipt.usd === null ? { awaitingCharge: { key: falChargeKey(receipt.model, receipt.request_id, receipt.step) } } : {}),
+  }, { turn });
   await writer.sync();
   return receipt;
 }
@@ -111,7 +113,10 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   if (prior && "request_id" in prior) {
     const receipt = receiptOf(intent, prior);
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
-    const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0, ...(receipt.app ? { receiptApp: receipt.app } : {}) });
+    const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
+      falJob({ model, request_id: receipt.request_id }, {
+        ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
+      }));
     signal.throwIfAborted();
     if (answer.ok) return { state: "complete", receipt, answer };
     // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.

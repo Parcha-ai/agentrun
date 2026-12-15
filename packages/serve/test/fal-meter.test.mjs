@@ -771,7 +771,9 @@ test("search on a token-priced image uses twice the list estimate only at admiss
   await run.call("run_model", { endpoint_id, input: { ...input, enable_web_search: true } });
   near(run.admits[1].holdUsd, run.admits[0].holdUsd * 2, "search estimate");
   assert.equal(run.asked.jobs[1].args.input.enable_web_search, true);
-  assert.equal((await run.turns())[1], 5, "no clamp to the estimate");
+  assert.deepEqual(await run.turns(), [5, 5], "a stated charge can exceed either hold");
+  const turns = (await run.records()).filter((r) => r.kind === "runner.turn");
+  for (const [i, turn] of turns.entries()) near(turn.data.overHoldUsd, 5 - run.admits[i].holdUsd, "overage on the same turn");
 });
 
 test("a capped unpriced call needs one cent of room for each job, even at exact exhaustion", async (t) => {
@@ -892,6 +894,20 @@ const submittedReply = (request_id, endpoint_id = NANO) => asText({ status: "sub
 /** wait_for_jobs' answer, as fal's reads, with its `jobs` entries. */
 const waitedReply = (...jobs) => asText({ status: "resolved", all_terminal: jobs.every((job) => job.terminal === true), jobs });
 const completedEntry = (request_id, images, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, result: { images: Array.from({ length: images }, (_, at) => ({ url: `https://v3.fal.media/${request_id}-${at}.png` })) } });
+test("a wait settles the original unknown job once, from reported cost or known billable units", async (t) => {
+  const endpoint_id = "fal-ai/whisper";
+  for (const [result, expected] of [[{ usage: { cost: 0.2 } }, 0.2], [{ usage: { cost: 1.25 } }, 1.25], [{ billable_units: 9 }, 0.01], [{ usage: { cost: "0.2" } }, null]]) {
+    const run = await setup(t, { capUsd: 1, run: () => submittedReply("req-1", endpoint_id),
+      ends: () => waitedReply({ ...completedEntry("req-1", 0), endpoint_id, result }) });
+    await run.call("submit_job", { endpoint_id, input: { audio_url: "https://media.example/voice.mp3" } });
+    assert.deepEqual(await run.turns(), []);
+    for (let i = 0; i < 2; ++i) await run.call("wait_for_jobs", { request_ids: ["req-1"] });
+    await run.settleOpen();
+    assert.deepEqual(await run.turns(), [expected]);
+    near(run.spent(), expected ?? 1, "only a reported cost replaces a hold");
+  }
+});
+
 /** A job fal's content policy refused, as fal's wait_for_jobs entry reads (its field errors beside its status). */
 const contentPolicyEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "failed", terminal: true, job_outcome: "failed", rejection: "content_policy", http_status: 422, field_errors: [{ path: ["body", "prompt"], message: "The content could not be processed because it contained material flagged by a content checker.", type: "content_policy_violation" }], field_error_codes: ["content_policy_violation"], error: "No output was produced." });
 /** A job fal failed on its input's validation, naming the job. */

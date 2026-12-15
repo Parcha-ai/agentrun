@@ -599,7 +599,7 @@ const perMillion = (usd: number): number => usd / 1e6;
  *  image anywhere, and no level caps it: a request's text and thinking are held at the rest of its output token limit,
  *  65,536 (Google's model page, read 2026-12-10), at the output text rate. The input beyond the prompt (its
  *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold. A completed job whose output
- *  reports fal's cost (usage.cost, its list price) is booked at that cost, up to the hold; one that reports none is booked
+ *  reports fal's cost (usage.cost, its list price) is booked at that cost. One that reports none is booked
  *  at the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_3: TokenBilled = {
   rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
@@ -617,7 +617,7 @@ const NANO_BANANA_3: TokenBilled = {
  *  2026-12-10). Its text and thinking are held at the rest of its output token limit, 32,768 (Google's model page, read
  *  2026-12-10), and the input beyond the prompt as Nano Banana 3's. "Each image is billed separately": with num_images
  *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
- *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
+ *  image. Held at that and booked at the cost fal reports (unitsAfter, chargeOfJob). */
 const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
 /** Nano Banana Lite (google/nano-banana-lite and its edit; Google's Gemini 3.1 Flash Lite Image), fal's model pages read
  *  2026-12-10: "Text tokens (per 1M): $0.3125 input, $1.875 output. Image tokens (per 1M): $0.3125 input, $37.50
@@ -2712,8 +2712,8 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
-type Priced = { job: FalJob; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
-type Unpriced = { job: FalJob; why: string };
+type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
+type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
@@ -2738,6 +2738,17 @@ const failed = (item: Record<string, unknown>): boolean => ended(item) && (item.
  *  progress). Its charge waits for a later answer that names it (falEnded). */
 const running = (item: Record<string, unknown>): boolean => typeof item.request_id === "string" && item.request_id !== "" && !ended(item) && !Object.hasOwn(item, "result") && item.submission_replayed !== true && !refusedInput(item) && !contentPolicy(item);
 
+/** A reported cost takes precedence over billed units. Neither the estimate nor a
+ *  result-read fee is a unit rate. Never infer a charge from a malformed report. */
+export function reportedFalCost(result: unknown, units: unknown, unitUsd?: number): number | undefined {
+  if (!isObject(result)) return;
+  if (isObject(result.usage) && "cost" in result.usage) return unitsAfter(TOKEN_UNIT, result);
+  if (positive(unitUsd) && positive(units)) {
+    const usd = micro(units * unitUsd);
+    if (Number.isFinite(usd)) return usd;
+  }
+}
+
 /** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
  *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
  *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
@@ -2757,11 +2768,14 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   // input (a validation error) is $0. Any other failure stays at its hold.
   if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
+  if (item.status === "completed") {
+    const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
+    const cost = reportedFalCost(item.result, units, quote.unitUsd);
+    if (cost !== undefined) return cost;
+  }
   // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
   if (!("holdUsd" in quote) || quote.admissionOnly) {
     if (item.status !== "completed") return null;
-    const stated = unitsAfter(TOKEN_UNIT, item.result);
-    if (positive(stated)) return micro(stated);
     if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
     const units = unitsAfter(quote.unit, item.result);
     return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
@@ -2774,8 +2788,6 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
     const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
     return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   }
-  // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
-  if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
   return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
 
@@ -3410,6 +3422,15 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       admission: true,
       estimate,
     });
+    if ("why" in quoted || quoted.admissionOnly) {
+      // Preserve a genuine rate separately from any estimated settings. A highest-tier
+      // bound for an unknown setting is never a rate for settlement.
+      const rate = rateOf(job.endpoint, price.unit, job.input);
+      if (!("unknown" in rate) && !BOUNDED.has(job.endpoint)) {
+        const { rated } = ratedOf(job.endpoint, price, rate);
+        if (positive(rated)) quoted.unitUsd = rated;
+      }
+    }
     if (!price.omitted || "why" in quoted) return quoted;
     return { ...quoted, words: `${quoted.words} (fal's pricing API names no price for it: $${price.unitPrice} per ${oneOf(price.unit)}, its model page's, read 2026-12-10)` };
   };
@@ -3465,6 +3486,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       return {
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
+        ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(estimates ? { estimates } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),

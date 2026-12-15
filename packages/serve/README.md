@@ -7501,7 +7501,10 @@ the length fal bills (the changelog lists them). A missing price or unit count l
 That includes a length that cannot be measured, a rate that depends on an unknown setting, or an image count the
 prompt can change. For a capped run, a mixed `submit_jobs` batch holds the priced jobs in full, plus up to $3
 per unknown job with a minimum of $0.01 each. The cap counts that hold when the charge stays unknown.
-Usage shows an unknown cost. A price saved for a fal
+Usage shows an unknown cost until fal reports a charge. A completed result can supply its `usage.cost` or
+billable units at an established unit price. The first report replaces the unknown amount on the original
+job, even if the job resumed on a new runner. A result read's own fee never changes the job's charge.
+A price saved for a fal
 tool takes the place of this. A request costs its input, plus the output it
 is sent with at the output price, plus any fee its tokens do not show (below). Its input is priced at its worst case:
 every input token at the higher of the input and cache-write prices, since the provider may bill any of it as a cache

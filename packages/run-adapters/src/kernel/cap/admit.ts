@@ -3,9 +3,9 @@
 // way hold, plus what this step needs at the least, must stay within the cap, read before every check so a raise holds
 // from the next paid step. Each step holds under its own id until it settles; its start mark (with its hold) is written
 // before it leaves, its end mark (with what booking.ts booked) before its result comes back.
-import { Ledger, StepNotSettled } from "./ledger.js";
+import { type Booking, Ledger, StepNotSettled } from "./ledger.js";
 import type { CapMarks, StartMark } from "./marks.js";
-import { ownCostsOf, spendOf, toldIn } from "./recover.js";
+import { chargesOf, ownCostsOf, totalsOf, toldIn } from "./recover.js";
 import { capRule, noteFor, priced } from "./rule.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
 import type { Admission, Cap, CapModel, CapOptions, CapRequest, DecisionCapRequest, ModelCapRequest, Settled } from "./types.js";
@@ -23,8 +23,9 @@ export const END_MARK_WAIT_MS = 10_000;
  *  own priced answers and whether its wrap-up was told. */
 export async function openCap(options: CapOptions & { marks: CapMarks }): Promise<Cap> {
   const read = await options.marks.read();
-  const spent = spendOf(read).spentUsd;
-  return createCap({ ...options, spentUsd: options.spentUsd === undefined ? spent : options.spentUsd }, { costs: ownCostsOf(read), told: toldIn(read) });
+  const { rows, held } = chargesOf(read);
+  const spent = totalsOf(rows).spentUsd;
+  return createCap({ ...options, spentUsd: options.spentUsd === undefined ? spent : options.spentUsd }, { costs: ownCostsOf(read), told: toldIn(read), pending: held });
 }
 
 /** An image's input allowance, in tokens (main's DECISION_IMAGE_TOKENS: a 1568 px square at 750 pixels a token). */
@@ -58,9 +59,9 @@ const unpriced = (request: DecisionCapRequest): ModelCapRequest => ({
   inputTokens: request.inputTokens,
 });
 
-export function createCap(options: CapOptions, seed: { costs?: { model: string; usd: number }[]; told?: boolean } = {}): Cap {
+export function createCap(options: CapOptions, seed: { costs?: { model: string; usd: number }[]; told?: boolean; pending?: ReadonlyMap<string, Booking> } = {}): Cap {
   const now = options.now ?? Date.now;
-  const ledger = new Ledger(options.spentUsd === undefined ? 0 : options.spentUsd);
+  const ledger = new Ledger(options.spentUsd === undefined ? 0 : options.spentUsd, seed.pending);
   const marks = options.marks;
   const costs = [...(seed.costs ?? [])];
   let told = seed.told ?? false;
@@ -70,7 +71,8 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
   const steps = new Map<string, { model: string; side: boolean; noted: boolean }>();
   const ownCosts = (model: string): number[] => costs.filter((cost) => cost.model === model).map((cost) => cost.usd);
   /** Each step's settle, by id: its booking and which of its marks landed, so a retry books nothing twice. */
-  const settlements = new Map<string, { usd: number | null; rule: string; tells: boolean; endWritten: boolean; toldWritten: boolean }>();
+  const settlements = new Map<string, { usd: number | null; rule: string; receiptKey?: string; tells: boolean; endWritten: boolean; toldWritten: boolean }>();
+  for (const [id, booking] of seed.pending ?? []) settlements.set(id, { ...booking, tells: false, endWritten: true, toldWritten: false });
 
   /** A refused step's own start mark, before its refusal is thrown; a mark that fails still ends it with the refusal. */
   const refusing = async (id: string, refusal: CapRefused, extra: Partial<StartMark>): Promise<never> => {
@@ -140,7 +142,8 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
       // refused (StepNotHeld), nothing booked.
       let settled = ledger.holds(id) ? undefined : settlements.get(id);
       if (!settled) {
-        const { usd, rule } = ledger.settle(id, ended);
+        const booked = ledger.settle(id, ended);
+        const { usd, rule } = booked;
         const step = steps.get(id);
         steps.delete(id);
         const answered = rule.startsWith("answered");
@@ -148,11 +151,11 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
         // The note is told once the request carrying it is answered, never before.
         const tells = step?.noted === true && answered && !told;
         if (tells) told = true;
-        settled = { usd, rule, tells, endWritten: false, toldWritten: false };
+        settled = { ...booked, tells, endWritten: false, toldWritten: false };
         settlements.set(id, settled);
       }
       if (marks && !settled.endWritten) {
-        await withinWait(marks.write({ kind: "end", id, at: now(), usd: settled.usd, rule: settled.rule }));
+        await withinWait(marks.write({ kind: "end", id, at: now(), usd: settled.usd, rule: settled.rule, ...(settled.receiptKey ? { receiptKey: settled.receiptKey } : {}) }));
         settled.endWritten = true;
       }
       if (marks && settled.tells && !settled.toldWritten) {
@@ -160,6 +163,18 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
         settled.toldWritten = true;
       }
       return settled.usd;
+    },
+    async amend(id, receiptKey, usd) {
+      const previous = settlements.get(id);
+      if (!previous?.endWritten) return;
+      const amount = await ledger.amend(id, receiptKey, usd, async (report) => {
+        if (marks) await withinWait(marks.write({ kind: "charge", id, receiptKey, at: now(), ...report }));
+      });
+      if (amount !== undefined) {
+        previous.usd = amount;
+        previous.rule = "charged";
+      }
+      return amount;
     },
     leastUsd(request: ModelCapRequest): number {
       const p = priced(request);

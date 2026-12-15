@@ -6,6 +6,7 @@
 // spend of both from the journal: a decision held and never answered counts at its hold, as any request.
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
+import type { AmendCharge, AwaitingCharge } from "../../reported-charge.js";
 import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
@@ -120,6 +121,8 @@ export interface RunCap {
 
 /** A run's paid tool calls on its one cap. */
 export interface RunTools {
+  /** Resolve an unknown paid step by its provider receipt, once. */
+  amend?: AmendCharge;
   /** Admits the paid request `id` at its price (`holdUsd`): its hold, or CapRefused. `call`: the tool call it runs under,
    *  named on its runner.request (none for a step under no call, a person's browser time); `chargedBy`, who charges
    *  for it, named there as `charged_by`; `tool` and `tag`, the tool whose charge it is and its session (ModelRequest.paid);
@@ -138,7 +141,7 @@ export interface RunTools {
   admit(request: { readonly id: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
-  settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null>;
+  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null>;
   spentUsd(): number | null;
   /** What its steps under way hold. `flying`: the figure the requests still in flight count at together, given their
    *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
@@ -301,6 +304,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
         throw error;
       }
     },
+    amend: steps.amend,
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,
     heldUsd: steps.heldUsd,
@@ -373,13 +377,14 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
         return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), stoppedUsd: () => held };
       },
-      async settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null> {
+      amend: booking.amend,
+      async settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null> {
         const step = open.get(id);
         if (!step) throw new Error(`no ${what} ${id} is under way on this claim`);
         // A settle asked while one is writing is that one: the step is booked once.
         if (step.settling) return step.settling;
         step.settled = true;
-        const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
+        const settling = booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd, ...(options?.trackOverage ? { trackOverage: true as const } : {}), ...(options?.awaitingCharge ? { awaitingCharge: options.awaitingCharge } : {}), ...(options?.givenBack ? { givenBack: true as const } : {}) }, step.ticket).then(() => {
           open.delete(id);
           forget(step.key);
           return usd ?? step.heldUsd;
