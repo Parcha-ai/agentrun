@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { paneFetch } from "../dist/runner/pane-web.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
@@ -70,9 +71,13 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
       arguments: { host: "public.example", path: "/notes.txt" }, result_chars: body.length, result_text: body,
     }]);
     assert.equal(logs().length, 1);
-    assert.match(logs()[0], /"surface":"web"/);
-    assert.match(logs()[0], /"harm":"refuse"/);
-    assert.match(logs()[0], /"reason_class":"sample"/);
+    const { eventName, attributes } = logRecordOf(logs()[0], "info");
+    assert.equal(eventName, "result_guard");
+    assert.equal(attributes["agentrun.surface"], "web");
+    assert.equal(attributes["agentrun.tool"], tool);
+    assert.equal(attributes["agentrun.harm"], "refuse");
+    assert.equal(attributes["agentrun.reason_class"], "sample");
+    assert.equal(attributes["agentrun.action"], "withhold");
     assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A|notes\.txt|public\.example/);
   });
 
@@ -116,7 +121,7 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
       }
       await tick();
       assert.equal(logs().length, 1);
-      assert.match(logs()[0], /would_withhold/);
+      assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.action"], "would_withhold");
       assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A/);
     });
   }
