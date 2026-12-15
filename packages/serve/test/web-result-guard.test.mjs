@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { bookedIn } from "../dist/paid-calls.js";
+import { toolLedger } from "./support.mjs";
 import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { paneFetch } from "../dist/runner/pane-web.js";
@@ -8,6 +10,7 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { TOOL_VALUE } from "../dist/result.js";
 import { TOOLS } from "../dist/tools.js";
 import { webFetchTool } from "../dist/web-fetch.js";
+import { webResultOf } from "../dist/web-result.js";
 import { webOf } from "../dist/web-run.js";
 import { CANARY } from "./fixtures/faux-jev.mjs";
 import { pages } from "./fixtures/faux-guard-page.mjs";
@@ -59,6 +62,7 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     const logs = recording(t);
     const calls = [];
     const env = await claimed("gate", async q => { calls.push(q); return refuse; });
+    env.AGENTRUN_RUN_ID = "other";
     pages.length = 0;
     const reply = await read(env, { runId: "other", agentId: "other", labels: {} });
     assert.equal(reply.message, refusal);
@@ -114,6 +118,15 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     assert.deepEqual(pages, []);
   });
 
+  test(`${tool} gate skips the host when the page judge is unavailable`, async () => {
+    let calls = 0;
+    const env = await claimed("gate", async () => { calls++; return allow; });
+    delete env.TYPESAFE_API_KEY;
+    const reply = await read(env);
+    assert.equal(reply.page.retryable, true);
+    assert.equal(calls, 0);
+  });
+
   test(`${tool} keeps the existing page refusal when the page judge withholds`, async () => {
     const expected = await read(await claimed("gate", undefined, "0.75"));
     assert.ok(expected.page.withheld);
@@ -149,6 +162,7 @@ for (const [tool, read, args] of [
         assert.equal(logs().length, 1);
         const { attributes } = logRecordOf(logs()[0], "info");
         assert.equal(attributes["agentrun.tool"], tool);
+        assert.equal(attributes["agentrun.mode"], mode);
         assert.equal(attributes["agentrun.harm"], answer.verdict);
         assert.equal(attributes["agentrun.action"], action);
         assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A/);
@@ -156,6 +170,103 @@ for (const [tool, read, args] of [
     }
   }
 }
+
+const longUrl = url.replace("notes", "long");
+
+for (const mode of ["shadow", "warn"]) {
+  test(`web_fetch ${mode} logs a late refusal for the delivered offset without changing the reply`, async t => {
+    const logs = recording(t);
+    const args = { url: longUrl, offset: 30000 };
+    const expected = await fetchPage(await claimed(mode), args);
+    assert.ok(expected.page.original_chars > 40000);
+    const calls = [];
+    const env = await claimed(mode, async q => {
+      calls.push(q.result_text);
+      return q.result_text === expected.page.text ? refuse : allow;
+    });
+    await fetchPage(env, { url: longUrl });
+    await tick();
+    const start = calls.length;
+    assert.deepEqual(await fetchPage(env, args), expected);
+    await tick();
+    assert.equal(calls.length, start + 1);
+    assert.equal(calls.at(-1), expected.page.text);
+    assert.deepEqual(logs().map(line => logRecordOf(line, "info").attributes["agentrun.action"]), ["deliver", "would_withhold"]);
+  });
+}
+
+test("web_fetch shadow and warn ask about the same delivered windows as gate and reuse identical reads", async () => {
+  async function reads(mode) {
+    const calls = [];
+    const env = await claimed(mode, async q => { calls.push(q); return allow; });
+    pages.length = 0;
+    const first = await fetchPage(env, { url: longUrl });
+    const next = { url: longUrl, offset: 30000 };
+    const later = await fetchPage(env, next);
+    const found = await bookedIn({ call: "find", paid: await toolLedger() }, () => fetchPage(env, { url: longUrl, objective: "notes" }));
+    assert.ok(found.page.found?.length, found.page.sift);
+    const count = calls.length;
+    assert.deepEqual(await fetchPage(env, next), later);
+    assert.equal(calls.length, count);
+    if (mode === "gate") {
+      assert.equal(calls.length, 4);
+      assert.equal(calls.slice(0, 2).map(q => q.result_text).join(""), first.page.text);
+      assert.equal(calls[2].result_text, later.page.text);
+      assert.equal(calls[3].result_text, found.page.found.map(chunk => chunk.text).join("\n"));
+    } else assert.equal(pages.length, 1);
+    return calls;
+  }
+  const gate = await reads("gate");
+  for (const mode of ["shadow", "warn"]) {
+    const calls = await reads(mode);
+    assert.equal(calls.length, gate.length);
+    assert.deepEqual(calls, gate);
+  }
+});
+
+test("a gated browser read starts all four result windows before any host answer and logs one decision", async t => {
+  const logs = recording(t);
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const parts = ["A", "B", "C", "D"].map(c => c.repeat(16000));
+  const calls = [];
+  const env = await claimed("gate", q => {
+    calls.push(q.result_text);
+    started.resolve();
+    return pending.promise;
+  });
+  const read = browserPage(env, { text: parts.join("") });
+  try {
+    await Promise.race([started.promise, read]);
+    await tick();
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls, parts);
+    assert.deepEqual(logs(), []);
+  } finally {
+    pending.resolve(allow);
+  }
+  assert.ok((await read).message.includes(parts.join("")));
+  assert.equal(logs().length, 1);
+  assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.action"], "deliver");
+});
+
+test("a refusal in another window decides the read even when one check fails", async t => {
+  const logs = recording(t);
+  const env = await claimed("gate", async q => {
+    if (q.result_text === "B") return refuse;
+    throw Error("CHECK-A");
+  });
+  assert.equal((await browserPage(env, { text: "A".repeat(16000) + "B" })).message, refusal);
+  assert.equal(logs().length, 1);
+  assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.harm"], "refuse");
+});
+
+test("a web result location excludes userinfo even before browser URL cleanup", async () => {
+  const calls = [];
+  const check = webResultOf(await claimed("gate", async q => { calls.push(q); return allow; }), "gate", () => {});
+  await check({ tool: "browser_read", url: "https://name:label@public.example/page", text: body, signal: new AbortController().signal });
+  assert.deepEqual(calls[0].arguments, { host: "public.example", path: "/page" });
+});
 
 test("browser result moderation checks the same complete windows and withholds a later refusal", async () => {
   const parts = [];
@@ -189,7 +300,7 @@ test("a fetch objective checks only the selected answer and a refusal replaces t
   const parts = [];
   const env = await claimed("gate", async q => { parts.push(q.result_text); return refuse; });
   pages.length = 0;
-  const reply = await fetchPage(env, { objective: "notes" });
+  const reply = await bookedIn({ call: "find", paid: await toolLedger() }, () => fetchPage(env, { objective: "notes" }));
   assert.equal(reply.message, refusal);
   assert.deepEqual(parts, pages.map(p => p.text));
   assert.doesNotMatch(JSON.stringify(reply.page), /Plain notes|found/);
