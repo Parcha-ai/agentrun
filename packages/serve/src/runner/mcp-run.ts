@@ -17,7 +17,7 @@
 import { type HeldRedact, mustHold } from "./redact.js";
 import { auditWriter } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
-import { withSecrets } from "../secrets.js";
+import { copyEnv, withSecrets } from "../secrets.js";
 import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -205,8 +205,15 @@ async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGate
   const run = await options.store.runs.get(runId);
   if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
   const { agentId, labels } = run;
-  const key = !webJevOff(env) && (env[JEV_KEY_ENV] || await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined));
-  const judge = key ? jevWebOf({ ...env, [JEV_KEY_ENV]: key })?.decider : undefined;
+  let judgeEnv = env;
+  if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
+    const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined);
+    if (saved) {
+      judgeEnv = copyEnv(env);
+      Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
+    }
+  }
+  const judge = judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
   const decider = typeof judge === "function" ? judge() : judge;
   return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId) };
 }
