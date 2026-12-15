@@ -1,8 +1,8 @@
 // A tool call's arguments nested deeper than a model request can carry them back. Each request the native loop sends
 // replays the calls before it, and the session's model proxy refuses a body whose JSON nests past STRICT_JSON_MAX_DEPTH
-// (host/proxy.ts parseStrict): one such call in the history would fail every later request, so the whole run. The call
-// fails alone instead, its arguments replaced by OMITTED_ARGUMENTS in the answer before it is stored, so the history
-// replayed and the journal both carry the marker, and the run goes on.
+// (parseStrict in packages/run-adapters/src/host/proxy.ts): one such call in the history would fail every later
+// request, so the whole run. The call fails alone instead, its arguments replaced by OMITTED_ARGUMENTS in the answer
+// before it is stored, so the history replayed and the journal both carry the marker, and the run goes on.
 import { STRICT_JSON_MAX_DEPTH } from "@parcha/agentrun-kernel/host";
 
 /** How far below a tool_use block's `input` (Anthropic Messages) a request body's root is: body, `messages`, a message,
