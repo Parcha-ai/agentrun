@@ -86,14 +86,15 @@ test("the direct fetch: a page that ends short of the length its host stated is 
   assert.equal("failure" in page.answer, false, "the page carries no failure");
 });
 
-test("the direct fetch over a socket: a kept-alive page reset before its stated length is that failed read; one with no stated length keeps undici's words, infra CONNECT as before", async (t) => {
+test("the direct fetch over a socket: a kept-alive page reset (a TCP reset) before its content-length is that failed read; one sent with no content-length keeps undici's words, infra CONNECT as before", async (t) => {
   const marker = `/${randomUUID()}`;
   const server = createServer((req, res) => {
     const stated = req.url === `${marker}/stated`;
     if (!stated && req.url !== `${marker}/unstated`) { res.writeHead(404).end(); return; }
     res.writeHead(200, { "content-type": "text/html", ...(stated ? { "content-length": "100" } : {}) });
     res.write("x".repeat(40));
-    setImmediate(() => res.socket.destroy());
+    // A TCP reset mid-body (undici's ECONNRESET), as a CDN or proxy that drops the page sends.
+    setImmediate(() => res.socket.resetAndDestroy());
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());

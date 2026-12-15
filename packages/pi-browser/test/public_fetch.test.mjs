@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import { fetch as undiciFetch } from "undici";
 import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, readPage } from "../dist/index.js";
 
@@ -490,38 +491,59 @@ test("a page held to no stated length reads as before: none stated, an encoded b
 });
 
 /** A fixture server, reached through undici's own fetch (the guard refuses loopback, so the request goes there with the
- *  dispatcher the guard built), whose `/page` sends `headers`, 40 bytes, then ends its connection by `close`. */
-async function dropping(t, headers, close) {
+ *  dispatcher the guard built), whose `/page` sends `headers`, `body` (40 bytes by default), then ends its connection by
+ *  `close`. */
+async function dropping(t, headers, close, body = "x".repeat(40)) {
   const marker = `/${randomUUID()}`;
   const server = await listen((req, res) => {
     if (req.url !== `${marker}/page`) { res.writeHead(404).end(); return; }
     res.writeHead(200, { "content-type": "text/html", ...headers });
-    res.write("x".repeat(40));
+    res.write(body);
     setImmediate(() => close(res.socket));
   });
   t.after(() => server.close());
   return { lookup: async () => [PUBLIC], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${marker}${new URL(url).pathname}`, init) };
 }
-const clean = (socket) => socket.end();
-const reset = (socket) => socket.destroy();
+// A connection ended by its FIN (end, destroy: undici's UND_ERR_SOCKET on a kept-alive one) or by a TCP reset (ECONNRESET).
+const closed = (socket) => socket.end();
+const destroyed = (socket) => socket.destroy();
+const reset = (socket) => socket.resetAndDestroy();
+/** A gzip page cut at its 60th byte, and its whole length on the wire. */
+const GZ = gzipSync(Buffer.from(`<html><body>${"word ".repeat(4000)}</body></html>`));
+const GZ_CUT = GZ.subarray(0, 60);
 
-test("a page whose connection drops before its stated length, read by undici's own fetch, fails as the same read to make again, in our words: a reply that closes its connection, and a kept-alive one closed or reset mid-body", async (t) => {
+test("a page whose connection drops before the content-length it was sent with, read by undici's own fetch, fails as the same read to make again, in our words: closed, destroyed or reset, kept alive or not, encoded or not", async (t) => {
   const cases = [
     // undici's length mismatch: the reply's end is its connection's.
-    ["connection: close, closed", { "content-length": "100", connection: "close" }, clean],
-    // undici's socket error, after the headers, with a length stated: short of it by definition.
-    ["kept alive, closed", { "content-length": "100" }, clean],
-    ["kept alive, reset", { "content-length": "100" }, reset],
+    ["connection: close, closed", { "content-length": "100", connection: "close" }, closed, "100"],
+    // undici's socket error (a FIN) or the reset itself, once the headers came, with a content-length: short of it.
+    ["kept alive, closed", { "content-length": "100" }, closed, "100"],
+    ["kept alive, destroyed", { "content-length": "100" }, destroyed, "100"],
+    ["kept alive, reset", { "content-length": "100" }, reset, "100"],
+    // An encoded reply's content-length counts the wire's bytes: the wire was short of it all the same.
+    ["gzip, kept alive, closed", { "content-encoding": "gzip", "content-length": String(GZ.length) }, closed, String(GZ.length), GZ_CUT],
+    ["gzip, kept alive, reset", { "content-encoding": "gzip", "content-length": String(GZ.length) }, reset, String(GZ.length), GZ_CUT],
+    ["gzip, connection: close, closed", { "content-encoding": "gzip", "content-length": String(GZ.length), connection: "close" }, closed, String(GZ.length), GZ_CUT],
   ];
-  for (const [what, headers, close] of cases) {
+  for (const [what, headers, close, stated, body] of cases) {
     for (const cut of [false, true]) {
-      await assert.rejects(publicFetch(PUBLIC_PAGE, { ...(await dropping(t, headers, close)), cut }), unread(/^the page ended short of the 100 bytes its host stated$/), `${what}, cut ${cut}`);
+      await assert.rejects(publicFetch(PUBLIC_PAGE, { ...(await dropping(t, headers, close, body)), cut }), unread(new RegExp(`^the page ended short of the ${stated} bytes its host stated$`)), `${what}, cut ${cut}`);
     }
   }
 });
 
-test("a kept-alive page with no stated length whose connection drops keeps undici's own error: nothing to hold it to", async (t) => {
-  for (const close of [clean, reset]) {
-    await assert.rejects(publicFetch(PUBLIC_PAGE, await dropping(t, {}, close)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated" && error.cause?.code === "UND_ERR_SOCKET");
+test("a kept-alive page sent with no content-length whose connection drops keeps undici's own error, closed or reset: nothing to hold it to", async (t) => {
+  for (const [close, code] of [[closed, "UND_ERR_SOCKET"], [destroyed, "UND_ERR_SOCKET"], [reset, "ECONNRESET"]]) {
+    await assert.rejects(publicFetch(PUBLIC_PAGE, await dropping(t, {}, close)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated" && error.cause?.code === code, code);
+  }
+});
+
+test("a body read that fails with undici's words but another cause keeps its own error, a content-length stated or not: the code decides, never the message", async () => {
+  // A "terminated" whose cause is not a dropped connection (an abort here): never taken for a short page.
+  const failing = (headers) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(new Error("aborted"), { code: "UND_ERR_ABORTED" }) })); } }), { status: 200, headers: { "content-type": "text/html", ...headers } }) } });
+  for (const headers of [{ "content-length": "100" }, {}]) {
+    for (const cut of [false, true]) {
+      await assert.rejects(publicFetch(PUBLIC_PAGE, { ...failing(headers), cut }), (error) => !(error instanceof BrowserFailureError) && error.message === "terminated" && error.cause?.code === "UND_ERR_ABORTED", `${JSON.stringify(headers)}, cut ${cut}`);
+    }
   }
 });
