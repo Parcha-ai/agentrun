@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { EPOCH_LABEL, RUN_LABEL, readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -169,6 +169,20 @@ async function piRun(t, prefix, { runnerOptions = {}, launch = {}, env = {}, ori
   const requests = [];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: origin(requests), price, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const deps = { env: { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
+  // These billing tests need a pending release on each successive claim. Assign the
+  // fixture to that claim explicitly. Normal replacement sweeps the old session
+  // instead, as covered by runner-browser-computer.test.mjs.
+  const launchFor = (given, run, claim) => {
+    if (claim.runner !== "runner-a") {
+      const pending = JSON.parse(readFileSync(state, "utf8"));
+      assert.equal(pending.length, 1);
+      const { labels } = pending[0];
+      assert.equal(labels[RUN_LABEL], claim.runId);
+      labels[EPOCH_LABEL] = String(claim.epoch);
+      writeFileSync(state, JSON.stringify(pending));
+    }
+    return adapterRunSpecFromLaunch(given, run, deps, claim);
+  };
   const start = (name) => {
     // The runner's store, whose journals are journalOf's.
     const journaled = new Proxy(store, {
@@ -180,7 +194,7 @@ async function piRun(t, prefix, { runnerOptions = {}, launch = {}, env = {}, ori
     });
     const runner = startRunner({
       store: journaled, name, ...TIMING, ...runnerOptions,
-      createLoop: loopOf(name, createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) })),
+      createLoop: loopOf(name, createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => launchFor(given, run, claim)) : undefined) })),
     });
     t.after(() => runner.close().catch(() => {}));
     return runner;

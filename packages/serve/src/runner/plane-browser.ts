@@ -4,9 +4,9 @@
 // its sessions through that ClaimBrowser. A run's own process reaches it over its channel (held.ts planeBrowsers), so
 // neither its environment nor its pipe of keys ever holds a vendor key; what it gets is each session's CDP URL, which its
 // driver dials, and the session's bytes and usage through the runner's calls.
-import { type ComputerProvider, RUN_LABEL } from "@parcha/agentrun-computer";
+import type { ComputerProvider } from "@parcha/agentrun-computer";
 import type { Revision } from "../agent-rows.js";
-import { type BrowserRun, browserRunScope } from "../browser-computer.js";
+import type { BrowserRun } from "../browser-computer.js";
 import { fauxFetch } from "../decisions.js";
 import { FAUX_ENV } from "../model.js";
 import { BROWSER_FIELDS, needsOf, unlockedFields } from "../run-secrets.js";
@@ -128,89 +128,22 @@ export function cutBrowser(browser: ClaimBrowser, cut: (text: string) => string)
   };
 }
 
-/** What the claim's browsers share: every session id the claim may reach (each one its browsers made, found, swept or
- *  read listed under its run), and each one made and not yet ended, with the browser that ends it. */
-type ClaimSessions = { readonly known: Set<string>; readonly open: Map<string, ClaimBrowser> };
-
-/** The words a call on a session that is not the claim's gets, which never say whether it exists elsewhere. */
-const NOT_THE_RUNS = "no session of this run has that id";
-
-/** `browser`, `vendor`'s for `claim`, reaching only the claim's run's sessions. The runner's vendor account holds every
- *  run's: a session id is the claim's when one of its browsers made it, found it under its tag, or swept it as an older
- *  claim's, or when the vendor lists it under the run's scope (a session another of the claim's browsers made
- *  is listed so). Any other id is answered as a session its vendor does not know: not running, nothing to close, no
- *  usage, no CDP URL and no downloads, and the vendor is never asked about it by id. With `signIn` (the run's process
- *  asks), a session's profile is the sign-in the runner handed the run for the vendor, pointer and save alike, or none:
- *  another agent's sign-in, or one made up, is refused, and no session is made. */
-function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerProvider, claim: BrowserRun | undefined, sessions: ClaimSessions, signIn: PlaneOptions["signIn"]): ClaimBrowser {
-  for (const id of browser.sweptOlder?.keys() ?? []) sessions.known.add(id);
-  const owns = async (id: unknown): Promise<boolean> => {
-    if (typeof id !== "string" || id === "") return false;
-    if (sessions.known.has(id)) return true;
-    if (!claim) return false;
-    const labels = { [RUN_LABEL]: claim.runId, ...browserRunScope(claim) };
-    const listed = await provider.list(labels);
-    if (!listed.ok) throw providerError(listed.error);
-    if (!listed.value.some((one) => one.ref.id === id && Object.entries(labels).every(([key, value]) => one.labels[key] === value))) return false;
-    sessions.known.add(id);
-    return true;
-  };
-  const notTheRuns = () => providerError({ code: "not_found", message: NOT_THE_RUNS });
+/** The claim owns its sessions. The runner also checks the saved profile it handed to the child. */
+function claimScoped(browser: ClaimBrowser, vendor: string, signIn: PlaneOptions["signIn"]): ClaimBrowser {
+  if (!signIn) return browser;
   return {
     ...browser,
     async open(tag, lifetimeS, spec, signal, endS) {
       const profile = spec?.profile;
-      if (profile && signIn) {
+      if (profile) {
         const handed = signIn(vendor);
         if (!handed || handed.ref !== profile.pointer || handed.save !== profile.save) {
           const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
           throw new BrowserFailureError(browserFailure("refused", "browser profile: the profile asked for is not the sign-in this run was handed. No session was started."));
         }
       }
-      const id = await browser.open(tag, lifetimeS, spec, signal, endS);
-      sessions.known.add(id);
-      sessions.open.set(id, browser);
-      return id;
+      return browser.open(tag, lifetimeS, spec, signal, endS);
     },
-    async find(tag, signal) {
-      const ids = await browser.find(tag, signal);
-      for (const id of ids) sessions.known.add(id);
-      return ids;
-    },
-    running: async (id, signal) => ((await owns(id)) ? browser.running(id, signal) : false),
-    async url(id) {
-      if (!(await owns(id))) throw notTheRuns();
-      return browser.url(id);
-    },
-    async close(id) {
-      if (!(await owns(id))) return;
-      await browser.close(id);
-      sessions.open.delete(id);
-    },
-    ...(browser.usage ? { usage: async (id: string, signal?: AbortSignal) => ((await owns(id)) ? browser.usage!(id, signal) : undefined) } : {}),
-    ...(browser.releaseUnheld
-      ? {
-          async releaseUnheld(...args: Parameters<NonNullable<ClaimBrowser["releaseUnheld"]>>) {
-            const swept = await browser.releaseUnheld!(...args);
-            for (const one of swept.released) sessions.open.delete(one.id);
-            return swept;
-          },
-        }
-      : {}),
-    ...(browser.downloads
-      ? {
-          downloads: {
-            async list(id: string) {
-              if (!(await owns(id))) throw notTheRuns();
-              return browser.downloads!.list(id);
-            },
-            async read(id: string, name: string, maxBytes: number) {
-              if (!(await owns(id))) throw notTheRuns();
-              return browser.downloads!.read(id, name, maxBytes);
-            },
-          },
-        }
-      : {}),
   };
 }
 
@@ -230,7 +163,7 @@ export type PlaneOptions = {
 /** The plane's browsers for `claim` on the runner, over `keys` (planeBrowserKeys) and `env`, the claim's environment (a
  *  vendor's gateway variables, the computer providers' host variables, and --faux's): the vendor's provider is made
  *  from the claim's keys alone, never a vendor key `env` holds beside them, so a claim whose revision binds no browser
- *  opens none. Each browser reaches only the claim's run's sessions (claimScoped), what it throws is cut (cutBrowser),
+ *  opens none. Each browser reaches only the claim's run's sessions (claimBrowser), what it throws is cut (cutBrowser),
  *  and the claim's release ends every session they made that is still open. */
 export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: NodeJS.ProcessEnv, claim: BrowserRun | undefined, options: PlaneOptions = {}): PlaneBrowsers {
   const base: NodeJS.ProcessEnv = {};
@@ -240,17 +173,36 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
   const redact = options.redact;
   const cut = (text: string): string => keyCut(redact ? redact(text) : text);
   const vendorFetch = async () => (env[FAUX_ENV] ? fauxFetch(env, FAUX_VENDOR_API_ENV) : fetch);
-  const sessions: ClaimSessions = { known: new Set(), open: new Map() };
+  // Handles for one vendor share the same claim, including pending opens, timers and cleanup.
+  const byVendor = new Map<string, Promise<ClaimBrowser>>();
+  const releases = new Set<() => Promise<void>>();
+  const unavailable = () => providerError({ code: "not_found", message: "no session of this run has that id" });
+  let closed = false;
   return {
     ...(claim ? { claim } : {}),
     held: Object.fromEntries(Object.entries(BROWSER_KEYS).map(([vendor, names]) => [vendor, names.every((name) => Boolean(keys[name]))])),
     async open(vendor) {
       const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
       if (typeof vendor !== "string" || !Object.hasOwn(BROWSER_KEYS, vendor)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${JSON.stringify(vendor)} is not a browser vendor.`));
-      const { openPlaneBrowser, planeComputer } = await import("../browser-computer.js");
+      const { openPlaneClaim, planeComputer } = await import("../browser-computer.js");
       try {
-        const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
-        return cutBrowser(claimScoped(await openPlaneBrowser(provider, claim), vendor, provider, claim, sessions, options.signIn), cut);
+        if (closed) throw unavailable();
+        let ready = byVendor.get(vendor);
+        if (!ready) {
+          ready = (async () => {
+            const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
+            if (closed) throw unavailable();
+            const opened = await openPlaneClaim(provider, claim);
+            if (closed) throw unavailable();
+            releases.add(opened.release);
+            return cutBrowser(claimScoped(opened.browser, vendor, options.signIn), cut);
+          })();
+          byVendor.set(vendor, ready);
+          void ready.catch(() => byVendor.delete(vendor));
+        }
+        const browser = await ready;
+        if (closed) throw unavailable();
+        return browser;
       } catch (error) {
         throw cutError(error, cut);
       }
@@ -258,9 +210,10 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
     vendors: vendorsOver(vendorEnv, vendorFetch),
     vendorEnv,
     async release() {
-      const open = [...sessions.open];
-      sessions.open.clear();
-      for (const [id, browser] of open) await browser.close(id).catch(() => undefined);
+      closed = true;
+      await Promise.all([...releases].map((release) => release()));
+      releases.clear();
+      byVendor.clear();
     },
   };
 }

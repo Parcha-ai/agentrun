@@ -596,7 +596,7 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote, sweptOlder?: ReadonlyMap<string, string>): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -606,6 +606,12 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
   const features = capabilities.browser ?? { timeout: "wall-clock" as const };
   const kept = isBrowserProvider(provider) ? provider.downloads : undefined;
   const open = new Set<string>();
+  // Stop interactive use before sending a delete. Custody still needs to confirm the
+  // vendor stopped and may need to retry, even after a successful delete request.
+  const closing = new Set<string>();
+  let closed = false;
+  const unavailable = () => failed({ code: "not_found", message: "no session of this run has that id" });
+  const live = (id: string) => !closed && !closing.has(id) && !sweptOlder?.has(id);
   // A provider whose sessions end on idle time alone (features.timeout "inactivity": Kernel's) sets them no wall clock: a
   // holder of a session's CDP URL that keeps connecting keeps it, and its bill, alive past any lifetime. Each one the
   // claim makes is deleted here at its hard end (the browser's session timeout, open's `endS`), as a wall-clock vendor
@@ -616,6 +622,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
     ends.delete(id);
   };
   const release = async (id: string) => {
+    closing.add(id);
     const released = await provider.release({ id, name: id }, "delete");
     if (!released.ok) throw failed(released.error);
     open.delete(id);
@@ -644,9 +651,31 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
     const value = createLabels?.[key];
     if (value !== undefined) whose[key] = value;
   }
+  // A resumed session must carry the entire assignment, including this claim's epoch.
+  // Treat the provider's filters as a hint and check its returned labels locally.
+  const listedFor = async (tag?: string, signal?: AbortSignal) => {
+    if (closed || !run || !epoch?.ok) return [];
+    const labels = { ...createLabels, ...(tag === undefined ? {} : { [SESSION_TAG]: labelValue(tag) }) };
+    const listed = await valueOf(provider.list(labels, { signal }));
+    return listed.filter((one) => !closed && !sweptOlder?.has(one.ref.id) && Object.entries(labels).every(([key, value]) => one.labels?.[key] === value));
+  };
+  const assigned = async (id: string, signal?: AbortSignal) => {
+    if (typeof id !== "string" || !id || !live(id)) return false;
+    if (open.has(id)) return true;
+    if (!(await listedFor(undefined, signal)).some((one) => one.ref.id === id) || !live(id)) return false;
+    open.add(id);
+    return true;
+  };
+  const withSession = async <T>(id: string, read: () => Promise<T>): Promise<T> => {
+    if (!(await assigned(id)) || !live(id)) throw unavailable();
+    const result = await read();
+    if (!live(id)) throw unavailable();
+    return result;
+  };
   const unheld = run !== undefined && epoch?.ok
     ? {
         async releaseUnheld(holds: () => BrowserHolds | Promise<BrowserHolds>, { signal, releasing, released }: UnheldOptions = {}) {
+          if (closed) throw unavailable();
           // Read once, at the first computer of the run and epoch the list gave (after the list).
           let read: Promise<{ ids: ReadonlySet<string>; tags: Set<string> }> | undefined;
           const held = () => (read ??= Promise.resolve(holds()).then((got) => ({ ids: got.ids, tags: new Set([...got.tags].map(labelValue)) })));
@@ -670,15 +699,19 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
               {
                 labels: whose,
                 ...(signal ? { signal } : {}),
-                ...(releasing ? { releasing: (one) => releasing(session(one)) } : {}),
-                ...(released ? { released: (one) => released(session(one)) } : {}),
+                async releasing(one) {
+                  await releasing?.(session(one));
+                  closing.add(one.ref.id);
+                  open.add(one.ref.id);
+                },
+                async released(one) {
+                  open.delete(one.ref.id);
+                  ended(one.ref.id);
+                  await released?.(session(one));
+                },
               },
             ),
           );
-          for (const one of swept.released) {
-            open.delete(one.ref.id);
-            ended(one.ref.id);
-          }
           return {
             released: swept.released.map(session),
             failed: swept.failed.map((one) => `${one.ref.id}: ${one.problem}`),
@@ -690,10 +723,12 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
   return {
     browser: {
       ...unheld,
+      ...(sweptOlder?.size ? { sweptOlder } : {}),
       provider: provider.id,
       maxLifetimeS: Math.floor(lifetime / 1000),
       features: structuredClone(features),
       async open(tag, lifetimeS, browser?: BrowserSpec, signal?: AbortSignal, endS?: number) {
+        if (closed) throw unavailable();
         const lifetimeMs = Math.min(lifetime, Math.max(1, Math.round(lifetimeS)) * 1000);
         // An idle-ended session's hard end: the one asked (the session timeout), never past the claim's longest.
         const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
@@ -716,6 +751,10 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
           else creating.delete(label);
         });
         const id = opened.id;
+        if (!live(id)) {
+          await release(id);
+          throw unavailable();
+        }
         open.add(id);
         if (features.timeout === "inactivity" && !ends.has(id)) {
           const end = setTimeout(() => void release(id).catch(() => undefined), endMs);
@@ -724,35 +763,54 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         }
         return id;
       },
-      async find(tag) {
-        const listed = await provider.list({ ...spec.labels, [SESSION_TAG]: labelValue(tag) });
-        if (!listed.ok) throw failed(listed.error);
-        const own = listed.value.filter((one) => Object.entries(whose).every(([key, value]) => one.labels[key] === value));
-        for (const one of own) if (one.createdAt instanceof Date) made.set(one.ref.id, one.createdAt.toISOString());
+      async find(tag, signal) {
+        // Release retries look up by tag too. A closing id can be found for cleanup,
+        // but withSession never returns its address or downloads.
+        const own = await listedFor(tag, signal);
+        if (closed) return [];
+        for (const one of own) {
+          open.add(one.ref.id);
+          if (one.createdAt instanceof Date) made.set(one.ref.id, one.createdAt.toISOString());
+        }
         return own.map((one) => one.ref.id);
       },
       madeAt: (id) => made.get(id) ?? null,
       async running(id, signal) {
+        if ((!closing.has(id) && !(await assigned(id, signal))) || closed) return false;
         const found = await provider.attach({ id }, signal ? { signal } : {});
-        if (found.ok) return true;
-        if (found.error.code === "not_found" || found.error.code === "gone") return false;
+        if (found.ok) return !closed;
+        if (found.error.code === "not_found" || found.error.code === "gone") {
+          open.delete(id);
+          ended(id);
+          closing.add(id);
+          return false;
+        }
         throw failed(found.error);
       },
-      url: (id) => cdpUrlOf(provider, { id, name: id }),
-      close: release,
+      url: (id) => withSession(id, () => cdpUrlOf(provider, { id, name: id })),
+      async close(id) {
+        if ((closing.has(id) || await assigned(id)) && !closed) await release(id);
+      },
       ...(isBrowserProvider(provider) && typeof provider.sessionUsage === "function"
-        ? { usage: (id: string, signal?: AbortSignal) => valueOf((provider as Required<Pick<BrowserComputerProvider, "sessionUsage">>).sessionUsage({ id, name: id }, signal ? { signal } : {})) }
+        ? {
+            // Billing reads the provider's final usage after deletion. This grants no browser access.
+            async usage(id: string, signal?: AbortSignal) {
+              if (!sweptOlder?.has(id) && !closing.has(id) && !(await assigned(id, signal))) return undefined;
+              return valueOf((provider as Required<Pick<BrowserComputerProvider, "sessionUsage">>).sessionUsage({ id, name: id }, signal ? { signal } : {}));
+            },
+          }
         : {}),
       ...(kept && features.downloads
         ? {
             downloads: {
-              list: (id: string) => valueOf(kept.list({ id, name: id })),
-              read: (id: string, name: string, maxBytes: number) => valueOf(kept.read({ id, name: id }, name, maxBytes)),
+              list: (id: string) => withSession(id, () => valueOf(kept.list({ id, name: id }))),
+              read: (id: string, name: string, maxBytes: number) => withSession(id, () => valueOf(kept.read({ id, name: id }, name, maxBytes))),
             },
           }
         : {}),
     },
     async release() {
+      closed = true;
       for (const id of [...open]) await release(id).catch(() => undefined);
       for (const id of [...ends.keys()]) ended(id);
     },
@@ -2143,11 +2201,11 @@ export async function computerForClaim(
         const serverId = launch.server;
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
-        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal));
+        const sweptOlder = new Map(swept.map((ref) => [ref.id, sweptAt]));
+        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal), sweptOlder);
         outcome = launchResult({ source: "browser", outlives });
         madeBy = entry;
-        const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
-        return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
+        return { id: entry.id, groups: ["cdp"], browser: opened.browser, release: opened.release };
       }
       let replaced: Replaced | undefined;
       let launched: Awaited<ReturnType<typeof ownedLaunch>> | ProviderComputer;

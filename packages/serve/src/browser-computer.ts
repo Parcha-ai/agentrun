@@ -289,9 +289,13 @@ export async function releaseOlderBrowsers(
  *  when the run holds a claim, so this server's sweep finds what it left and no other's), for at most the provider's
  *  longest lifetime. A provider of another kind is refused. */
 export function planeBrowser(provider: ComputerProvider, run: BrowserRun | undefined): ClaimBrowser {
+  return planeClaim(provider, run).browser;
+}
+
+function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, sweptOlder?: ReadonlyMap<string, string>) {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
   const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
-  return claimBrowser(provider, spec, run?.server).browser;
+  return claimBrowser(provider, spec, run?.server, undefined, sweptOlder);
 }
 
 /** The plane's browser for a run's claim (planeBrowser), over `provider`, the plane's vendor: with `sweep` (the default,
@@ -303,10 +307,15 @@ export async function openPlaneBrowser(
   run: BrowserRun | undefined,
   { sweep = true, signal, sleep }: { readonly sweep?: boolean; readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ClaimBrowser> {
-  const plane = planeBrowser(provider, run);
-  if (!run || !sweep) return plane;
-  const swept = await releaseOlderBrowsers(provider, run, { ...(signal ? { signal } : {}), ...(sleep ? { sleep } : {}) });
-  return swept.size > 0 ? { ...plane, sweptOlder: swept } : plane;
+  if (!run || !sweep) return planeBrowser(provider, run);
+  return (await openPlaneClaim(provider, run, { signal, sleep })).browser;
+}
+
+/** The runner keeps the release handle and hands only the browser to the child. */
+export async function openPlaneClaim(provider: ComputerProvider, run: BrowserRun | undefined, options: Parameters<typeof releaseOlderBrowsers>[2] = {}) {
+  if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
+  const swept = run ? await releaseOlderBrowsers(provider, run, options) : undefined;
+  return planeClaim(provider, run, swept);
 }
 
 /** What the run's browser holds as its claim lets the run go, from pi-browser's open-session inventory once its releases
