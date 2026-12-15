@@ -21,7 +21,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type ApprovalPrice, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
@@ -35,6 +35,7 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createApprovalReads } from "./loop/approval-reads.js";
+import { createApprovalAnswers } from "./loop/approval-answers.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
@@ -75,7 +76,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
 import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
@@ -154,9 +155,6 @@ export type RaiseCheck =
  *  learned workflow's MCP actions; `because`, why a call its setting allows asks anyway, its ask's own field and never
  *  one of the call's arguments), or refuse it (with the words the model reads, or generic ones). */
 export type GateAnswer = "allow" | "ask" | "deny" | { readonly deny: string } | { readonly ask: Readonly<Record<string, unknown>>; readonly because?: string };
-
-/** A call put to a person: its card's input, and the gate's reason when a call its setting allows asks anyway. */
-type AskedCall = PreIntentCall & { readonly because?: string };
 
 /** An asked call's card: the gate's own fields (`shown`) first, so a card cut at its preview's bound (ARGS_PREVIEW_BYTES)
  *  still names them whatever the input's size, then the call's input, which the model wrote, without any field of
@@ -993,9 +991,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  too, and the timeline says so once a pass (connectedLaterWords). */
   let phaseNow: ((summary: string) => void) | undefined;
   let leftForNextTurn = false;
-  /** The calls of this run a person was asked about (their ask in the journal, on this claim or read on a resume), set as
-   *  the ask is read: one of them the gate lets through was let through by a person's answer. */
-  const askedCalls = new Set<string>();
+  const { askedCalls, answerOf, allowedBySetting, deniedBySetting } = createApprovalAnswers({
+    inbox, inboxAnswer, isoNow, closeParkAdmission, claimPhase,
+    get harness() { return harness; },
+    get gate() { return gate; },
+    get context() { return context; },
+    get mcp() { return mcp.current; },
+    get delivery() { return deps.delivered; },
+    get delivered() { return delivered; },
+    get refusals() { return refusals; },
+    get reason() { return loopStop.snapshot.reason; },
+    set wakeInbox(wake: () => void) { wakeInbox = wake; },
+  });
 
   /** Marks the raise's follow-up the server's (MESSAGE_ORIGIN, timeline/origin.ts) before it is sent: its own commit, the
    *  input's user entry left as pi writes it (its submission, which a re-claim answers from, unchanged), so the Timeline
@@ -3653,104 +3660,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  alone. */
   function cardedOf(spec: AdapterRunSpec, tool: string): (callId: string, reasoned?: boolean) => Promise<boolean> {
     return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool));
-  }
-
-  /** An ask's answer: one in the journal stands; else the approve or deny the runner hands over on a resume; else ask and
-   *  park (the ask entry with the run parked, in one commit). The ask is main's approval card: the call's input, when it
-   *  was asked and its `price`; asked again on a resume, it is the same request. */
-  async function answerOf(call: AskedCall, price: ApprovalPrice | null, asked: string = call.tool, destructive = mcp.current?.effectOf(asked) === "destructive"): Promise<AnswerData | "park"> {
-    const [on, theGate] = [harness!, gate!];
-    const conversation = await on.root(context);
-    const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const first = findData<AskData>(entries, KINDS.ask, (data) => data.callId === call.callId);
-    if (first) askedCalls.add(call.callId);
-    const known = findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === call.callId);
-    if (known) return known;
-    // The ask names the call as the person is asked about it (`asked`: its settings key), so every reader of the ask (the
-    // run's pending approval, its approval row, an "always" answer pinned by it) has the one name main gives it.
-    // An MCP tool its run's pin marks destructive (ClaimMcp.effectOf), or a call whose allow covers one (`destructive`):
-    // its card asks a second confirm of an allow.
-    const ask: AskData = first ?? { callId: call.callId, tool: asked, args: call.args ?? null, ...(call.because !== undefined ? { because: call.because } : {}), requestedAt: isoNow(), price, ...(destructive ? { destructive: true as const } : {}) };
-    const parkLands = () => {
-      closeParkAdmission(theGate);
-      return landEntry(conversation, KINDS.ask, ask, { run: { state: "parked" } }, on, theGate);
-    };
-    if (first === undefined) {
-      // Asked and parked; or held as the parked call is, when another call of the round parked the run first.
-      if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
-      return "park";
-    }
-    for (;;) {
-      const row = inboxAnswer(call.callId);
-      if (row) {
-        inbox.splice(inbox.indexOf(row), 1);
-        const approved = row.kind === "approve";
-        const data: AnswerData = { callId: call.callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
-        if (!(await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate))) return "park";
-        return data;
-      }
-      if (loopStop.snapshot.reason) return "park";
-      // No answer for this call came with the claim's first delivery (a steer woke the run, or the row that woke it named
-      // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
-      // holding the claim while it reads running.
-      if (delivered || refusals > 0) {
-        if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
-        return "park";
-      }
-      await new Promise<void>((resolve) => (wakeInbox = resolve));
-    }
-  }
-
-  /** Commits the root's entry of `kind`, staging `staged` with it. False when the journal is sealed first (another call
-   *  of the round parked the run): nothing landed, and the expectation's failure is no one's to wait on. */
-  async function landEntry(conversation: { readonly id: ConversationId }, kind: string, data: AskData | AnswerData, staged: Parameters<Gate["expect"]>[1], on = harness!, theGate = gate!): Promise<boolean> {
-    const landed = theGate.expect(writesEntry(kind, (entry) => entry.callId === data.callId), staged);
-    // A seal while the commit is in flight fails it before it is awaited: handled here, read by the await below.
-    landed.catch(() => undefined);
-    try {
-      await on.commit((tx) => tx.appendEntry(conversation.id, { kind, data: data as unknown as JsonValue }), context);
-      await landed;
-      return true;
-    } catch (error) {
-      if (theGate.sealed) return false;
-      throw error;
-    }
-  }
-
-  /** The answer to an ask a person was shown and has not answered, once its tool's setting reads allow: the setting
-   *  answers it. The ask closes with an allow row of its own (by "setting": "Allowed by the tool's setting"), the call
-   *  runs, and the person is never asked again. A person's answer already in the inbox for the call stands over it when it
-   *  is a deny; an allow of theirs is taken with the setting's answer, so no row is left untaken. */
-  async function allowedBySetting(call: AskedCall, price: ApprovalPrice | null, asked: string): Promise<AnswerData | "park"> {
-    // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
-    // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
-    await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call.callId);
-    if (row?.kind === "deny") return answerOf(call, price, asked);
-    const conversation = await harness!.root(context);
-    const data: AnswerData = { callId: call.callId, approved: true, decision: "allow", answeredAt: isoNow(), by: "setting" };
-    if (row) inbox.splice(inbox.indexOf(row), 1);
-    if (!(await landEntry(conversation, KINDS.answer, data, { take: row ? [row.id] : [] }))) return "park";
-    // A call whose ask stands (askStands): a person was asked about it.
-    askedCalls.add(call.callId);
-    return data;
-  }
-
-  /** The answer to an ask a person was shown and has not answered, once its tool's setting reads deny: the deny answers it
-   *  (by "setting"), so its rows say it was refused for that deny and the run's end never reads it withdrawn. A person's
-   *  allow already in the inbox for the call is taken with it and kept as the allow the deny overrode (`superseded`); a
-   *  deny of theirs stands, answered as any (answerOf). */
-  async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
-    // As allowedBySetting: decided only once the claim's stored commands are with the loop.
-    await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call.callId);
-    if (row?.kind === "deny") return answerOf(call, null, asked);
-    const conversation = await harness!.root(context);
-    const answeredAt = isoNow();
-    const data: AnswerData = { callId: call.callId, approved: false, decision: "deny", answeredAt, by: "setting", ...(row ? { superseded: { decision: "allow" as const, answeredAt } } : {}) };
-    if (row) inbox.splice(inbox.indexOf(row), 1);
-    if (!(await landEntry(conversation, KINDS.answer, data, { take: row ? [row.id] : [] }))) return "park";
-    return data;
   }
 
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read

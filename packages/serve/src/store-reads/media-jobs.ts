@@ -48,11 +48,15 @@ type Job = {
   closedAt?: EntryLike;
 };
 
+/** For tests: called once each time a run's media jobs are read (mediaJobsOf). */
+export const mediaJobReads: { seen?: () => void } = {};
+
 /** The run's media jobs in the order it made them, each as its row says it, and where each row's entries go. The history
  *  is read as the runner replays it (media-effects.ts): a job's index follows the calls answered before it, and an answer
  *  closes the job it names by its index, its digest and its newest receipt. The first entry that breaks that order ends the
  *  read: a run whose history the runner itself would refuse shows the jobs before it, never a guess past it. */
 export function mediaJobsOf(entries: readonly EntryLike[]): Job[] {
+  mediaJobReads.seen?.();
   const jobs: Job[] = [];
   let answered = 0;
   let open: Job | undefined;
