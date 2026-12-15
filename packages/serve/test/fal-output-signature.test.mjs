@@ -108,3 +108,18 @@ test("web_save keeps every check: a path or Content-Type the bytes disagree with
     assert.throws(() => readdirSync(join(root, "media")));
   }
 });
+
+test("bytes several types share keep the type fal or the host said, when the bytes may be it: an ISO audio file stays .m4a", async () => {
+  // An ISO media file's ftyp box with a generic brand: video/mp4 or audio/mp4 by its bytes alone.
+  const ISO = Uint8Array.from([0, 0, 0, 0x18, ...new TextEncoder().encode("ftypisom"), 0, 0, 2, 0, ...new TextEncoder().encode("isomiso2mp41"), ...Array(64).fill(0)]);
+  for (const [declared, suffix, served, path, type] of [
+    ["audio/mp4", "m4a", "audio/mp4", "m4a", "audio/mp4"],
+    ["audio/mp4", "m4a", "video/mp4", "m4a", "audio/mp4"],
+    ["video/mp4", "mp4", "video/mp4", "mp4", "video/mp4"],
+  ]) {
+    const { answer, lines, files } = await collect({ declared, suffix, served, bytes: ISO });
+    assert.deepEqual(answer.files.map(({ path, content_type }) => [path, content_type]), [[`media/fal-${REQUEST}-1.${path}`, type]], declared);
+    assert.deepEqual(files, [`fal-${REQUEST}-1.${path}`]);
+    assert.deepEqual(lines, [], "nothing overruled: the bytes may be what was said");
+  }
+});
