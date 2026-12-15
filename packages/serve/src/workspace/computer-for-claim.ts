@@ -57,9 +57,11 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { isObject } from "../validate.js";
 import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
-import { epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -590,13 +592,38 @@ const labelValue = (value: string) => value.replace(/[^A-Za-z0-9_.:-]+/g, "_").s
 /** A provider failure as an error with the provider's words and code, marked as the provider's (providerError). */
 const failed = providerError;
 
+export type BrowserRecovery = {
+  readonly sweptOlder?: ReadonlyMap<string, string>;
+  readonly savedUsage?: ReadonlySet<string>;
+  readonly savedTags?: ReadonlySet<string>;
+};
+
+/** Snapshot the runner's inventory before reconciliation removes released rows. Only
+ *  usage can consult these ids. They never become open or closing sessions. */
+export async function savedBrowserUsage(store: Partial<Pick<Store, "readJournal">> | undefined, run: Pick<ClaimIdentity, "runId" | "epoch">, provider: ComputerProvider): Promise<ReadonlySet<string> | undefined> {
+  if (!store?.readJournal || run.epoch <= 1 || !isBrowserProvider(provider) || !provider.sessionUsage) return;
+  const journal = store.readJournal(run.runId);
+  try {
+    const doc = await journal.findDocument({ kind: "browser.inventory", scope: { kind: "session" } }, "current", BACKGROUND_CONTEXT);
+    const rows = doc && (await journal.document(doc.id, "current", BACKGROUND_CONTEXT))?.value?.rows;
+    if (!isObject(rows)) return;
+    const ids = new Set<string>();
+    for (const [tag, row] of Object.entries(rows)) {
+      if (isObject(row) && row.tag === tag && row.provider === provider.id && typeof row.resourceId === "string" && row.resourceId) ids.add(row.resourceId);
+    }
+    return ids;
+  } finally {
+    await journal.close(BACKGROUND_CONTEXT);
+  }
+}
+
 /** A browser computer's provider as the run's browser tool opens its sessions through it (ClaimBrowser): nothing is made
  *  at the claim. A session's computer is made at the tool's call, under the run's labels (`spec`'s) and the tool's tag,
  *  with the session's own options (spec.browser) where the provider declares them (capabilities().browser); its release
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote, sweptOlder?: ReadonlyMap<string, string>): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote, { sweptOlder, savedUsage, savedTags }: BrowserRecovery = {}): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -639,6 +666,9 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
   // The tag labels of the sessions this claim is opening now, how many opens each: a let-go never releases one whose
   // create is still in flight (releaseUnheld), which its create answers.
   const creating = new Map<string, number>();
+  // Outside a run, a create can succeed without returning its id. Remember the
+  // attempted tag even when the reply is lost. A restart has the saved tags instead.
+  const unclaimedTags = new Set<string>();
   // The run and claim epoch its sessions are made under, with its server and its run's start: what a let-go releases the
   // unheld ones of (releaseUnheld), never another server's run of the id or an earlier run of the id on this server.
   const run = spec.labels?.[RUN_LABEL];
@@ -654,10 +684,17 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
   // A resumed session must carry the entire assignment, including this claim's epoch.
   // Treat the provider's filters as a hint and check its returned labels locally.
   const listedFor = async (tag?: string, signal?: AbortSignal) => {
-    if (closed || !run || !epoch?.ok) return [];
+    if (closed) return [];
+    if (run === undefined) {
+      if (!tag || (!unclaimedTags.has(tag) && !savedTags?.has(tag))) return [];
+    } else if (!run || !epoch?.ok) return [];
     const labels = { ...createLabels, ...(tag === undefined ? {} : { [SESSION_TAG]: labelValue(tag) }) };
     const listed = await valueOf(provider.list(labels, { signal }));
-    return listed.filter((one) => !closed && !sweptOlder?.has(one.ref.id) && Object.entries(labels).every(([key, value]) => one.labels?.[key] === value));
+    return listed.filter((one) => {
+      if (closed || sweptOlder?.has(one.ref.id)) return false;
+      if (run === undefined && [RUN_LABEL, EPOCH_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL].some((key) => one.labels?.[key] !== undefined)) return false;
+      return Object.entries(labels).every(([key, value]) => one.labels?.[key] === value);
+    });
   };
   const assigned = async (id: string, signal?: AbortSignal) => {
     if (typeof id !== "string" || !id || !live(id)) return false;
@@ -733,6 +770,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         // An idle-ended session's hard end: the one asked (the session timeout), never past the claim's longest.
         const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
         const label = labelValue(tag);
+        if (run === undefined) unclaimedTags.add(tag);
         creating.set(label, (creating.get(label) ?? 0) + 1);
         // Each open is its own request: a session closed and opened again under one tag is a new one. Each is a start of the
         // provider's, kept as its last start where the claim gave a note (provider-last-start.ts); one this open's or the
@@ -795,7 +833,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         ? {
             // Billing reads the provider's final usage after deletion. This grants no browser access.
             async usage(id: string, signal?: AbortSignal) {
-              if (!sweptOlder?.has(id) && !closing.has(id) && !(await assigned(id, signal))) return undefined;
+              if (!savedUsage?.has(id) && !sweptOlder?.has(id) && !closing.has(id) && !(await assigned(id, signal))) return undefined;
               return valueOf((provider as Required<Pick<BrowserComputerProvider, "sessionUsage">>).sessionUsage({ id, name: id }, signal ? { signal } : {}));
             },
           }
@@ -1606,7 +1644,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "readJournal">> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
@@ -2202,7 +2240,8 @@ export async function computerForClaim(
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
         const sweptOlder = new Map(swept.map((ref) => [ref.id, sweptAt]));
-        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal), sweptOlder);
+        const savedUsage = await savedBrowserUsage(store, launch, provider);
+        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal), { sweptOlder, savedUsage });
         outcome = launchResult({ source: "browser", outlives });
         madeBy = entry;
         return { id: entry.id, groups: ["cdp"], browser: opened.browser, release: opened.release };

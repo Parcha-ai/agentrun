@@ -169,11 +169,12 @@ async function piRun(t, prefix, { runnerOptions = {}, launch = {}, env = {}, ori
   const requests = [];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: origin(requests), price, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const deps = { env: { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
-  // These billing tests need a pending release on each successive claim. Assign the
-  // fixture to that claim explicitly. Normal replacement sweeps the old session
-  // instead, as covered by runner-browser-computer.test.mjs.
+  // Only transfer the test session while the provider is held. Once unblocked,
+  // the previous runner can finish deletion before the next claim starts.
+  // Normal replacement is covered by runner-browser-computer.test.mjs.
   const launchFor = (given, run, claim) => {
-    if (claim.runner !== "runner-a") {
+    const hold = env.FAUX_BROWSER_RELEASE_HOLD;
+    if (claim.runner !== "runner-a" && hold && !existsSync(hold)) {
       const pending = JSON.parse(readFileSync(state, "utf8"));
       assert.equal(pending.length, 1);
       const { labels } = pending[0];

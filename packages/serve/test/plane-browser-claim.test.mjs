@@ -503,3 +503,31 @@ test("closing a browser from a second handle discards a pending download listing
   await assert.rejects(listing, /no session of this run/);
   await plane.release();
 });
+
+test("a browser outside a claim recovers a lost create reply by tag and cleans up once", async () => {
+  const { openPlaneBrowser } = await import("../dist/browser-computer.js");
+  const { provider, deleted } = sessionsVendor("wall-clock");
+  let saved;
+  provider.create = async ({ labels }) => {
+    saved = labels;
+    return { ok: false, error: { code: "unreachable", message: "reply lost" } };
+  };
+  provider.list = async () => ({ ok: true, value: [
+    { ref: { id: "mine" }, labels: saved },
+    { ref: { id: "other" }, labels: { "agentrun.session": "other" } },
+    { ref: { id: "claimed" }, labels: { ...saved, ...runLabels(CLAIM.runId, CLAIM.epoch, CLAIM.server, CLAIM.startedAt) } },
+  ] });
+  const browser = await openPlaneBrowser(provider, undefined);
+  await assert.rejects(browser.open("pending", 60), /reply lost/);
+  assert.equal(await browser.running("mine"), false, "an id alone does not recover a session");
+  assert.deepEqual(await browser.find("pending"), ["mine"]);
+  assert.equal(await browser.running("mine"), true);
+  const savedTags = new Set();
+  const restarted = await openPlaneBrowser(provider, undefined, { savedTags });
+  assert.deepEqual(await restarted.find("pending"), []);
+  savedTags.add("pending");
+  assert.deepEqual(await restarted.find("pending"), ["mine"]);
+  assert.deepEqual(await restarted.find("other"), []);
+  await restarted.close("mine");
+  assert.deepEqual(deleted, ["mine:delete"]);
+});

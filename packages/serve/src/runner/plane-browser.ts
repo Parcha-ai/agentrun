@@ -149,6 +149,8 @@ function claimScoped(browser: ClaimBrowser, vendor: string, signIn: PlaneOptions
 
 /** How the plane's browsers for a claim are made and what they answer to (planeBrowsersOn). */
 export type PlaneOptions = {
+  /** The runner reads saved session ids for final usage before a resume. */
+  readonly store?: Partial<Pick<Store, "readJournal">>;
   /** The claim's redactor: everything a browser's call throws is cut by it, beside the claim's browser keys, each in
    *  every form (redact.ts secretRedactor). */
   readonly redact?: Redact;
@@ -192,7 +194,7 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
           ready = (async () => {
             const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
             if (closed) throw unavailable();
-            const opened = await openPlaneClaim(provider, claim);
+            const opened = await openPlaneClaim(provider, claim, { store: options.store });
             if (closed) throw unavailable();
             releases.add(opened.release);
             return cutBrowser(claimScoped(opened.browser, vendor, options.signIn), cut);
@@ -223,7 +225,7 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
  *  which holds none of them); in a run's own process, asked of its runner (held.ts planeBrowsers), which holds the keys and
  *  opens the vendor's browser for it. */
 export async function claimPlaneBrowsers(
-  deps: PlaneKeysDeps & { readonly store: { readonly settings: Pick<Store["settings"], "putIfAbsent"> } },
+  deps: PlaneKeysDeps & { readonly store: Partial<Pick<Store, "readJournal">> & { readonly settings: Pick<Store["settings"], "putIfAbsent"> } },
   revision: Revision,
   claim: Omit<BrowserRun, "server">,
   claimed: NodeJS.ProcessEnv,
@@ -231,5 +233,5 @@ export async function claimPlaneBrowsers(
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
   const identity = { ...claim, server: await serverIdOf(deps.store) };
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, identity, { ...(deps.redact ? { redact: deps.redact } : {}) });
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, identity, { store: deps.store, ...(deps.redact ? { redact: deps.redact } : {}) });
 }

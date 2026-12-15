@@ -25,7 +25,8 @@ import type { AttachTarget, BrowserProvider, LeaseRef, ProviderCaps, RemoteFile,
 import { BrowserFailureError, browserFailure, cdpCall, type CdpSession } from "@parcha/pi-browser";
 import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { providerFromEnv } from "./computer-keys.js";
-import { claimBrowser } from "./workspace/computer-for-claim.js";
+import type { Store } from "./store/store.js";
+import { type BrowserRecovery, claimBrowser, savedBrowserUsage } from "./workspace/computer-for-claim.js";
 import type { BrowserHolds, ClaimBrowser, UnheldOptions, UnheldSessions } from "./workspace/resolve-computer.js";
 
 /** Custody's own refusal of a second saver, in its words: no session was started. */
@@ -292,10 +293,10 @@ export function planeBrowser(provider: ComputerProvider, run: BrowserRun | undef
   return planeClaim(provider, run).browser;
 }
 
-function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, sweptOlder?: ReadonlyMap<string, string>) {
+function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, recovery?: BrowserRecovery) {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
   const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
-  return claimBrowser(provider, spec, run?.server, undefined, sweptOlder);
+  return claimBrowser(provider, spec, run?.server, undefined, recovery);
 }
 
 /** The plane's browser for a run's claim (planeBrowser), over `provider`, the plane's vendor: with `sweep` (the default,
@@ -305,17 +306,18 @@ function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, swe
 export async function openPlaneBrowser(
   provider: ComputerProvider,
   run: BrowserRun | undefined,
-  { sweep = true, signal, sleep }: { readonly sweep?: boolean; readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
+  { sweep = true, signal, sleep, savedTags }: { readonly savedTags?: ReadonlySet<string>; readonly sweep?: boolean; readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ClaimBrowser> {
-  if (!run || !sweep) return planeBrowser(provider, run);
+  if (!run || !sweep) return planeClaim(provider, run, { savedTags }).browser;
   return (await openPlaneClaim(provider, run, { signal, sleep })).browser;
 }
 
 /** The runner keeps the release handle and hands only the browser to the child. */
-export async function openPlaneClaim(provider: ComputerProvider, run: BrowserRun | undefined, options: Parameters<typeof releaseOlderBrowsers>[2] = {}) {
+export async function openPlaneClaim(provider: ComputerProvider, run: BrowserRun | undefined, options: Parameters<typeof releaseOlderBrowsers>[2] & { store?: Partial<Pick<Store, "readJournal">> } = {}) {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
   const swept = run ? await releaseOlderBrowsers(provider, run, options) : undefined;
-  return planeClaim(provider, run, swept);
+  const savedUsage = run && await savedBrowserUsage(options.store, run, provider);
+  return planeClaim(provider, run, { sweptOlder: swept, savedUsage });
 }
 
 /** What the run's browser holds as its claim lets the run go, from pi-browser's open-session inventory once its releases
