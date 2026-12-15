@@ -120,13 +120,17 @@ const bare = (type: string | undefined): string => {
   return ALIASES.get(plain) ?? plain;
 };
 
-/** The media type `bytes` are by their signature and its extension, when that extension is one of `allowed`; else
- *  undefined (bytes of no media type, or of one outside `allowed`). */
-export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>): { type: string; extension: string } | undefined {
+/** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
+ *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
+ *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */
+export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>, ...preferred: string[]): { type: string; extension: string; types: readonly string[] } | undefined {
   const kind = MEDIA.find((one) => one.test(bytes));
-  const type = kind?.types[0];
-  const extension = type && extensionOf(type);
-  return type && extension && allowed.has(extension) ? { type, extension } : undefined;
+  if (!kind) return undefined;
+  for (const type of [...preferred.filter((one) => kind.types.includes(one)), ...kind.types]) {
+    const extension = extensionOf(type);
+    if (extension && allowed.has(extension)) return { type, extension, types: kind.types };
+  }
+  return undefined;
 }
 
 /** The type `bytes` are saved as at `path`, the host having declared `declared`, or why they are refused. */
@@ -233,12 +237,13 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     if (file.bytes === null) return { ok: false, url: final, path: at, error: `the host answered ${file.status}` };
     // With bySignature, bytes of an allowed media type are what they are: saved under that type's extension, whatever the
     // path's extension or the host's Content-Type said (each told back as overruled). Any other bytes: checked as always.
-    const signed = bySignature ? signatureOf(file.bytes, bySignature) : undefined;
+    const named = typeOf(at) === undefined ? "none" : bare(typeOf(at));
+    const host = bare(file.contentType) || "none";
+    // A type the path or the host said that the bytes may be is kept (an audio-only ISO file named .m4a stays one).
+    const signed = bySignature ? signatureOf(file.bytes, bySignature, named, host) : undefined;
     let overruled: Saved["overruled"];
     if (signed) {
-      const named = typeOf(at) === undefined ? "none" : bare(typeOf(at));
-      const host = bare(file.contentType) || "none";
-      if (named !== signed.type || (host !== signed.type && !UNTYPED.has(host))) overruled = { path: named, host };
+      if (!signed.types.includes(named) || (!signed.types.includes(host) && !UNTYPED.has(host))) overruled = { path: named, host };
       at = `${at.slice(0, at.length - extname(at).length)}.${signed.extension}`;
     }
     const typed = signed ? { type: signed.type } : typeFor(file.bytes, file.contentType, at);
