@@ -6,7 +6,7 @@
 // spend of both from the journal: a decision held and never answered counts at its hold, as any request.
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
-import type { AmendCharge, AwaitingCharge } from "../../reported-charge.js";
+import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
 import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
@@ -243,12 +243,13 @@ export function runCap(options: RunCapOptions): RunCap {
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
   const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const reports = new PendingCharges();
   const before = runBooking(sessions, options.judged ? async (request) => {
     const answer = await judge(request);
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, { reports, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
@@ -275,14 +276,15 @@ export function runCap(options: RunCapOptions): RunCap {
         capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
   };
 }
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal } = {}): Promise<RunTools> {
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges } = {}): Promise<RunTools> {
+  const reports = options.reports ?? new PendingCharges();
   const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
@@ -293,6 +295,8 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.reserve ? { reserve: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
   return {
     admit: async (request) => {
+      // With a run cap, runBooking waits just before reading all sessions.
+      if (!options.reports) while (reports.pending) await reports.wait();
       if (request.ref === undefined) return book(request);
       const booked = await refsOf();
       if (booked.has(request.ref)) return { id: request.id, heldUsd: 0, stoppedUsd: () => 0, booked: true as const };
@@ -308,11 +312,11 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     // runner is returning its price over the channel.
     async amend(key, price) {
       if (options.stopped?.aborted) return;
-      return steps.amend(key, async (unitUsd) => {
+      return reports.track(() => steps.amend(key, async (unitUsd) => {
         if (options.stopped?.aborted) return;
         const amount = await price(unitUsd);
         return options.stopped?.aborted ? undefined : amount;
-      });
+      }));
     },
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,

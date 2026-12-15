@@ -4,6 +4,59 @@ import { reportedTurns, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { createCap, memoryMarks, openCap, runCap, spendOf, TOOL_SESSION } from "../dist/kernel/cap/index.js";
 
+test("ordinary admissions still reserve synchronously and never wait on a report on another cap", async () => {
+  const first = createCap({ capUsd: () => 1 });
+  const second = createCap({ capUsd: () => 1 });
+  const job = { kind: "tool", id: "job", name: "render", holdUsd: 0.4, basis: "estimate" };
+  await first.admit(job);
+  await first.settle(job.id, { end: "charged", usd: null, receiptKey: "receipt" });
+  const report = first.amend(job.id, "receipt", 1.5);
+  const admission = second.admit(job);
+  assert.equal(second.heldUsd(), 0.4);
+  await Promise.all([report, admission]);
+});
+
+for (const kind of ["session", "ledger"]) {
+  for (const fails of [false, true]) {
+    test(`${kind} admission waits for an in-flight report that ${fails ? "fails" : "takes the run over its cap"}`, { timeout: 5000 }, async () => {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const price = async () => {
+        started.resolve();
+        await release.promise;
+        if (fails) throw new Error("report lost");
+        return 1.5;
+      };
+      const job = { kind: "tool", name: "render", basis: "estimate" };
+      const sessions = memorySessionStore();
+      const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined });
+      const marks = memoryMarks();
+      const paid = kind === "session" ? await cap.tools(await sessions.open(TOOL_SESSION)) : createCap({
+        capUsd: () => 1, marks: { ...marks, async write(mark) {
+          if (mark.kind === "charge") await price();
+          await marks.write(mark);
+        } },
+      });
+      await paid.admit({ ...job, id: "one", holdUsd: 0.4 });
+      if (kind === "session") await paid.settle("one", null, { awaitingCharge: { key: "job" } });
+      else await paid.settle("one", { end: "charged", usd: null, receiptKey: "job" });
+      const report = kind === "session" ? paid.amend("job", price) : paid.amend("one", "job", 1.5);
+      await started.promise;
+      let judged = false;
+      const next = paid.admit({ ...job, id: "two", holdUsd: 0.6 }).finally(() => { judged = true; });
+      const outcome = next.then(() => "admitted", (error) => error.code);
+      await new Promise(setImmediate);
+      const early = judged;
+      release.resolve();
+      if (fails) await assert.rejects(report);
+      else assert.equal(await report, 1.5);
+      assert.equal(early, false);
+      assert.equal(await outcome, fails ? "admitted" : "spend_cap_reached");
+      assert.equal(paid.spentUsd(), fails ? 0.4 : 1.5);
+    });
+  }
+}
+
 test("a stopped claim cannot amend an unknown step, even if the price was in flight", async () => {
   for (const during of [false, true]) {
     const sessions = memorySessionStore();

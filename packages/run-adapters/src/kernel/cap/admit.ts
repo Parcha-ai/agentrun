@@ -3,6 +3,7 @@
 // way hold, plus what this step needs at the least, must stay within the cap, read before every check so a raise holds
 // from the next paid step. Each step holds under its own id until it settles; its start mark (with its hold) is written
 // before it leaves, its end mark (with what booking.ts booked) before its result comes back.
+import { PendingCharges } from "../../reported-charge.js";
 import { type Booking, Ledger, StepNotSettled } from "./ledger.js";
 import type { CapMarks, StartMark } from "./marks.js";
 import { chargesOf, ownCostsOf, totalsOf, toldIn } from "./recover.js";
@@ -61,6 +62,7 @@ const unpriced = (request: DecisionCapRequest): ModelCapRequest => ({
 
 export function createCap(options: CapOptions, seed: { costs?: { model: string; usd: number }[]; told?: boolean; pending?: ReadonlyMap<string, Booking> } = {}): Cap {
   const now = options.now ?? Date.now;
+  const reports = new PendingCharges();
   const ledger = new Ledger(options.spentUsd === undefined ? 0 : options.spentUsd, seed.pending);
   const marks = options.marks;
   const costs = [...(seed.costs ?? [])];
@@ -105,6 +107,7 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
 
   return {
     async admit(input: CapRequest): Promise<Admission> {
+      while (reports.pending) await reports.wait();
       // Read before every check: a raise holds from the next paid step. A decision under no cap is not priced.
       const capUsd = options.capUsd();
       const request = input.kind !== "decision" ? input : capUsd === undefined ? unpriced(input) : asModel(input);
@@ -167,9 +170,9 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
     async amend(id, receiptKey, usd) {
       const previous = settlements.get(id);
       if (!previous?.endWritten) return;
-      const amount = await ledger.amend(id, receiptKey, usd, async (report) => {
+      const amount = await reports.track(() => ledger.amend(id, receiptKey, usd, async (report) => {
         if (marks) await withinWait(marks.write({ kind: "charge", id, receiptKey, at: now(), ...report }));
-      });
+      }));
       if (amount !== undefined) {
         previous.usd = amount;
         previous.rule = "charged";

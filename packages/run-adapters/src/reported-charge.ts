@@ -3,6 +3,38 @@
 export type AwaitingCharge = { key: string; unitUsd?: number };
 export type AmendCharge = (key: string, price: (unitUsd?: number) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
 
+/** Admissions read spend after any reports already being written on this cap.
+ *  Reports and ordinary settles never wait on admissions or one another here. */
+export class PendingCharges {
+  #count = 0;
+  readonly #waiters = new Set<() => void>();
+
+  async track<T>(report: () => Promise<T>): Promise<T> {
+    this.#count++;
+    try {
+      return await report();
+    } finally {
+      if (--this.#count === 0) for (const done of this.#waiters) done();
+    }
+  }
+
+  get pending(): boolean {
+    return this.#count > 0;
+  }
+
+  wait(signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        this.#waiters.delete(done);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      this.#waiters.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
 /** Fold the first valid amendment into the original unknown turn of this session.
  *  No new request or turn, and no edits to the append-only journal. */
 type RecordLike = { readonly kind: string; readonly data?: unknown };

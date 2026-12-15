@@ -55,7 +55,7 @@ async function reportedJob(t, price) {
   return { paid, collect, close };
 }
 
-test("a disconnect before the runner reports its price leaves the hold available for one later report", async (t) => {
+test("a disconnect before the runner reports its price leaves the hold available for one later report", { timeout: 10000 }, async (t) => {
   const waiting = Promise.withResolvers();
   const release = Promise.withResolvers();
   const { paid, collect, close } = await reportedJob(t, async (unit) => {
@@ -65,9 +65,14 @@ test("a disconnect before the runner reports its price leaves the hold available
   });
   const caught = assert.rejects(collect());
   await waiting.promise;
+  let judged = false;
+  const next = paid.admit({ id: "waiting", name: "next", holdUsd: 0.1, basis: "estimate" }).finally(() => { judged = true; });
+  const refused = assert.rejects(next, { code: "spend_cap_reached" });
+  await new Promise(setImmediate);
+  assert.equal(judged, false);
   close();
   release.resolve();
-  await caught;
+  await Promise.all([caught, refused]);
   assert.equal(paid.capSpentUsd(), 2);
   assert.deepEqual(await Promise.all([paid.amend("receipt", (unit) => unit * 3), paid.amend("receipt", () => 3)]), [0.75, undefined]);
   assert.equal((await paid.admit({ id: "next", name: "next", holdUsd: 1.25, basis: "estimate" })).heldUsd, 1.25);
