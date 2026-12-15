@@ -47,6 +47,28 @@ For added columns, choose a literal default or a known stable time expression su
 the supported forms is refused, including a function call hidden inside a larger expression. Adding serial,
 identity or stored generated columns can rewrite an existing table and is refused as well.
 
+## Check an application rollback
+
+Run the target build's `migrate --plan --json` against the newer store. A successful exit alone says nothing
+about rollback compatibility. On a proven path the version 1 plan keeps the later version numbers in `unknown`
+and adds `rollback` with `formatVersion: 1`, `compatible: true` and two [ordered digests](../deploy/README.md).
+Require `prefixSha256` to equal `buildSha256` and `verifiedLedgerSha256` to equal `ledgerSha256`. Treat a missing
+or unrecognized proof as unknown. Planning reads one snapshot and leaves the database in place.
+
+The applying build records its file digest through each eligible version and its registered validation targets
+in the same ledger insert. No older row is backfilled. The planner checks the exact prefix, every intervening
+record against the live ledger, the runner floor and the presence and validation of all required constraints,
+including ones the target build has never seen. The checksum detects accidental changes. As with migration
+hashes, this assumes a trusted ledger writer.
+
+Plain table and column additions need no declaration. The exact `store_meta` version update can accompany
+them. For a registered `CHECK` or foreign key added directly with `ALTER TABLE ... NOT VALID`, or a companion
+preflight consisting of a single read-only `SELECT`, put `-- rollback: compatible` on the first nonblank line
+of the migration only after reviewing the preflight and every older writer allowed by the runner floor.
+Leave it out when that guarantee is unavailable. No declaration can authorize a contract, data rewrite,
+procedural block or other unrecognized statement. Such a file interrupts the proof even if later changes
+are additive. The usual forward migration policy still applies.
+
 ## Review each file
 
 1. Name the file `NNNN_name.sql`. Add it to [the migration directory](../packages/serve/src/store/postgres/migrations/).
