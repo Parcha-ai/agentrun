@@ -340,6 +340,9 @@ export interface RunnerOptions {
   endRepairDelaysMs?: readonly number[];
   /** For tests: the timer the end repairs' pauses and read bounds are armed on. Default: the real one (REAL_TIMER). */
   endRepairTimer?: BoundTimer;
+  /** For tests: schedule only the background search for released resources.
+   *  The claim deadline and active usage sampling keep their own timers. */
+  releasedTimeTimer?: BoundTimer;
   /** For tests: how often the runner sweeps again for a gone runner's pending end repairs (end-repair.ts). Default
    *  RUNNER_STALE_MS. */
   endRepairSweepMs?: number;
@@ -1188,7 +1191,8 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
   const usageClock = { now, ...REAL_TIMER };
-  const stopTimeWatch = watchReleasedTime(store, usageClock, undefined,
+  const releasedTimer = options.releasedTimeTimer ?? REAL_TIMER;
+  const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, undefined,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
