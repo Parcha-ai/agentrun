@@ -258,7 +258,8 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
   try {
     const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
-    if (res.status < 200 || res.status > 299) {
+    // A GitHub token comes on 200 alone (githuboperator/1); every other kind takes any 2xx.
+    if (res.status < 200 || res.status > 299 || (ask.kind === "github_token" && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
     }

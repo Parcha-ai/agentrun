@@ -6017,7 +6017,10 @@ key for it and hands the operator no compute provider key.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
-command's environment. Nothing persists past the command, and every token is revoked at the claim's release.
+command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
+that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
+journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
+once read; a background process's log) is not cut, and holds a token that stops working at the release.
 
 **Limits.**
 

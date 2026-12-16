@@ -162,16 +162,20 @@ test("the release revokes every token handed, asks nothing after, and revokes a 
   assert.equal(await run.tokens.current(), undefined);
   assert.deepEqual(await run.tokens.commandEnv({}), {});
   assert.equal(run.asked.length, 2, "nothing asked after the release");
-  // An ask in flight at the release: its token is revoked when it lands, and handed to no command.
+  // An ask in flight at the release: the release waits it out, revokes its token before it resolves, and hands it to no
+  // command.
   let land;
   const late = tokensOver([() => new Promise((resolve) => { land = resolve; })]);
   const pending = late.tokens.current();
   await new Promise((resolve) => setImmediate(resolve));
-  await late.tokens.release();
-  land({ token: `${TOKEN}-late`, expiresAt: 1_000_000 + 60 * MINUTE });
-  assert.equal(await pending, undefined);
+  let done = false;
+  const releasing = late.tokens.release().then(() => { done = true; });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(late.revoked, [`${TOKEN}-late`]);
+  assert.equal(done, false, "the release waits on the ask under way");
+  land({ token: `${TOKEN}-late`, expiresAt: 1_000_000 + 60 * MINUTE });
+  await releasing;
+  assert.equal(await pending, undefined);
+  assert.deepEqual(late.revoked, [`${TOKEN}-late`], "revoked before the release resolved");
 });
 
 test("the hook's github_token ask: signed with the hook's secret, its event id the webhook-id, the body as sent; a token answer is the token, any other none, in words that hold nothing of the answer", async (t) => {
@@ -183,6 +187,8 @@ test("the hook's github_token ask: signed with the hook's secret, its event id t
     { name: "a token with an expiry that is no time", status: 200, body: { token: TOKEN, expires_at: "soon" }, want: /names no GitHub token/ },
     { name: "not JSON", status: 200, body: `token=${TOKEN}`, want: /not JSON/ },
     { name: "an outage", status: 503, body: { token: TOKEN, expires_at: expires }, want: /answered 503/ },
+    { name: "a token on 201, not 200", status: 201, body: { token: TOKEN, expires_at: expires }, want: /answered 201/ },
+    { name: "a token on 202, not 200", status: 202, body: { token: TOKEN, expires_at: expires }, want: /answered 202/ },
   ];
   for (const one of cases) {
     const secret = mintSecret();

@@ -112,10 +112,8 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
       // Held before anything else sees it, even one too short to hand on: it is revoked at the release like any other.
       if (!handed.has(got.token)) options.hold(got.token);
       handed.add(got.token);
-      if (released) {
-        void options.revoke?.(got.token).catch(() => undefined);
-        return undefined;
-      }
+      // Landed after the release began: the release, which waits on this ask, revokes it with the rest.
+      if (released) return undefined;
       if (lasts(got)) return (held = got);
     }
     quietUntil = now() + UNAVAILABLE_MS;
@@ -139,6 +137,8 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
     release: async () => {
       released = true;
       held = undefined;
+      // An ask under way is waited out (it is bounded), so a token it brings is revoked here too, before this resolves.
+      await asking?.catch(() => undefined);
       await Promise.all([...handed].map((token) => options.revoke?.(token).catch(() => undefined)));
     },
   };
