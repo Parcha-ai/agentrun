@@ -152,7 +152,7 @@ test("the launch pins only negotiated true bits and keeps them across a switch r
   assert.equal(readLaunchBody({ ...stored, host_scope: undefined }), undefined);
 });
 
-test("the host sees a named error for a damaged scope on a stored launch", async (t) => {
+for (const state of ["queued", "ended"]) test(`the host sees a named error for a damaged scope while the run is ${state}`, async (t) => {
   withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, names);
   const { api, store, data } = await serve(t, { runner: false });
   const { raw } = await import("./store-target.mjs");
@@ -162,6 +162,11 @@ test("the host sees a named error for a damaged scope on a stored launch", async
   await answered(api("POST", "/agents", agent("summary")), 201);
   const start = await answered(api("POST", saved, { input, host_scope: scope }), 202);
   const id = start.body.run_id;
+  if (state === "ended") {
+    const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+    await store.runs.update(claim, { state: "ended", outcome: "completed", costUsd: 0 });
+    assert.deepEqual((await answered(api("GET", "/runs/" + id), 200)).body.host_scope, scope);
+  }
   const launch = (await store.runs.launch(id)).body;
   launch.host_scope.version = null;
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), id);

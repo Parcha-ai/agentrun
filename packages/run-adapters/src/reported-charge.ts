@@ -2,8 +2,18 @@
  *  run-local receipt digest and, when known, the dollar rate of a reported unit. A step
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
  *  report can lower it once, never raise it (delivered below what was charged). */
-export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number };
-export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number };
+/** What a priced receipt keeps of the quote it was charged at, read once at its submit beside that quote: the provider's
+ *  listed rate (`listedUsd`, per `listedUnit`) and the whole units the quote pinned (`quotedUnits`). Handed to its report
+ *  as written, never worked out again from the charge. */
+export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: string; readonly quotedUnits: number };
+export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+
+/** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
+export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined): ChargeEvidence | undefined =>
+  typeof receipt?.listedUsd === "number" && typeof receipt.listedUnit === "string" && typeof receipt.quotedUnits === "number"
+    ? { listedUsd: receipt.listedUsd, listedUnit: receipt.listedUnit, quotedUnits: receipt.quotedUnits }
+    : undefined;
 
 /** Whether `receipt` is one a step settled at the known charge `usd` may keep: its ceiling is that charge. */
 export const pricedReceipt = (receipt: AwaitingCharge | undefined, usd: number | null | undefined): boolean =>
