@@ -532,3 +532,56 @@ test("an in-process approval cannot authorize an unpriced operation", async t =>
   assert.equal((await invoke({ a: 1, b: 2 })).isError, true);
   assert.deepEqual([sent.length, receipts.map(r => r.outcome)], [0, ["unsent"]]);
 });
+
+test("a held MCP approval is returned only for the successful spend that lost its final claim", async t => {
+  const { randomBytes } = await import("node:crypto");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { claimMetering, heldMcpOf, mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { bridge, store, fake, clock, receipts, restart, reclaim } = await setup(t);
+  const sealKey = randomBytes(32);
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: "Bearer fixture" } }, fake.url);
+  const name = "submit_jobs";
+  await store.mcp.put({ name: "fake", url: fake.url, auth: "bearer", sealed,
+    tools: [{ name, description: "Submit", input_schema: { type: "object" } }] });
+  await store.agents.pinOnce("revision", { fake: { url: fake.url, prices: { submit_jobs: 0.04 },
+    tools: [{ name, inputSchema: { type: "object" } }] } });
+  let spent = false, releases = 0;
+  const gate = async () => ({
+    spend: async () => {
+      if (spent) return "Already used";
+      spent = true;
+      if (!releases) clock.now += 16000;
+    },
+    release: async () => { releases++; spent = false; },
+  });
+  const open = async epoch => {
+    const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+    const claim = { runId: key.run_id, epoch, runner: "runner" };
+    const mcp = await mcpForClaim({ claim, store, sealKey, loopback: true, grants: ["mcp:fake/submit_jobs"],
+      harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected"),
+      ...claimMetering({ env: {}, mcpTools: async () => bridge }, undefined, launch) });
+    t.after(() => mcp.release());
+    const held = heldMcpOf(mcp, keepText, gate);
+    return (callId = "approved") => held.tools[0].call(batch, { signal, callId });
+  };
+  const calls = () => fake.log.filter(e => e.method === "tools/call").length;
+  const first = await open(3);
+  assert.equal((await first()).isError, true);
+  assert.deepEqual(receipts.map(e => e.outcome), ["unsent", "unsent"]);
+  assert.deepEqual([spent, releases, calls()], [false, 1, 0]);
+  const epoch = await reclaim();
+  const valid_until = "2026-01-01T00:05:00Z";
+  const { resolve } = bridge, { assessTool } = bridge.host;
+  bridge.key = { ...key, claim_epoch: epoch };
+  bridge.journal = await restart();
+  bridge.runner = runnerLedger(store, { runId: key.run_id, epoch, runner: "runner" }, undefined, undefined, () => 2);
+  bridge.read = async () => ({ ...await read(), validUntil: valid_until });
+  bridge.resolve = async input => (await resolve(input)).map(i => ({ ...i, quote_id: i.quote_id + "-new", valid_until }));
+  bridge.host.assessTool = async c => ({ ...await assessTool(c), valid_until });
+  const retry = await open(epoch);
+  assert.equal((await retry()).isError, undefined);
+  assert.deepEqual([spent, releases, calls()], [true, 1, 1]);
+  assert.equal((await retry("declined")).isError, true);
+  assert.deepEqual([spent, releases, calls()], [true, 1, 1]);
+});

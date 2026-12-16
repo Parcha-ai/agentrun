@@ -371,11 +371,13 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         replay: "never",
         call: async (args, context) => {
           // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
-          const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          const { sending, releaseApproval } = context as {
+            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>;
+          };
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
       });
@@ -441,8 +443,8 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
             if (checked && "refused" in checked) return { text: cut(checked.refused), isError: true as const };
             // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
             // (its price past the cap, its credential, its address) keeps it.
-            const sending = checked && "spend" in checked ? checked.spend : undefined;
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(sending ? { sending } : {}) } as never);
+            const approval = checked && "spend" in checked ? checked : undefined;
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
             return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
