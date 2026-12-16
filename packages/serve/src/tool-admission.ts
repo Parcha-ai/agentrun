@@ -24,6 +24,8 @@ export interface ToolHost {
 
 export interface Admission {
   journal: ToolAdmissions;
+  log?(line: string): void;
+  beforeClaim?: (candidate: Candidate, decision: ToolDecision) => Promise<void>;
   read: ReadTurnLimits;
   runner: RunnerLedger;
   paid: PaidBooking;
@@ -32,7 +34,6 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
-  beforeClaim?: (candidate: Candidate) => Promise<void>;
   rememberDecision?: (id: string) => Promise<void>;
 }
 
@@ -155,11 +156,9 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (!owner) return await recover(decision);
 
     const booking = await bookToolDecision(options.runner, options.paid, c, decision);
-    // Spend a saved approval after booking. A wait here still precedes
-    // the final locked read. A refused or failed approval retires the group.
     let claim;
     try {
-      await options.beforeClaim?.(structuredClone(c));
+      await options.beforeClaim?.(structuredClone(c), structuredClone(decision));
       claim = await journal.claim(c, read, () => options.roomRevision());
     } catch (error) {
       await booking.release();
@@ -177,9 +176,8 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
       for (const { call_id, input_digest, quote_id, carrier, route } of itemsOf(c)) {
-        // A later failure cannot undo evidence already saved for this member.
-        if (carrier === "mcp" && (await journal.history({ host_scope, run_id, turn_id, call_id }))
-          .some(event => event.decision_id === decision_id)) continue;
+        // Never supersede a receipt saved before a later failure.
+        if ((await journal.history({ host_scope, run_id, turn_id, call_id })).some(e => e.decision_id === decision_id)) continue;
         await journal.record({
           host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
           ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain",
@@ -199,6 +197,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     throw error;
   } finally {
     if (owner) owners.delete(c.decision_id);
+    await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
   }
 }
 
@@ -208,15 +207,38 @@ export function cancelTool(journal: ToolAdmissions, request: Candidate) {
   return journal.cancelAssessment(request);
 }
 
-// A 403 ends delivery for the call. Other failures retain their original sequence for host deduplication.
-export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal) {
+// Strict preflight can select just the calls whose proof is required. An
+// unacknowledged sequence blocks its successors, never a sibling's receipt.
+export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
+  callIds?: readonly string[]) {
+  const blocked = new Set<string>();
+  let failure: unknown;
   for (const event of await journal.pending(key)) {
-    const ack = await host.toolOutcome(event, signal).catch(async error => {
-      if (error?.status === 403 && error.hook === "toolOutcome") await journal.denyOutcome(event);
-      if (event.outcome === "unsent" && error?.status === 409) await journal.rejectRetirement(event);
-      throw error;
-    });
-    if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
-    await journal.ack(event);
+    if (blocked.has(event.call_id) || (callIds && !callIds.includes(event.call_id))) continue;
+    try {
+      const ack = await host.toolOutcome(event, signal);
+      if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
+      await journal.ack(event);
+    } catch (error) {
+      if (error instanceof Error && "status" in error) {
+        if (error.status === 403 && "hook" in error && error.hook === "toolOutcome") await journal.denyOutcome(event);
+        if (event.outcome === "unsent" && error.status === 409) await journal.rejectRetirement(event);
+      }
+      if (!blocked.size || (error instanceof Error && "status" in error && error.status === 403)) failure = error;
+      blocked.add(event.call_id);
+    }
+  }
+  if (blocked.size) throw failure;
+}
+
+// Final delivery must preserve the sender's reply or original failure.
+// The host deduplicates by the original call and sequence on redelivery.
+export async function flushToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
+  log: (line: string) => void = console.warn, callIds?: readonly string[]) {
+  try {
+    await deliverToolOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds);
+  } catch (error) {
+    try { log("Tool outcome delivery failed. Check pending receipts."); } catch {}
+    return { error };
   }
 }
