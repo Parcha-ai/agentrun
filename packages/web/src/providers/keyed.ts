@@ -24,10 +24,10 @@ export type Keyed = { who: string; live(): boolean; post(path: string, body: unk
  *  `billedOf`, for a provider whose answer says what it billed in dollars (Exa's costDollars, Firecrawl's credits at the
  *  key's plan price): that figure, separate from the local charge (twice the bill on an unpriced request)
  *  (unpricedCost); undefined where the answer says none. A request on the run owner's own key has none: its provider
- *  bills that account. Set unpricedBilledPaths when only some endpoints can report a bill without a known price. */
-export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined; unpricedBilledPaths?: readonly string[]; billedOf?: (path: string, json: unknown, fee: Fee) => number | undefined };
+ *  bills that account. Set canReadBill when the provider can report the full bill only for some requests. */
+export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined; canReadBill?: (path: string, body: unknown, fee: Fee) => boolean; billedOf?: (path: string, json: unknown, fee: Fee) => number | undefined };
 
-export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf, unpricedBilledPaths, billedOf: readBill }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
+export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf, canReadBill, billedOf: readBill }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
   let refused = false;
   const root = base.replace(/\/+$/, "");
   const on = (fees: FeeLedger | undefined): Keyed => ({
@@ -36,7 +36,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
     async post(path, body, signal) {
       // Pay can require billing evidence before admitting an unpriced request.
       const fee: Fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's`, unpriced: true };
-      const billedOf = !fee.unpriced || !unpricedBilledPaths || unpricedBilledPaths.includes(path) ? readBill : undefined;
+      const billedOf = !canReadBill || canReadBill(path, body, fee) ? readBill : undefined;
       // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
       let answer: Response | undefined;
       let tooLittle: string | undefined;

@@ -1,6 +1,6 @@
 // Parallel on the run's key: Extract for web_fetch, Search for web_search. Every request is paid through the injected
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
-import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelExtractBilled, parallelExtractFee, parallelFeeOf, unmetered } from "../fees.js";
+import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_INCLUDED, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelExtractBilled, parallelExtractFee, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
 import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
@@ -65,7 +65,12 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
   return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf,
-    unpricedBilledPaths: ["/v1/extract"],
+    canReadBill(path, body, fee) {
+      if (path === "/v1/extract") return true;
+      // sku_search confirms one request, never the additional result units.
+      const n = (body as { advanced_settings?: { max_results?: unknown } } | null)?.advanced_settings?.max_results;
+      return path === "/v1/search" && !fee.unpriced && (n === undefined || typeof n === "number" && n <= PARALLEL_SEARCH_INCLUDED);
+    },
     billedOf(path, json, fee) {
       if (path === "/v1/search" && !fee.unpriced) {
         // A search costs its mode's rate per request. Require the provider to confirm that unit.

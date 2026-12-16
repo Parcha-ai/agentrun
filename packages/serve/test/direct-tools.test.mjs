@@ -646,3 +646,18 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     assert.equal(globalThis.fauxParallelBodies.length, 1);
   });
 }
+
+test("a single Parallel search unit confirms the base rate but no extra results", async t => {
+  const { direct, paid, events, booked } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const { parallelExtract, PARALLEL_SEARCH_URL } = await import("../../web/dist/providers/parallel.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = parallelExtract("example", async () => Response.json({ usage: [{ name: "sku_search", count: 1 }] }), webPay(web, false));
+  for (const max_results of [10, 11]) {
+    await bookedIn({ call: "search-" + max_results, paid }, () => client.post(PARALLEL_SEARCH_URL,
+      { mode: "advanced", advanced_settings: { max_results } }));
+  }
+  assert.deepEqual(events.map(e => [e.outcome, e.actual_provider_micros]), [["metered", 5000], ["uncertain", undefined]]);
+  assert.deepEqual(booked.filter(b => b.amount !== undefined).map(b => b.amount), [0.005]);
+});
