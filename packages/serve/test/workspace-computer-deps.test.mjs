@@ -387,6 +387,8 @@ test("AGENTRUN_DOCKER_IMAGES: a listed image's own size sizes the sandbox starte
   const server = spec(docker, "sandbox", {});
   assert.deepEqual([server.cpus, server.memoryMb], [2, 4096], "no image named: the server's");
   assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 gpus=2" }), /"gpus=2" in "a:1 gpus=2" is not a size/);
+  // A word Object.prototype holds is no size word either, and is refused by name like any other.
+  for (const word of ["constructor=8", "__proto__=8", "hasOwnProperty=8"]) assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: `a:1 ${word}` }), new RegExp(`AGENTRUN_DOCKER_IMAGES: "${word}" in "a:1 ${word}" is not a size`), word);
   assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 memory=lots" }), /memory=lots for a:1 is refused by the Docker provider/);
 });
 

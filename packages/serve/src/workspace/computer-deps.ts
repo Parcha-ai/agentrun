@@ -226,7 +226,9 @@ export function listedImagesOf(env: KeyEnv): readonly ListedImage[] {
     const values: Partial<Record<LimitField, string>> = {};
     for (const word of words) {
       const [key, value, ...rest] = word.split("=");
-      const field = SIZE_WORDS[key!.toLowerCase()];
+      // Own keys alone: `constructor` or `__proto__` would read Object's, pass as a size word, and fail later unnamed.
+      const name = key!.toLowerCase();
+      const field = Object.hasOwn(SIZE_WORDS, name) ? SIZE_WORDS[name] : undefined;
       if (field === undefined || value === undefined || value === "" || rest.length > 0) throw new Error(`${DOCKER_IMAGES_ENV}: ${JSON.stringify(word)} in ${JSON.stringify(entry)} is not a size: an image's size is words such as cpus=8 memory=24g pids=8192`);
       values[field] = value;
     }
