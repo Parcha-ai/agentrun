@@ -26,6 +26,8 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { genAiTracing } = await import("../dist/otel/tracer.js");
+const { InMemorySpanExporter } = await import("@opentelemetry/sdk-trace");
 const { monidForClaim } = await import("../dist/runner/monid-run.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { KEY, calls: monidCalls } = await import("./fixtures/faux-monid.mjs");
@@ -49,8 +51,9 @@ const HOSTS = {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Run-1 on `host` with the script `script` and the host tools `tools`, a person's stop sent once `ready()` holds. Its
- *  usage and paid-tools records at its end, its row, and the milliseconds from the stop to its end. */
-async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done" }], tools, ready, options }) {
+ *  usage and paid-tools records at its end, its row, and the milliseconds from the stop to its end. With `exporter`, the
+ *  claim's trace goes there (in memory; the endpoint only turns tracing on), and its spans come back once it has ended. */
+async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done" }], tools, ready, options, exporter }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `agentrun-host-stop-${host}-`));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -64,7 +67,17 @@ async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done"
   await server.agents.create({ id: "agent-1", name: "Stopped" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const spec = HOSTS[host]({ script, tools: tools(dir), hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } }, options);
-  const loop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), runCap: { capUsd: () => undefined, modelOf: () => undefined } }), { restartLimit: MAX_RESTARTS });
+  let traceEnded = false;
+  const tracing = exporter && genAiTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" }, { exporter, log: () => {} }).then((tracer) => tracer && {
+    content: tracer.content,
+    flush: () => tracer.flush(),
+    open: (opened) => {
+      const run = tracer.open(opened);
+      return { known: (facts) => run.known(facts), request: (model, route) => run.request(model, route), event: (event) => run.event(event), end: (why) => run.end(why).finally(() => { traceEnded = true; }) };
+    },
+  });
+  const trace = { provider: "faux", serverAddress: "faux.invalid", model: "faux-1", routes: new Map(), agent: { id: "agent-1", name: "Stopped" } };
+  const loop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), runCap: { capUsd: () => undefined, modelOf: () => undefined }, ...(tracing ? { trace } : {}) }), { restartLimit: MAX_RESTARTS, ...(tracing ? { tracing } : {}) });
   runner = startRunner({ store, createLoop: loop, name: "runner-a", leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 });
   const deadline = Date.now() + 90_000;
   let stoppedAt;
@@ -73,7 +86,9 @@ async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done"
     if (stoppedAt === undefined && (await ready())) (stoppedAt = Date.now()), await sendCommand(server, "run-1", { kind: "stop", body: {} });
     if (["ended", "stopped", "failed"].includes(row.state) && row.runner === null) {
       assert.ok(stoppedAt !== undefined, `the run ended before its stop: ${JSON.stringify(row)}`);
-      return { row, took: Date.now() - stoppedAt, usage: await runUsageOverStore(server, "run-1"), records: await paidRecordsOf(store) };
+      const took = Date.now() - stoppedAt;
+      if (tracing && (await tracing)) for (const until = Date.now() + 10_000; !traceEnded; await sleep(20)) if (Date.now() > until) throw new Error("the claim's trace never ended");
+      return { row, took, usage: await runUsageOverStore(server, "run-1"), records: await paidRecordsOf(store), spans: exporter?.getFinishedSpans() ?? [] };
     }
     if (Date.now() > deadline) throw new Error(`the run did not end: ${JSON.stringify(row)}`);
     await sleep(20);
@@ -156,6 +171,15 @@ for (const host of Object.keys(HOSTS)) {
     assert.deepEqual(records, []);
   });
 }
+
+test("pi: the call a person's stop let go ends its trace span interrupted, never as a tool error", { timeout: 90_000 }, async (t) => {
+  const lookup = neverAnswers(t);
+  const exporter = new InMemorySpanExporter();
+  const { row, spans } = await stoppedRun(t, "pi", { tools: lookup.tools, ready: lookup.out, exporter });
+  assert.equal(row.state, "stopped", row.summary);
+  const calls = spans.filter((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  assert.deepEqual(calls.map((span) => [span.name, span.attributes["error.type"]]), [["execute_tool lookup", "interrupted"]], "the stopped turn closed the call, with no end of its own");
+});
 
 for (const host of Object.keys(HOSTS)) {
   test(`${host}: a person's stop with a monid call whose figure comes after its read: absorbed once, never billable, and the run ends stopped`, { timeout: 120_000 }, async (t) => {
