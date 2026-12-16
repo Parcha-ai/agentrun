@@ -474,13 +474,20 @@ test("a result cancelled between the relay's take and send never reaches the hos
   const { server, runner } = await stores(t);
   const apart = await runner();
   const settings = server.settings;
-  const taken = Promise.withResolvers(), release = Promise.withResolvers();
+  const taken = Promise.withResolvers(), release = Promise.withResolvers(), removed = Promise.withResolvers();
   const hook = await hookServer(t, answerWith(200, { verdict: "allow" }));
+  // Count a request as it starts, even if cancellation closes it before the receiver reads its body.
+  let starts = 0;
+  const bound = () => { starts++; return new AbortController().signal; };
   const relay = startLearningRelay({ settings: { ...settings, async replaceIf(key, old, next) {
     const changed = await settings.replaceIf(key, old, next);
     if (changed && next.state === "taken") { taken.resolve(); await release.promise; }
     return changed;
-  } }, hook: { url: hook.url, secret: mintSecret() }, pollMs: 5 });
+  }, async removeIf(key, row) {
+    const changed = await settings.removeIf(key, row);
+    if (changed && row.state === "cancelled") removed.resolve();
+    return changed;
+  } }, hook: { url: hook.url, secret: mintSecret(), bound }, pollMs: 5 });
   const stop = new AbortController();
   await writeLearningJudge(settings, { judged: false, relay: true });
   const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 5 });
@@ -488,15 +495,17 @@ test("a result cancelled between the relay's take and send never reaches the hos
   try {
     await taken.promise;
     stop.abort();
-    await until(async () => (await resultRows(settings))[0]?.value.state === "cancelled", 3000, "the runner marked the take cancelled");
-    release.resolve();
-    await until(async () => !(await resultRows(settings)).length, 3000, "the relay removed the marker");
     assert.deepEqual(await job, { verdict: "unjudged" });
-    assert.equal(hook.got.length, 0);
+    assert.equal((await resultRows(settings))[0]?.value.state, "cancelled");
+    release.resolve();
+    await removed.promise;
   } finally {
     release.resolve();
     await relay.close();
   }
+  assert.equal(starts, 0, "the relay never started a request for the cancelled take");
+  assert.equal(hook.got.length, 0);
+  assert.equal((await resultRows(settings)).length, 0);
 });
 
 for (const replaced of [false, true]) test("stopping an unclaimed result " + (replaced ? "preserves a replacement ask" : "removes its own row"), async t => {
