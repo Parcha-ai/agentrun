@@ -1431,7 +1431,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
-          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+          ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };
       }
       return got;
     }),

@@ -53,6 +53,14 @@ export class FalDelivery {
     return this.pending.size > 0;
   }
 
+  /** The earliest end of a delivery still waited on (its first pending answer's wait), on the host's clock; undefined
+   *  with none. A computer kept for the wake to collect it is kept no longer than this. */
+  get deadline(): number | undefined {
+    let end: number | undefined;
+    for (const item of this.pending.values()) end = end === undefined ? item.expires : Math.min(end, item.expires);
+    return end;
+  }
+
   bind(read: Read, job: Job): void {
     this.tool = { read, job };
   }
@@ -117,10 +125,15 @@ export class FalDelivery {
     return wait;
   }
 
-  /** A single GET pass per pending job. Only a live computer hold prevents parking between attempts. */
-  async finish(paid: PaidBooking, holding?: AbortSignal): Promise<number | undefined> {
+  /** A single GET pass per pending job. Only a live computer hold prevents parking between attempts. `lastEnds`: the
+   *  park keeps a computer no later than the delivery's end (adapter-loop.ts keepsThroughDelivery), so a job still pending
+   *  after its last poll, a second before the end, expires at that poll, under this claim, instead of at a wake at the
+   *  end itself that would find the computer let go. That wake polls nothing (it expires the job on sight), so the
+   *  outcome is the same. Without it (no computer kept, or a hold), the wait is as before. */
+  async finish(paid: PaidBooking, holding?: AbortSignal, lastEnds = false): Promise<number | undefined> {
     const { epoch, now } = this.host;
     const signal = holding ?? this.host.signal;
+    const polled: Pending[] = [];
     for (const item of this.pending.values()) {
       if (signal.aborted) break;
       if (now() >= item.expires) await this.done(item, "delivery expired before the output was saved");
@@ -134,7 +147,14 @@ export class FalDelivery {
             ? { ...deps, signal: deps.signal ? AbortSignal.any([holding, deps.signal]) : holding }
             : deps;
           await bookedIn({ call: item.call, paid }, () => this.collect(item, read, tool.job, true));
+          polled.push(item);
         }
+      }
+    }
+    if (lastEnds && !holding) {
+      for (const item of polled) {
+        if (signal.aborted) break;
+        if (this.pending.get(identity(item.model, item.id)) === item && now() >= item.expires - 1_000) await this.done(item, "delivery expired before the output was saved");
       }
     }
     if (!this.pending.size) return undefined;

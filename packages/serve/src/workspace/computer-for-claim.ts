@@ -388,8 +388,9 @@ export interface ClaimComputer {
    *  folder's delta landed, then the row (computer-kept.ts keepKept), once; true when the park will keep the computer.
    *  False: the park keeps nothing (nothing to keep, a delta that did not land, no clock read, another runner's row still
    *  there, a write that failed), and nothing should say it is kept. The park uses this row; a `release` with no park
-   *  after it takes the row off. Absent: the park writes the row itself. */
-  keepRow?(): Promise<boolean>;
+   *  after it takes the row off. Absent: the park writes the row itself. `deadline`: kept no later than this, on this
+   *  host's clock (`now`: a fal delivery's park, its own end); absent, KEEP_MS from the stamp, and never longer. */
+  keepRow?(deadline?: number): Promise<boolean>;
 }
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
@@ -2490,7 +2491,7 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       const keeps = closing.available(keepsNow());
       if (!keeps || !settings) return undefined;
@@ -2506,11 +2507,15 @@ export async function computerForClaim(
       try {
         const at = await storeClock();
         const stamped = now();
+        // What is left of the deadline, reckoned now, after the awaits above, on the clock it was given on (`now`; the
+        // runner's, across the run's child too). The row's `until` is on the store's clock: `at` was read just before
+        // `stamped`, so a deadline D on this host's clock is at + (D - stamped) on the store's, whatever their skew.
+        const ms = deadline === undefined ? KEEP_MS : Math.min(KEEP_MS, Math.max(0, deadline - stamped));
         const ref = keeps.computer.ref;
         const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
-        return row ? { row, stamped } : undefined;
+        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        return row ? { row, stamped, keepMs: ms } : undefined;
       } catch {
         return undefined;
       }
@@ -2551,8 +2556,8 @@ export async function computerForClaim(
       else if (runComputer && "check" in runComputer && runComputer.check) throw new Error("This mounted project has no verified synchronization capability.");
       cancellation?.throwIfAborted();
     },
-    async keepRow(): Promise<boolean> {
-      return (await keepRow()) !== undefined;
+    async keepRow(deadline?: number): Promise<boolean> {
+      return (await keepRow(deadline)) !== undefined;
     },
     async leave(): Promise<boolean> {
       const holder = launch.holder;
@@ -2600,8 +2605,8 @@ export async function computerForClaim(
       }
       const ref = keeps.computer.ref;
       const row: Kept = kept.row;
-      /** The keep's end on this process's clock: KEEP_MS from the stamp, its own timer and its live view count from it. */
-      const localUntil = kept.stamped + KEEP_MS;
+      /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */
+      const localUntil = kept.stamped + kept.keepMs;
       await writes.kept(keeps.entry, ref.id);
       // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
       // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
