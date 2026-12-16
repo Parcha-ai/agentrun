@@ -127,6 +127,20 @@ const header = (name, size, flag = "0") => {
 };
 const padded = (body) => Buffer.concat([body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
 
+test("an opt-in mtime read keeps epoch zero, omits a blank field and prefers pax whole seconds", () => {
+	const entry = (mtime) => ({ name: "f", type: "file", mode: 0o644, mtime });
+	const archive = tarOf([entry(0), entry(MAX_TAR_MTIME)]);
+	assert.equal(untar(archive)[0].mtime, undefined);
+	assert.deepEqual(untar(archive, { mtime: true }).map((one) => one.mtime), [0, MAX_TAR_MTIME]);
+	const blank = header("undated", "0");
+	assert.equal(untar(blank, { mtime: true })[0].mtime, undefined);
+	const body = Buffer.from("16 mtime=123.75\n");
+	const pax = Buffer.concat([header("stamp", body.length.toString(8), "x"), padded(body), archive]);
+	assert.deepEqual(untar(pax, { mtime: true }).map((one) => one.mtime), [123, MAX_TAR_MTIME]);
+	const global = Buffer.concat([header("stamp", body.length.toString(8), "g"), padded(body), archive]);
+	assert.deepEqual(untar(global, { mtime: true }).map((one) => one.mtime), [123, 123]);
+});
+
 test("a size that is no count of bytes, in a header or a pax record, is refused in words, never read forever", () => {
 	for (const size of ["-1000", "zz", "7".repeat(11)]) {
 		const archive = Buffer.concat([header("x.txt", size), Buffer.alloc(1024)]);
