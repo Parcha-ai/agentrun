@@ -33,7 +33,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -789,6 +789,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const receiptKey = (server: string, id: string) => createHash("sha256").update(JSON.stringify(["fal-mcp", options.run, server, id])).digest("hex");
   type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
+  /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
+  const closedHere = new Set<string>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
   /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
    *  it is settled. It is marked settled, and its jobs dropped from the open steps, only when the ledger's settle lands.
@@ -803,7 +805,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
-        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) { open.delete(openKey(step.server, job.requestId)); closedHere.add(openKey(step.server, job.requestId)); }
       }
       return landed;
     });
@@ -820,6 +822,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
         if (entry.status === "completed" && entry.submission_replayed !== true) {
+          // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
+          // and the gap is counted.
+          const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
+          if (!held && !closedHere.has(openKey(name, requestId)) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) logFalFractionKept(options.run, "mcp", "no_evidence");
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
         }
         continue;

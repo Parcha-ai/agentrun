@@ -193,7 +193,21 @@ test("code mode: a parked job collected on its wake is lowered once to $0.0017",
   assert.equal((await charges()).length, 1);
 });
 
-test("code mode: a receipt parked across the deploy, with no listed rate in it, keeps $0.05 on its wake, and the run's own view bills nothing on this side", async () => {
+test("code mode: a receipt parked across a restart, its evidence read back as stored, is lowered once to $0.0017 on its wake", async () => {
+  const { answer, store, collect } = await falRun({ step: createHash("sha256").update("run-1 1").digest("hex") });
+  assert.equal(answer.pending, true, JSON.stringify(answer));
+  const restarted = memorySessionStore();
+  await (await restarted.open(TOOL_SESSION)).append(JSON.parse(JSON.stringify(await store.read(TOOL_SESSION))));
+  const paid = await runCap({ sessions: restarted, capUsd: () => 10, modelOf: () => undefined }).tools(await restarted.open(TOOL_SESSION));
+  near(paid.spentUsd(), 0.05, "charged at its quote while parked");
+  await collect("0.034", paid);
+  near(paid.spentUsd(), 0.0017, "lowered on the wake, by the evidence its submit wrote");
+  await collect("0.034", paid);
+  near(paid.spentUsd(), 0.0017, "once");
+});
+
+test("code mode: a receipt parked across the deploy, with no listed rate in it, keeps $0.05 on its wake, and the run's own view bills nothing on this side", async (t) => {
+  const lines = keptLines(t);
   const { answer, store, collect } = await falRun({ step: createHash("sha256").update("run-1 1").digest("hex") });
   assert.equal(answer.pending, true, JSON.stringify(answer));
   // The rows as a submit that kept no listed rate wrote them: the same records, read back as stored, those fields left out.
@@ -208,9 +222,11 @@ test("code mode: a receipt parked across the deploy, with no listed rate in it, 
   assert.equal((await parked.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 0, "no report");
   const bill = await billOf(parked);
   assert.deepEqual([bill.keyed, bill.toolsUsd], [[0.05], 0], "its on_model_key line kept, tools_usd 0: the key's meter carries the one correction");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"], "one counted line");
 });
 
-test("controls: a stale price, $0.0500001 listed at the submit and $0.05 by the wake, keeps the same rounded $0.05 charge", async () => {
+test("controls: a stale price, $0.0500001 listed at the submit and $0.05 by the wake, keeps the same rounded $0.05 charge", async (t) => {
+  const lines = keptLines(t);
   const { answer, paid, collect, charges, reprice } = await falRun({ rate: 0.0500001, step: createHash("sha256").update("run-1 1").digest("hex") });
   assert.equal(answer.pending, true, JSON.stringify(answer));
   near(paid.spentUsd(), 0.05, "charged at its quote while parked");
@@ -219,6 +235,7 @@ test("controls: a stale price, $0.0500001 listed at the submit and $0.05 by the 
   assert.equal(woke.ok, true, JSON.stringify(woke));
   near(paid.spentUsd(), 0.05, "the charge, judged by the price at its submit");
   assert.equal((await charges()).length, 0, "no report");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch"], "one counted line");
 });
 
 test("the MCP route books a completed job at the 0.034 units fal billed: $0.0017", async () => {
@@ -238,7 +255,8 @@ test("float noise in the rate: 3,000 characters charged $0.15 on 3 quoted units 
 
 // Controls: each keeps the charge.
 
-test("controls: fal's listed rate $0.0500001 per 1000 characters keeps the charge, though 1 unit at it rounds to the same $0.05", async () => {
+test("controls: fal's listed rate $0.0500001 per 1000 characters keeps the charge, though 1 unit at it rounds to the same $0.05", async (t) => {
+  const lines = keptLines(t);
   for (const route of ["gateway", "direct"]) {
     const { paid, charges } = await falRun({ route, rate: 0.0500001, billed: "0.034" });
     near(paid.spentUsd(), 0.05, `${route}: the charge`);
@@ -247,6 +265,7 @@ test("controls: fal's listed rate $0.0500001 per 1000 characters keeps the charg
   const { paid, charges } = await falRun({ text: "a".repeat(1001), operator: 0.05, rate: 0.0500001, cost: "0.10", billed: "1.001" });
   near(paid.spentUsd(), 0.1, "operator's flat price, 2 quoted units: the charge");
   assert.equal((await charges()).length, 0, "operator's flat price: no report");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch", "event=fal_fractional_units_kept run=unknown route=direct endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch", "event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"], "one counted line each, the operator's for want of evidence");
   const ask = async () => ({ structuredContent: { prices: [{ endpoint_id: TURBO, unit_price: 0.0500001, unit: PER_1000, currency: "USD" }] } });
   const quote = await falMeter().quote("run_model", { endpoint_id: TURBO, input: { text: CLIP } }, ask, new AbortController().signal);
   near(quote.holdUsd, 0.05, "MCP: held at $0.05");
@@ -298,5 +317,17 @@ test("controls: a failed or non-200 result stating units keeps the charge", asyn
     const { paid, charges } = await falRun({ route: "direct", billed: "0.034", resultStatus });
     near(paid.spentUsd(), 0.05, `a ${resultStatus} result`);
     assert.equal((await charges()).length, 0);
+  }
+});
+
+test("a receipt's listed rate is fal's price as read, never the rate a job is held at", async () => {
+  const askAt = (unit, unit_price) => async (_tool, args) => ({ structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price, currency: "USD" }] } });
+  const turbo = await falMeter().quote("run_model", { endpoint_id: TURBO, input: { text: CLIP } }, askAt(PER_1000, 0.05), new AbortController().signal);
+  assert.deepEqual([turbo.listedUsd, turbo.listedUnit, turbo.units], [0.05, PER_1000, 1], "turbo: read at $0.05 per 1000 characters, 1 unit");
+  // A tiered model is held at its settings' rate (2×, 3×, 4× the price read): its listed rate stays the price read.
+  for (const [speed, held] of [["TURBO", 0.3], ["BALANCED", 0.45], ["QUALITY", 0.6]]) {
+    const quote = await falMeter().quote("run_model", { endpoint_id: "fal-ai/ideogram/character", input: { prompt: "a fox", reference_image_urls: ["https://v3.fal.media/files/x/a.png"], rendering_speed: speed, num_images: 1 } }, askAt("images", 0.15), new AbortController().signal);
+    near(quote.holdUsd, held, `${speed}: held at its settings' rate`);
+    assert.equal(quote.listedUsd, 0.15, `${speed}: listed at the price read`);
   }
 });
