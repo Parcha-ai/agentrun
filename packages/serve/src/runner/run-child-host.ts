@@ -119,7 +119,7 @@ import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { searchArgs, TEXT_CAP } from "@parcha/agentrun-web/server";
 import { fetchAskOf } from "../web-fetch.js";
-import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf } from "../web-run.js";
+import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf, withWebApproval } from "../web-run.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
@@ -1102,13 +1102,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
   let paidWeb: NodeJS.ProcessEnv | undefined;
-  const webFor = async (tool: "web_search" | "web_fetch", args: unknown) => {
+  const webFor = async <T>(tool: "web_search" | "web_fetch", args: unknown, use: (web: ReturnType<typeof webOf>) => Promise<T>) => {
     if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
         !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
     const checked = await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({
       catalog: tool, args, callId: paidCallId(),
     });
-    if ("refused" in checked || await checked.spend?.()) throw refusedSpend();
+    if ("refused" in checked) throw refusedSpend();
     if (!paidWeb) {
       const tools = direct;
       if (!tools) throw refusedSpend();
@@ -1116,7 +1116,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       paidWeb[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
       bindDirectWeb(paidWeb, tools);
     }
-    return webOf(paidWeb);
+    const web = webOf(paidWeb);
+    return withWebApproval(checked, () => use(web));
   };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
@@ -1252,17 +1253,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     webSearch: async (input, signal) => {
       const args = dataOnly(input);
       if (!isObject(args)) throw refusedSpend();
-      const web = await webFor("web_search", args);
-      return cutDeep(await web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) }), cut);
+      return cutDeep(await webFor("web_search", args, web =>
+        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     webFetch: async (input, signal, workflow) => {
       const args = dataOnly(input);
       if (!isObject(args) || typeof args.url !== "string") throw refusedSpend();
-      const web = await webFor("web_fetch", args);
+      const url = args.url;
       const ask = fetchAskOf({ offset: args.offset as number | undefined, objective: args.objective,
         maxChars: (args.max_chars as number | undefined) ?? (workflow === true ? TEXT_CAP : undefined) });
-      return cutDeep(await web.fetch(args.url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
-        ...(signal instanceof AbortSignal ? { signal } : {}) }), cut);
+      return cutDeep(await webFor("web_fetch", args, async web => web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
+        ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
       undefined, deps.evalFakes?.(run.agentId)?.monid),

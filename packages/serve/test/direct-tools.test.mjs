@@ -594,8 +594,27 @@ test("reclaimed Monid receipts wait for both ledgers after a crash between remem
   assert.deepEqual(charges.map(r => r.data.usd), [0.002]);
 });
 
-for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) {
-  test(`held ${path} ${tool} spends only the approved call ID and original tool arguments`, async t => {
+for (const outcome of ["unsent", "uncertain", "not_charged"]) test(`web approval after a provider reports ${outcome}`, async t => {
+  const { direct, paid, events } = await fixture(t);
+  const { bindDirectWeb, webPay, withWebApproval } = await import("../dist/web-run.js");
+  const web = {}, steps = [];
+  direct.beforeClaim = async () => { steps.push("check"); };
+  bindDirectWeb(web, direct);
+  const approval = { async spend() { steps.push("spend"); }, async release() { steps.push("release"); } };
+  const run = () => bookedIn({ call: "search", paid }, () => withWebApproval(approval, () =>
+    webPay(web, false)({ by: "parallel", usd: 0.01, name: "search", basis: "catalog" }, async () => {
+      steps.push("attempt");
+      if (outcome === "uncertain") throw new Error("reply lost");
+      return outcome === "unsent" ? { unbilled: "connection refused" } : { billed: false };
+    }, { path: "/search", body: {} })));
+  if (outcome === "uncertain") await assert.rejects(run());
+  else await run();
+  assert.deepEqual(events.map(e => e.outcome), [outcome]);
+  assert.deepEqual(steps, ["check", "spend", "attempt", ...(outcome === "unsent" ? ["release"] : [])]);
+});
+
+for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) for (const first of ["send", "pause", "lost claim"]) {
+  test(`held ${path} ${tool} spends only the approved call ID and original tool arguments after ${first}`, async t => {
     const { duplexPair } = await import("node:stream");
     const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
     const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -608,7 +627,16 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
     const { bindDirectWeb } = await import("../dist/web-run.js");
     const { CANARY } = await import("./fixtures/faux-parallel.mjs");
-    const { store, direct, assessed } = await fixture(t);
+    const { store, direct, assessed, stops, events } = await fixture(t);
+    const { runnerApprovalsKey } = await import("../dist/runner/held-mcp-gate.js");
+    const spent = async () => (await store.settings.get(runnerApprovalsKey(claim.runId)))?.calls ?? [];
+    let retry = false;
+    const assess = direct.host.assessTool;
+    direct.host.assessTool = async c => {
+      const grant = await assess(c);
+      return first === "pause" && !retry ? { ...grant, coverage_status: "empty", reserved_provider_micros: 0 } : grant;
+    };
+    direct.roomRevision = () => first === "lost claim" && !retry ? 5 : 4;
     const args = tool === "web_search" ? { objective: "  example search  " }
       : { url: "http://public.example/", ...(path === "agent" ? { offset: 0, max_chars: 3000 } : {}) };
     const approval = "approved";
@@ -640,9 +668,18 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     await assert.rejects(ask("wrong", args));
     await assert.rejects(ask(approval, { ...args, objective: "changed" }));
     assert.deepEqual(assessed, []);
+    if (first !== "send") {
+      await ask(approval, args).catch(() => {});
+      if (first === "pause") assert.equal(stops[0]?.decision, "pause_balance");
+      else assert.equal(events[0]?.outcome, "unsent");
+      assert.equal(globalThis.fauxParallelBodies.length, 0);
+      assert.deepEqual(await spent(), []);
+      retry = true;
+    }
     await ask(approval, args);
+    assert.deepEqual(await spent(), [approval]);
     await assert.rejects(ask(approval, args));
-    assert.equal(assessed.length, 1);
+    assert.equal(assessed.length, retry ? 2 : 1);
     assert.equal(globalThis.fauxParallelBodies.length, 1);
   });
 }

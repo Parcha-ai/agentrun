@@ -237,6 +237,30 @@ export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
   if (tools !== undefined) directWeb.set(env, tools);
 }
 
+// One approved tool invocation can use several providers. Keep the approval
+// local to that invocation, never on the shared Web or its environment.
+const webApproval = new AsyncLocalStorage<{ claim(): Promise<void>; sends: number; blocked: boolean }>();
+export async function withWebApproval<T>(check: { spend?: () => Promise<string | undefined>; release?: () => Promise<void> },
+    run: () => Promise<T>): Promise<T> {
+  const { spend, release } = check;
+  if (!spend) return run();
+  let spent: Promise<string | undefined> | undefined;
+  const approval = {
+    sends: 0,
+    blocked: false,
+    async claim() {
+      if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+      const refusal = await (spent ??= spend());
+      if (refusal !== undefined) throw new PaidRefused(refusal);
+    },
+  };
+  try { return await webApproval.run(approval, run); }
+  finally {
+    approval.blocked = true;
+    if (spent && await spent === undefined && !approval.sends) await release?.();
+  }
+}
+
 export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
@@ -254,17 +278,31 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
     const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
       input_digest: digest([request.path, request.body]) };
     const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
+    const approval = webApproval.getStore();
     try {
-      return await dispatchTool(tools, paid, signal, action,
+      const direct: typeof tools = approval ? { ...tools, beforeClaim: async (...args) => {
+        await tools.beforeClaim?.(...args);
+        await approval.claim();
+      } } : tools;
+      return await dispatchTool(direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
         async (c, booking) => {
-          if (signal.aborted || c.provider_micros !== provider_micros || c.input_digest !== digest([request.path, request.body])) {
+          if (approval?.blocked || signal.aborted || c.provider_micros !== provider_micros || c.input_digest !== digest([request.path, request.body])) {
+            if (approval) approval.blocked = true;
             await booking.release();
             await tools.journal.record({ ...observation(c, "unsent"), reason: "request_changed", billable: false });
             return { kind: "unsent" as const, why: "Web request changed before dispatch." };
           }
+          // Throws are uncertain. Only explicit evidence of no send frees the approval.
+          if (approval) approval.sends++;
           const sent = await send(fee.usd);
-          const billed = "billed" in sent && sent.billed;
+          if ("unbilled" in sent) {
+            if (approval) { approval.sends--; approval.blocked = true; }
+            await booking.release();
+            await tools.journal.record({ ...observation(c, "unsent"), reason: "provider_unsent", billable: false });
+            return { kind: "unsent" as const, why: sent.unbilled };
+          }
+          const billed = sent.billed;
           const stated = billed ? sent.providerUsd : 0;
           const actual = stated !== undefined && Number.isFinite(stated) && stated >= 0 ? Math.round(stated * 1e6) : null;
           if (actual === null || !Number.isSafeInteger(actual)) {
@@ -279,6 +317,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           return settledCharge(sent, fee.usd);
         }, async () => { throw new PaidRefused("Web call already dispatched."); });
     } catch (error) {
+      if (approval) approval.blocked = true;
       if (error instanceof PaidRefused) throw error;
       if (error instanceof DirectRefusal) throw new PaidRefused(error.message);
       throw new PaidRefused("Web call could not be confirmed. Do not retry this request.");
@@ -338,7 +377,17 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
-    guard: GUARD,
+    guard: { ...GUARD, async fetch(url, options) {
+      // A failed admission must not fall through to a direct fetch and cache
+      // its answer while the approved call is waiting to resume.
+      const approval = webApproval.getStore();
+      if (approval) {
+        await approval.claim();
+        if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+        approval.sends++;
+      }
+      return GUARD.fetch(url, options);
+    } },
     pay: webPay(env, firecrawlProxy !== undefined),
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
