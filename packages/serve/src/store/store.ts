@@ -2488,6 +2488,7 @@ export interface Store {
   readonly triggers: Triggers;
   readonly runs: Runs;
   readonly balance: ReturnType<typeof import("./balance-control.js").balanceControls>;
+  readonly gpuDeadlines: ReturnType<typeof import("./gpu-deadlines.js").gpuDeadlines>;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly mcp: Mcp;
   readonly live: Live;

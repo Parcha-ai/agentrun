@@ -70,6 +70,7 @@ import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "..
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
+import { gpuGuard } from "../gpu-deadline.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
@@ -1649,7 +1650,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "readJournal">> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "readJournal" | "where" | "gpuDeadlines">> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
@@ -1753,7 +1754,8 @@ export async function computerForClaim(
     const options = providerOptions(entry.id, keys, deps.settings ?? {}, table);
     // The key table's own words (computer-keys.ts): serve's, naming the setting.
     if (!options.ok) throw ownWords(options.error.message);
-    return make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) });
+    const vendor = await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) });
+    return gpuGuard(vendor, store, launch, entry.id);
   };
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */

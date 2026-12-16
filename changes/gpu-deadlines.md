@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+For runs with live usage and turn budgets enabled, GPU starts require current funding and a priced, positive deadline. The server counts concurrent GPUs and the host's other running costs against available room, with 50 seconds reserved for stopping. A stale reading cannot extend the timer. On expiry the server requests release and waits for confirmed cleanup and fresh room before automatic work can resume. This local stop creates no balance pause.

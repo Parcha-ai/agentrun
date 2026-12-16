@@ -1,0 +1,161 @@
+import { releaseStart, signalRelease } from "./balance-release.js";
+import type { Store } from "./store/store.js";
+import type { ComputerProvider } from "@parcha/agentrun-computer";
+import type { Candidate } from "./store/gpu-deadlines.js";
+import type { GpuRoomRequest, GpuRoomReading } from "./gpu-room.js";
+
+export interface GpuHost {
+  /** One rate per class. Include concurrent time exposure in the payer’s other runs. */
+  readRoom(request: GpuRoomRequest, signal: AbortSignal): Promise<GpuRoomReading>;
+  /** Notify on every reconciled cut. Polling also recovers a missed notification. */
+  subscribe(refresh: (runId: string) => Promise<void>, signal: AbortSignal): void;
+}
+
+type Admission = (runId: string, candidate: Candidate) => Promise<{ id: string; ms: number; signal: AbortSignal; done(): void } | undefined>;
+const admissions = new Map<string, Admission>();
+
+/** Guard initial launches, retries and replacements at their shared provider boundary.
+ * Never let a disconnected runner treat unavailable room as a free GPU. */
+export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, "where" | "gpuDeadlines">>,
+  claim: { runId: string; epoch: number }, entry: string): ComputerProvider {
+  const deadlines = store.gpuDeadlines;
+  if (!deadlines) return provider;
+  const create: ComputerProvider["create"] = async (spec, context) => {
+    if (!spec.gpu || !await deadlines.protected(claim.runId)) return provider.create(spec, context);
+    const admit = admissions.get(store.where!);
+    const admission = await admit?.(claim.runId, { epoch: claim.epoch, provider: entry, requestId: context.requestId,
+      type: spec.gpu.type, count: spec.gpu.count }).catch(() => undefined);
+    if (!admission || admission.ms <= 0 || context.signal?.aborted || admission.signal.aborted) {
+      admission?.done();
+      return { ok: false, error: { code: "refused", message: "The GPU start has no current room within its deadline." } };
+    }
+    const bound = AbortSignal.timeout(Math.min(admission.ms, 2147483647));
+    const signals = [bound, admission.signal];
+    if (context.signal) signals.push(context.signal);
+    const result = await provider.create(spec, { ...context, signal: AbortSignal.any(signals) }).finally(admission.done);
+    // The caller still needs the provider ref to record and clean up a paid create.
+    // An unbound generation gets the short recovery deadline, never the quoted one.
+    if (result.ok) await deadlines.created(claim.runId, admission.id, result.value.id).catch(() => {
+      console.warn("Unable to bind the GPU deadline to the created computer.");
+    });
+    return result;
+  };
+  return new Proxy(provider, {
+    get(target, key) {
+      if (key === "create") return create;
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+type Clock = {
+  now(): number;
+  monotonic(): number;
+  processId: string;
+  setTimeout(fn: () => Promise<void>, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+};
+
+const timers = {
+  now: Date.now,
+  setTimeout(fn: () => Promise<void>, ms: number) { return setTimeout(fn, ms).unref(); },
+  clearTimeout(timer: unknown) { clearTimeout(timer as NodeJS.Timeout); },
+};
+
+/** A room lookup never holds a run lock or delays an existing timer. On restart
+ * recover all persisted timers before the server starts taking new work. */
+export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined, clock?: Clock,
+  failed: () => void = () => process.stderr.write("GPU deadline refresh failed. Retrying.\n")) {
+  const alarms = new Map<string, { id: string; timer: unknown }>();
+  const control = new AbortController();
+  const { signal } = control;
+  const time = clock ?? timers;
+  const deadlines = store.gpuDeadlines;
+  const tasks = new Set<Promise<void>>();
+  const creating = new Map<string, AbortController>();
+  let poll: unknown;
+
+  function run(fn: () => Promise<void>) {
+    const task = fn().catch(() => { if (!signal.aborted) failed(); }).finally(() => tasks.delete(task));
+    tasks.add(task);
+    return task;
+  }
+
+  function schedule(runId: string, id: string, at: number) {
+    const current = alarms.get(runId);
+    if (current?.id === id || signal.aborted) return;
+    if (current) time.clearTimeout(current.timer);
+    const fire = async () => {
+      if (signal.aborted || alarms.get(runId)?.id !== id) return;
+      alarms.delete(runId);
+      await run(async () => { await inspect(runId, id); });
+    };
+    const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(0, at - time.now())));
+    alarms.set(runId, { id, timer });
+  }
+
+  async function inspect(runId: string, expected?: string, update?: { request: GpuRoomRequest; room: GpuRoomReading }, candidate?: Candidate) {
+    const result = await deadlines.reconcile(runId, releaseStart(clock), expected, update, candidate);
+    if (result.released) {
+      creating.get(runId)?.abort();
+      signalRelease(store, runId);
+    }
+    if (result.alarm) schedule(runId, result.alarm.id, result.alarm.at);
+    return result;
+  }
+
+  async function evaluate(runId: string, candidate?: Candidate) {
+    if (signal.aborted) return;
+    const { request } = await inspect(runId, undefined, undefined, candidate);
+    if (!request || !host || signal.aborted) return;
+    const bound = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
+    const room = await new Promise<GpuRoomReading>((resolve, reject) => {
+      const cancel = () => reject(bound.reason);
+      bound.addEventListener("abort", cancel, { once: true });
+      host.readRoom(structuredClone(request), bound).then(resolve, reject)
+        .finally(() => bound.removeEventListener("abort", cancel));
+    });
+    if (bound.aborted) return;
+    const result = await inspect(runId, undefined, { request, room }, candidate);
+    if (candidate && result.allowed && result.alarm && !signal.aborted) {
+      const controller = new AbortController();
+      creating.set(runId, controller);
+      return { id: result.alarm.id, ms: result.alarm.at - time.now(), signal: AbortSignal.any([controller.signal, signal]),
+        done() { if (creating.get(runId) === controller) creating.delete(runId); } };
+    }
+  }
+
+  const refresh = async (runId: string) => { await evaluate(runId); };
+  async function scan() {
+    for (const runId of await deadlines.runs()) {
+      if (signal.aborted) return;
+      await inspect(runId);
+      if (host) void run(() => refresh(runId));
+    }
+  }
+  const tick = async () => {
+    await run(scan);
+    if (!signal.aborted) poll = time.setTimeout(tick, 5000);
+  };
+  const stop = async () => {
+    control.abort();
+    if (admissions.get(store.where) === evaluate) admissions.delete(store.where);
+    if (poll !== undefined) time.clearTimeout(poll);
+    for (const { timer } of alarms.values()) time.clearTimeout(timer);
+    alarms.clear();
+    await Promise.all([...tasks]);
+  };
+  try {
+    host?.subscribe(id => run(() => refresh(id)), signal);
+    const ids = await deadlines.runs();
+    for (const runId of ids) await inspect(runId);
+    if (host) await Promise.all(ids.map(id => run(() => refresh(id))));
+    poll = time.setTimeout(tick, 5000);
+    if (host) admissions.set(store.where, evaluate);
+    return { refresh, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}

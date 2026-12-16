@@ -132,6 +132,7 @@ import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
+import { watchGpuDeadlines, type GpuHost } from "./gpu-deadline.js";
 import { watchReleases } from "./balance-release.js";
 import { type BalanceHost, balanceError, fundedResume, pauseForBalance, requiredId } from "./balance.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -373,6 +374,7 @@ const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void
 };
 export type ServeOptions = {
   balanceHost?: BalanceHost;
+  gpuHost?: GpuHost;
   /** The data directory: the agent store (`store.sqlite`) and its runs (`runs/<id>/`). */
   data: string;
   /** On Postgres: told when this server's owner lock is lost for good (another server took the schema, or the lock could
@@ -1404,8 +1406,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
-  const stopReleases = options.balanceHost && watchReleases(store, options.balanceHost.releaseResource.bind(options.balanceHost));
-  if (stopReleases) stops.push(stopReleases);
+  if (options.gpuHost && !options.balanceHost?.releaseResource) throw new Error("GPU deadlines require confirmed provider release.");
+  const recover = options.balanceHost || await store.gpuDeadlines.recovering();
+  const stopReleases = recover ? watchReleases(store, options.balanceHost?.releaseResource.bind(options.balanceHost)) : undefined;
+  if (stopReleases) stops.unshift(stopReleases);
+  const gpu = recover ? await watchGpuDeadlines(store, options.gpuHost) : undefined;
+  if (gpu) stops.unshift(gpu.stop);
   // GET /v2/live's measure of the event loop (liveness.ts), started once this server answers requests: a start's own
   // holds (loading, the store's open) are no stall of a server that serves.
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
@@ -5085,7 +5091,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The CLI's sign-in still waiting for its browser ends with the server, which forgets it: left running, its CLI would
     // keep the browser's callback port from the next server's sign-in. Awaited until its process is gone.
     const signInStopped = claudeSignIns.close();
-    const observationStopped = Promise.all([stopObservationRetention(), stopReleases?.()]);
+    const observationStopped = Promise.all([stopObservationRetention(), gpu?.stop(), stopReleases?.()]);
     // A harness install under way stops with the server: npm gets SIGTERM, then SIGKILL, and nothing half installed stays.
     const installStopped = Promise.all(Object.values(installs).map((install) => install.stop()));
     // Aborted now, so nothing it writes races the next server on the same refresh token; drained before the store closes.
