@@ -575,6 +575,7 @@ export type RunSummary = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -994,6 +995,7 @@ export type Run = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
