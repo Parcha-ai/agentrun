@@ -318,9 +318,13 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   }
   return {
     release,
-    async settle(call: string, actualMicros: number) {
+    async settle(call: string, actualMicros: number, correctedRatedMicros?: number) {
       const id = open.get(call);
       if (!id || !Number.isSafeInteger(actualMicros) || actualMicros < 0) throw new Error("invalid tool settlement");
+      if (correctedRatedMicros !== undefined) {
+        if (!Number.isSafeInteger(correctedRatedMicros) || correctedRatedMicros < 0) throw new Error("invalid rated correction");
+        rated.set(id, correctedRatedMicros);
+      }
       await paid.settle(id, actualMicros / 1e6, { trackOverage: true });
       open.delete(call);
     },

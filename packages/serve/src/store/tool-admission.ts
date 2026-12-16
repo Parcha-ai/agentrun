@@ -276,7 +276,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
             requireThat(!saved.retired, "decision retired");
             return { ...saved, replayed: true };
           }
-          requireThat(saved.state === "unsent" && (saved.retired || saved.decision?.decision === "allow" || saved.decision?.retryable),
+          requireThat(saved.state === "unsent" && (saved.retired || saved.decision),
             "unsent proof required");
           for (const [i, item] of items.entries()) {
             const prior = itemsOf(saved.candidate)[i]!;
@@ -356,12 +356,19 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           : cut.complete !== true || cut.usageSequence !== c.usage_sequence || cut.capRemainingMicros !== c.cap_remaining_micros
             || cut.guardRemainingMicros !== c.guard_remaining_micros || roomRevision() !== decision.room_revision ? "revision_changed"
           : ![cut.validUntil, decision.valid_until, ...itemsOf(c).map((i) => i.valid_until)].every((s) => at < Date.parse(s)) ? "expired"
-          : undefined;
+          : replay ? "recovered" : undefined;
         if (reason) return { won: false, state: "unsent", reason, proofs: await retire(tx, c, reason) } as const;
-        // Recovery may prove a stale decision unsent. It never acquires a send right.
-        if (replay) return { won: false, state } as const;
         await setState(tx, c, "dispatching");
         return { won: true, state: "dispatching" } as const;
+      });
+    },
+
+    // A failed owner can surrender only its exact unconsumed generation, even
+    // after losing its lease. Winning dispatch makes this a no-op forever.
+    surrender(c: Candidate) {
+      return locked(c, async tx => {
+        const saved = await latest(tx, c);
+        if (saved?.state === "ready" && same(saved.candidate, c)) await retire(tx, c, "owner_failed");
       });
     },
 
