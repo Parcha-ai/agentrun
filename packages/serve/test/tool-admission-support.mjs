@@ -28,5 +28,5 @@ export async function scenario(t, enabled = true) {
   await reclaim();
   await reclaim();
   const restart = async () => (await storeOn(t, { file, clock, role: "runner" })).store.toolAdmissions;
-  return { store, clock, journal: store.toolAdmissions, reclaim, restart };
+  return { store, file, clock, journal: store.toolAdmissions, reclaim, restart };
 }
