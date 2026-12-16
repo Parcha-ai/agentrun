@@ -44,6 +44,13 @@ test("mixed: an absorbed call beside another unknown or a bound reports no known
   for (const [name, entries] of Object.entries(mixed)) assert.equal(await known(entries), undefined, name);
 });
 
+test("a CLI run whose model worked with no request booked (past its proxy): no known lines, its model cost unknown", async () => {
+  const paidOnly = KINDS["lost-claim-cut"]().filter((one) => one.conversationId !== 7);
+  const said = e(1, "agentrun.message", { role: "model", content: "Done." });
+  assert.equal(await known([...paidOnly, said]), undefined, "the model worked and nothing booked it");
+  assert.deepEqual(await known(paidOnly), { usd: 0.003, billable_usd: 0.003 }, "control: no model work, the paid call's figure alone");
+});
+
 test("no absorbed call, or a run at work: no known lines read", async () => {
   for (const kind of ["all-known", "receipt-amended", "not-calls"]) assert.equal(await known(KINDS[kind]()), undefined, kind);
   assert.equal(await known(KINDS["lost-claim-cut"](), "running"), undefined, "at work: a call out absorbs nothing yet");

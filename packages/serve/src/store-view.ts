@@ -959,7 +959,8 @@ async function absorbedOfRecords(store: Store, runId: string, records: Awaited<R
  *  runCostOf) over its job entries less each absorbed one (withoutAbsorbed), and `usd`, that and its other absorbed
  *  lines' known cost, its `usd` as it would read with those calls left out (what its learning's room is read against).
  *  Its `usd` and `unpriced` stay as they are. Undefined when it absorbs no such call, when any other part is unknown or
- *  a bound (an unpriced model request, a cut one booked at its hold, an absorbed line of another kind with no figure),
+ *  a bound (an unpriced model request, a cut one booked at its hold, a CLI run's model work with nothing booked, an
+ *  absorbed line of another kind with no figure),
  *  and for a run at work, an imported, native or SDK run. */
 export async function knownLinesOverStore(store: Store, runId: string): Promise<{ usd: number; billable_usd: number } | undefined> {
   const runRow = await store.runs.get(runId);
@@ -969,7 +970,9 @@ export async function knownLinesOverStore(store: Store, runId: string): Promise<
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
   if (unpricedPaidCalls(entries).size === 0) return undefined;
-  const known = runCostOf(withoutAbsorbed(entries, true));
+  // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
+  // booking reads it (bookedCostOf): never a known bill without it.
+  const known = runCostOf(withoutAbsorbed(entries, true), { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
