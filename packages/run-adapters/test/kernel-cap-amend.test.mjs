@@ -287,6 +287,9 @@ for (const row of RATED) {
     near9(sessionSpendOf(ratedRecords(records, rateOf)).chargedUsd, row.lowered * row.rate, "the cap's: lowered once, then rated");
     const folded = reportedTurns(records);
     assert.deepEqual(reportedTurns(folded), folded, "folding again changes nothing");
+    // A usage read still matches the folded turn to the runner's ledger by its receipt's key.
+    const turn = folded.find((r) => r.kind === "runner.turn").data;
+    assert.deepEqual([turn.usd, Object.keys(turn.awaitingCharge).sort()], [row.lowered, ["key"]], "the key stays, the ceiling goes");
   });
 }
 

@@ -1124,7 +1124,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
         // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
-        // the charge and drops the receipt, so one already lowered has none here and takes no other.
+        // the charge and drops the receipt's ceiling, so one already lowered is not priced here and takes no other.
         const ceiling = data.awaitingCharge.ceilingUsd;
         const priced = ceiling !== undefined && pricedReceipt(data.awaitingCharge, data.usd);
         if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;

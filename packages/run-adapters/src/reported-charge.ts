@@ -44,8 +44,9 @@ export class PendingCharges {
 /** Fold the first valid amendment into the original unknown turn of this session, or,
  *  for a turn settled at a known charge with a priced receipt, the first one below that
  *  charge. No new request or turn, and no edits to the append-only journal. A folded
- *  turn no longer carries its receipt, so folding again changes nothing, whatever a
- *  reader has since multiplied its figure by (ratedRecords). */
+ *  turn keeps its receipt's key (a usage read matches it to the runner's ledger) but
+ *  not its ceiling, so folding again changes nothing, whatever a reader has since
+ *  multiplied its figure by (ratedRecords). */
 type RecordLike = { readonly kind: string; readonly data?: unknown };
 export function reportedTurns<T extends RecordLike>(records: T[]): T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[];
@@ -66,8 +67,8 @@ export function reportedTurns<T extends RecordLike>(records: readonly T[]): read
     if (folded.has(data.turn) || settled.awaitingCharge?.key !== data.key) continue;
     if (settled.usd !== null && !(pricedReceipt(settled.awaitingCharge, settled.usd) && data.usd < settled.usd!)) continue;
     folded.add(data.turn);
-    const { overHoldUsd: _was, awaitingCharge: _done, ...kept } = settled;
-    out[at] = { ...original, data: { ...kept, usd: data.usd, ...(data.overHoldUsd ? { overHoldUsd: data.overHoldUsd } : {}) } };
+    const { overHoldUsd: _was, awaitingCharge: { ceilingUsd: _done, ...receipt }, ...kept } = settled as typeof settled & { awaitingCharge: AwaitingCharge };
+    out[at] = { ...original, data: { ...kept, usd: data.usd, awaitingCharge: receipt, ...(data.overHoldUsd ? { overHoldUsd: data.overHoldUsd } : {}) } };
   }
   return out;
 }
