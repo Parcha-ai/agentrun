@@ -26,7 +26,7 @@ import { captureFault, routeTag } from "./sentry.js";
 import { SHARE_HOST_ROUTES } from "./share-host.js";
 import { answerSkill } from "./skill-route.js";
 import { ID } from "./validate.js";
-import { inWorkspace, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV } from "./workspace-scope.js";
+import { ACCOUNT_HEADER, ACCOUNT_NAME, inWorkspace, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV } from "./workspace-scope.js";
 
 type PathHandler = (req: IncomingMessage, res: ServerResponse, path: string) => Promise<void>;
 
@@ -103,6 +103,15 @@ export function httpListener(deps: ListenerDeps) {
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];
+    // The workspace's account (workspace-scope.ts ACCOUNT_NAME): taken as the workspace is, and only beside it. It scopes
+    // nothing and no answer carries it back.
+    const account = req.headers[ACCOUNT_HEADER];
+    if (account !== undefined) {
+      if (!deps.apiOnly) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only by an API-only server (${API_ONLY_ENV}=1): send the request without it.`));
+      if (named === undefined) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only beside the ${WORKSPACE_NAME} header: send the workspace too, or neither.`));
+      if (typeof account !== "string" || !WORKSPACE.test(account)) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.`));
+      if (!serverTokenOrLog(req, raw)) return fail(new ApiError("bad_request", `The ${ACCOUNT_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
+    }
     if (named !== undefined) {
       if (!deps.apiOnly) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only by an API-only server (${API_ONLY_ENV}=1): send the request without it.`));
       if (typeof named !== "string" || !WORKSPACE.test(named)) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.`));
@@ -116,8 +125,9 @@ export function httpListener(deps: ListenerDeps) {
       // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
       // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
       res.setHeader(WORKSPACE_NAME, named);
-      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw)).catch(fail);
-      return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
+      const scoped = account as string | undefined;
+      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw), scoped).catch(fail);
+      return void inWorkspace(named, () => route(req, res, url, raw.slice(3)), scoped).catch(fail);
     }
     if (workspaceRequired(req)) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
     // The share host (share-host.ts): /r/ alone, before the page, the owner's routes, the MCP endpoint, the token-less
