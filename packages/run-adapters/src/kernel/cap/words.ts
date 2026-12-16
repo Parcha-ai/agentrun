@@ -126,22 +126,41 @@ export function unraisedRefusal(figures: RefusalFigures & { readonly step: NonNu
   return `${SPEND_CAP_REACHED}: Not sent: ${name} could cost up to ${money(holdUsd)} (${basis}), more than this run has left for it${left}. Nothing was sent or charged, and this run's budget will not be raised: go on without ${name}.`;
 }
 
-/** An amount rounded up to the cent, so "at most" holds. */
-const centsUp = (usd: number): string => money(Math.ceil(usd * 100 - 1e-9) / 100);
+/** The decimals an over-cap sentence gives its figures: cents, unless the cap read to the cent is off by more than 1% of
+ *  it (a cap under a cent, $0.005, reads $0.01), then as many as it takes to read the cap within 1%, up to eight. */
+function overCapDigits(capUsd: number): number {
+  let digits = 2;
+  while (digits < 8 && Math.abs(Math.round(capUsd * 10 ** digits) / 10 ** digits - capUsd) > capUsd / 100) digits++;
+  return digits;
+}
+
+/** An over-cap sentence's figures, at the cap's decimals (overCapDigits): what was spent and the cap to the nearest unit,
+ *  and by how much it went over rounded up, so a spend just past the cap never reads $0 over. A cap of whole cents keeps
+ *  them in cents. */
+export function overCapFigures(spentUsd: number, capUsd: number): { spent: string; over: string; cap: string } {
+  const unit = 10 ** overCapDigits(capUsd);
+  return {
+    spent: money(Math.round(spentUsd * unit) / unit),
+    over: money(Math.ceil((spentUsd - capUsd) * unit - 1e-9) / unit),
+    cap: money(Math.round(capUsd * unit) / unit),
+  };
+}
 
 /** The over-cap row's words, after the usage row whose booked cost `spentUsd` passed `capUsd`: by how much. A request is
  *  held at its worst case, so only a cost its admission never priced passes the cap (an owed charge, a provider that bills
  *  past its list price). None at or under the cap, with no cap, or with no known cost. */
 export function overCapWords(spentUsd: number | null, capUsd: number | undefined): string | undefined {
   if (capUsd === undefined || typeof spentUsd !== "number" || spentUsd <= capUsd + FIT_TOLERANCE) return undefined;
-  return `Spent ${centsMoney(spentUsd)}, ${centsUp(spentUsd - capUsd)} over the run's cap of ${centsMoney(capUsd)}`;
+  const { spent, over, cap } = overCapFigures(spentUsd, capUsd);
+  return `Spent ${spent}, ${over} over the run's cap of ${cap}`;
 }
 
 /** How a run ends whose booked cost `spentUsd` passed `capUsd`: failed, in these words (main's run end), the answer that
  *  crossed it booked. None at or under the cap, with no cap, or with no known cost. */
 export function overCapEnd(spentUsd: number | null, capUsd: number | undefined): string | undefined {
   if (capUsd === undefined || typeof spentUsd !== "number" || spentUsd <= capUsd + FIT_TOLERANCE) return undefined;
-  return `${OVER_CAP_END}${centsMoney(spentUsd)}, ${centsUp(spentUsd - capUsd)} over its cap of ${centsMoney(capUsd)}.`;
+  const { spent, over, cap } = overCapFigures(spentUsd, capUsd);
+  return `${OVER_CAP_END}${spent}, ${over} over its cap of ${cap}.`;
 }
 
 /** How overCapEnd's words begin, and only theirs: a reader of a run's summary serves one that does as the error

@@ -31,11 +31,23 @@ export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId
  *  hold, as the run's own cap counts a step a crash cut. On a run with rates, its figures are the host's dollars (each
  *  step's at its provider's `rate`, kept on it while it is open), as its cap is. */
 const digest = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
+export { digest as receiptDigest };
+// When both fields differ, identify the misdirected acknowledgement without
+// storing the child's number as a second charge.
+export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
+type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
 type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
 type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
-type Row = { readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+
+/** Provider dollars before the cap's rate. A settled total includes other steps and
+ * cannot reconstruct these amounts for older runs. */
+export async function chargeMismatches(store: Pick<Store, "settings">, runId: string): Promise<readonly Mismatch[]> {
+  const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
+  return row?.mismatches ?? [];
+}
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
@@ -120,7 +132,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       const { receipt, ...amount } = step;
       if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
     }
-    const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}) };
+    const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
@@ -260,10 +273,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               if (live) return (usd = amount);
             }));
             if (usd === undefined || accepted === undefined || !row?.awaiting) return;
-            if (usd !== accepted || matched !== key) log(`level=error event=charge_mismatch step=${held.step} receipt=${digest(key)} child_receipt=${digest(matched ?? key)} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
+            const observed = digest(matched ?? key);
+            const mismatch = usd !== accepted || matched !== key
+              ? { intended: digest(key), observed, usd,
+                ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
+              : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            row = { ...row, awaiting };
-            await persist(row);
+            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            await persist(next);
+            row = next;
+            if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
             return usd;
           } finally {
             live = false;

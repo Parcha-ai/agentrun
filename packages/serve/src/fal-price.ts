@@ -1106,8 +1106,11 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
  *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
  *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
  *  most its OpenAPI lets the job run because its own media's length could not be read, so its quote's words start
- *  "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads that as a hold, never a charge. */
-type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true } | { why: string };
+ *  "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads that as a hold, never a charge.
+ *  `inBaseUnits`: `units` count the bound's base rate, not fal's unit (a media-length hold at a rate over its base, as
+ *  H3 Max lip-sync at 1080P: $0.16 a second × 901 s × 1.2 is 3459.84 units at $0.05), so its quote's words name them as
+ *  units at that rate, never as seconds or minutes. */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; inBaseUnits?: true } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
@@ -1937,9 +1940,11 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
           : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
       const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
       const held = heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
+      if ("why" in held) return held;
+      // Its units count the base rate (Held.inBaseUnits), whether its media's length was read or not.
       // Held at the longest its OpenAPI takes because this job's audio could not be read: a worst case
-      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is unchanged.
-      return heard && read === undefined && !("why" in held) ? { ...held, estimated: true } : held;
+      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is not estimated.
+      return { ...held, inBaseUnits: true, ...(heard && read === undefined ? { estimated: true as const } : {}) };
     },
   };
 }
@@ -3345,7 +3350,9 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   const scale = boundScale(price.unitPrice, bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
-  const words = `${held.estimated ? "estimated: " : ""}fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
+  // Units that count the base rate are named so, never read as fal's unit (3459.84 units at $0.05, not 3459.84 seconds).
+  const counted = held.inBaseUnits ? `${shown(held.units)} units at $${held.rate} (its bound's base rate per ${oneOf(bound.unit)})${raised}` : `$${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)}`;
+  const words = `${held.estimated ? "estimated: " : ""}fal's model page for ${endpoint}: ${counted} at most (${held.words})`;
   const { book } = held;
   return {
     job,

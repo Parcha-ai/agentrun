@@ -40,7 +40,7 @@ const find = (commands, operationId) => commands.find((entry) => entry.operation
 function capRecipe(commands) {
   const raise = find(commands, 'raiseRunCap');
   const approve = find(commands, 'answerApproval');
-  const intro = 'A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json.';
+  const intro = 'A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud\'s `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it.';
   if (!raise && !approve) {
     return [`${intro} This version of the CLI has no command for either yet; look for one among the run commands, and if there is none, the person raises the cap or approves the call in the console (the run's \`console_url\`):`, '',
       '```sh', 'agentrun runs --help', '# exit 0: the run commands, one per line', '```'];

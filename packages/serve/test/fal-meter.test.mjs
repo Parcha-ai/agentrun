@@ -1223,6 +1223,19 @@ async function reclaim(t, run, ends) {
   return setup(t, { store, runId: "jobs", capUsd: 8, run: () => assert.fail("resubmitted"), ends });
 }
 
+test("the same fal request id in another run cannot amend a recovered job", async (t) => {
+  const id = "job-1";
+  const first = await setup(t, { runId: "other", capUsd: 8, run: () => submittedReply(id, unknownJob.endpoint_id) });
+  await first.call("submit_job", unknownJob);
+  const next = await reclaim(t, first, () => waitedReply({ ...completedEntry(id, 0),
+    endpoint_id: unknownJob.endpoint_id, result: { usage: { cost: 0.9 } } }));
+  await next.call("wait_for_jobs", { request_ids: [id] });
+  const rows = await next.records();
+  assert.equal(rows.filter((row) => row.kind === "runner.charge").length, 0);
+  assert.equal((await batchUsage(next)).usd, null);
+  near(next.spent(), 3);
+});
+
 for (const cost of [0.9, null, 4.2]) {
   test(`lost claim after submit_job keeps an unpriced job amendable once (cost ${cost})`, async (t) => {
     const id = "job-1";
