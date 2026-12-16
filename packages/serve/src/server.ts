@@ -4373,7 +4373,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listAllRuns":
         return listAllRuns(req, res, url);
       case "getRun":
-        return getRun(res, id, linkOrigin(req), ended);
+        return getRun(res, id, linkOrigin(req), ended, byHost(req));
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.
