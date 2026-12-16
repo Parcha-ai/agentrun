@@ -34,7 +34,8 @@
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { reportedTurns, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { chargeMismatches, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
@@ -750,6 +751,12 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
   return outsideSnapshot(store, (snapshot) => usageReadsAhead(snapshot, runId), (snapshot) => usageIn(snapshot, runId), readAheadSaid("usage", runId));
 }
 
+// Only turns with a receipt can have been amended. Keep the ledger read out of all other runs.
+function usageReports(store: Store, runId: string, entries: readonly Pick<EntryLike, "kind" | "data">[]) {
+  return entries.some((e) => e.kind === RUNNER_RECORDS.turn && (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge)
+    ? chargeMismatches(store, runId) : [];
+}
+
 /** The reads usageIn makes of run `runId`, made in its snapshot ahead of the build: its row, its launch, its journal, its
  *  decisions, its computers and its claims' attempts. Reads alone: nothing is priced here. */
 async function usageReadsAhead(store: Store, runId: string): Promise<void> {
@@ -757,11 +764,65 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   if (!run || !FINAL_STATES.includes(run.state)) return;
   const launch = await launchOf(store, runId);
   if (run.importedFrom || launch?.native || launch?.sdk) return;
-  await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  const records = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  await usageReports(store, runId, records.entries);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
   if (store.computerIntervals) await store.computerIntervals.forRun(runId);
   if (store.runAttempts) await store.runAttempts.forRun(runId);
+}
+
+/** Correct the usage copy only. The journal reader has already folded the first
+ * charge into each turn. Undo a redirected fold on its destination, then let an
+ * independent charge on that receipt fold normally. */
+function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<typeof chargeMismatches>>): EntryLike[] {
+  if (!mismatches.length) return entries;
+  const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown })?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
+  if (!paid) return entries;
+  const conversation = Number(paid.conversation);
+  const intended = new Map(mismatches.map((m) => [m.intended, m.usd]));
+  const redirected = new Map<string, Set<string>>();
+  for (const { observed, intended, usd, report } of mismatches) {
+    if (observed === intended) continue;
+    const misplaced = redirected.get(observed) ?? new Set<string>();
+    misplaced.add(report ?? reportDigest(observed, usd));
+    redirected.set(observed, misplaced);
+  }
+  const tools = new Set<number>();
+  const reports = new Map<number, EntryLike[]>();
+  for (const entry of entries) {
+    if (Number(entry.conversationId) !== conversation) continue;
+    const data = entry.data as { turn?: number; tool?: string; on_model_key?: boolean } | undefined;
+    if (typeof data?.turn !== "number") continue;
+    if (entry.kind === RUNNER_RECORDS.request && !data.on_model_key && data.tool !== COMPUTE_TOOL && data.tool !== "browser") tools.add(data.turn);
+    if (entry.kind === "runner.charge") {
+      const group = reports.get(data.turn) ?? [];
+      group.push(entry);
+      reports.set(data.turn, group);
+    }
+  }
+  return entries.map((entry) => {
+    if (Number(entry.conversationId) !== conversation || entry.kind !== RUNNER_RECORDS.turn) return entry;
+    const data = entry.data as { turn?: number; awaitingCharge?: { key?: string } } | undefined;
+    if (typeof data?.turn !== "number" || !tools.has(data.turn) || typeof data.awaitingCharge?.key !== "string") return entry;
+    const key = data.awaitingCharge.key;
+    const receipt = receiptDigest(key);
+    const usd = intended.get(receipt);
+    if (usd !== undefined) {
+      intended.delete(receipt);
+      return { ...entry, data: { ...data, usd } };
+    }
+    const misplaced = redirected.get(receipt);
+    if (!misplaced) return entry;
+    // The destination's own report may occur on either side of the redirect.
+    // Re-fold just this turn, without the misdirected report.
+    const own = (reports.get(data.turn) ?? []).filter((report) => {
+      const charge = report.data as { key?: string; usd?: number };
+      return charge.key === key && typeof charge.usd === "number" && !misplaced.delete(reportDigest(receipt, charge.usd));
+    });
+    const original = { ...entry, data: { ...data, usd: null } };
+    return reportedTurns([original, ...own])[0]!;
+  });
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
@@ -775,7 +836,8 @@ async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undef
   if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
   const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
   const turns = reflectRanges(records.submissions ?? [], records.entries);
-  const entries = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
+  const reports = await usageReports(snapshot, runId, records.entries);
+  const entries = reportedTools(records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[], reports);
   // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
   const receipts = booksDecisions(entries) ? new Map((await decisionsOverStore(snapshot, runId, BACKGROUND_CONTEXT)).map((receipt) => [receiptIdOf(receipt), receipt])) : undefined;
   // Its computers in the same snapshot, an open one's time counted up to now; a store that keeps none (a test's) reads

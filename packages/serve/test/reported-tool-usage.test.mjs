@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { readAheadFallbacks } from "../dist/read-ahead.js";
+import { queued, storeOn, T0 } from "./store-helpers.mjs";
+
+const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+const runId = "run-1";
+const key = "first-receipt";
+const other = "second-receipt";
+
+test("a replayed acknowledgement cannot append a second mismatch, even on a fresh ledger", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const logs = [];
+  let deliveries = 0;
+  const open = () => runnerLedger(store, claim, 5, (line) => logs.push(line)).over({
+    admit: async () => ({}),
+    settle: async () => {},
+    amend: async (receipt, price) => {
+      deliveries++;
+      await price(undefined, receipt);
+      return 0.2;
+    },
+  });
+  const first = open();
+  await first.admit({ id: "render", name: "render", basis: "estimate", holdUsd: 2 });
+  await first.settle("render", null, { awaitingCharge: { key } });
+  await Promise.all([first.amend(key, () => 1.5), first.amend(key, () => 1.5)]);
+  await open().amend(key, () => 1.5);
+  assert.equal(deliveries, 1);
+  assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, 1);
+  const row = await store.settings.get(runnerLedgerKey(runId));
+  assert.deepEqual(row.mismatches, [{ intended: digest(key), observed: digest(key), usd: 1.5 }]);
+});
+
+// The child can acknowledge a different receipt or amount. Exercise both real
+// ledgers and the served journal fold, then reopen the store for another read.
+for (const [scenario, childUsd, expected] of [
+  ["agree", 1.5, 1.5],
+  ["higher", 3, 1.5],
+  ["lower", 0.2, 1.5],
+  ["model key", 0.2, 0.2],
+  ["other receipt", 1.5, null],
+  ["other receipt with own charge", 1.5, 1.9],
+  ["other receipt with earlier charge", 1.5, 1.9],
+  ["other receipt and amount with own charge", 3, 1.9],
+]) test(`reported tool usage after acknowledgement and restart: ${scenario}`, async (t) => {
+  const { store, file } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const logs = [];
+  const ledger = runnerLedger(store, claim, 20, (line) => logs.push(line), () => 2);
+  const both = ledger.over(paid);
+  const redirected = scenario.startsWith("other");
+  const independent = redirected && expected !== null;
+  for (const id of redirected ? [key, other] : [key]) {
+    await both.admit({ id, name: "render", basis: "estimate", holdUsd: 2, chargedBy: id === key ? "fal" : "other", reported: true,
+      ...(scenario === "model key" ? { onModelKey: true } : {}) });
+    await both.settle(id, null, { awaitingCharge: { key: id } });
+  }
+  const wrong = ledger.over({
+    ...paid,
+    amend: (receipt, price) => paid.amend(redirected ? other : receipt, async (unit, matched) => {
+      await price(unit, matched);
+      return childUsd;
+    }),
+  });
+  await wrong.amend(key, () => 1.5);
+  await wrong.amend(key, () => 1.5);
+  assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, scenario === "agree" ? 0 : 1);
+  assert.equal(await ledger.spentUsd(), redirected ? 7 : 3, "the runner still counts the rated figure");
+
+  const records = await sessions.read(TOOL_SESSION);
+  if (independent) {
+    // A second, independent report on the destination receipt must survive
+    // removal of the misdirected charge, even if the original fold hid it.
+    const index = scenario.includes("earlier") ? records.findIndex((row) => row.kind === "runner.charge") : records.length;
+    records.splice(index, 0, { kind: "runner.charge", data: { turn: 2, key: other, usd: 0.4 } });
+  }
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const row of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...records]) {
+    const conversationId = row.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...row } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const before = await store.settings.get(runnerLedgerKey(runId));
+  const misses = { ...readAheadFallbacks };
+  for (const restart of [false, true]) {
+    if (restart) await store.close();
+    const db = restart ? (await storeOn(t, { file })).store : store;
+    const { lines, total } = await runUsageOverStore(db, runId);
+    assert.equal(lines.length, redirected ? 2 : 1);
+    for (const line of lines) {
+      assert.equal(line.meter, "tools");
+      assert.equal(line.quantity, 1);
+    }
+    assert.equal(lines.find((line) => line.charged_by === "fal").usd, redirected ? 1.5 : expected);
+    if (scenario === "model key") assert.equal(lines[0].on_model_key, true);
+    if (redirected) assert.equal(lines.find((line) => line.charged_by === "other").usd, independent ? 0.4 : null);
+    assert.equal(total.usd, expected);
+    if (expected === null) {
+      assert.equal(total.so_far_usd, 1.5);
+      assert.equal(total.unpriced, 1);
+    }
+    assert.deepEqual(await db.settings.get(runnerLedgerKey(runId)), before);
+  }
+  assert.deepEqual(readAheadFallbacks, misses);
+  if (scenario === "agree") assert.equal(before.mismatches, undefined);
+  else {
+    const observed = digest(redirected ? other : key);
+    assert.deepEqual(before.mismatches, [{ intended: digest(key), observed, usd: 1.5,
+      ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) }]);
+  }
+});
