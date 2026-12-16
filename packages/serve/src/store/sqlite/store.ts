@@ -38,7 +38,8 @@ import {
   DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
-import { COMPUTER_LEASES } from "../schema.js";
+import { dropToolContent, toolAdmissions } from "../tool-admission.js";
+import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, type FiringRecord } from "../trigger-firing-state.js";
 import { deliverable, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
@@ -825,6 +826,8 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         { sql: COMPUTER_OWED },
         // Earlier files of this version have no lease table. No runner needs it yet.
         ...COMPUTER_LEASES.map((sql) => ({ sql })),
+        // Only runs with a pinned tool admission feature use the new tables.
+        ...TOOL_ADMISSION.map((sql) => ({ sql })),
         // Nor any claim's turn and attempt (schema.ts RUN_ATTEMPTS): a claim made before it has no row.
         { sql: RUN_ATTEMPTS },
         { sql: USAGE_CUTS },
@@ -1059,7 +1062,8 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
-async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
+async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
+  await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await dropTimeEvidence(tx, runId);
   await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
@@ -1141,6 +1145,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly computerLedger: ComputerLedger;
   readonly importAgentLeases: ReturnType<typeof agentImporter>;
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
+  readonly toolAdmissions: Store["toolAdmissions"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -2312,7 +2317,7 @@ class SqliteStore implements Store, LeaseStore {
             if ((await tx.get<{ purged_at: number | null }>("SELECT purged_at FROM runs WHERE id = ?", id))?.purged_at === null) left.push(id);
           }
           if (left.length) throw new RunsMadeFromLeft(runId, left);
-          await dropRunContent(tx, runId, now());
+          await dropRunContent(tx, runId, now(), true);
           // What names it, let go: a trigger's last run, the firing that started it (its key and status kept, so it never
           // fires again; the event it was given, its payload and attributes, gone), a firing's wait behind it (the
           // trigger's room is read again, as for a run that ended), the run a machine's token was minted for.
@@ -3149,6 +3154,7 @@ class SqliteStore implements Store, LeaseStore {
       all: async () => (await db.all<SealedKeyRecord>("SELECT name, sealed, updated_at FROM sealed_keys ORDER BY name")).map(sealedKeyOf),
     };
 
+    this.toolAdmissions = toolAdmissions(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));

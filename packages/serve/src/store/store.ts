@@ -2488,6 +2488,7 @@ export interface Store {
   readonly triggers: Triggers;
   readonly runs: Runs;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
+  readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
