@@ -14,8 +14,9 @@ const PROXY = `ProxyCommand="$NODE" -e 'const s=require("node:net").connect("str
 const BASE = ["-F", "/dev/null", "-T", "-S", "control", "-o", "BatchMode=yes", "-o", "IdentityAgent=none"];
 const TARGET = "tl-user@sandbox";
 // Commands may contain environment assignments. Send them on stdin, never in the local process list.
-// The remote shell reads one encoded line and leaves the remaining input for the command.
-const COMMAND = 'IFS= read -r line || exit 1; exec sh -c "exec $(printf %s "$line" | base64 -d)"';
+// The remote shell writes one byte before reading the encoded command. Until then there is
+// no command to run, so an open failure is safe to retry even if the master disappeared.
+const COMMAND = 'printf . || exit 1; IFS= read -r line || exit 1; exec sh -c "exec $(printf %s "$line" | base64 -d)"';
 
 class CertificateClient extends EventEmitter {
 	#directory?: string;
@@ -94,7 +95,7 @@ class CertificateClient extends EventEmitter {
 		// Only the authenticated master may open a channel. Never dial the host separately.
 		const child = this.#spawn(["-o", "ProxyCommand=false", TARGET, COMMAND]);
 		child.stdin.on("error", () => {});
-		child.stdin.write(Buffer.from(command).toString("base64") + "\n");
+		let opened = false;
 		let killing = false;
 		const channel = Object.assign(new EventEmitter(), {
 			stderr: child.stderr,
@@ -105,13 +106,26 @@ class CertificateClient extends EventEmitter {
 			killing: () => { killing = true; },
 			close: () => child.kill(),
 		});
-		child.on("error", () => channel.emit("error", new Error("could not open the SSH command")));
+		// Spawning the local client says nothing about the master's ability to open a session.
+		// Pause after the acknowledgement until the caller pipes the command's stdout.
+		child.stdout.once("data", (ready: Buffer) => {
+			child.stdout.pause();
+			if (ready.length !== 1 || ready[0] !== 0x2e) return child.kill();
+			opened = true;
+			callback(undefined, channel);
+			// A caller whose open expired closes the channel in the callback.
+			if (!child.killed) child.stdin.write(Buffer.from(command).toString("base64") + "\n");
+		});
+		child.on("error", () => {
+			// A failed spawn also emits close. Report an open failure there exactly once.
+			if (opened) channel.emit("error", new Error("SSH command failed"));
+		});
 		child.on("close", (code) => {
+			if (!opened) return callback(new Error("could not open the SSH command"), channel);
 			// OpenSSH reports a signal as 255. A program may exit 255 itself, so only translate it on kill.
 			channel.emit("exit", killing && code === 255 ? null : code);
 			channel.emit("close");
 		});
-		callback(undefined, channel);
 	}
 
 	end() {

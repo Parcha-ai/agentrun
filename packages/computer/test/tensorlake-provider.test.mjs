@@ -879,6 +879,24 @@ test("a project refusing the obsolete key enable with 422 uses setup, the contro
 	assert.equal(fake.sshd.state.logins, 1);
 });
 
+test("a refused native SSH session retries once on a fresh connection and an accepted exit 255 is final", async (t) => {
+	const { fake, host } = await setup(t, { native: true });
+	const { id } = await host.create(request(), CTX);
+	assert.equal((await run(host, id, ["true"])).code, 0);
+	fake.sshd.refuseSessions(1);
+	const reply = await run(host, id, ["sh", "-c", "cat; echo finished >&2; exit 255"], "once\n");
+	assert.deepEqual(reply, { code: 255, stdout: "once\n", stderr: "finished\n" });
+	assert.deepEqual(reached(fake), { tunnels: 2, connections: 2, logins: 2, commands: 2 });
+});
+
+test("two refused native SSH sessions fail the open without running the command", async (t) => {
+	const { fake, host } = await setup(t, { native: true });
+	const { id } = await host.create(request(), CTX);
+	fake.sshd.refuseSessions(2);
+	await assert.rejects(host.exec(id, ["true"], CTX), /could not open the SSH command/);
+	assert.deepEqual(reached(fake), { tunnels: 2, connections: 2, logins: 2, commands: 0 });
+});
+
 test("the native certificate transport refuses a control-plane key that differs from the sandbox", async (t) => {
 	const { fake, rest, host } = await setup(t, { native: true });
 	const { id } = await host.create(request(), CTX);
