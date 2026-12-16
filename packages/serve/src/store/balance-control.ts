@@ -83,7 +83,10 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
       const opens = await tx.all<{ record: string }>(`SELECT record FROM ${PI_TABLE.entries} WHERE run_id = ?
         AND ${tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"])} = 'agentrun.browser_session_open' ORDER BY id DESC`, runId);
       const open = opens.map(r => JSON.parse(r.record).data).find(r => browserKey(runId, r.tag) === key);
-      if (!open) continue;
+      if (!open) {
+        console.warn("A legacy usage hint has no matching browser handle in the run journal.");
+        continue;
+      }
       ({ provider, tag, opened_at: startedAt } = open);
       await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify({ runId, provider, tag, startedAt }), key);
     }

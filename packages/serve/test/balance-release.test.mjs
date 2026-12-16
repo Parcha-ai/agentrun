@@ -159,3 +159,12 @@ test("a pending release does not swallow another interval end", async () => {
   await server.computerIntervals.ended("sample", "late", end);
   assert.equal((await server.computerIntervals.forRun(runId)).find(r => r.providerId === "late").endedAt, end);
 });
+
+test("a legacy browser hint without a journal handle warns and leaves the stop active", async t => {
+  const { server, now } = await stores();
+  await setup(server, now);
+  await server.settings.put("usage-browser.missing", { runId });
+  const warn = t.mock.method(console, "warn", () => {});
+  assert.ok((await pauseForBalance(server, host, request)).pause_id);
+  assert.ok(warn.mock.calls.some(c => String(c.arguments[0]).includes("browser handle")));
+});
