@@ -860,6 +860,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[], receipt?: AwaitingCharge) => {
     const step: OpenStep = { ...(receipt ? { receipt } : {}), server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
     for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
+    // A later claim can see a poll without seeing this submit again. Keep the
+    // receipt before returning the reply, but leave this claim's step open.
+    if (receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null)) {
+      const remember = async () => paid.rememberCharge?.(id, receipt);
+      // An accepted job must still return its id and let the batch save the other
+      // receipts. A live claim can still settle this one from its open step.
+      await remember().catch(remember).catch(() => console.warn("[fal] Could not save a pending receipt for recovery."));
+    }
     if (!(await settleStep(step)) && jobs.every((job) => "charge" in job)) await settleStep(step);
   };
 
@@ -1013,7 +1021,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       });
       return "refused" in result ? said(result.refused, true) : result;
     }
-    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
       if (request) receipt = { key: receiptKey(server, request), ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }) };
