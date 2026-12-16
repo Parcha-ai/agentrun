@@ -657,6 +657,28 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   refuseLegacy = false;
   await w4.start("l-run-2", "Question 41");
   assert.ok(revises4("l-run-2").length > 0, "legacy round-2 unrounded stop proposal excluded so restart proceeds");
+
+  // Case 5: even if f-run-1 round 1 falls outside the 200-row proposals() window while round 2 is still in it,
+  // reviseAskedOf checks store.learning.proposal(runId, 1) and does not mistake round 2 for round 1's stop proposal.
+  const { compileAskOf: askOf } = await import("../dist/runner/learning-end.js");
+  const skipped = [];
+  const agedLearning = new Proxy(w3.server.learning, {
+    get(target, prop) {
+      if (prop === "proposals") return async (...args) => (await target.proposals(...args)).filter((one) => !(one.runId === "f-run-1" && one.round === 1));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  const agedStore = new Proxy(w3.server, {
+    get(target, prop) {
+      if (prop === "learning") return agedLearning;
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  const asked5 = await askOf({ store: agedStore }, { runId: "f-run-2", agentId: "agent-1", outcome: "completed", refuse: [], caller: CALLER, seedWorkflows: 1, input: { question: "Question 31?" }, round: 1, skipped: (why) => skipped.push(why) });
+  assert.equal(asked5, undefined, "round 2 follow-up still counts as revise_asked when round 1 fell outside the 200-row window");
+  assert.deepEqual(skipped, [{ outcome: "not_due", reason: "revise_asked" }], JSON.stringify(skipped));
 });
 
 // Review on #3032 r4 (PRRT_kwDOUmdVMs64MQC-): the compile ask counts the agent's own completed runs before anything limits

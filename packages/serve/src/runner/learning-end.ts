@@ -701,22 +701,35 @@ async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, re
   const since = Date.parse(failed?.at ?? from);
   const kept = await store.learning.proposals(agentId, { limit: HELD_ASKED_READ }).catch(() => undefined);
   if (!kept) return undefined;
-  const ownProposalOf = (rec: PromotionRecord | undefined): { runId: string; round: number } | undefined => {
+  const ownProposalOf = async (rec: PromotionRecord | undefined): Promise<{ runId: string; round: number } | "unreadable" | undefined> => {
     if (!rec) return undefined;
     const at = Date.parse(rec.at);
     const matching = kept.filter((one) => !(one.createdAt < at) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest);
     const exact = matching.find((one) => draftFailedDigest(one.runId, one.round) === rec.digest);
     if (exact) return { runId: exact.runId, round: exact.round };
     // Legacy pre-round-namespacing failed-draft records used draftFailedDigest(runId) for round 2+ too: exclude only
-    // the earliest matching proposal of that run at/after the record so later follow-up rounds still count as asked.
+    // the earliest matching proposal of that run at/after the record, and only if no earlier round of that run already
+    // produced the stop proposal outside the HELD_ASKED_READ window (so a reopened follow-up round still counts as asked).
     let legacy: { runId: string; round: number } | undefined;
     for (const one of matching) {
       if (draftFailedDigest(one.runId) !== rec.digest) continue;
       if (!legacy || one.round < legacy.round) legacy = { runId: one.runId, round: one.round };
     }
+    if (!legacy) return undefined;
+    for (let r = 1; r < legacy.round; r++) {
+      let prior: LearningProposal | undefined;
+      try {
+        prior = await store.learning.proposal(legacy.runId, r);
+      } catch {
+        return "unreadable";
+      }
+      if (prior && !(prior.createdAt < at) && compiledOf(prior)?.workflow === held.workflow && compiledOf(prior)?.held === held.digest) return undefined;
+    }
     return legacy;
   };
-  const ignored = [ownProposalOf(failed), ownProposalOf(stopped)].filter((one): one is { runId: string; round: number } => one !== undefined);
+  const checked = await Promise.all([ownProposalOf(failed), ownProposalOf(stopped)]);
+  if (checked.includes("unreadable")) return undefined;
+  const ignored = checked.filter((one): one is { runId: string; round: number } => typeof one === "object" && one !== undefined);
   return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignored.some((skip) => skip.runId === one.runId && skip.round === one.round));
 }
 
