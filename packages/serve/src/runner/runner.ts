@@ -1191,6 +1191,7 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
   const usageClock = { now, ...REAL_TIMER };
+  const stopSampling = new AbortController();
   const releasedTimer = options.releasedTimeTimer ?? REAL_TIMER;
   const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, undefined,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
@@ -1925,7 +1926,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Start the loop without yielding to the sampler. A memory stop can
       // reach it as soon as the claim is announced.
       const sampling = liveUsage && store.usageSnapshots
-        ? startTimeSampler(store, claim, usageClock, undefined, samplingFailed).catch(samplingFailed)
+        ? startTimeSampler(store, claim, usageClock, undefined, samplingFailed, stopSampling.signal).catch(samplingFailed)
         : undefined;
       if (sampling) fence.initialSample = sampling;
       let end: LoopEnd;
@@ -2517,6 +2518,7 @@ export function startRunner(options: RunnerOptions): Runner {
     unwatchCommands?.();
     clearInterval(renewTimer);
     stopTimeWatch();
+    stopSampling.abort();
     for (const held of runs.values()) clock.clearTimeout(held.deadline);
   };
 

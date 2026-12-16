@@ -442,3 +442,79 @@ test("an older observation cannot clear the retry of a second concurrent close",
   const { cut } = await usage.latest(runId, clock.now);
   assert.equal(cut.lines.find(l => l.resource === "vcpu").open_computers, 0);
 });
+
+for (const seconds of [3, 4]) test(`an open browser blocks final usage and a new turn with ${seconds} seconds already charged`, async t => {
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
+  const { raw } = await import("./store-target.mjs");
+  const { store, file, clock, runId, claim } = await measuring(t);
+  const start = clock.now;
+  clock.now += 4000;
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const end = await store.runs.get(runId);
+  const usage = store.usageSnapshots;
+  const { turnId } = await usage.head(runId);
+  const sample = { runId, turnId, claimEpoch: end.epoch, observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [] };
+  let revision = 0;
+  for (const source of ["compute_time", "tools", "gateway", "journal"]) {
+    const part = { ...sample, source, revision: ++revision };
+    if (source === "compute_time") await usage.recordTimeSample(part);
+    else await usage.recordSource({ ...part, unmatched: [] });
+  }
+  const entries = [
+    { ...browser, data: { ...browser.data, opened_at: start } },
+    { ...charge, data: { ...charge.data, seconds, usd: seconds / 10000 } },
+  ];
+  const observe = () => usage.recordTimeSample({ ...sample, source: "browser_time", revision: ++revision,
+    ...browserTime({ ...history, through: clock.now, turns: [{ turnId, afterEpoch: 0 }] }, entries) });
+  await observe();
+  const live = await liveUsageOverStore(store, runId, clock.now);
+  assert.equal(live.complete, true);
+  assert.equal(live.lines[0].provider_micros, 400);
+  assert.equal(live.final, false);
+  assert.notEqual((await usage.latest(runId, clock.now)).closed, true, "keep polling until browser release");
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  const request = { runId, turnId, completedTurn: end.epoch + "." + end.endedAt, nextTurnId: "next" };
+  await assert.rejects(consumeUsageEndCut(tx, request), { name: "UsageCutUnavailable" });
+  entries.push({ id: 3, kind: BROWSER_SESSION_ENDED, data: { tag: "session", ended_at: sample.observedThrough } });
+  await observe();
+  assert.equal((await liveUsageOverStore(store, runId, clock.now)).final, true);
+  assert.equal((await consumeUsageEndCut(tx, request)).baselineSequence, revision);
+});
+
+for (const action of ["kill", "close"]) test(`runner ${action} cancels a hung loop's sampling timer`, async t => {
+  const { REAL_TIMER } = await import("../dist/runner/loop.js");
+  const { until } = await import("./runner-support.mjs");
+  const clock = fakeClock();
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  await server.runs.create({ id: "held", agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Sample", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const timers = new Set();
+  const { setTimeout, clearTimeout } = REAL_TIMER;
+  t.mock.method(REAL_TIMER, "setTimeout", (fn, ms) => ms === 5000 ? (timers.add(fn), fn) : setTimeout(fn, ms));
+  t.mock.method(REAL_TIMER, "clearTimeout", handle => { if (!timers.delete(handle)) clearTimeout(handle); });
+  const createLoop = () => ({ start: () => new Promise(() => {}), async stop() {}, async command() {} });
+  const runner = startRunner({ store, createLoop, clock, now: clock.now, releasedTimeTimer: fakeClock(), name: "sampler",
+    drainMs: 0, cleanupMs: 0, releaseMarginMs: 0, leaseMs: 500, stopMarginMs: 100, renewEveryMs: 200 });
+  t.after(() => runner.kill());
+  await until(() => timers.size && store.usageSnapshots.head("held").then(head => head.sequence >= 2), "first sample");
+  await runner[action]();
+  assert.equal(timers.size, 0);
+});
+
+test("a shutdown during the first sample cannot arm another timer", async () => {
+  const d = driver();
+  const shutdown = new AbortController();
+  const save = d.store.usageSnapshots.recordTimeSample;
+  d.store.usageSnapshots.recordTimeSample = sample => {
+    if (sample.source === "browser_time") shutdown.abort();
+    return save(sample);
+  };
+  const sampler = await startTimeSampler(d.store, { runId: "example", epoch: 1 }, d.clock, env, assert.fail, shutdown.signal);
+  await d.clock.advance(5000);
+  await sampler?.finish();
+  assert.equal(d.samples.length, 2);
+});
