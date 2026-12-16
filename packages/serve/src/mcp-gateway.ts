@@ -35,7 +35,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, falReceiptEndpoints, falResultParts, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, falReceiptEndpoints, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -691,11 +691,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!moderation || moderation.mode === "off") return;
       let suffix = "";
       if (fal && !isError) {
-        const matchesEndpoint = receiptEndpoints(server, tool.name, args, project?.indices, back);
-        const primary = falResultParts(tool.name, text, matchesEndpoint, project?.localRejections);
-        const secondary = extra ? falResultParts(tool.name, extra, matchesEndpoint, project?.localRejections) : undefined;
-        const pending = [...new Set([primary.pending, secondary?.pending].filter(Boolean))].join("\n");
-        if (pending) {
+        const parts = receiptEndpoints(server, tool.name, args, {
+          text, extra, gate: moderation.mode === "gate", localRejections: project?.localRejections,
+        }, project?.indices, back);
+        if (parts?.recovered) return said(parts.recovered);
+        const pending = [...new Set([parts?.primary?.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
+        if (pending && parts?.primary) {
+          const { primary, secondary } = parts;
           text = primary.text;
           extra = secondary?.text;
           if (!text && !extra) return;
