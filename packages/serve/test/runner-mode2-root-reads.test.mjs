@@ -36,6 +36,7 @@ const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
 const { CLIP, MONID_KEY_ENV } = await import("../dist/monid.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
+const { PATH } = await import("./workspace-conformance.mjs");
 const { toolLedger } = await import("./support.mjs");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
@@ -195,6 +196,46 @@ const readsOf = (disk, key) => disk.calls.filter((call) => (call.key ?? call.pre
 const reflectWrite = { callId: "c1", tool: "write", args: { path: ".learning/notes.md", content: "kept" } };
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
+  test(`${name} drains a delayed setup exec write before final usage without touching the cap`, async (t) => {
+    const started = Promise.withResolvers();
+    const write = Promise.withResolvers();
+    let stored = false, storedAtSettle;
+    const paid = await toolLedger(0);
+    let store;
+    const { spec } = await mode2Spec(t, {
+      harness,
+      build: (launch, run, deps, claim) => {
+        store = deps.store;
+        const journal = deps.journal(claim);
+        const commit = journal.commit.bind(journal);
+        t.mock.method(journal, "commit", async (batches, ...rest) => {
+          if (!batches.flat().some((w) => w.type === "entry" && w.value.kind === "agentrun.archil_call")) return commit(batches, ...rest);
+          started.resolve();
+          await write.promise;
+          const result = await commit(batches, ...rest);
+          stored = result.stored === 1;
+          return result;
+        });
+        return build(launch, { ...run, ledger: { paid } }, deps, claim);
+      },
+      computer: async (_launch, _store, { workspace }) => {
+        await workspace.exec(["echo", "setup"], { env: { PATH }, timeoutMs: 10_000 });
+        return { settle: async () => { storedAtSettle = stored; }, release: async () => {} };
+      },
+    });
+    // The computer settles just after the drain. A later checkout drain cannot mask a skipped hook.
+    await started.promise;
+    setImmediate(write.resolve);
+    for (const release of spec.lifecycle?.beforeRelease ?? []) await release();
+    assert.equal(storedAtSettle, true);
+    assert.deepEqual(await paid.records(), []);
+    const { journalEntries } = await import("../dist/runner/journal-reader.js");
+    const entries = await journalEntries(store.readJournal(RUN), ctx);
+    assert.equal(entries.filter((e) => e.kind === "agentrun.archil_call").length, 1);
+    const { usageLinesOf } = await import("../dist/run-usage.js");
+    assert.equal(usageLinesOf(entries).lines.find((l) => l.provider === "archil")?.quantity, 1);
+  });
+
   test(`${name} in Mode 2: the first message names the run's inputs on its disk, never the local folder's`, async (t) => {
     const { spec, disk } = await mode2Spec(t, { harness, build });
     assert.ok(spec.input.includes("from-disk.txt"), `the manifest names the disk's input: ${spec.input}`);

@@ -28,6 +28,7 @@ import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
+import type { ArchilCallWriter } from "../archil-calls.js";
 import { heldOrThrow } from "../runner/held.js";
 import { piecedWorkspace } from "./pieced.js";
 import type { Workspace } from "./workspace.js";
@@ -41,6 +42,7 @@ export { ARCHIL_API_KEY_ROW, ArchilClaimRefused, type ArchilSettings };
 export const MOUNT_TTL_MS = COMPUTER_LIFETIME_MS;
 
 export interface ArchilClaimOptions {
+  readonly recordCall?: ArchilCallWriter;
   /** The server's Archil settings (loadArchilSettings); undefined when they are not set up. */
   readonly settings: ArchilSettings | undefined;
   /** The store's sealed_keys rows (store.sealedKeys): a row's sealed bytes, or undefined when none is saved; and the
@@ -79,6 +81,7 @@ export interface ArchilClaimOptions {
 }
 
 export interface ArchilClaim {
+  readonly recordCall?: ArchilCallWriter;
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
   /** Whether the disk belongs to the caller, the agent or the workspace. */
@@ -129,13 +132,13 @@ const LOST_MINT_REREAD_MS = 2_000;
 /** The Archil step of a claim: its disk made, its API key opened; the run's mount credential minted when a mount asks. */
 /** The run's folder on its disk where its runner opened it (held.ts archil), by the claim that stands for it in a run's own
  *  process: openRunWorkspace opens this Workspace for it. */
-export const HELD_ARCHIL = new WeakMap<object, Workspace>();
+export const HELD_ARCHIL = new WeakMap<object, { workspace: Workspace; drain(): Promise<void> }>();
 
 /** archilClaim where the run is: with the runner's seal key, its own; in a run's own process, its runner's (held.ts), as
  *  a claim that holds no key, whose revoke, inherit and release its runner makes. */
 export async function archilWhereHeld(options: ArchilClaimOptions): Promise<ArchilClaim> {
   if (options.sealKey) return archilClaim(options);
-  const given = await heldOrThrow("a Mode 2 run's disk").archil();
+  const given = await heldOrThrow("a Mode 2 run's disk").archil(options.recordCall);
   if (!given) throw new Error("the runner opened no Archil disk for this Mode 2 run");
   const none = (what: string): never => {
     throw new Error(`a Mode 2 run's ${what} is its runner's, not its own process's`);
@@ -157,7 +160,7 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   } as unknown as ArchilClaim;
   // A write bigger than a piece crosses in pieces its runner pulls, and is written there once (runner/big-writes.ts): one
   // call would not fit the channel's frame.
-  HELD_ARCHIL.set(claim, piecedWorkspace(given.workspace, given.pieces, options.signal));
+  HELD_ARCHIL.set(claim, { workspace: piecedWorkspace(given.workspace, given.pieces, options.signal), drain: () => given.drain() });
   return claim;
 }
 
@@ -319,6 +322,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     takeOverFolder: (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) }),
     disk,
     diskKind: chosen.kind,
+    ...(options.recordCall ? { recordCall: options.recordCall } : {}),
     region: settings.region,
     ...(regional ? { providerKey: takeOverControl.key } : {}),
     image,

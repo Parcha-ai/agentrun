@@ -1079,7 +1079,7 @@ for (const regional of [false, true]) test(`a Mode 2 run's process writes a file
   const claim = await archilWhereHeld({ settings, signal: new AbortController().signal });
   const held = await side.held.archil();
   assert.deepEqual(await store.settings.get(runDiskKey(lease.runId)), { diskId: DISK.diskId, ...(regional ? { region: DISK.region } : {}) });
-  assert.deepEqual(Object.keys(held), [...(regional ? ["region"] : []), "workspace", "pieces", "revoke", "inherit", "release"]);
+  assert.deepEqual(Object.keys(held), [...(regional ? ["region"] : []), "drain", "workspace", "pieces", "revoke", "inherit", "release"]);
   assert.equal(claim.region, DISK.region, "the child can decide whether the claimed disk has exec");
   if (!regional) {
     const bare = await archilWhereHeld({ signal: new AbortController().signal });

@@ -2230,6 +2230,47 @@ test("Mode 1 pane claims ignore workspace placement while Archil storage is off"
   assert.deepEqual(sandbox.made.settings, [{ archilRegion: "aws-us-west-2" }], JSON.stringify((await server.runs.get(RUN)).error));
 });
 
+test("a pane retries a missed clone count before it ends", { timeout: 60_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  let calls = 0;
+  disk.exec = async () => {
+    calls += 1;
+    return { exitCode: 1, stdout: "", stderr: "clone failed" };
+  };
+  // The journal cannot take the call record until the pane is up.
+  let ready = false, missed = false;
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") return async (batches, ...rest) => {
+        if (!ready && batches.flat().some((w) => w.type === "entry" && w.value.kind === "agentrun.archil_call")) {
+          missed = true;
+          throw new Error("the call record could not be written");
+        }
+        return target.commit(batches, ...rest);
+      };
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY };
+  const { server, logged } = await paneRun(t, { journalOf, hostEnv, launched: { repo: "example/notes" }, hosted: { makeArchilDisk: () => disk, mountControl: control } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  assert.equal(calls, 1, logged.join("\n"));
+  assert.ok(missed, logged.join("\n"));
+  ready = true;
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, "the stop ends the pane");
+  const usage = await runUsageOverStore(server, RUN);
+  const lines = usage.lines.filter((line) => line.charged_by === "archil");
+  assert.deepEqual(lines.map((line) => [line.quantity, line.basis, line.usd, line.not_metered_calls]), [[1, "unpriced", 0, 1]]);
+  assert.equal((await paidPartsOverStore(server, RUN)).tools_usd, 0);
+  assert.equal(row.costUsd, usage.total.usd);
+});
+
 test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP default", { timeout: 60_000 }, async (t) => {
   const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
   const disk = new FakeArchilDisk(), region = "aws-us-east-1", opened = [];

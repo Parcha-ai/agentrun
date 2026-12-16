@@ -84,8 +84,11 @@ export type GrepAnswer = {
   readonly stoppedReason: "completed" | "max_results" | "deadline" | "incomplete";
 };
 
+/** The exec ran, but reading its answer failed. */
+export class GrepAnswerError extends Error {}
+
 /** ripgrep refused the pattern or a glob: the disk's grep's 400 (archil.ts refuses the grep in those words). */
-export class GrepPatternRefused extends Error {
+export class GrepPatternRefused extends GrepAnswerError {
   readonly status = 400;
 }
 
@@ -98,6 +101,15 @@ export class GrepPatternRefused extends Error {
  * deadline; no status said, or another, incomplete.
  */
 export function grepAnswer(request: GrepExec, stdout: string, stderr: string): GrepAnswer {
+  try {
+    return readAnswer(request, stdout, stderr);
+  } catch (error) {
+    if (error instanceof GrepAnswerError) throw error;
+    throw new GrepAnswerError("could not read ripgrep's answer", { cause: error });
+  }
+}
+
+function readAnswer(request: GrepExec, stdout: string, stderr: string): GrepAnswer {
   const status = /(?:^|\n)rg-exit:(\d+)\s*$/.exec(stderr)?.[1];
   const said = stderr.replace(/(?:^|\n)rg-exit:\d*\s*$/, "");
   // ripgrep's own refusal: a line it starts itself ("rg: regex parse error", "rg: error parsing glob", a regex over

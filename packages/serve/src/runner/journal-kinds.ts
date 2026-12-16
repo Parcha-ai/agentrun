@@ -25,6 +25,8 @@ export const NODE_LOG_SESSION = "node-log";
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
 
 export const KINDS = {
+  /** An Archil exec or disk grep, counted once by ref in run usage. */
+  archilCall: "agentrun.archil_call",
   /** A tool call about to run: written before it runs (and before the flush that precedes a side effect). */
   callStart: "agentrun.call.start",
   /** A call whose start was written at its park (CallStartData.parked) is about to be sent: committed and flushed before

@@ -35,7 +35,7 @@ type Held = {
   /** The claim's Archil step: its revoke at an end that keeps nothing, and where that fails, its remove left for the
    *  janitor (ArchilClaim.leave). */
   readonly archil?: { revoke(): Promise<void>; leave?(): Promise<void> } | undefined;
-  readonly ws?: { end(): Promise<void> };
+  readonly ws?: { end(): Promise<void>; drain?(): Promise<void> };
   /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (the CLI spec's). */
   readonly keys?: { release(): void } | undefined;
   /** The CLI's files on this machine for this claim (its private folder in the run's scratch), swept once the rest is let
@@ -121,6 +121,15 @@ export class SpecHolds {
     }
   }
 
+  /** Finish writing usage while the claim still owns its journal. */
+  async drainCalls(): Promise<void> {
+    try {
+      await this.#held.ws?.drain?.();
+    } catch (error) {
+      this.#log(`Archil calls could not be recorded: ${words(error)}`);
+    }
+  }
+
   /** The pull request's checkout removed: the run's end calls it before it commits, so a run never reads final while
    *  its folder still holds the pull request's code. The run's commands are stopped first (a background command still
    *  writing under repo/ would race the removal). The release finds it done and waits for it. A removal that fails is
@@ -129,6 +138,8 @@ export class SpecHolds {
     if (this.#checkoutEnded) return this.#checkoutEnded;
     const ending = this.#endTools()
       .then(() => this.#held.checkout?.end())
+      // Checkout cleanup can itself use exec after the host's beforeRelease hooks.
+      .finally(() => this.drainCalls())
       .catch((error: unknown) => {
         this.#log(words(error));
         if (this.#checkoutEnded === ending) this.#checkoutEnded = undefined;
@@ -155,8 +166,10 @@ export class SpecHolds {
     const kept = parkedHere || left;
     // A park that keeps the computer, or a lost claim that leaves it, leaves the tools' end out (and its checkout is
     // removed here, with no tools' end).
-    if (kept) await (this.#checkoutEnded ?? this.#held.checkout?.end())?.catch((error: unknown) => log(words(error)));
-    else await this.endCheckout();
+    if (kept) {
+      await (this.#checkoutEnded ?? this.#held.checkout?.end())?.catch((error: unknown) => log(words(error)));
+      await this.drainCalls();
+    } else await this.endCheckout();
     const failed = await computer?.release().then(
       () => undefined,
       (error: unknown) => ({ kind: "failed", reason: words(error) } as const),

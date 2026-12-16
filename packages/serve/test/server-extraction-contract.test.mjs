@@ -264,8 +264,8 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_025_703);
-  assert.equal(digest(document), "ca7d55722a07110d28cb89c9d07c5933bbab2a2adbe034176bdaab2466c40256");
+  assert.equal(document.length, 2_025_920);
+  assert.equal(digest(document), "c2f8e061c8b62d82ed44a24b21429b9073874e86f63e765d06a4acf8ba487d69");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);

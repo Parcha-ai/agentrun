@@ -953,7 +953,10 @@ export function startRunner(options: RunnerOptions): Runner {
             if (faults.seen?.read === true) faults.seen = undefined;
             return result;
           }, (error: unknown) => {
-            noted(error);
+            // A standalone Archil count is outside pi's session. Its writer logs and retries it.
+            // Remembering it here would blame a later interruption on that missed count.
+            const only = batches.length === 1 && Array.isArray(batches[0]) && batches[0].length === 1 ? batches[0][0] as StorageWrite : undefined;
+            if (carrying || only?.type !== "entry" || only.value.kind !== KINDS.archilCall) noted(error);
             throw error;
           });
           if (carrying || before) ending = applied;

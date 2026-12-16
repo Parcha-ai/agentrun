@@ -26,6 +26,7 @@ import type { RunModelKey } from "../store/seal.js";
 import type { EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 import type { LearnedFirst } from "./learned-first.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
+import type { ArchilCallWriter } from "../archil-calls.js";
 import type { PaidBooking } from "../paid-calls.js";
 import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
@@ -206,8 +207,9 @@ export interface Held {
   browserWait(): Promise<BrowserWaitWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
    *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through.
-   *  Only a runner with regional accounts supplies the disk's region. */
-  archil(): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
+   *  Only a runner with regional accounts supplies the disk's region. The runner records calls on the run's journal
+   *  through `record`. The run drains pending writes before reading final usage. */
+  archil(record?: ArchilCallWriter): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; drain(): Promise<void>; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
   /** The claim's end-of-run step (learning-end.ts learningEndOfRun), run by the runner over its own reads of the claim:
    *  what the run's learning must never keep is every secret the runner holds, which no run's process is given. Its
    *  turns are asked through `input.ask`, the run's own session; `input.keptOf` is read once, for the round the runner

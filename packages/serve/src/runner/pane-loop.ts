@@ -46,6 +46,7 @@ import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, p
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
+import { archilCallMeter } from "../archil-calls.js";
 import { keepMirrors, mirrorKey } from "./repo-mirror.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -335,6 +336,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             host.log?.(`pane ${claim.runId}: its sandbox goes, its cap has no room for its next stretch: ${refusal.refuse}`);
             capLost?.(refusal.refuse);
           });
+          // The agent's folder and its repository mirrors share the pane's Archil calls.
+          const calls = archilCallMeter({ record: ({ kind, data }) => append(kind, data), runId: claim.runId, log: (line) => host.log?.(`pane ${claim.runId}: ${line}`) });
+          let mirrored: Promise<string | undefined> | undefined;
           // Each sandbox's claim, whose settle books its time since its last stretch and lets its hold go: run before the
           // run's cost is read (settlePaid), so the end's cost holds the sandboxes' time, as a headless run's beforeRelease.
           const boxClaims: { readonly settle?: () => Promise<void> }[] = [];
@@ -365,6 +369,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           const settlePaid = async () => {
             boxPaid.never();
+            await mirrored;
+            await calls.drain();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
             webEnding.abort();
             if (webCalls.size > 0) {
@@ -461,7 +467,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
             const ws = archil === undefined
               ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
+              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line), meter: calls });
             // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
             const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });
@@ -533,10 +539,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // generations (repo-mirror.ts keepMirrors), told in the runner's log. Only where Archil runs the exec: in a
             // region with none, no mirror is kept (no computer is started for it). The pane waits for it only when its
             // workspace has no .git yet: then the clone borrows from the newest whole generation (agent-repo.ts).
-            let mirrored: Promise<string | undefined> | undefined;
             if (paneDisk !== undefined && archil !== undefined && !noExec && launch.repo !== undefined && mirrorKey(launch.repo) !== undefined) {
               const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
-              const open = (key: string) => archilWorkspace(archil.disk, key, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
+              const open = (key: string) => archilWorkspace(archil.disk, key, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say }, meter: calls });
               mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: held.signal }).then(
                 (kept) => (kept.said.forEach(say), kept.current),
                 (error: unknown) => (say(`no mirror kept: ${(error as Error)?.message ?? error}`), undefined),

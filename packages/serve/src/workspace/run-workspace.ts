@@ -15,6 +15,7 @@
 // A pane's claim (runner/pane-loop.ts, EXPERIMENTAL) opens its agent's workspace instead (`folder: "agent"`:
 // agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it.
 import { mkdir } from "node:fs/promises";
+import { archilCallMeter, type ArchilCallMeter } from "../archil-calls.js";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
@@ -67,11 +68,15 @@ export type RunWorkspaceOptions = {
      *  write, so a value the claim opens later is cut from then on (held-files.ts). Required: a Mode 2 Workspace opened
      *  without one is refused. */
     readonly redact: Redact;
+    /** The claim's own meter when it also serves other workspaces or its run is in another process. */
+    readonly meter?: ArchilCallMeter;
   }
 );
 
 export interface RunWorkspace {
   readonly workspace: Workspace;
+  /** Finish recording Archil calls before the run reads final usage. */
+  readonly drain?: () => Promise<void>;
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
   readonly rootMade?: true;
@@ -125,13 +130,14 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   // A run's own process: the folder its runner opened on the disk (archil-claim.ts archilWhereHeld).
   const heldThere = HELD_ARCHIL.get(claim);
   if (heldThere && options.folder === "agent") throw new TypeError("an agent's workspace is opened by its runner, never in a run's own process");
-  if (heldThere) return { workspace: heldThere, end: async () => {} };
+  if (heldThere) return { ...heldThere, end: async () => {} };
   const redact = options.redact;
   if (typeof redact !== "function") throw new TypeError("a Mode 2 run's Workspace is opened with its claim's redactor (redact), so what it writes to the disk is cut of the runner's secrets");
   const say = (message: string): void => {
     try { log(message); } catch { /* the caller's log */ }
   };
   if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
+  const meter = options.meter ?? (claim.recordCall && archilCallMeter({ record: claim.recordCall, runId, log: say }));
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
     ...(options.view ? { view: true } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
@@ -144,6 +150,8 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     ...(typeof claim.token === "function" ? { mountToken: () => claim.token() } : {}),
     // The view's own: a read-only disk user (archil-claim.ts viewToken), never the run's token.
     ...(options.view && typeof claim.viewToken === "function" ? { viewToken: () => claim.viewToken() } : {}),
+    // Each exec and disk grep Archil answers, on the run's ledger.
+    ...(meter ? { meter } : {}),
   });
   const sweep = async (when: "start" | "end"): Promise<void> => {
     try {
@@ -164,5 +172,5 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   await swept;
   const cut = heldFilesWorkspace(workspace, redact, undefined, say);
   let ended: Promise<void> | undefined;
-  return { workspace: cut, ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
+  return { workspace: cut, ...(meter ? { drain: meter.drain } : {}), ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }

@@ -146,7 +146,7 @@ test("a fault no retry can mend (a row the store's constraints refuse) ends the 
 /** A loop of the test's own that commits through its claim's journal, then ends as the adapter loop does when pi's
  *  Session closed itself (its close won the race against the turn's end): interrupted, with no stop asked of it. The
  *  claim the plan names (`endsAt`, 1 the first) commits the run's end instead. `starts` keeps its claims. */
-function closingLoops({ endsAt = Infinity } = {}) {
+function closingLoops({ endsAt = Infinity, firstKind = "message" } = {}) {
   const starts = [];
   return {
     starts,
@@ -156,7 +156,8 @@ function closingLoops({ endsAt = Infinity } = {}) {
         const journal = deps.journal(claim);
         const id = await journal.mintId();
         if (starts.length === endsAt) journal.stage({ run: { state: "ended" }, effect: id });
-        const committed = await commitWrites(journal, [{ type: "entry", value: { id, conversationId: 1, kind: "message" } }], BACKGROUND_CONTEXT).then(() => true, () => false);
+        const kind = starts.length === 1 ? firstKind : "message";
+        const committed = await commitWrites(journal, [{ type: "entry", value: { id, conversationId: 1, kind } }], BACKGROUND_CONTEXT).then(() => true, () => false);
         return committed && starts.length === endsAt ? { state: "ended" } : { state: "interrupted" };
       },
       async command() {
@@ -166,6 +167,15 @@ function closingLoops({ endsAt = Infinity } = {}) {
     }),
   };
 }
+
+test("a missed Archil count cannot turn a later interruption into a store fault", async (t) => {
+  const loops = closingLoops({ endsAt: 2, firstKind: "agentrun.archil_call" });
+  const { row, thrown, said } = await runOn(t, loops.createLoop, (n) => n === 1, () => new StoreConstraint("count unavailable"));
+  assert.deepEqual(thrown, ["StoreConstraint"]);
+  assert.equal(row.state, "ended", row.summary);
+  assert.deepEqual(said, []);
+  assert.deepEqual(loops.starts.map((claim) => claim.storeFaults), [0, 0]);
+});
 
 test("a Session the store closed (the loop ends interrupted on its own) is handed back for a fault a retry can mend, at most the turn's budget, then ends in the store's words", { timeout: 60_000 }, async (t) => {
   const loops = closingLoops();

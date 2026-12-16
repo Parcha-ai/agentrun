@@ -59,6 +59,7 @@ import { type ModelRoute, routeOf } from "./model-route.js";
 import { capModelOf, PI_WIRES, storeSettings, traceOfRoute } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
+import { archilCallWriter, type ArchilCallWriter } from "../archil-calls.js";
 import { journalSessions } from "./sessions.js";
 import { allowancesNowOf, type BudgetData, type EndData, KINDS, NODE_LOG_SESSION, type RaiseData, WORKFLOW_SESSION } from "./journal-kinds.js";
 import type { NodeLine } from "../pause.js";
@@ -447,9 +448,13 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // The cap read against every request: the run's cap, raised in place once harnessReady reads this claim's raise.
     let effectiveCapUsd = read.capUsd;
 
+    // The call nodes' effects as they run (KINDS.nodeEffect on NODE_LOG_SESSION), opened at harnessReady: the run's graph
+    // lists its effects from them.
+    let nodeLog: SessionWriter | undefined;
     // The run's work folder, opened (and its inputs placed) only now, for a claim that goes on: what refuses the claim
     // above (a node tool not bound, its keys, its models) opens nothing, and on Archil takes no Archil step.
-    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, nodeNames, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
+    const recordCall = archilCallWriter(run?.journal);
+    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, nodeNames, holds, recordCall, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -464,9 +469,6 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;
-    // The call nodes' effects as they run (KINDS.nodeEffect on NODE_LOG_SESSION), opened at harnessReady: the run's graph
-    // lists its effects from them.
-    let nodeLog: SessionWriter | undefined;
     // The run's own keys with its plane, as an agentic run's tool host gets them: the call nodes' effects and the model
     // nodes' tools run on these.
     const callEnv = callEnvOf(claimedEnv, claimed);
@@ -607,6 +609,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       },
       settle: async () => {
         const left = await hooks.bookingsSettled();
+        await holds.drainCalls();
         // Past the bound: the end or the pause is written, and each request still unbooked counts at its hold and bound
         // (never less).
         if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended or paused; each counts at its hold and bound`);
@@ -1588,8 +1591,8 @@ type ClaimFolder = Pick<Claimed, ClaimFolderKeys>;
 
 /** The run's work folder for this claim: its folder on the run's Archil disk (diskFolderOf), else the one workFolderOf
  *  gives on this machine, as a Workspace of that folder. */
-async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, nodeNames: readonly string[], holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
-  const disk = await diskFolderOf(deps, claim, read, holds, redact, signal, log);
+async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, nodeNames: readonly string[], holds: SpecHolds, recordCall: ArchilCallWriter, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
+  const disk = await diskFolderOf(deps, claim, read, holds, recordCall, redact, signal, log);
   if (disk !== undefined) return disk;
   const { workRoot, markOwnFolder, tempFolder, shared } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
   // Legacy runs can resume in a shared folder. Never hand that folder to a model.
@@ -1614,7 +1617,7 @@ async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read:
  * the disk (in the documents folder or under the machine's temporary folder, as runs on Archil did before). It keeps that
  * folder (workFolderOf).
  */
-async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
+async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, recordCall: ArchilCallWriter, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
   if (deps.data === undefined || deps.buildBefore) return undefined;
   const settings = await loadArchilSettings(deps.store, deps.env);
   if (settings === undefined) return undefined;
@@ -1623,7 +1626,7 @@ async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: 
   const { begun, onDisk } = await readOwnFolderMark(deps.store, runId);
   if (begun && !onDisk) return undefined;
   const archil = await archilWhereHeld({
-    settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: signal ?? new AbortController().signal, env: deps.env,
+    recordCall, settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: signal ?? new AbortController().signal, env: deps.env,
     // As an agentic claim's: its mount credential would be minted when a computer's mount first asked, which never comes.
     ...(claim.epoch !== undefined ? { mount: { runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS } } : {}),
     ...(deps.mountControl ? { control: deps.mountControl } : {}),

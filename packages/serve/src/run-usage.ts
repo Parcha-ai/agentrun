@@ -70,7 +70,7 @@ export type UsageMeter = "tokens" | "tools" | "browser_time" | "compute_time";
  *  the provider the server sent them to, else the model's primary provider, marked `charged_by_fallback`; a line per
  *  charger), `charged_by` on `tools` (who charged for the calls) and `provider` beside it (the same name: the vendor that charges for a call is its provider),
  *  `provider` on `browser_time`; every other one null, and null where the record names none, never "". `quantity` in `unit`: tokens
- *  (input, cache read, cache write and output, as each request reported them), charges booked (one per paid call), or
+ *  (input, cache read, cache write and output, as each request reported them), calls (an Archil exec or grep call is one, unpriced: `usd` 0, counted in `not_metered_calls`), or
  *  seconds of browser session time on this server's clock, unrounded; null when none was measured. `usd` and its words
  *  are the cost block's (CostWords): null when a charge is unknown, with `so_far_usd` and `unpriced` beside it;
  *  `upper_bound` when a cut request counts at its hold. Not the contract's UsageLine (GET /usage's, a sum over many
@@ -501,8 +501,22 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Tool calls with no price, run outside the run's cost (an MCP tool its owner set none for, TOOL_UNMETERED), by who
   // would charge for them, as GET /usage's `not_metered_calls` counts them.
   const unpricedCalls = new Map<string, number>();
+  // Archil counts are independent of paid turns. A retried journal write keeps its ref.
+  const archilRefs = new Set<string>();
+  const archilCalls = new Map<string, { at: AttemptTag; quantity: number }>();
   for (const e of [...entries, ...outside]) {
     const d = (e.data ?? {}) as { tool?: unknown; seconds?: unknown; charged_by?: unknown; tag?: unknown };
+    if (e.kind === KINDS.archilCall) {
+      const ref = (e.data as { ref?: unknown } | undefined)?.ref;
+      if (typeof ref !== "string" || archilRefs.has(ref)) continue;
+      archilRefs.add(ref);
+      const at = tags.atEntry(e.id);
+      const key = attemptKey(at);
+      const calls = archilCalls.get(key) ?? { at, quantity: 0 };
+      calls.quantity++;
+      archilCalls.set(key, calls);
+      continue;
+    }
     if (e.kind === TOOL_UNMETERED) {
       const group: Group = { meter: "tools", name: named(d.charged_by), at: tags.atEntry(e.id) };
       unpricedCalls.set(keyOf(group), (unpricedCalls.get(keyOf(group)) ?? 0) + 1);
@@ -585,6 +599,11 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     }
   }
   lines.push(...computeLinesOf(computers.rows, computers.at, computeBooked, tags.spans));
+  for (const { at, quantity } of archilCalls.values()) {
+    // Telemetry, never a charge: no price is set for these calls, so they read as a tool with none (`not_metered_calls`,
+    // `usd` 0, known), never as a charge of unknown cost.
+    lines.push({ meter: "tools", model: null, provider: "archil", charged_by: "archil", unit: "call", quantity, basis: "unpriced", usd: 0, not_metered_calls: quantity, ...at });
+  }
   // Each meter by its name (a model, a charger, a browser provider; none first), `tokens` then by its route's provider,
   // `compute_time` then by its resource in compute-cost.ts's order and a GPU's type.
   const sortKey = (line: RunUsageLine) =>

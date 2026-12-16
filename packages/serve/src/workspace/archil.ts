@@ -53,6 +53,7 @@
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
+import type { ArchilCallMeter } from "../archil-calls.js";
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
@@ -144,6 +145,9 @@ export type ArchilWorkspaceOptions = {
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
+  /** Counts each serverless call (an exec, a disk grep) Archil answered on the run's ledger (archil-calls.ts). None:
+   *  nothing is counted. */
+  readonly meter?: ArchilCallMeter;
 };
 
 /** Why an Archil workspace made without what a mount needs is not put in a computer. */
@@ -256,6 +260,7 @@ class ArchilWorkspace implements Workspace {
   readonly #view: boolean;
   readonly #viewToken: (() => string | Promise<string>) | undefined;
   readonly #tell: ProviderTell;
+  readonly #meter: ArchilCallMeter | undefined;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
   /** Why Archil refused an exec's network policy, once it has: an exec asking for no network then runs with it open. */
@@ -282,6 +287,7 @@ class ArchilWorkspace implements Workspace {
     this.#view = options.view === true;
     this.#viewToken = options.viewToken;
     this.#tell = options.tell ?? NO_TELL;
+    this.#meter = options.meter;
   }
 
   /** A disk API failure as a WorkspaceError (failed), Archil's words told to this workspace's run. */
@@ -735,12 +741,14 @@ class ArchilWorkspace implements Workspace {
     const seconds = Math.max(1, Math.ceil(Math.min(timeMs, GREP_TIME_MS) / 1000));
     let answer;
     try {
-      answer = await Promise.race([quiet(this.#disk.grep({
+      const send = () => this.#disk.grep({
         directory: this.#root, within, pattern, recursive,
         maxResults: only === undefined || kind === "file" ? limit : GREP_MAX,
         maxDurationSeconds: seconds,
         ...(globs === undefined ? {} : { globs }),
-      })), late]);
+      });
+      // Counted once Archil answered it, empty or not, whether or not it came before the deadline (archil-calls.ts).
+      answer = await Promise.race([quiet(this.#meter ? this.#meter.call("grep", send) : send()), late]);
     } catch (error) {
       if (error instanceof GrepPatternRefused) throw new WorkspaceError("REFUSED", `the disk's grep refused ${JSON.stringify(pattern)}: ${describe(error)}`, { path: from, cause: error });
       throw this.#failed(error, from, "grep");
@@ -895,7 +903,7 @@ class ArchilWorkspace implements Workspace {
         }
         let job: ExecJob = {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
-          stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
+          stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }), ...(this.#meter ? { meter: this.#meter } : {}),
         };
         if (options.mounts !== undefined) job = { ...job, mounts: extraMounts(options.mounts) };
         const deny = options.network === "deny";

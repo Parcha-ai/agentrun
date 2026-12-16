@@ -35,6 +35,7 @@
 // Limit, stated (not measured): whether the wait for the folders' hold counts toward Archil's 300 s (a 290 s command
 // was not cut, measured live).
 import { randomBytes } from "node:crypto";
+import type { ArchilCallMeter } from "../archil-calls.js";
 import type { ArchilDisk, ArchilExecNetwork, ArchilImage } from "./archil-disk.js";
 import { asOwnWords, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
 import { archilSaid } from "./archil-again.js";
@@ -95,6 +96,8 @@ export type ExecJob = {
   readonly mounts?: Readonly<Record<string, string>>;
   /** Where Archil's own words go when the exec call fails (provider-error-words.ts): the caller reads serve's. */
   readonly tell: ProviderTell;
+  /** Counts the exec call once Archil answered it (archil-calls.ts), before its status line or its output is read. */
+  readonly meter?: ArchilCallMeter;
 };
 
 /** Archil refused an exec's network policy (a plan without network policies): nothing ran. The words are serve's,
@@ -236,7 +239,9 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
       ...(job.image === undefined ? {} : { image: job.image }),
       ...(job.network === undefined ? {} : { network: job.network }),
     };
-    answer = await Promise.race([disk.exec(request), gaveUp]);
+    // Count the provider's answer even if the caller stops waiting.
+    const sent = job.meter ? job.meter.call("exec", () => disk.exec(request)) : disk.exec(request);
+    answer = await Promise.race([sent, gaveUp]);
   } catch (error) {
     if (error instanceof WorkspaceError) throw error;
     const status = (error as { status?: unknown })?.status;
