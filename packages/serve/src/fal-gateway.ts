@@ -359,6 +359,15 @@ export function refusedForInput(answer: FalAnswer): boolean {
   return INPUT_REFUSALS.has(answer);
 }
 
+/** The input refusals that are an empty prompt a model requires (inputFieldIssue): a media run names that end by its kind
+ *  (refusedForEmptyPrompt), as its run's error carries no words of the refusal. Kept beside the answer, as INPUT_REFUSALS. */
+const EMPTY_PROMPT_REFUSALS = new WeakSet<FalAnswer>();
+
+/** Whether `answer` is falJob's refusal of an empty prompt its model requires (EMPTY_PROMPT_REFUSALS). */
+export function refusedForEmptyPrompt(answer: FalAnswer): boolean {
+  return EMPTY_PROMPT_REFUSALS.has(answer);
+}
+
 /** A durable submit's refusals that are the gateway's answer that fal does not serve the model (not listed, or retired):
  *  a 404 or 410 whose error type says so (GATEWAY_NOT_SERVED). A media run names that end by its kind (refusedAsUnserved),
  *  as no catalog row may have said it. Any other 404 (a gateway without the submit route) stays this server's. */
@@ -785,11 +794,16 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (falVideoRouter(model)) return { ok: false, model, refused: `refused: ${model} routes to a model with no price bound. Nothing was sent.` };
   const operator = deps.route === "direct" ? undefined : operatorPrice(deps.prices, model);
   if (typeof operator === "object") return { ok: false, model, refused: operator.refused };
-  // Before any hold or charge: a field the model does not take is dropped by fal unread, and a job missing the input it
-  // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls).
+  // Before any hold or charge: a field the model does not take is dropped by fal unread, a job missing the input it
+  // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls), and an
+  // empty prompt a model requires is made into a job of nothing asked for.
   let sent = falSafeInput(input as Record<string, unknown>, model, deps.runId);
   const fieldIssue = await inputFieldIssue(deps, model, sent);
-  if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
+  if (fieldIssue) {
+    const refusal = inputRefusal({ ok: false, model, refused: fieldIssue.words });
+    if (fieldIssue.emptyPrompt) EMPTY_PROMPT_REFUSALS.add(refusal);
+    return refusal;
+  }
   // Before any hold or charge, too: an input nested too deeply to write as JSON (a body of a few kB can nest thousands of
   // levels, in a field the pricer never reads) can't be sent to fal, so it is refused as the caller's, never thrown.
   if (sendableJson(sent, 0) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
@@ -932,10 +946,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
 /** The most of the input fields' words a refusal carries. */
 const FIELDS_SHOWN_MAX = 2_000;
 
-/** Why `input` can't make a job of `model`, by the input fields its OpenAPI states (deps.inputs): a field it does not
- *  take (unless the schema lets an input carry others) or one it requires left out, in words that list its fields. None
- *  where the input fits, where no reader is wired, and where the schema can't be read: such a job is sent as before. */
-async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<string | undefined> {
+/** Why `input` can't make a job of `model`, by the input fields its OpenAPI states (deps.inputs): a prompt it requires
+ *  given empty or only whitespace (`emptyPrompt`: fal makes a job of it anyway), a field it does not take (unless the
+ *  schema lets an input carry others) or one it requires left out, in words that list its fields. None where the input
+ *  fits, where no reader is wired, and where the schema can't be read: such a job is sent as before. */
+async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<{ words: string; emptyPrompt?: true } | undefined> {
   if (!deps.inputs) return undefined;
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   let read: FalInputFields;
@@ -945,6 +960,9 @@ async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<st
     return undefined;
   }
   if ("why" in read || read.fields.length === 0) return undefined;
+  if (read.fields.some((field) => field.name === "prompt" && field.required) && typeof input.prompt === "string" && input.prompt.trim() === "") {
+    return { words: `refused: ${model} needs a prompt (its OpenAPI on fal requires one), and the prompt is empty. Nothing was sent: call again with a prompt that says what to make.`, emptyPrompt: true };
+  }
   const named = new Set(read.fields.map((field) => field.name));
   const unknown = read.open ? [] : Object.keys(input).filter((name) => !named.has(name));
   const missing = read.fields.filter((field) => field.required && (input[field.name] === undefined || input[field.name] === null)).map((field) => field.name);
@@ -952,7 +970,7 @@ async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<st
   const list = (names: string[]) => names.map((name) => JSON.stringify(clip(name, 80))).join(", ");
   const why = [unknown.length ? `takes no input field ${list(unknown)}` : "", missing.length ? `needs ${list(missing)}, which input leaves out` : ""].filter(Boolean).join(", and ");
   const fields = read.fields.map((field) => `${field.name}${field.required ? " (required)" : ""}${field.type ? ` ${field.type}` : ""}${field.about ? `: ${field.about}` : ""}`).join("; ");
-  return `refused: ${model} ${why} (its OpenAPI on fal). Its input fields: ${clip(fields, FIELDS_SHOWN_MAX)}. Nothing was sent and nothing was charged: call again with input in these fields.`;
+  return { words: `refused: ${model} ${why} (its OpenAPI on fal). Its input fields: ${clip(fields, FIELDS_SHOWN_MAX)}. Nothing was sent and nothing was charged: call again with input in these fields.` };
 }
 
 /** `input` with image_size named at the size fal renders `model` at by default, as its OpenAPI states it (sizeFor), and
