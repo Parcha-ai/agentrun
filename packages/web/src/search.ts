@@ -268,14 +268,20 @@ export function searchArgs(args: Record<string, unknown>, nowMs: number = Date.n
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))), ...(after ? { after } : {}) };
 }
 
-/** `value` as a search's after: a string holding a real calendar date written YYYY-MM-DD (trimmed), no later than today
- *  in UTC at `nowMs`; else undefined, as a date a search cannot keep to is no filter. */
-export function afterOf(value: unknown, nowMs: number = Date.now()): string | undefined {
+/** A real calendar day written YYYY-MM-DD. */
+export function isoDay(value: unknown): string | undefined {
   const date = typeof value === "string" ? value.trim() : "";
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
   const ms = Date.parse(`${date}T00:00:00.000Z`);
   if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date) return undefined;
-  return date <= new Date(nowMs).toISOString().slice(0, 10) ? date : undefined;
+  return date;
+}
+
+/** `value` as a search's after: a string holding a real calendar date written YYYY-MM-DD (trimmed), no later than today
+ *  in UTC at `nowMs`; else undefined, as a date a search cannot keep to is no filter. */
+export function afterOf(value: unknown, nowMs: number = Date.now()): string | undefined {
+  const date = isoDay(value);
+  return date && date <= new Date(nowMs).toISOString().slice(0, 10) ? date : undefined;
 }
 
 /** The day a result says it was published, YYYY-MM-DD, or undefined where it names no day this reads. A date written

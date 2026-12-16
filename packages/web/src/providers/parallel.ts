@@ -2,7 +2,7 @@
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
 import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
-import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
+import { type Failed, failed, failure, type Hit, isoDay, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
 import { type Check, domains, type Keyed, keyedClient, matching, oneOf, settingsProblems, statusLimit, thrownFailure, wholeIn } from "./keyed.js";
 
@@ -156,8 +156,9 @@ export async function parallelSearched(args: Record<string, unknown>, parallel: 
     const { results } = (await response.json()) as { results?: unknown };
     const hits = (Array.isArray(results) ? results : []).flatMap((row: { url?: unknown; title?: unknown; publish_date?: unknown; excerpts?: unknown } | null): Hit[] => {
       if (typeof row?.url !== "string") return [];
+      const published = isoDay(row.publish_date);
       const excerpts = Array.isArray(row.excerpts) ? row.excerpts.filter((text): text is string => typeof text === "string") : [];
-      return [{ url: row.url, title: typeof row.title === "string" ? clip(row.title, TITLE_CAP) : "", snippet: snippetOf(excerpts.join(" … ")), ...(typeof row.publish_date === "string" ? { published: row.publish_date } : {}) }];
+      return [{ url: row.url, title: typeof row.title === "string" ? clip(row.title, TITLE_CAP) : "", snippet: snippetOf(excerpts.join(" … ")), ...(published ? { published } : {}) }];
     });
     return answer({ provider: "parallel", objective, queries, results: hits.slice(0, n) });
   } catch (error) {

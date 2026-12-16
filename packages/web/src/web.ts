@@ -525,8 +525,7 @@ export function createWeb(config: WebConfig): Web {
       let answer = selected;
       if (!("error" in selected) && (selected.results.length || selected.text)) {
         if (checkResult) {
-          // Check only the selected result set. The objective and search queries belong to the caller.
-          const text = [selected.text, ...selected.results.flatMap(hit => [hit.title, hit.url, hit.snippet])].filter(Boolean).join("\n");
+          const text = searchText(selected);
           const stop = gateResult && signal ? signal : new AbortController().signal;
           const verdict = await checkRead("web_search", "", text, stop, unjudged);
           if (verdict.refusal) {
