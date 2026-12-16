@@ -13,6 +13,7 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
+import { readUsageHead } from "../store/usage-snapshots.js";
 import { MediaWait } from "../media-tools.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
@@ -72,7 +73,7 @@ async function mediaWorkspace(host: AdapterSpecDeps, deps: LoopDeps, claim: Clai
   return mountRefused(ws.workspace);
 }
 
-async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, pending?: MediaJobState): Promise<MediaHost> {
+async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, activeTurn: string | undefined, pending?: MediaJobState): Promise<MediaHost> {
   const { runId } = claim;
   const { run, revision } = await runAndRevision(host, runId);
   if (!run || revision?.kind !== "agentic" || launch.native || launch.sdk || launch.hold || launch.pane ||
@@ -107,10 +108,14 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   let tools: MediaHost["tools"];
   if (launch.features?.tool_admission_v1) {
     tools = await host.mediaTools?.(claim, launch, gateway);
-    if (!tools || !launch.initialTurnId || tools.key.turn_id !== launch.initialTurnId ||
-        tools.key.turn_id !== (await host.store.usageSnapshots.head(runId))?.turnId ||
+    if (!tools || !activeTurn || tools.key.turn_id !== activeTurn ||
         (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
         !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
+    const read = tools.read;
+    tools = { ...tools, read: async (tx, id) => {
+      if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
+      return read(tx, id);
+    } };
   }
   const writer = await sessions.open(TOOL_SESSION);
   const recovered = pending && await recoverMediaTurn(writer, { gateway, signal, ...(tools ? { tools } : {}) }, pending);
@@ -134,7 +139,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
       if (await gate.decide("fal", call.args) !== "allow") throw new Error("The run cannot use fal.");
     },
     async persist(entry) {
-      await append(journal, MEDIA, entry);
+      await append(journal, MEDIA, activeTurn ? { ...entry, turn_id: activeTurn } : entry);
       await deps.flush();
     },
   };
@@ -172,13 +177,21 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
         const entries = await journalEntries(journal, ctx);
-        const history = entries.filter((entry) => entry.kind === MEDIA && entry.conversationId === root)
-          .map((entry) => entry.data as MediaEntry);
+        const activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
+        const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
+          .map(entry => entry.data as MediaEntry & { turn_id?: string });
+        // A new turn starts a new program history. Never skip an unresolved
+        // intent from a previous turn and interpret its step as a fresh call.
+        const previous = all.findLast(entry => entry.type === "answer" || entry.type === "job");
+        if (activeTurn && previous?.type === "job" && previous.job.turn_id !== activeTurn) {
+          throw new Error("Media turn binding changed.");
+        }
+        const history = all.filter(entry => !activeTurn || (entry.turn_id ?? launch.initialTurnId) === activeTurn);
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
         const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
-          () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", last?.type === "job" ? last.job : undefined);
+          () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
           const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
           await actions.persist(entry);
@@ -190,7 +203,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           const summary = "Waiting for a media job.";
           const reason = stop.snapshot.reason;
           if (reason?.kind === "command") {
-            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel }, { summary }, reason.commandId);
+            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
           }
           // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
           await append(journal, "agentrun.media.wait", { wakeAt: outcome.wakeAt }, { summary });

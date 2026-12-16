@@ -3,3 +3,5 @@ packages: @parcha/agentrun-serve
 kind: feature
 ---
 Protected inline media jobs bind a trusted quote to a single dispatch. After an interrupted submit, the runner checks the original receipt and keeps uncertain work pending. Only confirmed nonexecution with acknowledged retirement permits a replacement. The route stays off until a compatible adapter and host are available.
+
+A certified follow-up starts its own media history on the active turn. Unfinished jobs stay bound to their original turn and cannot be submitted as new work on a later turn.
