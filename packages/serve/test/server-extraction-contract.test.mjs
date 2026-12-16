@@ -2,14 +2,12 @@
 // Compare run reads byte for byte and the served OpenAPI document in key order.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { request } from "node:http";
-import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { PRE_ROUTES } from "../dist/pre-routes.js";
 import { ROUTES } from "../dist/server.js";
-import { checkServedOpenapi, host } from "./served-openapi.mjs";
+import { checkServedOpenapi, response, servedOpenapi } from "./served-openapi.mjs";
 import { answerFlow, serve } from "./support.mjs";
 
 const now = Date.UTC(2026, 6, 1);
@@ -78,18 +76,6 @@ async function seed(store) {
   assert.equal(held.runId, "run-2");
 }
 
-// Use the server's ephemeral loopback socket. The public Host determines
-// both the links in a run and the owner cookie name in the served document.
-function read(server, path, authenticated, method) {
-  const headers = { host, "x-request-id": "extraction-1" };
-  if (authenticated) headers.authorization = `Bearer ${server.token}`;
-  return new Promise((resolve, reject) => {
-    request(server.baseUrl + path, { method, headers, agent: false }, (res) => {
-      buffer(res).then((body) => resolve({ status: res.statusCode, headers: res.headers, body }), reject);
-    }).on("error", reject).end();
-  });
-}
-
 test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
@@ -115,21 +101,6 @@ test("the handlers ahead of dispatch keep their precedence and paths", () => {
 // Compare bytes before parsing. Each check also names the part of the
 // response a client depends on, so a digest failure can be investigated
 // by replaying one named request with the fixed inputs above.
-async function response(server, path, status, { authenticated = true, method = "GET" } = {}) {
-  const { status: actual, headers, body } = await read(server, path, authenticated, method);
-  assert.equal(actual, status, path);
-  // Exclude the transport headers added by Node and its wall-clock Date.
-  const { date, connection, "transfer-encoding": encoding, ...application } = headers;
-  assert.deepEqual(application, {
-    "x-request-id": "extraction-1",
-    "content-type": "application/json",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
-  }, path);
-  return body;
-}
-
 async function page(server, path, sha256) {
   const bytes = await response(server, path, 200);
   assert.equal(digest(bytes), sha256, path);
@@ -258,14 +229,10 @@ async function checkRefusals(server) {
 
 test("the served contract and run reads stay stable with accounts and in API-only mode", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now });
-  const accounts = await serve(t, { runner: false, accounts: true, openSetup: true });
-
-  // Capture the first start. Another call to openapiDocument in this process
-  // currently appends default_place again to the shared places.required.
-  const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  const served = JSON.parse(document);
-  await checkServedOpenapi(served);
-  const { schemas, securitySchemes } = served.components;
+  // A second start must not append default_place again to places.required (openapi-repeat-starts.test.mjs).
+  const { accounts, document } = await servedOpenapi(t);
+  await checkServedOpenapi(document);
+  const { schemas, securitySchemes } = document.components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
