@@ -1,7 +1,7 @@
 // A fal job sent with submit_job at a duration left to the model (LTX 2.5 fast, held at its longest, 20 s at 1080p: $2.60)
-// is never charged that hold on a run: waited for and answered with no cost, or never waited for at all, its charge is
-// unknown and the run's end absorbs it (billed to no one); a cost fal states is its charge. The real server and runner, a
-// faux model at a fixed price a request, and a fake MCP server saved with the toolkit `fal`.
+// is charged that hold, its estimate, on a run: waited for and answered with no cost, or never waited for at all, the run
+// bills its estimate (in its cost, never absorbed); a cost fal states at most its estimate lowers it to that cost. The real
+// server and runner, a faux model at a fixed price a request, and a fake MCP server saved with the toolkit `fal`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { REQUEST_USD } from "./fixtures/faux-tools-cost.mjs";
@@ -43,25 +43,25 @@ async function submitted(t, { result } = {}) {
 
 const toolLines = (usage) => (usage?.lines ?? []).filter((line) => line.meter === "tools");
 
-test("a run that submits an LTX job left to the model and waits, answered with no cost or length, is never charged its hold: unknown, absorbed", { timeout: 180_000 }, async (t) => {
+test("a run that submits an LTX job left to the model and waits, answered with no cost or length, is charged its estimate, billed, never absorbed", { timeout: 180_000 }, async (t) => {
   const { view, costs, usage } = await submitted(t, { result: { video: { url: "https://v3b.fal.media/files/b/x/out.mp4" } } });
-  assert.ok(!costs.includes(micro(HOLD)), `never its hold: ${JSON.stringify(costs)}`);
-  assert.equal(view.cost.tools_usd, 0, "tools_usd: absorbed, out of the run's tool cost, never the $2.60 hold");
+  assert.deepEqual(costs, [micro(HOLD)], `its estimate, once: ${JSON.stringify(costs)}`);
+  assert.equal(micro(view.cost.tools_usd), micro(HOLD), "tools_usd: the $2.60 estimate");
   const [line] = toolLines(usage);
   assert.ok(line, JSON.stringify(usage));
-  assert.deepEqual({ usd: line.usd, billable: line.billable, absorbed: line.absorbed }, { usd: null, billable: false, absorbed: "cut_unpriced" }, JSON.stringify(line));
+  assert.deepEqual({ usd: micro(line.usd), billable: line.billable, absorbed: line.absorbed }, { usd: micro(HOLD), billable: true, absorbed: undefined }, JSON.stringify(line));
 });
 
-test("a run that submits an LTX job left to the model and ends without waiting is never charged its hold: unknown, absorbed", { timeout: 180_000 }, async (t) => {
+test("a run that submits an LTX job left to the model and ends without waiting is charged its estimate, billed, never absorbed", { timeout: 180_000 }, async (t) => {
   const { view, costs, usage } = await submitted(t);
-  assert.ok(!costs.includes(micro(HOLD)), `never its hold: ${JSON.stringify(costs)}`);
-  assert.equal(view.cost.tools_usd, 0, "tools_usd: absorbed, out of the run's tool cost, never the $2.60 hold");
+  assert.deepEqual(costs, [micro(HOLD)], `its estimate, once: ${JSON.stringify(costs)}`);
+  assert.equal(micro(view.cost.tools_usd), micro(HOLD), "tools_usd: the $2.60 estimate");
   const [line] = toolLines(usage);
   assert.ok(line, JSON.stringify(usage));
-  assert.deepEqual({ usd: line.usd, billable: line.billable, absorbed: line.absorbed }, { usd: null, billable: false, absorbed: "cut_unpriced" }, JSON.stringify(line));
+  assert.deepEqual({ usd: micro(line.usd), billable: line.billable, absorbed: line.absorbed }, { usd: micro(HOLD), billable: true, absorbed: undefined }, JSON.stringify(line));
 });
 
-test("a run that submits an LTX job left to the model and waits, answered with a cost, is charged that cost", { timeout: 180_000 }, async (t) => {
+test("a run that submits an LTX job left to the model and waits, answered with a cost under its estimate, is charged that cost", { timeout: 180_000 }, async (t) => {
   const { view, costs, requests } = await submitted(t, { result: { video: { url: "https://v3b.fal.media/files/b/x/out.mp4" }, usage: { cost: 0.4 } } });
   assert.deepEqual(costs, [micro(0.4)], "one charge: the cost fal states");
   assert.equal(view.cost.tools_usd, 0.4);

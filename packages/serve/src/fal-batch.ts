@@ -118,7 +118,7 @@ export async function sendFalBatch(options: {
     for (const [at, share] of shares.entries()) {
       if ("rejected" in share) continue;
       const item = items[at]!;
-      const step = await paidStep(paid, call, { name, by, holdUsd: share.usd, basis: item.basis, pending: true, ...(item.holdUsd === null || item.estimate || item.limits ? { pendingEstimate: true } : {}), tool: "fal.submit_jobs" },
+      const step = await paidStep(paid, call, { name, by, holdUsd: share.usd, basis: item.basis, pending: true, ...(item.holdUsd === null || item.estimate ? { pendingEstimate: true } : {}), tool: "fal.submit_jobs" },
         async () => undefined, () => LEFT_OPEN);
       if ("refused" in step) return step;
       if (!step.open) return { refused: "A job could not be reserved. Nothing was sent." };

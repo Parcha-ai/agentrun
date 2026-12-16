@@ -1,18 +1,21 @@
 /** A provider can report the cost of a paid job after its submit answered. Keep only a
  *  run-local receipt digest and, when known, the dollar rate of a reported unit. A step
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
- *  report can lower it once, never raise it (delivered below what was charged). A step settled at an unknown figure may
- *  name the limits its report is priced within (ReceiptLimits), never a ceiling: its report books once into the unknown. */
+ *  report can lower it once, never raise it (delivered below what was charged). Either may name the limits its report
+ *  is priced within (ReceiptLimits): a step settled at an unknown figure books its report once into the unknown, one
+ *  charged at an estimate (its ceiling) is lowered by it once. */
 export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits;
 /** What a priced receipt keeps of the quote it was charged at, read once at its submit beside that quote: the provider's
  *  listed rate (`listedUsd`, per `listedUnit`) and the whole units the quote pinned (`quotedUnits`). Handed to its report
  *  as written, never worked out again from the charge. */
 export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: string; readonly quotedUnits: number };
-/** On an unknown receipt alone: `limitUsd`, the provider dollars the step was reserved at, which its report is never
- *  priced above; `unitLimit`, the most units of its provider's own its report may count (units past it are no report).
- *  Each is kept apart from the other: a smaller reservation is not a smaller unit bound. */
-export type ReceiptLimits = { limitUsd?: number; unitLimit?: number };
-/** `evidence` goes with a priced receipt's ceiling alone; `limits` with an unknown receipt alone. */
+/** `limitUsd`, the provider dollars the step was reserved at, which its report is never priced above; `unitLimit`, the
+ *  most units of its provider's own its report may count (units past it are no report). Each is kept apart from the
+ *  other: a smaller reservation is not a smaller unit bound. For a length its provider picks, its price as it was held:
+ *  `secondUsd` a whole second of the length its report states, at least `leastSeconds`, plus `baseUsd`; kept as written,
+ *  so a report read on any claim or after a restart is priced the same. */
+export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number };
+/** `evidence` goes with a priced receipt's ceiling alone; `limits` with any receipt that names them. */
 export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
 
 /** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
@@ -23,7 +26,10 @@ export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown;
 /** The limits `receipt` names (ReceiptLimits), or undefined for one that names none. */
 export const limitsOf = (receipt: ReceiptLimits | undefined): ReceiptLimits | undefined =>
   receipt?.limitUsd === undefined && receipt?.unitLimit === undefined ? undefined
-    : { ...(receipt.limitUsd === undefined ? {} : { limitUsd: receipt.limitUsd }), ...(receipt.unitLimit === undefined ? {} : { unitLimit: receipt.unitLimit }) };
+    : {
+      ...(receipt.limitUsd === undefined ? {} : { limitUsd: receipt.limitUsd }), ...(receipt.unitLimit === undefined ? {} : { unitLimit: receipt.unitLimit }),
+      ...(typeof receipt.secondUsd === "number" ? { secondUsd: receipt.secondUsd, baseUsd: typeof receipt.baseUsd === "number" ? receipt.baseUsd : 0, leastSeconds: typeof receipt.leastSeconds === "number" ? receipt.leastSeconds : 0 } : {}),
+    };
 
 /** Whether `receipt` is one a step settled at the known charge `usd` may keep: its ceiling is that charge. */
 export const pricedReceipt = (receipt: AwaitingCharge | undefined, usd: number | null | undefined): boolean =>

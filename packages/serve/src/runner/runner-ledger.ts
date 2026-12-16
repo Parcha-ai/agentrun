@@ -38,10 +38,10 @@ export { digest as receiptDigest };
 export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
 type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
- *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), an unknown one's limits its report is
- *  priced within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
+ *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
+ *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
 type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
-type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
+type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
@@ -137,7 +137,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       if (step.hold) continue;
       settled += step.usd;
       const { receipt, ...amount } = step;
-      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...evidenceFields(receipt) };
+      // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
+      const kept = receipt?.ceilingUsd;
+      const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
+      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
     const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
@@ -227,7 +230,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? limitsOf(receipt) : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -278,7 +281,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
               if (held.reported !== undefined) return (usd = held.reported);
-              const amount = await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), held.ceilingUsd === undefined ? limitsOf(held) : undefined);
+              const amount = await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;

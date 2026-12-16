@@ -1739,59 +1739,73 @@ test("a fal job whose input carries a field fal never reads nested 5,000 levels 
   assert.equal(run.spent(), 0);
 });
 
-// ---- A job held at a duration left to the model (LTX 2.5 fast, 20 s at 1080p: $2.60, Priced.estimated): its hold is never
-// its charge, on a lost claim too, and a later answer's units are priced within its receipt's limits alone.
+// ---- A job held at a duration left to the model (LTX 2.5 fast, 20 s at 1080p: $2.60, Priced.estimated): it is charged its
+// hold, its estimate, on a lost claim too, and a later answer lowers it once: to a stated cost, else to units priced within
+// its receipt's limits alone. Nothing raises it.
 const LTX_AUTO = { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } };
 const ltxPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.01, unit: "units", currency: "USD" }], next_cursor: null, has_more: false });
 const ltxEntry = (id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: LTX_AUTO.endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
 
-for (const cost of [null, 0, 0.4]) {
-  test(`lost claim after submit_job of a job left to the model: never its hold; a later answer books ${cost === null ? "nothing (unknown, absorbed)" : `its stated $${cost}`}, once`, async (t) => {
+for (const cost of [null, 0, 0.4, 9]) {
+  test(`lost claim after submit_job of a job left to the model: charged its estimate; a later answer ${cost === null ? "keeps it" : cost > 2.6 ? `above it ($${cost}) keeps it` : `lowers it once to its stated $${cost}`}`, async (t) => {
     const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
     await first.call("submit_job", LTX_AUTO);
     near(first.admits[0].holdUsd, 2.6, "held at its longest");
-    assert.equal(first.admits[0].pendingEstimate, true, "an estimate: a cut keeps it unknown");
+    assert.equal(first.admits[0].pendingEstimate, undefined, "an estimate: a cut books it at its hold");
     const ends = () => waitedReply(ltxEntry("ltx-1", cost === null ? {} : { result: { usage: { cost } } }));
     const run = await reclaim(t, first, ends);
     await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
     await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
     const rows = await run.records();
     const turn = rows.find((r) => r.kind === "runner.turn").data;
-    assert.equal(turn.usd, null, "cut on the lost claim: unknown, never its hold");
-    assert.deepEqual({ limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit > 0, unitUsd: turn.awaitingCharge.unitUsd }, { limitUsd: 2.6, unitLimit: true, unitUsd: undefined }, "its receipt names its limits, no verified rate");
-    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), cost === null ? [] : [cost], "one correction at most");
+    near(turn.usd, 2.6, "cut on the lost claim: its estimate");
+    assert.deepEqual({ ceilingUsd: turn.awaitingCharge.ceilingUsd, limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit > 0, unitUsd: turn.awaitingCharge.unitUsd }, { ceilingUsd: turn.usd, limitUsd: 2.6, unitLimit: true, unitUsd: undefined }, "its receipt lowers it only, names its limits, no verified rate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), cost === null || cost > 2.6 ? [] : [cost], "one correction at most, never a raise");
   });
 }
 
-test("lost claim after submit_jobs of jobs left to the model: each is never its hold", async (t) => {
+for (const [seconds, booked] of [[5, 0.65], [30, null]]) {
+  test(`lost claim after submit_job of a job left to the model: a later answer stating ${seconds} s ${booked === null ? "past its 20 s bound keeps its estimate" : `lowers it once to that length at the rate it was held at ($${booked})`}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { result: { video: { url: "https://v3.fal.media/ltx-1.mp4", duration: seconds } } })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    near(rows.find((r) => r.kind === "runner.turn").data.usd, 2.6, "cut at its estimate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), booked === null ? [] : [booked], "once at most, never above its estimate");
+  });
+}
+
+test("lost claim after submit_jobs of jobs left to the model: each is charged its estimate, then lowered once to a stated cost", async (t) => {
   const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: submittedBatch });
   await first.call("submit_jobs", { requests: [LTX_AUTO, LTX_AUTO] });
-  assert.ok(first.admits.slice(1).every((item) => item.pending && item.pendingEstimate), JSON.stringify(first.admits));
-  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ltxEntry(id))));
+  assert.ok(first.admits.slice(1).every((item) => item.pending && !item.pendingEstimate), JSON.stringify(first.admits));
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ltxEntry(id, id === "batch-0" ? { result: { usage: { cost: 0.4 } } } : {}))));
   await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
   const turns = (await run.records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
-  assert.ok(turns.length > 0 && turns.every((usd) => usd === null || usd === 0), `never a hold: ${JSON.stringify(turns)}`);
-  assert.equal((await run.records()).filter((r) => r.kind === "runner.charge").length, 0);
+  assert.ok(turns.length > 0 && turns.every((usd) => Math.abs(usd - 2.6) < 1e-9), `its estimate each: ${JSON.stringify(turns)}`);
+  assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [0.4], "the stated cost lowers its job once; the other keeps its estimate");
 });
 
-test("a batch reply that leaves out a job left to the model: unknown, never that job's hold", async (t) => {
+test("a batch reply that leaves out a job left to the model: that job's estimate", async (t) => {
   const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ results: [{ index: 0, ...ltxEntry("r-0", { result: { video: { url: "https://v3.fal.media/r-0.mp4" }, usage: { cost: 0.4 } } }) }] }) });
   await run.call("submit_jobs", { requests: [{ index: 0, ...LTX_AUTO }, { index: 1, ...LTX_AUTO }] });
   await run.settleOpen();
   const turns = await run.turns();
-  assert.deepEqual(turns, [0.4, null], "the job answered at its stated cost; the one left out unknown, never its hold");
+  assert.deepEqual(turns, [0.4, 2.6], "the job answered at its stated cost; the one left out at its estimate");
 });
 
 for (const [rejection, what] of [[{ status: "rejected", rejection: "content_policy" }, "rejected on fal's content policy"], [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "a content policy field error"]]) {
-  test(`a job left to the model ${what}: unknown, never $0 nor its hold`, async (t) => {
+  test(`a job left to the model ${what}: its estimate, never $0`, async (t) => {
     const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ request_id: "r-1", endpoint_id: LTX_AUTO.endpoint_id, terminal: true, ...rejection }) });
     await run.call("run_model", LTX_AUTO);
-    assert.deepEqual(await run.turns(), [null]);
+    assert.deepEqual(await run.turns(), [2.6]);
   });
 }
 
-for (const [billed, booked] of [["past", null], ["at", "limit"], ["under", "units"]]) {
-  test(`lost claim, a job left to the model whose units are verified: a later answer of units ${billed} its bound books ${booked ?? "nothing"}`, async (t) => {
+for (const [billed, booked] of [["past", null], ["at", null], ["under", "units"]]) {
+  test(`lost claim, a job left to the model whose units are verified: charged its estimate; a later answer of units ${billed} its bound ${booked ? "lowers it once to them" : "keeps it"}`, async (t) => {
     const verifiedUnits = new Set([LTX_AUTO.endpoint_id]);
     const { falMeter } = await import("../dist/fal-price.js");
     const { limits } = await falMeter({ verifiedUnits }).quote("run_model", LTX_AUTO, async (_tool, args) => ltxPricing(args), new AbortController().signal);
@@ -1802,12 +1816,13 @@ for (const [billed, booked] of [["past", null], ["at", "limit"], ["under", "unit
     await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
     const rows = await run.records();
     const turn = rows.find((r) => r.kind === "runner.turn").data;
-    assert.equal(turn.usd, null);
-    assert.deepEqual({ limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit, unitUsd: turn.awaitingCharge.unitUsd }, limits, "its receipt: its quote's limits and verified rate");
+    near(turn.usd, limits.limitUsd, "its estimate, the reserved dollars");
+    const { limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds } = turn.awaitingCharge;
+    assert.deepEqual({ limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds }, limits, "its receipt: its quote's limits, verified rate and length price");
+    assert.equal(turn.awaitingCharge.ceilingUsd, turn.usd, "lowered only");
     const charges = rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
-    if (booked === null) assert.deepEqual(charges, [], "past the bound: no charge, never capped to its hold");
-    else if (booked === "limit") near(charges[0], limits.limitUsd, "at the bound: the reserved dollars");
-    else near(charges[0], Math.round(units * limits.unitUsd * 1e6) / 1e6, "its units at its rate");
+    if (booked === null) assert.deepEqual(charges, [], billed === "past" ? "past the bound: they lower nothing" : "at the bound: nothing below its estimate");
+    else assert.deepEqual(charges.map((usd) => Math.round(usd * 1e6) / 1e6), [Math.round(units * limits.unitUsd * 1e6) / 1e6], "its units at its rate, once");
   });
 }
 

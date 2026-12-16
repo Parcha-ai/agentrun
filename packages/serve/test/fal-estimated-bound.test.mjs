@@ -1,14 +1,13 @@
-// A fal job held at a length no one read is never charged that hold: a video's length, which is never read (H3 relight),
-// and a duration left to the model ("auto" or left out: LTX 2.5 by its rate table, Seedance 2.0 and 2.5 by their token
-// bound). Its quote's words start "estimated:", as an unread audio's do (fal-estimated-length.test.mjs), so a backend
-// charging on POST /v2/fal/quote reads it as a hold, never a charge. Its hold limits admission on the run's cap, as before,
-// and is never its charge. It is booked at the cost fal or the gateway states ($0 included); else, on the MCP route, at a
-// length the model picked and its output states (up to the hold); else at the units fal billed, only where its endpoint's
-// unit basis is verified (fal-price.ts FAL_VERIFIED_UNITS, empty) and they are at most its bound's, priced at the matching
-// rate up to the reserved dollars; else its charge is unknown, absorbed at the run's end (billed to no one). On the model
-// gateway with no cost stated it is a known $0: the gateway bills the run's key for it. A duration the job names, the
-// longest too, is exact: held at the same figure and booked at it, as before. get_pricing, the gateway and fal's queue are
-// fakes; no live fal call.
+// A fal job held at a length no one read is charged that hold, its estimate: a video's length, which is never read (H3
+// relight), and a duration left to the model ("auto" or left out: LTX 2.5 by its rate table, Seedance 2.0 and 2.5 by their
+// token bound). Its quote's words start "estimated:", as an unread audio's do (fal-estimated-length.test.mjs). The estimate
+// counts against the run's cap and is lowered once to fal's bill: the cost fal states ($0 included); else, on the MCP
+// route, a length the model picked and its output states; else the units fal billed, only where its endpoint's unit basis
+// is verified (fal-price.ts FAL_VERIFIED_UNITS, empty) and they are at most its bound's, priced at the matching rate. A
+// bill above the estimate is never booked: the charge is lowered, never raised. On the model gateway it is the charge the
+// gateway states, else a known $0: the gateway bills the run's key for it. A duration the job names, the longest too, is
+// exact: held at the same figure and booked at it, as before. get_pricing, the gateway and fal's queue are fakes; no live
+// fal call.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
@@ -33,6 +32,12 @@ const signal = new AbortController().signal;
 const text = (body) => ({ structuredContent: body, content: [{ type: "text", text: JSON.stringify(body) }] });
 const NO_RULES = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "is not read in this test" }), worstFor: async () => ({ why: "is not read in this test" }) };
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+/** The fal_estimate_kept lines written during test `t`. */
+const keptLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_estimate_kept")) lines.push(String(line)); });
+  return lines;
+};
 const micro = (n) => Math.round(n * 1e6) / 1e6;
 
 const RELIGHT = "minimax/h3-max/relight";
@@ -66,7 +71,7 @@ test("no endpoint's unit basis is verified: fal's billed units alone price no es
 // ---- The fal MCP meter.
 
 for (const [what, endpoint, unit, unitPrice, estimated, exact, hold] of CASES) {
-  test(`fal MCP, ${what}: held as before, never charged its hold: a stated cost, else unknown${exact ? "; the duration named at the same hold is booked at it" : ""}`, async () => {
+  test(`fal MCP, ${what}: held as before and charged that estimate, lowered to a stated cost, never raised${exact ? "; the duration named at the same hold is booked at it" : ""}`, async (t) => {
     const quote = await meterQuote("run_model", endpoint, estimated, unit, unitPrice);
     assert.equal(quote.unpriceable, undefined, String(quote.unpriceable));
     if (hold !== undefined) near(quote.holdUsd, micro(hold), "its hold");
@@ -77,20 +82,23 @@ for (const [what, endpoint, unit, unitPrice, estimated, exact, hold] of CASES) {
     assert.ok(quote.limits.unitLimit > 0, "its bound's units");
     // An output stating a video's length: never Seedance's tokens, never relight's length. LTX's is its own row below.
     const stated = endpoint === LTX ? { video: { url: OUT } } : { video: { url: OUT, duration: 5 } };
-    assert.equal(quote.chargeOf(completed(stated)), null, "completed, no cost stated: unknown");
-    assert.equal(quote.chargeOf(completed(stated, { billable_units: 1 })), null, "units alone, unverified: unknown");
-    assert.equal(quote.chargeOf(undefined), null, "its reply lost after the call left: unknown");
-    assert.equal(quote.chargeOf(text(entry({ status: "failed", error: { type: "internal_error" } }))), null, "failed, not on its input");
-    assert.equal(quote.chargeOf(text(entry({ status: "failed", rejection: "content_policy" }))), null, "refused on fal's content policy");
+    near(quote.chargeOf(completed(stated)), quote.holdUsd, "completed, no cost stated: its estimate");
+    near(quote.chargeOf(completed(stated, { billable_units: 1 })), quote.holdUsd, "units alone, unverified: its estimate");
+    near(quote.chargeOf(undefined), quote.holdUsd, "its reply lost after the call left: its estimate");
+    near(quote.chargeOf(text(entry({ status: "failed", error: { type: "internal_error" } }))), quote.holdUsd, "failed, not on its input");
+    near(quote.chargeOf(text(entry({ status: "failed", rejection: "content_policy" }))), quote.holdUsd, "refused on fal's content policy");
     assert.equal(quote.chargeOf(text(entry({ status: "failed", error: { type: "validation_error" } }))), 0, "its input refused");
     assert.equal(quote.chargeOf(text(entry({ status: "completed", submission_replayed: true }))), 0, "a replay");
-    near(quote.chargeOf(completed({ ...stated, usage: { cost: 1.25 } })), 1.25, "a cost fal states wins");
+    near(quote.chargeOf(completed({ ...stated, usage: { cost: 0.5 } })), 0.5, "a cost fal states lowers it");
     assert.equal(quote.chargeOf(completed({ ...stated, usage: { cost: 0 } })), 0, "a $0 cost fal states, as stated");
+    const kept = keptLines(t);
+    near(quote.chargeOf(completed({ ...stated, usage: { cost: quote.holdUsd + 1 } })), quote.holdUsd, "a cost above its estimate: never raised past it");
+    assert.ok(kept.some((line) => line.includes("why=over_estimate")), `logged: ${JSON.stringify(kept)}`);
     const submitted = await meterQuote("submit_job", endpoint, estimated, unit, unitPrice);
     const [open] = submitted.openOf(text({ status: "submitted", request_id: REQ }));
-    assert.equal(open.atHoldUsd, null, "an open job no answer ends: unknown, never its hold");
-    assert.equal(open.chargeOf(entry({ status: "completed", result: stated })), null);
-    near(open.chargeOf(entry({ status: "completed", result: { ...stated, usage: { cost: 2.5 } } })), 2.5, "a cost fal states wins");
+    near(open.atHoldUsd, quote.holdUsd, "an open job no answer ends: its estimate");
+    near(open.chargeOf(entry({ status: "completed", result: stated })), quote.holdUsd);
+    near(open.chargeOf(entry({ status: "completed", result: { ...stated, usage: { cost: 0.5 } } })), 0.5, "a cost fal states lowers it");
     if (!exact) return;
     const named = await meterQuote("run_model", endpoint, exact, unit, unitPrice);
     near(named.holdUsd, quote.holdUsd, "the duration named, the longest it takes: the same hold");
@@ -104,24 +112,24 @@ for (const [what, endpoint, unit, unitPrice, estimated, exact, hold] of CASES) {
   });
 }
 
-test("fal MCP, LTX 2.5 fast with its duration left to the model: a length its output states is still booked, up to its hold; none is unknown", async () => {
+test("fal MCP, LTX 2.5 fast with its duration left to the model: a length its output states is still booked, up to its hold; none is its estimate", async () => {
   const quote = await meterQuote("run_model", LTX, { prompt: "a fox" }, "units", 0.01);
   near(quote.holdUsd, 2.6, "held at 20 s at 1080p");
   near(quote.chargeOf(completed({ video: { url: OUT, duration: 8.04, fps: 25, num_frames: 201 } })), micro(9 * 0.13), "8.04 s: 9 whole seconds");
   near(quote.chargeOf(completed({ video: { url: OUT, duration: 40 } })), 2.6, "never over its hold");
   near(quote.chargeOf(completed({ video: { url: OUT, duration: 8.04 } }, { billable_units: 1 })), micro(9 * 0.13), "the length stated, as before, units beside it");
-  assert.equal(quote.chargeOf(completed({ video: { url: OUT } })), null, "no length stated: unknown");
+  near(quote.chargeOf(completed({ video: { url: OUT } })), 2.6, "no length stated: its estimate");
 });
 
-test("fal MCP, an endpoint whose units are verified: units at most its bound priced at its rate up to its hold; past it, unknown; replayed, nothing", async () => {
+test("fal MCP, an endpoint whose units are verified: units at most its bound priced at its rate up to its hold; past it, its estimate; replayed, nothing", async () => {
   const verified = new Set([SEEDANCE_20]);
   const quote = await meterQuote("run_model", SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, verified);
   const { limitUsd, unitLimit, unitUsd } = quote.limits;
   assert.deepEqual({ limitUsd, unitLimit, unitUsd }, { limitUsd: quote.holdUsd, unitLimit: 425.25, unitUsd: 0.0112 });
   near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 100 })), 1.12, "100 of its 1,000-token units");
   near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: unitLimit })), quote.holdUsd, "at the bound: its hold");
-  assert.equal(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: unitLimit + 1 })), null, "past the bound: unknown, never capped to its hold");
-  assert.equal(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 100000 })), null, "a raw token count: past the bound");
+  near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: unitLimit + 1 })), quote.holdUsd, "past the bound: they lower nothing, its estimate");
+  near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 100000 })), quote.holdUsd, "a raw token count: past the bound");
   assert.equal(quote.chargeOf(text(entry({ status: "completed", submission_replayed: true, billable_units: 100 }))), 0, "a replay");
   near(quote.chargeOf(completed({ video: { url: OUT }, usage: { cost: 0 } }, { billable_units: 100 })), 0, "a stated $0 wins over its units");
   const named = await meterQuote("run_model", SEEDANCE_20, { prompt: "a fox", duration: "15" }, "1000 tokens", 0.0112, verified);
@@ -132,7 +140,7 @@ test("no inferred alias: a verified id verifies itself alone, never a sibling pa
   for (const verified of [new Set(["bytedance/seedance-2.5/image-to-video"]), new Set(["bytedance/seedance-2.5"]), new Set(["bytedance/seedance-2.5/us"])]) {
     const quote = await meterQuote("run_model", "bytedance/seedance-2.5/us/image-to-video", { prompt: "a fox", image_url: IMAGE }, "1000 tokens", 0.0214, verified);
     assert.equal(quote.limits.unitUsd, undefined, [...verified].join());
-    assert.equal(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 87.086 })), null, [...verified].join());
+    near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 87.086 })), quote.holdUsd, [...verified].join());
   }
 });
 
@@ -143,10 +151,12 @@ const baseOf = () => `https://gw-estimated-bound-${(bases += 1)}.example`;
 const json = (body, status = 200, headers = {}) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 const appOf = (endpoint) => endpoint.split("/").slice(0, 2).join("/");
 const guard = { lookup: async () => ["93.184.216.34"], fetchImpl: async () => new Response("Not here.", { status: 404 }) };
+const videoOf = (seconds) => ({ url: OUT, ...(seconds === null ? {} : { duration: seconds }) });
 
 /** One job of `endpoint` on `route` ("gateway" or "direct"), its submit answered with `cost` (the gateway's stated charge,
- *  none when undefined) and its result with `billed` units (none when undefined); `verifiedUnits` the verified set. */
-async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", cost, billed, verifiedUnits, lost } = {}) {
+ *  none when undefined) and its result with `billed` units, `resultCost`, the cost fal's result states (none when
+ *  undefined), and a video of `length` seconds (none when null); `verifiedUnits` the verified set. */
+async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", cost, billed, resultCost, verifiedUnits, lost, length = 5, first } = {}) {
   const base = route === "gateway" ? baseOf() : FAL_QUEUE_DIRECT;
   const submit = route === "gateway" ? `${base}/fal-submit` : base;
   const results = `${route === "gateway" ? `${base}/fal-requests` : base}/${appOf(endpoint)}/requests/${REQ}`;
@@ -154,8 +164,8 @@ async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", co
   const routes = {
     [`GET ${pricing}`]: json({ prices: [{ endpoint_id: endpoint, unit_price: unitPrice, unit, currency: "USD" }], next_cursor: null, has_more: false }),
     [`POST ${submit}/${endpoint}`]: json({ request_id: REQ }, 200, cost === undefined ? {} : { [FAL_COST_HEADER]: cost }),
-    [`GET ${results}/status`]: json({ status: "COMPLETED" }),
-    [`GET ${results}`]: json({ video: { url: OUT, duration: 5 } }, 200, billed === undefined ? {} : { "x-fal-billable-units": billed }),
+    [`GET ${results}/status`]: json({ status: first === "pending" ? "IN_PROGRESS" : "COMPLETED" }),
+    [`GET ${results}`]: first === "503" ? json({ detail: "busy" }, 503) : json({ video: videoOf(length), ...(resultCost === undefined ? {} : { usage: { cost: resultCost } }) }, 200, billed === undefined ? {} : { "x-fal-billable-units": billed }),
   };
   // `lost`: the submit's answer is a 502 ("5xx"), or never comes back after it was sent ("thrown").
   if (lost === "5xx") routes[`POST ${submit}/${endpoint}`] = json({ detail: "upstream" }, 502);
@@ -169,13 +179,15 @@ async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", co
   const paid = await open();
   const admits = [];
   const counted = { ...paid, admit: async (request, ...rest) => (admits.push(request), paid.admit(request, ...rest)) };
-  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-bound" : "fal-server-key-bound"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-bound-"))), models: [endpoint], lengths: NO_RULES, guard, ...(verifiedUnits ? { verifiedUnits } : {}), ...(route === "direct" ? { route } : {}) };
+  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-bound" : "fal-server-key-bound"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-bound-"))), models: [endpoint], lengths: NO_RULES, guard, ...(verifiedUnits ? { verifiedUnits } : {}), ...(route === "direct" ? { route } : {}), ...(first === "pending" ? { deadlineMs: 0 } : {}) };
   const answer = await bookedIn({ call: "call-1", paid: counted }, () => falJob({ model: endpoint, input }, deps));
   const turns = async () => (await store.read(TOOL_SESSION)).filter((r) => r.kind === "runner.turn");
   const reports = async () => (await store.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge");
-  /** Collects the job again by its id, its result now stating `again` units, on `on` (a later claim's ledger). */
-  const collect = async (again, on = counted) => {
-    routes[`GET ${results}`] = json({ video: { url: OUT, duration: 5 } }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
+  /** Collects the job again by its id, its result now stating `again` units and `seconds`, on `on` (a later claim's
+   *  ledger, or another run's). */
+  const collect = async (again, on = counted, seconds = length) => {
+    routes[`GET ${results}/status`] = json({ status: "COMPLETED" });
+    routes[`GET ${results}`] = json({ video: videoOf(seconds) }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model: endpoint, request_id: REQ }, deps));
   };
   return { answer, paid, open, admits, turns, reports, collect, store };
@@ -197,23 +209,25 @@ for (const [what, endpoint, unit, unitPrice, estimated, exact] of CASES) {
     ["the gateway, no cost header (the key's meter bills it)", undefined, 0],
     ["the gateway, a $0 cost header", "0", 0],
     ["the gateway, a $1.50 cost header", "1.5", 1.5],
-    ["fal's own queue (direct: no charge stated)", undefined, null],
+    ["fal's own queue (direct: no charge stated)", undefined, "estimate"],
   ]) {
-    test(`built-in fal tool on ${route}, ${what}: admitted at its hold, never refused, booked once at ${booked === null ? "unknown" : `$${booked}`}${exact ? "; the duration named at its hold" : ""}`, async () => {
+    test(`built-in fal tool on ${route}, ${what}: admitted at its hold, never refused, booked once at ${booked === "estimate" ? "its estimate" : `$${booked}`}${exact ? "; the duration named at its hold" : ""}`, async () => {
       const direct = route.startsWith("fal's own");
       const quote = await meterQuote("run_model", endpoint, estimated, unit, unitPrice);
-      const run = await builtIn(endpoint, estimated, unit, unitPrice, { route: direct ? "direct" : "gateway", cost });
+      const run = await builtIn(endpoint, estimated, unit, unitPrice, { route: direct ? "direct" : "gateway", cost, length: null });
       assert.equal(run.answer.ok, true, JSON.stringify(run.answer));
       assert.equal(run.admits.length, 1);
       near(run.admits[0].holdUsd, quote.holdUsd, "the cap's hold, as before");
       const turns = await run.turns();
       assert.equal(turns.length, 1, "booked once");
-      if (booked === null) {
-        assert.equal(turns[0].data.usd, null, "unknown, never its hold");
+      if (booked === "estimate") {
+        near(turns[0].data.usd, quote.holdUsd, "charged its estimate");
+        near(run.paid.spentUsd(), quote.holdUsd, "the run's spend counts it");
+        assert.equal(turns[0].data.awaitingCharge.ceilingUsd, turns[0].data.usd, "its receipt may lower it, never above it");
         assert.deepEqual(turns[0].data.awaitingCharge.limitUsd, quote.holdUsd, "its receipt names the reserved dollars");
         assert.equal(turns[0].data.awaitingCharge.unitLimit, quote.limits.unitLimit, "and its bound's units");
         assert.equal(turns[0].data.awaitingCharge.unitUsd, undefined, "no verified rate");
-        assert.equal(turns[0].data.awaitingCharge.ceilingUsd, undefined);
+        assert.equal((await run.reports()).length, 0, "fal's result stated nothing that lowers it");
       } else {
         near(turns[0].data.usd, booked, "booked");
         assert.equal(turns[0].data.awaitingCharge, undefined, "a known figure: no receipt, no second tools charge");
@@ -228,19 +242,35 @@ for (const [what, endpoint, unit, unitPrice, estimated, exact] of CASES) {
   }
 }
 
-test("built-in fal tool, fal's own queue: an estimated job with no cost and no collectable units ends absorbed, billed to no one; on the gateway, a known $0", async () => {
-  const direct = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct" });
+test("built-in fal tool, fal's own queue: an estimated job with no cost and no collectable units is billed its estimate, never absorbed; on the gateway, a known $0", async () => {
+  const direct = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: null });
   const [line] = await linesOf(direct.store);
-  assert.deepEqual({ absorbed: line.absorbed, billable: line.billable, usd: line.usd }, { absorbed: "cut_unpriced", billable: false, usd: null });
-  near(line.held_usd, 2.6, "its hold beside it, never its cost");
+  assert.deepEqual({ absorbed: line.absorbed, billable: line.billable }, { absorbed: undefined, billable: true });
+  near(line.usd, 2.6, "its estimate, billed");
   const gateway = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "gateway" });
   const [keyed] = await linesOf(gateway.store);
   assert.deepEqual({ absorbed: keyed.absorbed, usd: keyed.usd, on_model_key: keyed.on_model_key }, { absorbed: undefined, usd: 0, on_model_key: true }, "known: nothing held back for it");
 });
 
+for (const [resultCost, booked, reports] of [[0.5, 0.5, 1], [0, 0, 1], [9, 2.6, 0]]) {
+  test(`built-in fal tool on fal's own queue, LTX 2.5 fast left to the model, fal's result stating $${resultCost}: charged its estimate on the cap, then ${reports ? `lowered once to $${booked}` : "never raised past it"}`, async (t) => {
+    const kept = keptLines(t);
+    const run = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", resultCost, length: null });
+    assert.equal(kept.some((line) => line.includes("why=over_estimate")), reports === 0, `a bill above its estimate is logged: ${JSON.stringify(kept)}`);
+    assert.equal(run.answer.ok, true, JSON.stringify(run.answer));
+    near(run.admits[0].holdUsd, 2.6, "admitted at its estimate");
+    near((await run.turns())[0].data.usd, 2.6, "booked at its estimate first");
+    near(run.paid.spentUsd(), booked, reports ? "lowered to fal's bill" : "a bill above it: its estimate");
+    assert.equal((await run.reports()).length, reports);
+    await run.collect();
+    assert.equal((await run.reports()).length, reports, "collected again: one correction at most");
+    near(run.paid.spentUsd(), booked, "collected again");
+  });
+}
+
 for (const [route, booked] of [["gateway", 0], ["direct", null]]) {
   for (const lost of ["5xx", "thrown"]) {
-    test(`built-in fal tool (${route}), LTX 2.5 fast left to the model, its submit's answer lost (${lost}): never its hold, ${booked === null ? "unknown" : "a known $0 on the run's key"}; the duration named, its hold`, async () => {
+    test(`built-in fal tool (${route}), LTX 2.5 fast left to the model, its submit's answer lost (${lost}): ${booked === null ? "unknown, as any job's lost answer" : "a known $0 on the run's key"}; the duration named, unknown`, async () => {
       const left = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route, lost });
       assert.equal(left.answer.ok, false, JSON.stringify(left.answer));
       const turns = await left.turns();
@@ -253,33 +283,83 @@ for (const [route, booked] of [["gateway", 0], ["direct", null]]) {
   }
 }
 
+test("built-in fal tool on fal's own queue, LTX 2.5 fast left to the model: the length its output states lowers its estimate once, at the rate it was held at, never above it; Seedance's states none", async () => {
+  const five = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: 5 });
+  assert.equal(five.answer.ok, true, JSON.stringify(five.answer));
+  near((await five.turns())[0].data.usd, 2.6, "booked at its estimate first");
+  near(five.paid.spentUsd(), 0.65, "5 s at $0.13 a second, lowered from its estimate");
+  assert.deepEqual((await five.reports()).map((r) => r.data.usd), [0.65]);
+  await five.collect();
+  assert.equal((await five.reports()).length, 1, "collected again: one correction");
+  const long = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: 30 });
+  near(long.paid.spentUsd(), 2.6, "30 s past its 20 s bound: its estimate, never raised");
+  assert.equal((await long.reports()).length, 0);
+  const seedance = await builtIn(SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, { route: "direct", length: 5 });
+  const [held] = (await seedance.turns()).map((t) => t.data.usd);
+  near(seedance.paid.spentUsd(), held, "fal bills its tokens: a stated length is never read as them");
+  assert.equal((await seedance.reports()).length, 0);
+});
+
+// A job whose length arrives on a later collection by its id alone (its first read named none, ended pending past the
+// deadline, or failed with a 503): its receipt's length price lowers it the same, once, on this ledger or a fresh one
+// over the same store (a restart), and never on another run's.
+for (const first of ["no length", "pending", "503"]) {
+  test(`built-in fal tool on fal's own queue, LTX 2.5 fast left to the model, first read ${first}: a later collection by its id stating 5 s lowers $2.60 to $0.65 once; 30 s keeps it; another run lowers nothing`, async () => {
+    const run = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: null, ...(first === "no length" ? {} : { first }) });
+    if (first !== "no length") assert.equal(run.answer.ok, false, "its first read ends without a result");
+    const [turn] = (await run.turns()).map((t) => t.data);
+    near(turn.usd, 2.6, "charged its estimate");
+    assert.deepEqual({ ceilingUsd: turn.awaitingCharge.ceilingUsd, secondUsd: turn.awaitingCharge.secondUsd, leastSeconds: turn.awaitingCharge.leastSeconds }, { ceilingUsd: 2.6, secondUsd: 0.13, leastSeconds: 0 }, "its receipt carries its length price");
+    const other = memorySessionStore();
+    const otherPaid = await runCap({ sessions: other, capUsd: () => 50, modelOf: () => undefined }).tools(await other.open(TOOL_SESSION));
+    await run.collect(undefined, otherPaid, 5);
+    near(run.paid.spentUsd(), 2.6, "another run's collection of the same id lowers nothing here");
+    assert.equal(otherPaid.spentUsd(), 0, "nor books anything there");
+    assert.equal((await run.reports()).length, 0);
+    assert.equal((await run.collect(undefined, undefined, 5)).ok, true);
+    near(run.paid.spentUsd(), 0.65, "5 s at $0.13 a second");
+    await run.collect(undefined, undefined, 5);
+    await run.collect(undefined, await run.open(), 5);
+    assert.deepEqual((await run.reports()).map((r) => r.data.usd), [0.65], "once, collected again and after a restart too");
+    near((await run.open()).spentUsd(), 0.65, "a restart reads the same");
+    const long = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: null, ...(first === "no length" ? {} : { first }) });
+    await long.collect(undefined, undefined, 30);
+    near(long.paid.spentUsd(), 2.6, "30 s, past its bound: never raised");
+    assert.equal((await long.reports()).length, 0);
+  });
+}
+
 for (const route of ["gateway", "direct"]) {
-  test(`built-in fal tool (${route}), LTX 2.5 fast left to the model: fal's billed units alone, unverified, charge nothing, collected again too; the duration named stays at its hold`, async () => {
-    const left = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route, billed: "100" });
+  test(`built-in fal tool (${route}), LTX 2.5 fast left to the model: fal's billed units alone, unverified, lower nothing, collected again too; the duration named stays at its hold`, async () => {
+    const left = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route, billed: "100", length: null });
     assert.equal(left.answer.ok, true, JSON.stringify(left.answer));
     assert.equal(left.answer.billable_units, 100);
-    assert.equal((await left.turns())[0].data.usd, route === "direct" ? null : 0, route === "direct" ? "unknown" : "the gateway's: $0");
+    assert.equal((await left.turns())[0].data.usd, route === "direct" ? 2.6 : 0, route === "direct" ? "its estimate" : "the gateway's: $0");
     assert.equal((await left.collect("100")).ok, true);
-    assert.equal((await left.reports()).length, 0, "no report: units alone price nothing");
+    assert.equal((await left.reports()).length, 0, "no report: units alone lower nothing");
+    near(left.paid.spentUsd(), route === "direct" ? 2.6 : 0, "still its estimate");
     const named = await builtIn(LTX, { prompt: "a fox", duration: 20 }, "units", 0.01, { route, billed: "100" });
     near(named.paid.spentUsd(), 2.6, "at its hold, whatever units fal states, as before");
     assert.equal((await named.reports()).length, 0);
   });
 }
 
-test("built-in fal tool on fal's own queue, an endpoint whose units are verified: units at the bound fold once at the reserved dollars; past it, unknown; a later claim folds the same, once", async () => {
+test("built-in fal tool on fal's own queue, an endpoint whose units are verified: units under the bound lower its estimate once; at it or past it, its estimate; a later claim lowers the same, once", async () => {
   const verified = new Set([SEEDANCE_20]);
+  const under = await builtIn(SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, { route: "direct", billed: "100", verifiedUnits: verified });
+  assert.equal(under.answer.ok, true, JSON.stringify(under.answer));
+  const [receipt] = (await under.turns()).map((t) => t.data.awaitingCharge);
+  assert.deepEqual({ unitUsd: receipt.unitUsd, unitLimit: receipt.unitLimit, ceilingUsd: receipt.ceilingUsd }, { unitUsd: 0.0112, unitLimit: 425.25, ceilingUsd: receipt.limitUsd });
+  near(under.paid.spentUsd(), 1.12, "100 units at its rate, lowered from its estimate");
+  assert.equal((await under.reports()).length, 1);
+  await under.collect("10");
+  assert.equal((await under.reports()).length, 1, "collected again: one correction");
   const at = await builtIn(SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, { route: "direct", billed: "425.25", verifiedUnits: verified });
-  assert.equal(at.answer.ok, true, JSON.stringify(at.answer));
-  const [receipt] = (await at.turns()).map((t) => t.data.awaitingCharge);
-  assert.deepEqual({ unitUsd: receipt.unitUsd, unitLimit: receipt.unitLimit }, { unitUsd: 0.0112, unitLimit: 425.25 });
-  near(at.paid.spentUsd(), receipt.limitUsd, "at the bound: the reserved dollars");
-  assert.equal((await at.reports()).length, 1);
-  await at.collect("10");
-  assert.equal((await at.reports()).length, 1, "collected again: one correction");
+  near(at.paid.spentUsd(), receipt.limitUsd, "at the bound: its estimate, the reserved dollars");
+  assert.equal((await at.reports()).length, 0, "nothing below its estimate: no report");
   const over = await builtIn(SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, { route: "direct", billed: "425250", verifiedUnits: verified });
   assert.equal((await over.reports()).length, 0, "a raw token count, past the bound: no report");
-  assert.equal((await over.turns())[0].data.usd, null, "unknown");
+  near((await over.turns())[0].data.usd, receipt.limitUsd, "its estimate");
   const later = await builtIn(SEEDANCE_20, { prompt: "a fox" }, "1000 tokens", 0.0112, { route: "direct", verifiedUnits: verified });
   const next = await later.open();
   await later.collect("100", next);
@@ -297,7 +377,7 @@ const SEEDANCE = [
 ];
 const seedanceInput = (endpoint) => (endpoint.endsWith("image-to-video") ? { prompt: "a fox", image_url: IMAGE } : endpoint.endsWith("reference-to-video") ? { prompt: "a fox", image_urls: [IMAGE] } : { prompt: "a fox" });
 
-test("all 15 Seedance endpoints: left out or \"auto\" is estimated, its units alone unverified and unknown; the longest named is exact and booked at the same hold", async () => {
+test("all 15 Seedance endpoints: left out or \"auto\" is estimated and charged that estimate, its units alone unverified; the longest named is exact and booked at the same hold", async () => {
   assert.equal(SEEDANCE.length, 15);
   for (const [endpoint, longest] of SEEDANCE) {
     assert.equal(FAL_VERIFIED_UNITS.has(endpoint), false, endpoint);
@@ -309,8 +389,8 @@ test("all 15 Seedance endpoints: left out or \"auto\" is estimated, its units al
       assert.equal(left.unpriceable, undefined, `${endpoint}: ${left.unpriceable}`);
       near(left.holdUsd, named.holdUsd, `${endpoint} ${JSON.stringify(form.duration)}: the same hold as ${longest} s`);
       assert.equal(left.estimatedLengths, 1, endpoint);
-      assert.equal(left.chargeOf(completed({ video: { url: OUT, duration: 5 } })), null, endpoint);
-      assert.equal(left.chargeOf(completed({ video: { url: OUT, duration: 5 } }, { billable_units: 10 })), null, `${endpoint}: small units, unverified`);
+      near(left.chargeOf(completed({ video: { url: OUT, duration: 5 } })), named.holdUsd, endpoint);
+      near(left.chargeOf(completed({ video: { url: OUT, duration: 5 } }, { billable_units: 10 })), named.holdUsd, `${endpoint}: small units, unverified, lower nothing`);
     }
     assert.equal(named.estimatedLengths, undefined, endpoint);
     near(named.chargeOf(completed({ video: { url: OUT, duration: 5 } })), named.holdUsd, endpoint);
@@ -321,7 +401,7 @@ test("all 15 Seedance endpoints: left out or \"auto\" is estimated, its units al
 
 const OPERATOR = randomBytes(24).toString("hex");
 
-test("POST /v2/fal/quote: each estimated job's words start \"estimated: \" at the same figure as before; the duration named does not; a proxy charging on it books $0 for the estimate, never refusing it", { timeout: 120_000 }, async (t) => {
+test("POST /v2/fal/quote: each estimated job's words start \"estimated: \" at the same figure as before; the duration named does not; a proxy charging the estimate books it once, never refusing it", { timeout: 120_000 }, async (t) => {
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "ops", token: OPERATOR }] });
   const quote = async (endpoint, input, unit, unitPrice) => {
     const res = await fetch(`${server.url}/v2/fal/quote`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${OPERATOR}` }, body: JSON.stringify({ endpoint, input, price: { unit, unit_price: unitPrice } }) });
@@ -334,12 +414,12 @@ test("POST /v2/fal/quote: each estimated job's words start \"estimated: \" at th
     assert.ok(held.words.startsWith("estimated: "), `${what}: ${held.words}`);
     const { holdUsd } = await meterQuote("run_model", endpoint, estimated, unit, unitPrice);
     near(held.usd, holdUsd, `${what}: the quote's figure is the hold`);
-    // The proxy reads "estimated:" as a hold, never a charge: it states $0 for the job, and the run books $0 once.
-    const replay = await builtIn(endpoint, estimated, unit, unitPrice, { cost: held.words.startsWith("estimated:") ? "0" : String(held.usd) });
+    // The proxy charges the estimate the quote names and states it for the job: the run books it once.
+    const replay = await builtIn(endpoint, estimated, unit, unitPrice, { cost: String(held.usd) });
     assert.equal(replay.answer.ok, true, `${what}: ${JSON.stringify(replay.answer)}`);
-    assert.equal(replay.paid.spentUsd(), 0, what);
+    near(replay.paid.spentUsd(), held.usd, what);
     assert.equal((await replay.collect()).ok, true, `${what}: collected again`);
-    assert.equal(replay.paid.spentUsd(), 0, `${what}: collected again`);
+    near(replay.paid.spentUsd(), held.usd, `${what}: collected again`);
     assert.equal((await replay.turns()).length, 1, `${what}: booked once`);
     if (!exact) continue;
     const priced = await quote(endpoint, exact, unit, unitPrice);
