@@ -11,6 +11,7 @@ import { readAheadFallbacks } from "../dist/read-ahead.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 const runId = "run-1";
 const key = "first-receipt";
 const other = "second-receipt";
@@ -147,4 +148,66 @@ for (const [scenario, childUsd, expected] of [
     assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5,
       ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) })));
   }
+});
+
+// A fal job charged at its quote keeps a priced receipt (its ceiling, the charge). Another receipt's report never lands on
+// it: the runner commits nothing for the source and refuses the delivery, so the child's ledger writes nothing on the job
+// either (charge_misdirected). The run's cap and the runner's ledger then count what main counts, where the job had no
+// receipt: the job at its charge (or its own lower report), the source at its hold. The child here books its own figure,
+// as in the rows above. An unknown destination keeps the mismatch above, at main's figures.
+const B = "priced-receipt";
+const C = "unknown-receipt";
+for (const [scenario, o, want] of [
+  ["redirect onto it, child 1.5", { to: B, child: 1.5 }, { cap: 4, runner: 4, fal: 2, misdirected: 1 }],
+  ["source held 1, report 0.9: redirect onto it, child 0.9", { to: B, child: 0.9, hold: 1, report: 0.9 }, { cap: 3, runner: 3, fal: 2, misdirected: 1 }],
+  ["source held 3: redirect onto it, child 1.5", { to: B, child: 1.5, hold: 3 }, { cap: 5, runner: 5, fal: 2, misdirected: 1 }],
+  ["redirect onto it, child 3 (at or above its charge)", { to: B, child: 3 }, { cap: 4, runner: 4, fal: 2, misdirected: 1 }],
+  ["the child acknowledges the source's report on it, writing nothing", { ackOn: B, child: 1.5 }, { cap: 4, runner: 4, fal: 2, misdirected: 1 }],
+  ["redirect onto it, then its own report 0.5", { to: B, child: 1.5, ownAfter: 0.5 }, { cap: 2.5, runner: 2.5, fal: 0.5, misdirected: 1 }],
+  ["its own report 0.5, then a redirect onto it", { to: B, child: 1.5, ownBefore: 0.5 }, { cap: 2.5, runner: 2.5, fal: 0.5, misdirected: 0 }],
+  // Once lowered, the job keeps no receipt the runner holds: an acknowledgement naming it is the mismatch above, whose
+  // split (the source at its hold in the cap, at the runner's report in its ledger) main has for the same acknowledgement.
+  ["its own report 0.5, then the child acknowledges the source's report on it", { ackOn: B, child: 1.5, ownBefore: 0.5 }, { cap: 2.5, runner: 2, fal: 0.5, misdirected: 0 }],
+  // Main's figures for an unknown destination, unchanged here.
+  ["source held 1, report 0.9: redirect onto an unknown receipt, child 0.9", { to: C, child: 0.9, hold: 1, report: 0.9 }, { cap: 3.9, runner: 4.9, fal: 2, misdirected: 0 }],
+]) test(`a priced fal job and another receipt's report: ${scenario}`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const logs = [];
+  const ledger = runnerLedger(store, claim, 40, (line) => logs.push(line));
+  const both = ledger.over(paid);
+  await both.admit({ id: key, name: "render", basis: "estimate", holdUsd: o.hold ?? 2, chargedBy: "other", reported: true });
+  await both.settle(key, null, { awaitingCharge: { key } });
+  await both.admit({ id: B, name: "fal fal-ai/flux/schnell", basis: "quote", holdUsd: 2, chargedBy: "fal" });
+  await both.settle(B, 2, { awaitingCharge: { key: B, unitUsd: 2 / 764, ceilingUsd: 2 } });
+  if (o.to === C) {
+    await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+    await both.settle(C, null, { awaitingCharge: { key: C } });
+  }
+  const own = (usd) => both.amend(B, (_unit, _receipt, ceiling) => (ceiling === undefined ? undefined : usd));
+  if (o.ownBefore !== undefined) assert.equal(await own(o.ownBefore), o.ownBefore);
+  if (o.to) await ledger.over({ ...paid, amend: (_, price) => paid.amend(o.to, async (unit, matched, ceiling) => { await price(unit, matched, ceiling); return o.child; }) }).amend(key, () => o.report ?? 1.5);
+  if (o.ackOn) await ledger.over({ ...paid, amend: async (_, price) => { await price(undefined, o.ackOn); return o.child; } }).amend(key, () => o.report ?? 1.5);
+  if (o.ownAfter !== undefined) assert.equal(await own(o.ownAfter), o.ownAfter);
+  const records = await sessions.read(TOOL_SESSION);
+  const onB = records.filter((r) => r.kind === "runner.charge" && r.data.key === B).map((r) => r.data.usd);
+  assert.deepEqual(onB, [o.ownBefore ?? o.ownAfter].filter((usd) => usd !== undefined), "only the job's own report is written on it");
+  assert.equal(logs.filter((s) => s.includes("event=charge_misdirected")).length, want.misdirected);
+  near(paid.spentUsd(), want.cap, "the run's cap");
+  near(await ledger.spentUsd(), want.runner, "the runner's ledger");
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const row of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...records]) {
+    const conversationId = row.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...row } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lines } = await runUsageOverStore(store, runId);
+  const fal = lines.find((line) => line.charged_by === "fal");
+  assert.deepEqual([fal.usd, fal.billable, fal.absorbed], [want.fal, true, undefined], "the job at its charge or its own report");
 });
