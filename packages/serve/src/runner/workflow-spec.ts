@@ -955,6 +955,7 @@ function reservedBooking(held: Reservation): PaidBooking {
       return undefined;
     },
     settle: async (_id, usd, options) => settleReservation(held, usd, options),
+    rememberCharge: async (_id, receipt) => held.paid.rememberCharge?.(held.id, receipt),
     amend: async (key, price) => held.paid.amend?.(key, price),
   };
 }
