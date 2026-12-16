@@ -2909,7 +2909,8 @@ shape). A call node naming a tool the table cannot run that way is refused befor
 loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare name goes under `media/`), so `..`, an
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
-declared type and the path's extension agree (`media/card.png`, never `media/card`); any other type only to a path whose
+declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
 extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
