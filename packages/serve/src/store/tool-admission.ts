@@ -415,6 +415,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         requireThat(item && item.input_digest === event.input_digest && item.quote_id === event.quote_id
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
         requireThat(validId(event.record_id) && (event.actual_provider_micros == null || amount(event.actual_provider_micros)));
+        if (event.outcome === "metered") requireThat(event.actual_provider_micros != null, "invalid metered receipt");
         if (event.outcome === "credited") requireThat(amount(event.credit_provider_micros!) && event.credit_provider_micros! > 0);
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);

@@ -324,6 +324,41 @@ for (const status of [409, 422]) test(`a ${status} is parked without starving th
   assert.deepEqual(posts, ["slot", "z"]);
 });
 
+test("protected unpriced web requests need a billing source before dispatch", async t => {
+  const { direct, paid, assessed, booked } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
+  const { parallelExtract, PARALLEL_SEARCH_URL } = await import("../../web/dist/providers/parallel.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  let sends = 0;
+  const send = async () => { sends++; return Response.json({}); };
+  const pay = webPay(web, false);
+  const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000,
+    refuseOn: [], feeOf: () => undefined }, send, pay);
+  const parallel = parallelExtract("example", send, pay);
+  await assert.rejects(bookedIn({ call: "unknown", paid }, () => client.post("/unknown", {})), /billed figure/);
+  await assert.rejects(bookedIn({ call: "search", paid }, () => parallel.post(PARALLEL_SEARCH_URL, { mode: "unknown" })), /billed figure/);
+  assert.equal(sends, 0);
+  assert.deepEqual(assessed, []);
+  assert.deepEqual(booked, []);
+});
+
+test("a protected unpriced web reply missing its expected bill remains uncertain", async t => {
+  const { direct, paid, events, booked } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000,
+    refuseOn: [], feeOf: () => undefined, billedOf: () => undefined },
+    async () => Response.json({ result: "saved" }), webPay(web, false));
+  const reply = await bookedIn({ call: "missing", paid }, () => client.post("/unknown", {}));
+  assert.deepEqual(await reply.json(), { result: "saved" });
+  assert.deepEqual(events.map(e => e.outcome), ["uncertain"]);
+  assert.equal(booked.some(b => b.amount !== undefined), false);
+});
+
 test("web uses provider costs before the local multiple and hold clamp", async t => {
   const { direct, paid, booked, events } = await fixture(t);
   const { bindDirectWeb, webPay } = await import("../dist/web-run.js");

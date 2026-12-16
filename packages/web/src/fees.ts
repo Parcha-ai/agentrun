@@ -17,8 +17,8 @@ export const PARALLEL_EXTRACT_USD = 0.001;
  *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
  *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
  *  sent at no more than that buys (Pay). */
-/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0 and sent all the same: never refused
- *  for want of a price. Its charge is twice what its provider's answer says it billed, where it says, else $0 (absorbed),
+/** `unpriced`: the request has no price here (keyed.ts), so it is handed to Pay at $0.
+ *  If admitted, its local charge is twice what its provider's answer says it billed, where it says, else $0 (absorbed),
  *  each said in a warn line (unpricedCost). */
 export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string }; unpriced?: true };
 
@@ -284,9 +284,10 @@ export const settledCharge = (sent: Sent, heldUsd: number): Charge =>
  *  `send` is told what the cap held: `fee.usd`, or, for a fee with a `least`, less (what the cap had left); it sends no
  *  more than that buys, and its charge is never above it. A send that throws throws, its hold standing. */
 /** Optional request identity for hosts that bind payment to the exact provider input.
+ * reportsBilled means this route has a reader for the provider's bill. A particular reply can still omit it.
  * Do not persist the body in a fee or receipt. */
 export type Pay = (fee: Fee, send: (heldUsd: number) => Promise<Sent>,
-  request?: { path: string; body: unknown; signal?: AbortSignal }) => Promise<Charge>;
+  request?: { path: string; body: unknown; signal?: AbortSignal; reportsBilled?: true }) => Promise<Charge>;
 /** No cap: the request is sent as it is, held at its price; one with no price here (Fee.unpriced) too, at $0, and
  *  charged as its send says (unpricedCost). */
 export const unmetered: Pay = async (fee, send) => settledCharge(await send(fee.usd), fee.usd);

@@ -244,6 +244,9 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
         (fee.by === "jev" && handedKeyOf(env, JEV_KEY_ENV) === undefined)) {
       throw new PaidRefused("Web admission unavailable for this route.");
     }
+    if (fee.unpriced && !request.reportsBilled) {
+      throw new PaidRefused("Unpriced web requests require a provider that reports a billed figure.");
+    }
     const { call, ordinal, paid } = webSlot();
     const call_id = "web-" + digest([call, ordinal]);
     const signal = request.signal ?? new AbortController().signal;
@@ -263,6 +266,11 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           const billed = "billed" in sent && sent.billed;
           const stated = billed ? sent.providerUsd ?? (fee.unpriced ? undefined : sent.cost?.usd ?? fee.usd) : 0;
           const actual = stated !== undefined && Number.isFinite(stated) && stated >= 0 ? Math.round(stated * 1e6) : null;
+          if (actual === null || !Number.isSafeInteger(actual)) {
+            // Preserve the answer and the hold until provider evidence resolves the charge.
+            await tools.journal.record(observation(c, "uncertain"));
+            return { kind: "held" as const, usd: fee.usd };
+          }
           if (billed) await booking.settle(call_id, Math.round(settledUsd(sent, fee.usd) * 1e6));
           else await booking.release();
           await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),

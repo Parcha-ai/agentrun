@@ -65,8 +65,9 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
   return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf,
-    billedOf(path, json) {
-      const count = path === "/v1/extract" ? parallelExtractBilled(json) : undefined;
+    billedPaths: ["/v1/extract"],
+    billedOf(_path, json) {
+      const count = parallelExtractBilled(json);
       return count === undefined ? undefined : parallelExtractFee(count).usd;
     }, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
 }

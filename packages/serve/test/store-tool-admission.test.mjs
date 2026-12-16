@@ -96,6 +96,18 @@ test("one winner across connections, crash after consumption never reopens an un
   await assert.rejects(next.retire(candidate, await reclaim(), "stale_quote"), /proof/);
 });
 
+test("a direct metered receipt requires an actual provider amount, including an explicit zero", async t => {
+  const { journal } = await scenario(t);
+  const c = await ready(journal, "unknown");
+  assert.ok((await journal.claim(c, read, current)).won);
+  const event = { ...evidence("metered", c), call_id: c.call_id, quote_id: c.quote_id, sequence: 1 };
+  for (const actual_provider_micros of [null, undefined]) {
+    await assert.rejects(journal.record({ ...event, actual_provider_micros }), /invalid metered receipt/);
+  }
+  assert.deepEqual(await journal.pending(c), []);
+  assert.deepEqual(await journal.record({ ...event, actual_provider_micros: 0 }), { ...event, actual_provider_micros: 0 });
+});
+
 test("receipts survive reclaim, redeliver in sequence and deduplicate by source before numbering", async (t) => {
   const { journal, restart, reclaim } = await scenario(t);
   const candidate = await ready(journal);
