@@ -58,14 +58,14 @@ test("direct page refusal logs a public location without page text, URL extras o
   for (const mode of ["shadow", "gate"]) {
     const web = webOf(run({ AGENTRUN_PAGE_GUARD: mode }));
     const { events } = await logged(async () => {
-      for (const url of ["https://user:label@public.example/notes?q=EXTRA#FRAGMENT", "data:text/plain,EXTRA"]) {
+      for (const url of ["https://PROFILE@public.example/notes?q=EXTRA#FRAGMENT", "data:text/plain,EXTRA"]) {
         await web.guardRead({ url, text: "PAGE-A" });
       }
     });
     assert.equal(events.length, 2);
     assert.match(events[0], /url_host=public\.example url_path=\/notes(?:\s|$)/);
     assert.doesNotMatch(events[1], /url_host|url_path/);
-    assert.doesNotMatch(events.join(" "), /EXTRA|FRAGMENT|PAGE-A|user:label/);
+    assert.doesNotMatch(events.join(" "), /EXTRA|FRAGMENT|PAGE-A|PROFILE/);
   }
 });
 
