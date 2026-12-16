@@ -64,7 +64,7 @@ function source(v: unknown): MediaSource {
 // Reuse web_save's signature and alias checks, including for octet-stream downloads.
 function mediaType(bytes: Uint8Array, declared: string): string {
   const audio = /^audio\//i.test(declared) || Buffer.from(bytes.subarray(8, 11)).toString("latin1").match(/^M4[AB]$/);
-  for (const ext of ["png", "jpg", "webp", "gif", audio ? "m4a" : "mp4", "wav", "mp3", "ogg", "webm", "glb"]) {
+  for (const ext of ["png", "jpg", "webp", "gif", audio ? "m4a" : "mp4", "wav", "mp3", "ogg", "flac", "aac", "webm", "glb"]) {
     const checked = typeFor(bytes, declared, "file." + ext);
     if ("type" in checked) return checked.type;
   }

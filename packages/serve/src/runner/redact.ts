@@ -864,3 +864,12 @@ export function headCut(cut: Redact, text: string, keep: number): string {
   if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
   return `${out.slice(0, shown)}${leftOutNote(bytesOf(text))}`;
 }
+
+/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
+ *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
+ *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
+ *  before: a cut finds a held value as the run wrote it, and a value holding a character JSON leaves raw (U+2028, DEL,
+ *  C1) is not found once escaped, so the whole line would be redacted. */
+export function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
+}

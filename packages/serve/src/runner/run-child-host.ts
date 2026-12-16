@@ -48,7 +48,7 @@ import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
+import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
@@ -1911,7 +1911,8 @@ export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: 
 export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined, reaper?: Promise<readonly string[] | undefined>, deaths: RunDeaths = new RunDeaths(options.deathResumes)): Loop {
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
-  const log = (line: string) => options.log(headCut(cut, line, SHOWN_HEAD_CHARS));
+  // A line that holds a run's text, the run's own lines among them, is cut to its shown head, then written as one line.
+  const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)));
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
@@ -2368,6 +2369,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
           const resultCheck = await webCheckFor(deps);
+          // A log line the run's process posts that is not text is not written: said once a run, and never read (its
+          // toString may be a handle into that process).
+          let notText = false;
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":
@@ -2388,7 +2392,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 keeps = args[1] === true;
                 return undefined;
               case "log":
-                return void log(String(args[0]));
+                if (typeof args[0] === "string") return void log(args[0]);
+                if (!notText) log(`run ${claim.runId}: its process posted a log line that is not text`);
+                notText = true;
+                return undefined;
               case "webHold":
                 return void noteHold(args[0]);
               case "fetchBudget":

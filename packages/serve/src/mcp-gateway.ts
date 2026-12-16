@@ -35,7 +35,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, falResultParts, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, falReceiptEndpoints, falResultParts, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -443,6 +443,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  another account connects again, so no session made as one account carries another's calls. */
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
+  const receiptEndpoints = falReceiptEndpoints();
   const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
@@ -690,8 +691,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!moderation || moderation.mode === "off") return;
       let suffix = "";
       if (fal && !isError) {
-        const primary = falResultParts(tool.name, text, project?.localRejections);
-        const secondary = extra ? falResultParts(tool.name, extra, project?.localRejections) : undefined;
+        const matchesEndpoint = receiptEndpoints(server, tool.name, args, project?.indices);
+        const primary = falResultParts(tool.name, text, matchesEndpoint, project?.localRejections);
+        const secondary = extra ? falResultParts(tool.name, extra, matchesEndpoint, project?.localRejections) : undefined;
         const pending = [...new Set([primary.pending, secondary?.pending].filter(Boolean))].join("\n");
         if (pending) {
           text = primary.text;
