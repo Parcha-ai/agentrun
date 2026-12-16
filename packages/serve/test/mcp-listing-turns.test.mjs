@@ -1,15 +1,15 @@
 // The listing worker (mcp-listing-pool.ts) is shared by every workspace. Light checks are taken ahead of heavy ones, and
 // each kind in turns by workspace: heavy listings of any number of workspaces delay a light save by at most the one check
-// the worker holds, a listing estimated at milliseconds never waits for the worker at all, one estimated past
-// MAX_CHECK_MS is refused before it is queued, and a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running
-// has one more refused at once. Listings are checked as listServer has them checked, with what
+// the worker holds, a listing estimated at milliseconds never waits for the worker at all, a check stops at
+// LISTING_CHECK_MS whatever its listing, and a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running has
+// one more refused at once (429), a request listing many servers holding LISTINGS_AT_ONCE of them. Listings are checked as listServer has them checked, with what
 // the listing has left of its 30 s; no network. Every key-shaped text here is put together at run time.
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 
-const { INLINE_CHECK_MS, LIGHT_CHECK_MS, MAX_CHECK_MS, checkEstimateOf, listingKeep, unechoedOff } = await import("../dist/mcp-probe.js");
-const { LIGHT_TURN_MS, LISTING_CHECK_MS, LISTING_CHECKS_PER_WORKSPACE, listingCheck } = await import("../dist/mcp-listing-pool.js");
+const { INLINE_CHECK_MS, LIGHT_CHECK_MS, checkEstimateOf, listingKeep, unechoedOff } = await import("../dist/mcp-probe.js");
+const { LIGHT_TURN_MS, LISTING_CHECK_MS, LISTING_CHECKS_PER_WORKSPACE, LISTINGS_AT_ONCE, inListingTurns, listingCheck } = await import("../dist/mcp-listing-pool.js");
 const { inWorkspace } = await import("../dist/workspace-scope.js");
 const { valueMatcher } = await import("../dist/redact/secrets.js");
 
@@ -23,7 +23,7 @@ const listing = (...tools) => ({ protocol: "2026-07-28", server_info: { name: "f
 /** Where unechoedOff checks `listed` for `sent`, by its estimate. */
 const pathOf = (listed, sent = SENT) => {
   const estimate = checkEstimateOf(listed, sent);
-  return estimate <= INLINE_CHECK_MS ? "inline" : estimate > MAX_CHECK_MS ? "refused" : estimate < LIGHT_CHECK_MS ? "light" : "heavy";
+  return estimate <= INLINE_CHECK_MS ? "inline" : estimate < LIGHT_CHECK_MS ? "light" : "heavy";
 };
 
 /** Strings of every escape the matcher reads a text through, `bytes` of them in all, split over `tools` tools: the
@@ -53,7 +53,7 @@ const outcome = (work) => {
   const started = performance.now();
   return work().then(
     (value) => ({ ok: true, ms: performance.now() - started, value }),
-    (error) => ({ ok: false, ms: performance.now() - started, code: error.code, message: error.message }),
+    (error) => ({ ok: false, ms: performance.now() - started, code: error.code, status: error.status, headers: error.headers, extra: error.extra, message: error.message }),
   );
 };
 
@@ -85,14 +85,17 @@ test("a slow listing does not delay another workspace's save: six slow checks of
   assert.deepEqual(slowSaves.filter((one) => /waited/.test(one.message ?? "")), []);
 });
 
-test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running has one more refused at once, in words with no value; another workspace's is answered", async () => {
+test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running has one more refused at once, as one to send again (429, Retry-After), in words naming the limit and no value; another workspace's is answered", async () => {
   const slow = escapedListing(16 * 2 ** 10, 2);
   assert.equal(pathOf(slow), "light");
   const held = Array.from({ length: LISTING_CHECKS_PER_WORKSPACE }, () => outcome(() => inWorkspace("ws-c", () => unechoedOff(slow, SENT, undefined, LEFT))));
   const one = await outcome(() => inWorkspace("ws-c", () => unechoedOff(slow, SENT, undefined, LEFT)));
   assert.equal(one.ok, false);
-  assert.equal(one.code, "upstream_failed");
-  assert.equal(one.message, `The MCP server's listing could not be checked: ${LISTING_CHECKS_PER_WORKSPACE} other listings are already waiting for theirs. Try again.`);
+  assert.equal(one.code, "rate_limited");
+  assert.equal(one.status, 429);
+  assert.deepEqual(one.headers, { "retry-after": "3" });
+  assert.equal(one.extra.retry_after_ms, 3_000);
+  assert.equal(one.message, `This workspace already has ${LISTING_CHECKS_PER_WORKSPACE} MCP server listings being checked, the most it can have at once: try again in 3 s.`);
   assert.equal(holdsToken(one.message), false);
   assert.ok(one.ms < 500, `refused at once: ${one.ms.toFixed(0)} ms`);
   const other = await outcome(() => inWorkspace("ws-d", () => unechoedOff(slow, SENT, undefined, LEFT)));
@@ -196,7 +199,7 @@ test("a workspace's checks waiting when its first is taken still count toward it
   await held;
   await new Promise((settle) => setImmediate(settle));
   const one = await outcome(() => inWorkspace("ws-s", () => unechoedOff(slow, SENT, undefined, LEFT)));
-  assert.equal(one.code, "upstream_failed", "refused, not taken in");
+  assert.equal(one.code, "rate_limited", "refused, not taken in");
   assert.ok(one.ms < 500, `refused at once: ${one.ms.toFixed(0)} ms`);
   assert.deepEqual((await Promise.all(s)).map((check) => check.ok), Array(LISTING_CHECKS_PER_WORKSPACE).fill(true));
 });
@@ -254,35 +257,54 @@ test("heavy checks are not held back for good: with light checks always waiting,
   assert.ok(left > 0, "answered while light checks were still waiting");
 });
 
-test("a listing estimated past MAX_CHECK_MS is refused at once, before it is queued, in words with no value; granting a named tool checks only that one", async () => {
-  assert.equal(listingCheck.maxEstimateMs, MAX_CHECK_MS);
-  const big = escapedListing(400 * 2 ** 10, 8);
-  assert.equal(pathOf(big), "refused");
+test("a check stops at LISTING_CHECK_MS whatever its listing: refused in words with no value, its worker let go and the next check answered; granting a named tool checks only that one", async () => {
+  // Strings of every escape the matcher reads through, 1 MiB over 8 tools: a check of several seconds alone.
+  const big = escapedListing(2 ** 20, 8);
+  assert.equal(pathOf(big), "heavy");
+  listingCheck.ms = LISTING_CHECK_MS;
   const started = performance.now();
   const error = await inWorkspace("ws-big", () => unechoedOff(big, SENT, undefined, LEFT)).then(() => undefined, (failed) => failed);
   const ms = performance.now() - started;
-  assert.equal(error?.code, "input_invalid");
-  assert.equal(error.extra?.fields?.[0]?.reason, "too_large_to_check");
-  assert.match(error.message, /^This server's listing is too large to check: \d+ KiB of tools against 1 KiB of header values\. Grant named tools, so only those are checked, or send shorter headers\.$/);
+  assert.equal(error?.code, "upstream_failed");
+  assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
   assert.equal(holdsToken(`${error.message} ${error.stack}`), false);
-  assert.ok(ms < 1_000, `refused at once: ${ms.toFixed(0)} ms`);
+  assert.ok(ms < LISTING_CHECK_MS + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
+  const next = await outcome(() => inWorkspace("ws-big", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, LEFT)));
+  assert.ok(next.ok, next.message);
   const keep = listingKeep("big", ["mcp:big/t3"]);
-  assert.ok(checkEstimateOf(big, SENT, keep) < LIGHT_CHECK_MS, "the one granted tool is a light check");
+  assert.ok(checkEstimateOf(big, SENT, keep) < checkEstimateOf(big, SENT) / 4, "only the granted tool is checked");
   const named = await inWorkspace("ws-big", () => unechoedOff(big, SENT, keep, LEFT));
   assert.deepEqual(named.tools.map((tool) => tool.name), ["t3"]);
+});
+
+test("a request listing many servers holds LISTINGS_AT_ONCE of its workspace's checks: two such requests both finish, a third is refused at once (429) and sent again finishes", async () => {
+  const slow = escapedListing(48 * 2 ** 10, 2);
+  assert.equal(pathOf(slow), "light");
+  const servers = Array.from({ length: 12 }, (_, at) => at);
+  const listing = (workspace, name) => inWorkspace(workspace, () => inListingTurns(servers, async () => { await unechoedOff(slow, SENT, undefined, LEFT); })).then(() => ({ name, ok: true }), (error) => ({ name, code: error.code, status: error.status, headers: error.headers }));
+  const a = listing("ws-fan", "a");
+  const b = listing("ws-fan", "b");
+  await sleep(100);
+  const c = await listing("ws-fan", "c");
+  assert.deepEqual(c, { name: "c", code: "rate_limited", status: 429, headers: { "retry-after": "3" } });
+  // A single check of the workspace is refused the same way while the two hold its checks; another workspace's is not.
+  const single = await outcome(() => inWorkspace("ws-fan", () => unechoedOff(slow, SENT, undefined, LEFT)));
+  assert.equal(single.code, "rate_limited");
+  assert.ok((await outcome(() => inWorkspace("ws-other", () => unechoedOff(slow, SENT, undefined, LEFT)))).ok);
+  assert.deepEqual(await Promise.all([a, b]), [{ name: "a", ok: true }, { name: "b", ok: true }]);
+  assert.deepEqual(await listing("ws-fan", "c"), { name: "c", ok: true });
+  assert.equal(LISTINGS_AT_ONCE * 2, LISTING_CHECKS_PER_WORKSPACE);
 });
 
 test("the header values count toward where a listing is checked: one checked inline against a bearer token goes to the worker against eight long values", async (t) => {
   const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
   assert.equal(pathOf(small), "inline");
   assert.equal(pathOf(small, long), "light");
-  // Each value past the first counts too, however short: a listing queued against a bearer token is too large to check
-  // against eight of them.
-  const mid = escapedListing(200 * 2 ** 10, 4);
+  // Each value past the first counts too, however short: a listing light against a bearer token is heavy against eight.
+  const mid = escapedListing(56 * 2 ** 10, 2);
   const eight = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN.slice(0, 20)}${at}`);
-  assert.equal(pathOf(mid), "heavy");
-  assert.equal(pathOf(mid, eight), "refused");
-  await assert.rejects(unechoedOff(mid, eight, undefined, LEFT), (error) => error.code === "input_invalid" && error.extra?.fields?.[0]?.reason === "too_large_to_check");
+  assert.equal(pathOf(mid), "light");
+  assert.equal(pathOf(mid, eight), "heavy");
   listingCheck.ms = LISTING_CHECK_MS;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(256 * 2 ** 10, 4), SENT, undefined, LEFT)));

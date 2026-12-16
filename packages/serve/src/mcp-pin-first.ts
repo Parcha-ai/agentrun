@@ -11,6 +11,8 @@ import { nativeOf } from "./native/binding.js";
 import { sdkOf } from "./sdk/runs.js";
 import type { McpTool } from "@parcha/agentrun-kernel";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { ApiError } from "./errors.js";
+import { inListingTurns } from "./mcp-listing-pool.js";
 import type { OAuthNetwork } from "./mcp-oauth.js";
 import { boundTool } from "./mcp-probe.js";
 import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-store.js";
@@ -58,12 +60,15 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   if (!granted.length) return undefined;
   const listings = new Map<string, NonNullable<PinListing>>();
   try {
-    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
+    // A few servers at a time (inListingTurns), as a save lists them.
+    await inListingTurns([...new Set(granted.map((tool) => mcpServerOf(tool)!))], async (server) => {
       const listing = await deps.pinListing(server, granted);
       if (!listing) throw new Error(`${server} is no longer saved`);
       listings.set(server, listing);
-    }));
-  } catch {
+    });
+  } catch (error) {
+    // The workspace's other listings hold its checks: a start to send again (429, Retry-After), never a run refused.
+    if (error instanceof ApiError && error.code === "rate_limited") throw error;
     return undefined;
   }
   let pin: McpPin;

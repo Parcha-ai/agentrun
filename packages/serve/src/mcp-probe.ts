@@ -11,7 +11,7 @@ import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { type Held, heldIn } from "./mcp-listing-check.js";
-import { heldOffPath, listingCheck } from "./mcp-listing-pool.js";
+import { heldOffPath } from "./mcp-listing-pool.js";
 import { bareToken, capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
 import { MIN_SECRET } from "./redact/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
@@ -580,8 +580,8 @@ export function unechoed(whole: Listed, values: readonly string[], keep?: Keep):
  *  value's letters, 4-byte UTF-8, schemas nested 64 deep, thousands of tiny tools, strings that start like a value sent or
  *  hold its pieces, and prose; against 1 to 8 values of 27 to 8,000 bytes. The estimate is at or above every shape
  *  measured (the closest, escapes at load 150, measured 0.92 of it), and is in bytes, so the same listing gets the same
- *  answer however busy the host; a check that runs past its estimate is still stopped at mcp-listing-pool.ts
- *  LISTING_CHECK_MS. */
+ *  answer however busy the host. It picks where a check runs; mcp-listing-pool.ts LISTING_CHECK_MS stops one that runs
+ *  long. */
 const CHECK_MS_PER_KIB = 7;
 const CHECK_MS_PER_KIB_PER_MORE_VALUE = 0.75;
 const CHECK_MS_PER_KIB_PER_VALUE_KIB = 1.25;
@@ -593,10 +593,6 @@ export const INLINE_CHECK_MS = 25;
  *  It covers the listings of real servers measured, against a bearer token: 40 tools of 62 KB, GitHub's size, estimate
  *  431 ms, and the largest real schema in the tests (57 KB, one tool) 395 ms: about 70 KiB of listing in all. */
 export const LIGHT_CHECK_MS = 500;
-/** Past this estimated, a listing is not checked: refused at once (422 too_large_to_check), before it takes the listing
- *  worker. About 285 KiB of listing against one bearer token; 22 KiB against the most header values a server takes. */
-export const MAX_CHECK_MS = 2_000;
-
 /** The time a check of `listingBytes` against `values` header values of `valueBytes` in all is estimated to take (ms). */
 export const checkEstimateMs = (listingBytes: number, values: number, valueBytes: number): number =>
   (listingBytes / 1024) *
@@ -610,19 +606,16 @@ export function checkEstimateOf(whole: Listed, values: readonly string[], keep?:
 }
 
 /** unechoed, with the listing read where its estimated time (checkEstimateMs) puts it: at most INLINE_CHECK_MS, on the
- *  caller's thread; past MAX_CHECK_MS, nowhere (refused, 422 input_invalid, too_large_to_check); else off the request path
- *  (mcp-listing-pool.ts heldOffPath), light under LIGHT_CHECK_MS, and refused, 424 upstream_failed, when its check does
- *  not finish in time: within `timeMs` (what the listing has left) waiting for the listing worker and running, and within
- *  mcp-listing-pool.ts listingCheck.ms running. */
+ *  caller's thread; else off the request path (mcp-listing-pool.ts heldOffPath), light under LIGHT_CHECK_MS, and refused,
+ *  424 upstream_failed, when its check does not finish in time: within `timeMs` (what the listing has left) waiting for
+ *  the listing worker and running, and within mcp-listing-pool.ts listingCheck.ms running. The estimate reads the slowest
+ *  shapes, and prose is many times quicker, so a large listing is never refused for its estimate alone: the run's
+ *  ceiling bounds the worker's time. */
 export async function unechoedOff(whole: Listed, values: readonly string[], keep?: Keep, timeMs?: number): Promise<Listed> {
   const chosen = selected(whole, values, keep);
   if (!chosen.sent.length) return chosen.listed;
   const estimate = checkEstimateMs(chosen.bytes, chosen.sent.length, chosen.valueBytes);
   if (estimate <= INLINE_CHECK_MS) return settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep);
-  if (estimate > listingCheck.maxEstimateMs) {
-    const kib = (bytes: number) => Math.ceil(bytes / 1024);
-    throw invalid([{ field: "url", reason: "too_large_to_check", message: `This server's listing is too large to check: ${kib(chosen.bytes)} KiB of tools against ${kib(chosen.valueBytes)} KiB of header values. Grant named tools, so only those are checked, or send shorter headers.` }]);
-  }
   return settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs, estimate < LIGHT_CHECK_MS ? "light" : "heavy"), keep);
 }
 

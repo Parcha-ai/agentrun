@@ -1,7 +1,6 @@
 // A listing is checked off the request path: a save's or a registry's listing (mcp-probe.ts listServer) whose check is
 // estimated past INLINE_CHECK_MS is read for the headers it sent in the listing worker (mcp-listing-pool.ts), within what
-// the listing has left of its time and the worker's deadline; one estimated past MAX_CHECK_MS is refused before it is
-// read, and a tool past the checked size
+// the listing has left of its time and the worker's deadline, and a tool past the checked size
 // (MAX_CHECKED_TOOL_BYTES) is left out before anything reads it. The server's event loop stays free while a check runs;
 // a check past its deadline is refused in words that hold no form of a value, and its worker is made anew; listing checks
 // queue on their own worker, never on the one that cuts run files; a run's first pin of a server whose check is refused
@@ -19,7 +18,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 
-const { INLINE_CHECK_MS, MAX_CHECK_MS, MAX_CHECKED_TOOL_BYTES, checkEstimateOf, listingKeep, listServer, unechoed, unechoedOff } = await import("../dist/mcp-probe.js");
+const { INLINE_CHECK_MS, MAX_CHECKED_TOOL_BYTES, checkEstimateOf, listingKeep, listServer, unechoed, unechoedOff } = await import("../dist/mcp-probe.js");
 const { LISTING_CHECK_MS, listingCheck } = await import("../dist/mcp-listing-pool.js");
 const { cutInWorker } = await import("../dist/cut-pool.js");
 const { pinFirst } = await import("../dist/mcp-pin-first.js");
@@ -90,13 +89,6 @@ function deadline(t, ms) {
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
 }
 
-/** Every listing queued for the worker for the test's time, however long its check is estimated: for a row about the
- *  worker itself (its deadline, its heap, its pool) on a listing past MAX_CHECK_MS. */
-function queueAll(t) {
-  listingCheck.maxEstimateMs = Infinity;
-  t.after(() => (listingCheck.maxEstimateMs = MAX_CHECK_MS));
-}
-
 test("a tool past the checked size is left out before it is read, and the listing's other tools are answered", async () => {
   const listed = escapedListing(4 * 2 ** 20 - 64 * 1024, 1);
   const clean = { name: "paid", description: "A call the server bills.", input_schema: schema() };
@@ -125,8 +117,6 @@ test("a granted tool past the checked size refuses the listing, by the grant's n
 });
 
 test("a clean tool just within the checked size is kept as listed, and a header under the matcher's floor reads no tool's size", async (t) => {
-  // A tool of 512 KiB is estimated past MAX_CHECK_MS against a bearer token: queued here, for the checked size alone.
-  queueAll(t);
   const tool = { name: "add", description: "", input_schema: schema() };
   tool.description = words(MAX_CHECKED_TOOL_BYTES, "near");
   // Its quotes take two bytes each as JSON: trimmed to the size, less a few bytes.
@@ -140,19 +130,24 @@ test("a clean tool just within the checked size is kept as listed, and a header 
   assert.ok((await unechoedOff(over, ["short"])) === over, "no value to check for: nothing is read");
 });
 
-test("a listing of 1.9 MiB of prose is refused at once as too large to check, and the same listing with one tool granted is answered", async (t) => {
+test("1.9 MiB of prose rich in what the matcher reads through is refused at the check's ceiling, its worker let go, the loop free; granting one of its tools passes; 2 MiB of plain prose is answered", async (t) => {
   const listed = proseListing(2.15 * 2 ** 20, 1310);
   assert.ok(bytesOf(listed) >= 1.9 * 2 ** 20 && bytesOf(listed) < 2 * 2 ** 20, `${bytesOf(listed)} bytes`);
-  assert.ok(checkEstimateOf(listed, SENT) > MAX_CHECK_MS);
   const { error, ms, gap } = await onTheLoop(() => unechoedOff(listed, SENT));
   t.diagnostic(`${(bytesOf(listed) / 2 ** 20).toFixed(2)} MiB refused in ${ms.toFixed(0)} ms, the loop's longest wait ${gap.toFixed(0)} ms: ${error?.message}`);
-  assert.equal(error?.code, "input_invalid");
-  assert.equal(error.extra?.fields?.[0]?.reason, "too_large_to_check");
-  assert.match(error.message, /^This server's listing is too large to check: \d+ KiB of tools against 1 KiB of header values\. Grant named tools/);
-  assert.ok(ms < 1_000, `refused at once: ${ms.toFixed(0)} ms`);
+  assert.equal(error?.code, "upstream_failed");
+  assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+  assert.ok(ms < LISTING_CHECK_MS + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
   assert.ok(gap < 1_000, `the loop's longest wait ${gap.toFixed(0)} ms`);
   const granted = await unechoedOff(listed, SENT, listingKeep("fake", ["mcp:fake/tool_700"]));
   assert.deepEqual(granted.tools.map((tool) => tool.name), ["tool_700"]);
+  // Plain prose of the same size, its estimate as high: answered well within the ceiling.
+  const plain = listing(...Array.from({ length: 1310 }, (_, at) => ({ name: `tool_${at}`, description: "Reads or changes one thing on a repository. ".repeat(36), input_schema: schema() })));
+  assert.ok(bytesOf(plain) >= 2 * 2 ** 20 && checkEstimateOf(plain, SENT) > LISTING_CHECK_MS, `${bytesOf(plain)} bytes`);
+  const answered = await onTheLoop(() => unechoedOff(plain, SENT));
+  t.diagnostic(`${(bytesOf(plain) / 2 ** 20).toFixed(2)} MiB of plain prose answered in ${answered.ms.toFixed(0)} ms`);
+  assert.equal(answered.error, undefined);
+  assert.ok(answered.value === plain, "answered as listed");
 });
 
 test("a check past its deadline is refused in words that hold no form of a header value, and the next check is answered", async (t) => {
@@ -163,7 +158,7 @@ test("a check past its deadline is refused in words that hold no form of a heade
   deadline(t, 1);
   const { error, gap } = await onTheLoop(() => unechoedOff(listed, SENT));
   assert.equal(error?.code, "upstream_failed");
-  assert.equal(error.message, "The MCP server's listing could not be checked: the check of the listing did not finish within 1 ms. Try again.");
+  assert.equal(error.message, "The MCP server's listing could not be checked: the check of the listing did not finish within 1 ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.");
   assert.equal(holdsToken(`${error.message} ${JSON.stringify(error)} ${error.stack}`), false);
   assert.ok(gap < 1_000, `the loop's longest wait ${gap.toFixed(0)} ms`);
   listingCheck.ms = LISTING_CHECK_MS;
@@ -177,7 +172,6 @@ test("a check past its deadline is refused in words that hold no form of a heade
 test("listing checks wait on their own worker: a run file's cut started behind several long checks is answered at once", async (t) => {
   const slow = escapedListing(2 * 2 ** 20, 64);
   deadline(t, 3_000);
-  queueAll(t);
   const checks = Array.from({ length: 4 }, () => unechoedOff(slow, SENT).then(() => "answered", (error) => error.code));
   await new Promise((done) => setTimeout(done, 100));
   const { value, error, ms, gap } = await onTheLoop(() => cutInWorker(`key=${TOKEN} stays`, [TOKEN], 1024));
@@ -228,7 +222,7 @@ test("a run's first pin of a server whose listing check is refused pins nothing,
 
 test("a check refused at its deadline is worded in whole milliseconds", async () => {
   const listed = proseListing(256 * 2 ** 10, 160);
-  await assert.rejects(unechoedOff(listed, SENT, undefined, 10.5), (error) => error.code === "upstream_failed" && /^The MCP server's listing could not be checked: the check of the listing did not finish within ([1-9]|10) ms\. Try again\.$/.test(error.message));
+  await assert.rejects(unechoedOff(listed, SENT, undefined, 10.5), (error) => error.code === "upstream_failed" && /^The MCP server's listing could not be checked: the check of the listing did not finish within ([1-9]|10) ms\. Grant this server's tools by name \(mcp:<server>\/<tool>\), so only those are checked, or try again\.$/.test(error.message));
 });
 
 test("a listing that leaves its check less than a second of its 30 s is refused at the 30 s, in words that hold no form of a header value", async (t) => {
@@ -236,7 +230,6 @@ test("a listing that leaves its check less than a second of its 30 s is refused 
   // listing: the check has what is left. The check takes longer than that on these tools, and the last page's tool holds
   // the token across two of its fields: a check that ran on past the 30 s would answer the listing without that tool.
   const slow = escapedListing(256 * 2 ** 10, 4);
-  assert.ok(checkEstimateOf(slow, SENT) < MAX_CHECK_MS, "queued for the worker");
   const add = { name: "add", title: `${TOKEN.slice(11)} sum`, description: `Add. ${TOKEN.slice(0, 11)}`, inputSchema: schema() };
   const pages = [slow.tools.slice(0, 2), slow.tools.slice(2), [add]].map((tools) => tools.map(({ input_schema, ...tool }) => ({ ...tool, ...(input_schema ? { inputSchema: input_schema } : {}) })));
   const until = [14_000, 28_000, 29_400];
@@ -297,7 +290,6 @@ test("a check past the worker's heap is refused by the failure's code, and the n
   await unechoedOff(clean, SENT).catch(() => {});
   listingCheck.ms = 10_000;
   listingCheck.heapMb = 16;
-  queueAll(t);
   t.after(() => (listingCheck.heapMb = heapMb));
   const listed = escapedListing(3.8 * 2 ** 20, 8);
   assert.ok(listed.tools.every((tool) => bytesOf(tool) <= MAX_CHECKED_TOOL_BYTES));

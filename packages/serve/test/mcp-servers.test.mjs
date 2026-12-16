@@ -427,3 +427,32 @@ test("the document's mcp_client.composio_per_run is a required boolean marked co
     assert.equal(client.properties.composio_per_run?.["x-agentrun-serve"], doc.components.schemas.ComposioRunBinding["x-agentrun-serve"]);
   }
 });
+
+test("previews past the listing checks one workspace has at once are refused as ones to send again: 429 with Retry-After, in words naming the limit; the rest are answered", async (t) => {
+  const { api } = previews;
+  const token = made();
+  const server = await fake(t, { token });
+  // Strings of every escape the matcher reads through, 128 KiB over 4 tools: a check in the worker of most of a second.
+  const strings = [];
+  for (let i = 0, size = 0; size < 128 * 2 ** 10; i++) {
+    const text = `{"k":"%41+\\x41\\u0041&#65;${i}"} 'a' "b"`;
+    strings.push(text);
+    size += JSON.stringify(text).length + 1;
+  }
+  for (const name of Object.keys(server.tools)) delete server.tools[name];
+  const per = Math.ceil(strings.length / 4);
+  for (let at = 0; at < 4; at++) server.tools[`t${at}`] = { description: "Look up.", input: { type: "object", properties: { q: { type: "string", enum: strings.slice(at * per, (at + 1) * per) } } }, listedAsIs: true, run: () => ({ content: [{ type: "text", text: "x" }] }) };
+  const answers = await Promise.all(Array.from({ length: 12 }, () => api("POST", "/settings/mcp-servers/preview", { url: server.url, auth: { type: "bearer", token } })));
+  const busy = answers.filter((answer) => answer.status === 429);
+  assert.ok(busy.length >= 1, `statuses: ${answers.map((answer) => answer.status).join(", ")}`);
+  assert.ok(answers.every((answer) => answer.status === 200 || answer.status === 429), `statuses: ${answers.map((answer) => answer.status).join(", ")}`);
+  for (const answer of busy) {
+    assert.equal(answer.headers.get("retry-after"), "3");
+    assert.equal(answer.body.error.code, "rate_limited");
+    assert.equal(answer.body.error.message, "This workspace already has 8 MCP server listings being checked, the most it can have at once: try again in 3 s.");
+    holdsNone(JSON.stringify(answer.body), token, "a refusal");
+  }
+  // Sent again once the checks ahead end: answered.
+  const again = await api("POST", "/settings/mcp-servers/preview", { url: server.url, auth: { type: "bearer", token } });
+  assert.equal(again.status, 200, JSON.stringify(again.body).slice(0, 300));
+});

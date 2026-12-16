@@ -1,8 +1,7 @@
 // An MCP listing's check (mcp-listing-check.ts heldIn) off the request path, in a WorkerPool (worker-pool.ts) of its own:
 // one worker thread (mcp-listing-worker.ts), kept for the next listing, that checks one listing at a time, so listings
 // never take the workers that cut run files, check held files or parse feeds (each pool has its own). A listing whose
-// check is estimated at a few milliseconds never comes here (mcp-probe.ts unechoedOff checks it inline), and one estimated
-// past listingCheck.maxEstimateMs is refused before it is queued (too_large_to_check).
+// check is estimated at a few milliseconds never comes here (mcp-probe.ts unechoedOff checks it inline).
 //
 // Checks come in two kinds by their estimate (mcp-probe.ts LIGHT_CHECK_MS): light ones, which the worker takes ahead of
 // heavy ones, and heavy ones. Within each kind the worker is shared by every workspace (workspace-scope.ts workspaceNow;
@@ -14,11 +13,15 @@
 // LISTING_CHECK_MS), the light checks ahead of it in turn, one per other workspace with light checks waiting, and one
 // heavy check for each LIGHT_TURN_MS of those: however many workspaces have heavy checks waiting, a light check with no
 // other light check ahead of it waits for the one check the worker holds at most. A workspace has at most
-// LISTING_CHECKS_PER_WORKSPACE checks waiting or running, of both kinds; one more is refused at once. A check waits for the
+// LISTING_CHECKS_PER_WORKSPACE checks waiting or running, of both kinds; one more is refused at once, as one to send again
+// (429 rate_limited, with Retry-After: the longest one check runs). A request that lists many servers (inListingTurns)
+// holds LISTINGS_AT_ONCE of them from its first check to its end, so two such requests of a workspace both finish and a
+// third is refused at once. A check waits for the
 // worker within the time its listing has left, and from when the worker takes it runs for at most LISTING_CHECK_MS, or
 // what its listing has left when that is less. Past either, or past the worker's heap limit, the listing is refused
 // (upstream_failed, the words a listing that could not be read takes), never answered unchecked: a check still waiting is
 // dropped, and one running is stopped by terminating its worker.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import type { Held } from "./mcp-listing-check.js";
 import type { ListingReply } from "./mcp-listing-worker.js";
@@ -27,12 +30,55 @@ import { serveFile } from "./serve-file.js";
 import { WorkerPool } from "./worker-pool.js";
 import { workspaceNow } from "./workspace-scope.js";
 
-/** The longest the worker runs one check. A check is estimated at most MAX_CHECK_MS (mcp-probe.ts) before it is queued;
- *  this stops one whose estimate read short. */
+/** The longest the worker runs one check, whatever its listing: the bound on the worker's time each check takes. */
 export const LISTING_CHECK_MS = 3_000;
 
 /** The checks one workspace has waiting or running at once, at most, of both kinds. */
 export const LISTING_CHECKS_PER_WORKSPACE = 8;
+
+/** The servers one request lists at once (inListingTurns), at most: half a workspace's checks, so two such requests of a
+ *  workspace fit within them. */
+export const LISTINGS_AT_ONCE = LISTING_CHECKS_PER_WORKSPACE / 2;
+
+/** A request listing many servers (inListingTurns): its workspace, the checks it may have at once, and whether it holds
+ *  them, which it takes with its first check that comes to the worker (one checked inline takes none). */
+type Turns = { readonly workspace: string; readonly slots: number; held: boolean };
+const turnsNow = new AsyncLocalStorage<Turns>();
+/** Each workspace's checks waiting or running, and those its requests listing many servers hold: together at most
+ *  LISTING_CHECKS_PER_WORKSPACE. */
+const holding = new Map<string, number>();
+const add = (workspace: string, by: number) => {
+  const now = (holding.get(workspace) ?? 0) + by;
+  if (now > 0) holding.set(workspace, now);
+  else holding.delete(workspace);
+};
+
+/** `list` for each of `servers`, at most LISTINGS_AT_ONCE at once, holding that many of its workspace's checks from its
+ *  first that comes to the worker to its end: a request that lists many servers (an agent's save pinning every server it
+ *  grants) so never takes more of them, and never has its own refused for checks another request takes meanwhile; one
+ *  that finds them taken is refused at once (429 rate_limited) before it holds any. Rejects with the first failure,
+ *  starting no more. */
+export async function inListingTurns<T>(servers: readonly T[], list: (server: T) => Promise<void>): Promise<void> {
+  const turns: Turns = { workspace: workspaceNow() ?? "", slots: Math.min(LISTINGS_AT_ONCE, servers.length), held: false };
+  let next = 0;
+  let failed = false;
+  const lane = async () => {
+    while (!failed && next < servers.length) {
+      const server = servers[next++]!;
+      try {
+        await list(server);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  try {
+    await turnsNow.run(turns, () => Promise.all(Array.from({ length: turns.slots }, lane)));
+  } finally {
+    if (turns.held) add(turns.workspace, -turns.slots);
+  }
+}
 
 /** The worker's time light checks take, while heavy ones wait, before it takes one heavy check. */
 export const LIGHT_TURN_MS = 3_000;
@@ -41,17 +87,30 @@ export const LIGHT_TURN_MS = 3_000;
 const HEAP_MB = 1_024;
 
 /** What is in force, each of which a test changes: the longest one check runs (LISTING_CHECK_MS), the worker's heap
- *  (HEAP_MB, read when a worker is made), the longest estimate of a check that is queued (mcp-probe.ts MAX_CHECK_MS), and
- *  light checks' time before a heavy one is taken (LIGHT_TURN_MS). */
-export const listingCheck = { ms: LISTING_CHECK_MS, heapMb: HEAP_MB, maxEstimateMs: 2_000, lightTurnMs: LIGHT_TURN_MS };
+ *  (HEAP_MB, read when a worker is made), and light checks' time before a heavy one is taken (LIGHT_TURN_MS). */
+export const listingCheck = { ms: LISTING_CHECK_MS, heapMb: HEAP_MB, lightTurnMs: LIGHT_TURN_MS };
 
 const refused = (why: string) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Try again.`);
+
+/** A workspace's check past LISTING_CHECKS_PER_WORKSPACE: to send again once one of its checks ends, within the longest
+ *  one check runs. */
+function busy(): ApiError {
+  const seconds = Math.ceil(listingCheck.ms / 1000);
+  return new ApiError(
+    "rate_limited",
+    `This workspace already has ${LISTING_CHECKS_PER_WORKSPACE} MCP server listings being checked, the most it can have at once: try again in ${seconds} s.`,
+    { retry_after_ms: seconds * 1000 },
+    { "retry-after": String(seconds) },
+  );
+}
 
 let pool: WorkerPool<{ listed: Listed; sent: readonly string[] }, Held> | undefined;
 const poolOf = () =>
   (pool ??= new WorkerPool<{ listed: Listed; sent: readonly string[] }, Held>(serveFile("dist/mcp-listing-worker.js"), {
     noun: "check of the listing",
     unserved: refused,
+    // A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it.
+    late: (why) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`),
     answer: (reply) => {
       const answer = reply as ListingReply;
       return "held" in answer ? { value: answer.held } : { failed: answer.failed };
@@ -89,17 +148,38 @@ let current: { readonly workspace: string; readonly kind: CheckKind } | undefine
 let lightTurn = 0;
 
 /** What `listed` holds of `sent`, checked in the listing worker in its workspace's turn among checks of its `kind`, or
- *  refused (ApiError upstream_failed): past `timeMs` (what the listing has left; listingCheck.ms when not given) waiting
+ *  refused: at once (ApiError rate_limited) when its workspace has LISTING_CHECKS_PER_WORKSPACE checks waiting or
+ *  running, and (ApiError upstream_failed) past `timeMs` (what the listing has left; listingCheck.ms when not given) waiting
  *  for the worker or running, or past listingCheck.ms running. */
 export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: number = listingCheck.ms, kind: CheckKind = "heavy"): Promise<Held> {
   const workspace = workspaceNow() ?? "";
-  const held =
-    (current?.workspace === workspace ? 1 : 0) +
-    (lanes.light.waiting.get(workspace)?.length ?? 0) +
-    (lanes.heavy.waiting.get(workspace)?.length ?? 0);
-  if (held >= LISTING_CHECKS_PER_WORKSPACE) return Promise.reject(refused(`${held} other listings are already waiting for theirs`));
+  // A check of a request listing many servers counts toward the checks that request holds, taken with its first; any
+  // other, toward its workspace's own.
+  const turns = turnsNow.getStore();
+  const counted = turns ? undefined : workspace;
+  if (turns && !turns.held) {
+    if ((holding.get(turns.workspace) ?? 0) + turns.slots > LISTING_CHECKS_PER_WORKSPACE) return Promise.reject(busy());
+    add(turns.workspace, turns.slots);
+    turns.held = true;
+  }
+  if (counted !== undefined) {
+    if ((holding.get(counted) ?? 0) >= LISTING_CHECKS_PER_WORKSPACE) return Promise.reject(busy());
+    add(counted, 1);
+  }
+  let settled = false;
+  const release = () => {
+    if (!settled && counted !== undefined) add(counted, -1);
+    settled = true;
+  };
   return new Promise<Held>((resolve, reject) => {
-    const check: Check = { listed, sent, kind, endsAt: performance.now() + timeMs, resolve, reject };
+    const check: Check = {
+      listed,
+      sent,
+      kind,
+      endsAt: performance.now() + timeMs,
+      resolve: (held) => (release(), resolve(held)),
+      reject: (error) => (release(), reject(error)),
+    };
     check.timer = setTimeout(() => dropped(workspace, check, timeMs), timeMs);
     const lane = lanes[kind];
     let queue = lane.waiting.get(workspace);
