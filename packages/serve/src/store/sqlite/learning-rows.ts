@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { type Learning, type LearningAt, type LearningChangeKind, type LearningDiff, type LearningItem, type LearningItemKind, type LearningRecord, type LearningRecordKind, LearningRecordRefused, type LearningRecordWrite, type LearningSave, type LearningSaveBy } from "../store.js";
 import { learnedStatus, restoredLearned, retiredLearned, WORKFLOW_NAME, workflowRunOf, WORKFLOWS_DIR } from "../../learn/workflow-draft.js";
 import { forgetRunIn, runsNamedIn } from "../../learn/forget-run.js";
+import { championOf } from "../../learn/champion.js";
 import type { PromotionRecord } from "../../learn/promote.js";
 import { mergeResetRevision, resetLedgerKey, type ResetRevision, resetRevisionKey } from "../../learn/reset-ledger.js";
 import { nativeCommandOwner } from "../native-command-owner.js";
@@ -278,7 +279,9 @@ async function unledgeredRevisions(tx: Tx, agentId: string, runId: string): Prom
  *  workflow version is rewritten (a run still serving a revision whose first turn has not written metrics yet). Every
  *  unpurged run counts, whatever its state or lease: a run may already have laid its seed, a claim may have read it
  *  just before this purge, and a parked or expired run may still resume from it. Each revision names every run whose
- *  seed offers it so the reset ledger keeps that evidence after the workflow is rewritten. */
+ *  seed offers it so the reset ledger keeps that evidence after the workflow is rewritten. A workflow's newest revision
+ *  at its seed may be a challenger waiting while its older champion serves the offered run from the champion record's
+ *  commit: that champion is pinned for the run too. */
 async function seededRevisions(tx: Tx, agentId: string, runId: string): Promise<Map<string, { workflow: string; digest: string; runs: Set<string> }>> {
   const d = tx.dialect;
   const body = readableJson(d, "l.body");
@@ -298,7 +301,7 @@ async function seededRevisions(tx: Tx, agentId: string, runId: string): Promise<
         AND i.body IS NOT NULL AND i.digest IS NOT NULL`,
     agentId, runId,
   );
-  const out = new Map<string, { workflow: string; digest: string; runs: Set<string> }>();
+  const offered: { run_id: string; name: string; digest: string }[] = [];
   for (const row of rows) {
     if (row.workflows === null || !WORKFLOW_NAME.test(row.name)) continue;
     if (row.no_workflows !== null && JSON.parse(row.no_workflows) === true) continue;
@@ -308,10 +311,28 @@ async function seededRevisions(tx: Tx, agentId: string, runId: string): Promise<
     const readme = files[`${WORKFLOWS_DIR}/${row.name}/README.md`];
     if (readme === undefined || files[`${WORKFLOWS_DIR}/${row.name}/workflow.json`] === undefined) continue;
     if (learnedStatus(readme) !== "active") continue;
-    const key = resetRevisionKey({ workflow: row.name, digest: row.digest });
-    const found = out.get(key) ?? { workflow: row.name, digest: row.digest, runs: new Set<string>() };
-    found.runs.add(row.run_id);
+    offered.push({ run_id: row.run_id, name: row.name, digest: row.digest });
+  }
+  const out = new Map<string, { workflow: string; digest: string; runs: Set<string> }>();
+  if (!offered.length) return out;
+  const records = (await tx.all<{ data: string }>("SELECT data FROM learning_records WHERE agent_id = ? AND kind = 'promotion' ORDER BY seq", agentId))
+    .map((row) => JSON.parse(row.data) as PromotionRecord)
+    .filter((one) => one !== null && ["promote", "hold", "replaying"].includes(one.decided));
+  const champions = new Map<string, string | null>();
+  const add = (workflow: string, digest: string, offeredRun: string) => {
+    const key = resetRevisionKey({ workflow, digest });
+    const found = out.get(key) ?? { workflow, digest, runs: new Set<string>() };
+    found.runs.add(offeredRun);
     out.set(key, found);
+  };
+  for (const row of offered) {
+    add(row.name, row.digest, row.run_id);
+    if (!champions.has(row.name)) {
+      const champion = championOf(records, row.name);
+      champions.set(row.name, champion?.commit ? champion.digest : null);
+    }
+    const champion = champions.get(row.name);
+    if (champion) add(row.name, champion, row.run_id);
   }
   return out;
 }
@@ -324,12 +345,20 @@ async function resetLedgerItems(tx: Tx, agentId: string): Promise<ResetRevision[
   return Array.isArray(parsed?.items) ? parsed.items as ResetRevision[] : [];
 }
 
-/** The ids among `ids` naming unpurged runs of agent `agentId`, sorted. */
+/** The most saved run ids one query reads: far under what SQLite (32,766) or Postgres (65,535) binds. */
+const RUN_ID_READ_GROUP = 1000;
+
+/** The ids among `ids` naming unpurged runs of agent `agentId`, read in groups and sorted. */
 async function unpurgedRuns(tx: Tx, agentId: string, ids: readonly string[]): Promise<string[]> {
   const unique = [...new Set(ids)];
   if (!unique.length) return [];
-  const rows = await tx.all<{ id: string }>(`SELECT id FROM runs WHERE agent_id = ? AND purged_at IS NULL AND id IN (${unique.map(() => "?").join(", ")})`, agentId, ...unique);
-  return rows.map((row) => row.id).sort();
+  const kept: string[] = [];
+  for (let at = 0; at < unique.length; at += RUN_ID_READ_GROUP) {
+    const group = unique.slice(at, at + RUN_ID_READ_GROUP);
+    const rows = await tx.all<{ id: string }>(`SELECT id FROM runs WHERE agent_id = ? AND purged_at IS NULL AND id IN (${group.map(() => "?").join(", ")})`, agentId, ...group);
+    kept.push(...rows.map((row) => row.id));
+  }
+  return kept.sort();
 }
 
 /** Agent `agentId`'s reset ledger changed inside the caller's transaction (a run's purge): the revisions `kept` added by
@@ -397,9 +426,10 @@ export async function dropRunLearning(tx: Tx, agentId: string, runId: string, at
   // The revisions whose promotions go here that another run is still billed against, each with its K, for the agent's
   // reset ledger: the cost read splits their spend at it (store-reads/learning.ts revisionsOf), as after a reset.
   const kept = new Map<string, ResetRevision>();
-  // A run may serve a revision its seed offered without having written the first turn's metrics yet: read that seed
-  // before rewriting the workflow versions below takes the revision out of it. A revision already kept in the ledger
-  // also names the unpurged runs whose seeds it was kept for, because their stored seeds no longer hold it.
+  // A run may serve a revision its seed offered without having written the first turn's metrics yet (including an older
+  // champion while a newer challenger in its seed waits): read that seed before rewriting the workflow versions below
+  // takes the revision out of it. A revision already kept in the ledger also names the unpurged runs whose seeds it was
+  // kept for, because their stored seeds no longer hold it.
   const seeded = await seededRevisions(tx, agentId, runId);
   const ledgerBefore = await resetLedgerItems(tx, agentId);
   const pins = new Map<string, string[]>();
