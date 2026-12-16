@@ -6,7 +6,7 @@ import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
-import { agentlessCall, SERVER_SOURCES } from "../in-process.js";
+import { agentlessCall, inlinePath, MEDIA_SOURCE, SERVER_SOURCES } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
@@ -209,10 +209,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
     // still lacks for either is the run's own refusal (prepareLaunch's runnable).
     const ref = external as { source: string; kind: string; id: string; version: string | number };
-    // A held computer's in-process start shares its agent across workspaces. Only its run is the workspace's.
+    // A server-built start uses an agent in no workspace. Only its run belongs to the workspace.
     const agentless = agentlessCall(req);
     // A server source's reference is the server's own: a workspace that took it first would own every such start's agent.
     if (!agentless && scope.workspace !== undefined && SERVER_SOURCES.has(ref.source)) throw new ApiError("forbidden", `A workspace can't start an inline run with external.source "${ref.source}": it is this server's own.`, { details: { reason: "reserved" } });
+    // Even an unscoped caller cannot supply the server's media definition.
+    const media = agentless !== undefined && "media" in agentless;
+    if ((ref.source === MEDIA_SOURCE) !== media) throw new ApiError("forbidden", "The media source belongs to the server's own media starts.");
     // null: the shared agent must be in no workspace.
     const workspace = agentless ? null : scope.workspace;
     const mapped = await inlineAgentOf(store, externalKey(ref), workspace);
@@ -228,7 +231,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       revision,
       ...(stored ? { stored } : {}),
     };
-    return idempotent(req, "/runs", body, async (origin) => {
+    return idempotent(req, inlinePath(req), body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {

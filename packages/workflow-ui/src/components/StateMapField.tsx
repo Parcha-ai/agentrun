@@ -1,3 +1,4 @@
+import { format, useLabels } from "../labels";
 import { X } from "lucide-react";
 import * as React from "react";
 import { readDraft } from "../lib/nodeFields";
@@ -24,15 +25,15 @@ const TEXT = "*", JSON_VALUE = "#", AS_IS = '"';
 /** What a map's rows are called: a key's (`key`), its value's (`value`), the action that adds one (`add`) and what the
  *  new key's field asks for (`hint`). A node's state is the default; a decision node's images are tokens and images. */
 export type MapWords = { key: string; value: string; add: string; hint: string };
-const STATE_WORDS: MapWords = { key: "state key", value: "value", add: "Add a key", hint: "The key's name" };
-
 /** `json`: whether a value may be JSON (a state's may; an image's is text). `extra`: values offered beside the names, as
  *  they are written (a decision node's image tokens, which its state holds as they are). */
-export function StateMapField({ label, value, whole, complete, onValue, onError, words = STATE_WORDS, json: jsonValues = true, extra = [] }: {
+export function StateMapField({ label, value, whole, complete, onValue, onError, words: custom, json: jsonValues = true, extra = [] }: {
   label: string; value: Record<string, unknown> | undefined; whole: boolean; complete: (prefix: string, deep?: boolean) => Completion[];
   onValue: (next: Record<string, unknown> | undefined) => void; onError: (message?: string) => void;
   words?: MapWords; json?: boolean; extra?: readonly { value: string; label: string; description?: string }[];
 }) {
+  const t = useLabels();
+  const words = custom ?? { key: t.inputName, value: t.value, add: t.addInput, hint: t.inputHint };
   const entries = Object.entries(value ?? {});
   // How a row's value was asked to be typed, kept until a name is picked for it.
   const [typed, setTyped] = React.useState<ReadonlyMap<string, "text" | "json">>(new Map());
@@ -48,8 +49,8 @@ export function StateMapField({ label, value, whole, complete, onValue, onError,
   const write = (next: [string, unknown][]) => { onError(); onValue(Object.fromEntries(next)); };
   const setValue = (key: string, next: unknown) => write(entries.map(([at, old]) => [at, at === key ? next : old]));
   const taken = (key: string): boolean => {
-    if (!key) onError(`A key of ${label.toLowerCase()} needs a name.`);
-    else if (Object.hasOwn(value ?? {}, key)) onError(`${label} already has “${key}”.`);
+    if (!key) onError(t.missingName);
+    else if (Object.hasOwn(value ?? {}, key)) onError(format(t.duplicate, { label, name: key }));
     else return false;
     return true;
   };
@@ -72,39 +73,39 @@ export function StateMapField({ label, value, whole, complete, onValue, onError,
     return true;
   };
   const json = (key: string, text: string): boolean => {
-    const read = readDraft(label, { kind: "json" }, text);
-    if (!read.ok || read.value === undefined) { onError(read.ok ? `Write ${key}'s value as JSON, or remove the key.` : read.message); return false; }
+    const read = readDraft(label, { kind: "json" }, text, t);
+    if (!read.ok || read.value === undefined) { onError(read.ok ? format(t.writeJson, { name: key }) : read.message); return false; }
     setValue(key, read.value);
     return true;
   };
   return (
     <div ref={rows.box} className="space-y-2">
-      {(value === undefined ? whole : entries.length === 0) && <p data-state-note="" className="text-small text-muted-foreground">{value === undefined ? "Reads the whole workflow state." : "Reads nothing."}</p>}
+      {(value === undefined ? whole : entries.length === 0) && <p data-state-note="" className="text-small text-muted-foreground">{value === undefined ? t.readsAll : t.readsNone}</p>}
       {entries.map(([key, v]) => {
         const as = typed.get(key) ?? (typeof v !== "string" ? (jsonValues ? "json" : "text") : v !== "" && choiceOf(v) === undefined ? "text" : undefined);
         return (
           <div key={key} {...rows.row(key)} className="space-y-1.5">
             <div className="grid grid-cols-[minmax(0,9rem)_minmax(0,1fr)_auto] items-center gap-2">
               <DraftText one code label={`${words.key} ${key}`} value={key} onCommit={(to) => rename(key, to.trim())} />
-              <Picker label={`${key} ${words.value}`} value={as === "json" ? JSON_VALUE : as === "text" ? TEXT : choiceOf(String(v)) ?? String(v)} placeholder="Pick a name" className="w-full"
-                options={[...options, { value: TEXT, label: "Other…", description: "Text: a path into a name, an optional read, or words with placeholders in them." },
-                  ...(jsonValues ? [{ value: JSON_VALUE, label: "JSON…", description: "A number, yes or no, null, a list or an object." }] : [])]}
+              <Picker label={`${key} ${words.value}`} value={as === "json" ? JSON_VALUE : as === "text" ? TEXT : choiceOf(String(v)) ?? String(v)} placeholder={t.pickName} className="w-full"
+                options={[...options, { value: TEXT, label: t.other, description: t.otherHelp },
+                  ...(jsonValues ? [{ value: JSON_VALUE, label: t.json, description: t.jsonHelp }] : [])]}
                 onChange={(next) => {
                   setTyped((all) => new Map([...all].filter(([at]) => at !== key).concat(next === TEXT ? [[key, "text"]] : next === JSON_VALUE ? [[key, "json"]] : [])));
                   if (next !== TEXT && next !== JSON_VALUE) setValue(key, next.startsWith(AS_IS) ? next.slice(AS_IS.length) : next);
                 }} />
-              <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${key}`} onClick={() => write(entries.filter(([at]) => at !== key))}><X aria-hidden /></Button>
+              <Button type="button" variant="ghost" size="icon" aria-label={format(t.remove, { name: key })} onClick={() => write(entries.filter(([at]) => at !== key))}><X aria-hidden /></Button>
             </div>
-            {as === "text" && <ValueText label={`${key} ${words.value}, typed`} value={typeof v === "string" ? v : JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => { setValue(key, text); return true; }} />}
+            {as === "text" && <ValueText label={format(t.typed, { name: `${key} ${words.value}` })} value={typeof v === "string" ? v : JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => { setValue(key, text); return true; }} />}
             {as === "json" && <ValueText label={`${key} ${words.value}, JSON`} value={JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => json(key, text)} />}
           </div>
         );
       })}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         {adding
-          ? <div {...rows.row("")} className="flex-1"><DraftText one code label={`new ${words.key}`} placeholder={words.hint} value="" onCommit={add} /></div>
+          ? <div {...rows.row("")} className="flex-1"><DraftText one code label={format(t.newKey, { name: words.key })} placeholder={words.hint} value="" onCommit={add} /></div>
           : <Button type="button" size="xs" onClick={() => setAdding(true)}>{words.add}</Button>}
-        {value !== undefined && whole && <Button type="button" size="xs" variant="ghost" onClick={() => { onError(); onValue(undefined); }}>Read the whole workflow state</Button>}
+        {value !== undefined && whole && <Button type="button" size="xs" variant="ghost" onClick={() => { onError(); onValue(undefined); }}>{t.readAll}</Button>}
       </div>
     </div>
   );

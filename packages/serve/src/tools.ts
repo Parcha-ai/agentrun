@@ -106,6 +106,8 @@ export type RunWhere = { readonly ref: { readonly id: string }; readonly root: s
 
 /** What a tool's binding gets from the run's process. */
 export type ToolHost = {
+  falDelivery?: import("./runner/fal-delivery.js").FalDelivery;
+  falWorkspace?: () => Promise<string | undefined>;
   where: RunWhere;
   /** The run's environment: the server's, without the server's token. */
   env: NodeJS.ProcessEnv;

@@ -33,6 +33,38 @@ export interface ToolImage {
 export const HOST_RESULT_MAX_CHARS = 120_000;
 
 /**
+ * How long a harness's end waits for the host calls still running in it once they were told to stop (their signal
+ * aborted): a stop, an interrupt, a close. A paid call told to stop may read back what its provider charged before it
+ * settles (monid reads a stopped run for up to 15 s), so an end that let it go sooner would leave it unbooked. A call
+ * still running past this is let go. No wait at all when no call is running.
+ */
+export const HOST_CALL_STOP_MS = 20_000;
+
+/** What a host call told to stop is answered with once it ignored the stop for HOST_CALL_STOP_MS (letGoAfter). */
+export const LET_GO_TEXT = `let go: it did not stop within ${HOST_CALL_STOP_MS / 1000} s of the stop, so it may or may not have taken effect`;
+
+/**
+ * `work`'s own outcome, or `letGo` once `signal` has been aborted for `ms` (HOST_CALL_STOP_MS): a host call told to stop
+ * that ignores it is answered here and let go, and its own outcome, if it ever comes, goes nowhere. With no abort it
+ * waits for `work` as long as that takes, so only a stop bounds it.
+ */
+export function letGoAfter<T>(signal: AbortSignal, work: Promise<T>, letGo: T, ms: number = HOST_CALL_STOP_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
+      timer = setTimeout(() => resolve(letGo), ms);
+    };
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", start);
+    };
+    work.then((value) => (done(), resolve(value)), (error: unknown) => (done(), reject(error)));
+    if (signal.aborted) start();
+    else signal.addEventListener("abort", start, { once: true });
+  });
+}
+
+/**
  * The error a turn ends with when its provider stopped the answer on its content filter (Anthropic's `refusal` stop, an
  * OpenAI answer `incomplete` for `content_filter`): a harness's model proxy reads the stop in the answer it passes
  * (`ProviderPolicy.filtered`) and the harness halts the turn with this text at once, so its CLI never asks for the refused

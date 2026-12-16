@@ -37,16 +37,21 @@ test("an extra region uses its own key, control plane, S3 and exec capability al
   assert.deepEqual(await store.settings.all({ prefix: "archil" }), [], "environment settings never write a row");
 });
 
-test("an additional account requires its own environment key even when the server has saved keys", async (t) => {
-  const { store } = await storeOn(t);
-  const sealKey = randomBytes(32);
-  const options = { defaults: DEFAULTS, store, sealKey, env: { ARCHIL_API_KEY_AWS_US_EAST_1: "  " } };
-  await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, SAVED);
-  await putSealedKey(store, sealKey, "archil.api_key.aws-us-east-1", "fake-unrelated");
-  assert.equal((await archilAccount(DEFAULTS.region, options)).control.key(), SAVED);
-  await assert.rejects(archilAccount(EAST, options), (error) =>
-    error instanceof ArchilClaimRefused && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message) && !error.message.includes(SAVED));
-});
+for (const defaultKey of [undefined, FROM_ENV]) {
+  test(`an additional account requires its own environment key even when the server has ${defaultKey ? "an environment and " : ""}saved keys`, async (t) => {
+    const { store } = await storeOn(t);
+    const sealKey = randomBytes(32);
+    const env = { ...(defaultKey ? { ARCHIL_API_KEY: defaultKey } : {}), ARCHIL_API_KEY_AWS_US_EAST_1: "  " };
+    const options = { defaults: DEFAULTS, store, sealKey, env };
+    await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, SAVED);
+    await putSealedKey(store, sealKey, "archil.api_key.aws-us-east-1", "fake-unrelated");
+    assert.equal((await archilAccount(DEFAULTS.region, options)).control.key(), defaultKey ?? SAVED);
+    // Neither the default account's environment key nor its saved one may stand in for the region's own.
+    await assert.rejects(archilAccount(EAST, options), (error) =>
+      error instanceof ArchilClaimRefused && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message)
+        && ![SAVED, FROM_ENV].some((key) => error.message.includes(key)));
+  });
+}
 
 test("a key alone cannot select an unknown Archil control plane", async (t) => {
   const { store } = await storeOn(t);

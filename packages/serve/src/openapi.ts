@@ -85,6 +85,7 @@ import { SLACK_EVENTS, SLACK_HOST, SLACK_MESSAGE_TYPES } from "./slack.js";
 import { DEFAULT_SCHEME, SCHEME_NAMES, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
+import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
@@ -621,7 +622,7 @@ const RUN_USAGE = {
     currency: { const: "USD" },
     total: {
       type: ["object", "null"], additionalProperties: false, required: ["usd"], description: "The run's cost, joined from its lines. Null with no lines, except while `settling`: then `usd` is null beside what is known so far (`so_far_usd`, `unpriced`).",
-      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` is: the run's `cost.usd` on GET /runs/{run_id}, always. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
+      properties: { usd: { type: ["number", "null"], minimum: 0, description: "The run's booking joined by the rule `cost.usd` is: the run's `cost.usd` on GET /runs/{run_id}, with one exception. When an off-key paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and this follows it; `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount. The runner's own check against the cap does not: it counts the runner's amount at the run's rate, so after a mismatch the room it leaves can differ from what those fields show. Only acknowledgements written after this server records mismatches are corrected. Null when a charge of it is unknown. A `compute_time` line that is `unpriced`, and any line's `unheld_quantity`, ran outside the run's booking and are not in it." }, ...COST_WORDS },
     },
     lines: { type: ["array", "null"], items: RUN_USAGE_LINE, description: "`tokens` lines first, then `tools`, then `browser_time`, then `compute_time`, each by its model, charger or provider (`compute_time` then by resource). A meter the run used nothing of has no line. Null when the server can't split the run (`reason`)." },
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
@@ -3074,6 +3075,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         "503": json(HEALTH, "Not healthy: which check failed; or warming, still starting."),
         ...errors(429, 500),
       },
+    },
+  },
+  "/runs/media": {
+    post: {
+      operationId: "createMediaRun", tags: ["runs"], summary: "Start a media program with the server's own definition",
+      description: "For a backend with a server token on an API-only server, in its caller's workspace. Supply the reserved run id, input, program, cap and run key. The server grants fal alone. Follow the run and its usage by id. With AgentRun-Replay-Only: true, read the start kept under this workspace's Idempotency-Key without starting another run.",
+      parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string" }, description: "The backend’s unique key for this media run." }, REPLAY_ONLY_PARAMETER],
+      requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateMedia") } } },
+      responses: {
+        "202": { description: "The accepted run.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
+        ...errors(400, 401, 403, 404, 409, 422, 429, 500, 503),
+      },
+      "x-agentrun-serve": "inlinemedia/1",
     },
   },
   "/runs": {
@@ -6173,6 +6187,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
+    inline_media_program: { type: "boolean", description: "Whether the backend can start a media program without a saved agent in a workspace.", "x-agentrun-serve": "inlinemedia/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key`, bounded by its own `max_cost_usd` and learning's safety bound past it (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
@@ -6511,6 +6526,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
+  schemas.RunCreateMedia = {
+    type: "object", additionalProperties: false, required: [...MEDIA_REQUIRED],
+    properties: Object.fromEntries(BODY_FIELDS.createMediaRun.map((field) => [field, runFields[field]])),
+    "x-agentrun-serve": "inlinemedia/1",
+  };
   schemas.RunCreateInline = {
     type: "object", additionalProperties: false, required: ["external", "definition", "input"],
     description: "A run of an agent another system owns, given inline (POST /runs): POST /agents/{agent_id}/runs' run fields, with the agent as POST /agents takes it and its reference in its source.",
