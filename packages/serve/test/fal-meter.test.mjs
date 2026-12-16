@@ -10,7 +10,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import zlib, { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
@@ -121,6 +121,7 @@ async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { me
   const refused = new Map();
   const paid = {
     amend: tools.amend,
+    rememberCharge: tools.rememberCharge,
     admit: (request) => (admits.push(request), tools.admit(request)),
     settle: (id, usd, options) => {
       settles.push(id);
@@ -727,6 +728,36 @@ test("a talking head whose voice comes cut, gzip with no content-length, is sent
   await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
 });
 
+test("a talking head whose voice comes zstd with a window over 8 MiB is sent unpriced through the real media read, never refused for it", async (t) => {
+  // The voice's host sends it zstd-encoded, its frame declaring a window of 2^24 bytes: the media read refuses it (the
+  // window is over undici's limit), and that refusal is the voice's alone, never the job's. The voice is unread, so the
+  // job goes on as one whose voice can't be read. A window of exactly 2^23 reads, and the job is held at its voice.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const windowed = (log) => new Promise((resolve, reject) => {
+    const out = [];
+    const encoder = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_windowLog]: log } });
+    encoder.on("data", (bytes) => out.push(bytes)).on("end", () => resolve(Buffer.concat(out))).on("error", reject);
+    encoder.end(SAMPLES.mp3Info.bytes);
+  });
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: zstd\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  const within = await voiceFrom(await windowed(23));
+  await within.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(within.admits[0].holdUsd, 4 * 0.08, "a window of 2^23: the voice read, held at its 3.096 s to the next whole second");
+  await sentUnpriced(await voiceFrom(await windowed(24)), "run_model", head(FABRIC, { resolution: "480p" }), "a window over 8 MiB: the voice unread, the job sent unpriced");
+});
+
 test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {
   const run = await setup(t, { run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: args.requests.map((one) => ({ index: one.index, endpoint_id: one.endpoint_id, status: "submitted", request_id: `r${one.index}`, submission_replayed: false })) }) }] }) });
   const requests = [
@@ -857,7 +888,8 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
 
 async function batchUsage(run) {
   const { usageLinesOf } = await import("../dist/run-usage.js");
-  const entries = (await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
+  const { reportedTurns } = await import("@parcha/agentrun-kernel");
+  const entries = reportedTurns(await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
   const { lines } = usageLinesOf([{ id: "0", kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries]);
   assert.equal(lines.length, 1);
   return lines[0];
@@ -1124,6 +1156,67 @@ const submittedReply = (request_id, endpoint_id = NANO) => asText({ status: "sub
 /** wait_for_jobs' answer, as fal's reads, with its `jobs` entries. */
 const waitedReply = (...jobs) => asText({ status: "resolved", all_terminal: jobs.every((job) => job.terminal === true), jobs });
 const completedEntry = (request_id, images, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, result: { images: Array.from({ length: images }, (_, at) => ({ url: `https://v3.fal.media/${request_id}-${at}.png` })) } });
+// Losing the process drops the gateway's open jobs without running settleOpen. Give each
+// successor only the persisted records, just as a new process would read them.
+async function reclaim(t, run, ends) {
+  const store = memorySessionStore();
+  await (await store.open(cap.TOOL_SESSION)).append(await run.records());
+  return setup(t, { store, runId: "jobs", capUsd: 8, run: () => assert.fail("resubmitted"), ends });
+}
+
+for (const cost of [0.9, null, 4.2]) {
+  test(`lost claim after submit_job keeps an unpriced job amendable once (cost ${cost})`, async (t) => {
+    const id = "job-1";
+    const first = await setup(t, { runId: "jobs", capUsd: 8, run: () => submittedReply(id, unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    assert.deepEqual(await first.turns(), []);
+    const ends = () => waitedReply({ ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id,
+      result: cost === null ? {} : { usage: { cost } } });
+    let run = await reclaim(t, first, ends);
+    for (let poll = 0; poll < 2; poll++) {
+      await run.call("wait_for_jobs", { request_ids: [id] });
+      const line = await batchUsage(run);
+      assert.equal(line.usd, cost);
+      assert.equal(line.quantity, 1);
+      near(run.spent(), cost ?? 3);
+      const rows = await run.records();
+      const turn = rows.find((r) => r.kind === "runner.turn").data;
+      assert.equal(turn.usd, null);
+      assert.match(turn.awaitingCharge.key, /^[0-9a-f]{64}$/);
+      const charges = rows.filter((r) => r.kind === "runner.charge");
+      assert.deepEqual(charges.map((r) => r.data.usd), cost === null ? [] : [cost]);
+      if (cost === null) assert.equal(line.unpriced, 1);
+      if (cost > 3) near(charges[0].data.overHoldUsd, 1.2);
+      if (!poll) run = await reclaim(t, run, ends);
+    }
+  });
+}
+
+for (const partial of [false, true]) test(`lost claim after submit_jobs matches receipts across reverse polls (partial ${partial})`, async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, run: submittedBatch });
+  await first.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ({
+    ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id,
+    result: partial && id === "batch-0" ? {} : { usage: { cost: id === "batch-1" ? 0.25 : 0.9 } },
+  }))));
+  await run.call("wait_for_jobs", { request_ids: ["batch-1"] });
+  near(run.spent(), 3.25);
+  assert.equal((await batchUsage(run)).unpriced, 1);
+  await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  const line = await batchUsage(run);
+  assert.equal(line.quantity, 1);
+  if (partial) {
+    assert.equal(line.usd, null);
+    assert.equal(line.unpriced, 1);
+    near(line.so_far_usd, 0.25);
+    near(run.spent(), 3.25);
+  } else near(line.usd, 1.15);
+  const rows = await run.records();
+  const jobs = rows.filter((r) => r.kind === "runner.request" && r.data.pending);
+  assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => [r.data.turn, r.data.usd]),
+    [[jobs[1].data.turn, 0.25], ...(partial ? [] : [[jobs[0].data.turn, 0.9]])]);
+});
+
 test("a later wait prices a closed unknown job once, including on a fresh claim", async (t) => {
   const endpoint_id = "fal-ai/whisper";
   for (const kind of ["submit", "wait", "immediate"]) {
@@ -1149,7 +1242,7 @@ test("a later wait prices a closed unknown job once, including on a fresh claim"
   }
 });
 
-test("a batch keeps each setting rate across claims, even when its results arrive in reverse order", async (t) => {
+for (const lost of [false, true]) test(`a batch keeps each setting rate across claims in reverse order (lost claim ${lost})`, async (t) => {
   const endpoint_id = "fal-ai/kling-video/v2.6/pro/text-to-video";
   const store = memorySessionStore();
   const requests = [true, false].map((generate_audio, index) => ({
@@ -1165,10 +1258,10 @@ test("a batch keeps each setting rate across claims, even when its results arriv
   });
   const first = await open();
   await first.call("submit_jobs", { requests });
-  await first.settleOpen();
-  assert.deepEqual(await first.turns(), [null, null]);
-  near(first.spent(), 2.1, "the maximum durations");
+  if (!lost) await first.settleOpen();
   const next = await open();
+  assert.deepEqual(await next.turns(), [null, null]);
+  near(next.spent(), 2.1, "the maximum durations");
   for (let i = 0; i < 2; i++) await next.call("wait_for_jobs", { request_ids: ["batch-1", "batch-0"] });
   near(next.spent(), 1.05, "the two reported durations");
   const charges = (await next.records()).filter((r) => r.kind === "runner.charge");

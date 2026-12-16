@@ -1575,6 +1575,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             capHeldUsd: (flying) => decisionsReady?.capHeldUsd(flying) ?? 0,
           },
           paid: {
+            rememberCharge: async (id, receipt) => (await paidOf()).rememberCharge?.(id, receipt),
             amend: async (key, price) => {
               const amount = await (await paidOf()).amend?.(key, price);
               if (amount !== undefined) absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
@@ -1717,6 +1718,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const holds = new Map<string, number>();
         let overran = false;
         const paidUnder: PaidBooking = {
+          rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
           amend: async (key, price) => {
             const amount = await paid.amend?.(key, price);
             if (amount !== undefined) {
