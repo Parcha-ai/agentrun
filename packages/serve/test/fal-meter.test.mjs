@@ -868,7 +868,9 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
   for (const reverse of [false, true]) {
     const questions = [];
     const resultGuard = { mode: reverse ? "shadow" : "gate", runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "allow" }; } };
-    const run = await setup(t, { capUsd: 0.04, run: submittedBatch, resultGuard });
+    const completed = ({ requests }) => asText({ results: requests.map(({ index }) =>
+      ({ index, status: "completed", request_id: "batch-" + index, result: { text: "TEXT-A" } })).reverse() });
+    const run = await setup(t, { capUsd: 0.04, run: completed, resultGuard });
     const requests = [{ index: 7, ...smallJob }, { index: 5, ...unknownJob }, { index: 3, ...unknownJob }]
       .map((job) => ({ ...job, submission_key: "k" + job.index }));
     if (reverse) requests.reverse();
@@ -1355,6 +1357,75 @@ const failedEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, requ
 const runningEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "in_progress", terminal: false, job_outcome: "pending" });
 /** `promise`, or a failure after `ms`: a call left waiting on a step that never settles fails the test, never hangs it. */
 const within = (promise, ms = 30_000, what = "the call") => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still waiting after ${ms} ms`)), ms).unref())]);
+
+for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a result arrives in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const submitted = submittedReply("req-1");
+  const pending = waitedReply(runningEntry("req-1"));
+  const done = waitedReply(completedEntry("req-1", 1));
+  let poll = pending;
+  const run = await setup(t, { resultGuard, run: () => submitted, ends: () => poll });
+  const receipt = await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(receipt, submitted);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [JSON.parse(textOf(receipt)).request_id] });
+  assert.equal(textOf(await wait()), textOf(pending));
+  for (const body of [{ status: "IN_QUEUE", request_id: "req-1" }, { status_url: "https://queue.example/status" }, { request_id: "req-1" }]) {
+    poll = asText(body);
+    assert.equal(textOf(await run.call("get_submission", { submission_key: "key" })), textOf(poll));
+  }
+  assert.deepEqual(questions, []);
+  poll = done;
+  assert.equal(textOf(await wait()), mode === "gate" ? "LINE-A" : textOf(done));
+  assert.deepEqual(questions.map(q => q.result_text), [textOf(done)]);
+  assert.deepEqual(await run.turns(), [0.15]);
+});
+
+for (const mode of ["gate", "shadow"]) test("fal partial batches check completed results and preserve pending receipts in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
+  const run = await setup(t, { capUsd: 0.04, resultGuard, run: submittedBatch });
+  const batch = await run.call("submit_jobs", { requests });
+  assert.equal(batch.isError, undefined);
+  assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", "batch-1", "batch-2"]);
+  assert.deepEqual(questions, []);
+  const mixed = waitedReply(completedEntry("done", 1, 1), runningEntry("waiting", 2));
+  const submit = async guard => (await setup(t, { capUsd: 0.04, resultGuard: guard, run: () => mixed })).call("submit_jobs", { requests });
+  const poll = await setup(t, { resultGuard, ends: () => mixed });
+  const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", "waiting"] })];
+  assert.equal(questions.length, 2);
+  for (const question of questions) {
+    assert.match(question.result_text, /done-0.png/);
+    assert.doesNotMatch(question.result_text, /waiting/);
+  }
+  if (mode === "gate") {
+    for (const answer of answers) {
+      assert.match(textOf(answer), /LINE-A/);
+      assert.match(textOf(answer), /waiting/);
+      assert.doesNotMatch(textOf(answer), /done-0.png/);
+    }
+  } else assert.deepEqual(answers, [await submit(undefined), mixed]);
+});
+
+test("fal queue fields never exempt result content, including a separate structured answer", async t => {
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const queued = { request_id: "req-q", status: "IN_QUEUE" };
+  const queue = await setup(t, { resultGuard, run: () => asText(queued) });
+  assert.equal(textOf(await queue.call("run_model", NANO_JOB)), JSON.stringify(queued));
+  assert.deepEqual(questions, []);
+  const actual = { ...queued, result: { text: "TEXT-A" } };
+  for (const response of [asText(actual), { ...asText(queued), structuredContent: actual }, { ...asText(actual), structuredContent: queued }]) {
+    const run = await setup(t, { resultGuard, run: () => response });
+    const answer = await run.call("run_model", NANO_JOB);
+    assert.equal(textOf(answer), response.structuredContent ? "LINE-A\n" + JSON.stringify(queued) : "LINE-A");
+    assert.equal(questions.at(-1).result_text.trim(), JSON.stringify(actual));
+  }
+  assert.equal(questions.length, 3);
+  const other = await setup(t, { resultGuard, entry: {}, ends: () => asText(queued) });
+  assert.equal(textOf(await other.call("get_submission", { submission_key: "key" })), "LINE-A");
+});
 
 test("a submitted job that completed with fewer units than it was held at is charged the units it states, not its hold", async (t) => {
   // 2 images asked for, held at $0.30; fal's wait says the job completed with 1.
