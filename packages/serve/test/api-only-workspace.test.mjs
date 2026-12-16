@@ -876,6 +876,39 @@ test("workspace-backfill sets agents with no workspace, refuses one in another, 
   assert.equal(await workspaceBackfillMain([], data, "usage", io), 2);
 });
 
+test("workspace-backfill skips an agent this server owns (a held computer's, source computers), which stays in no workspace, and sets the others; no flag adopts it", async (t) => {
+  const dir = await scratch(t);
+  const data = join(dir, "data");
+  mkdirSync(data, { recursive: true });
+  const file = join(data, "store.sqlite");
+  const store = await openSqliteStore({ file });
+  for (const id of ["a-free", "a-held-computer", "a-crm"]) await store.agents.create({ id, name: id }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } });
+  await store.close();
+  // The references the server's own starts and another system's mirror carry ("<source>:<kind>:<id>").
+  const raw = new DatabaseSync(file);
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("computers:held:browser-local-1", "a-held-computer");
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("crm:agent:a-crm", "a-crm");
+  raw.close();
+  const map = join(dir, "map.json");
+  writeFileSync(map, JSON.stringify({ "a-free": W1, "a-held-computer": W1, "a-crm": W1 }));
+  const lines = [];
+  const io = { out: (line) => lines.push(line), err: (line) => lines.push(`err ${line}`) };
+  const skipped = "a-held-computer\tskipped: a server-owned agent, shared by every workspace, stays in no workspace";
+  assert.equal(await workspaceBackfillMain([map, "--data", data], data, "usage", io), 1);
+  assert.deepEqual(lines, [`a-free\twould be set to ${W1}`, skipped, `a-crm\twould be set to ${W1}`, "nothing was written: run again with --apply to set them"]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply"], data, "usage", io), 1, "a skipped agent is reported as refused ones are");
+  assert.deepEqual(lines, [`a-free\tset to ${W1}`, skipped, `a-crm\tset to ${W1}`]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply", "--server-agents"], data, "usage", io), 2, "no flag adopts it");
+  assert.match(lines[0], /^err .*server-agents/);
+  const check = await openSqliteStore({ file, role: "runner" });
+  t.after(() => check.close());
+  assert.deepEqual([await check.agents.workspace("a-free"), await check.agents.workspace("a-held-computer"), await check.agents.workspace("a-crm")], [W1, null, W1]);
+  assert.deepEqual((await backfillWorkspaces(check, { "a-held-computer": W2 }, true)).map((one) => [one.outcome, one.held]), [["server", null]]);
+  assert.equal(await check.agents.workspace("a-held-computer"), null, "still in none");
+});
+
 /** On Postgres, the server a test starts opens a schema of its own (AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA, as the
  *  server reads them with no launcher), dropped at the test's end; on SQLite, nothing: the server's data directory. */
 async function serverStoreOnTarget() {
