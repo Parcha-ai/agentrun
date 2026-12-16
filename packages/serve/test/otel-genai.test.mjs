@@ -2071,3 +2071,48 @@ test("maskTypedText: an action named by op, action, kind, command or type in any
   assert.deepEqual(maskTypedText("run", { code: literal }), { code: typingScriptMarker(literal) }, "a quoted typing action anywhere in a string");
   assert.equal(maskTypedText("run", "shop: 'fill', value: 'kept'"), typingScriptMarker("shop: 'fill', value: 'kept'"), "a quoted typing op is enough, whatever key it follows");
 });
+
+test("code that sets a value or types without a plain typing call is replaced whole, on any tool: evaluate (both forms), $eval, a .value or ['value'] assignment, spaced and bound calls, keyboard.down; a comparison or a non-typing call is kept", async () => {
+  const canary = (n) => `synthetic-${"round"}-${n}`;
+  const scriptMarker = (text) => `[script with typed text, ${text.length} chars]`;
+  const scripts = [
+    `await page.evaluate(() => { document.querySelector('#p').value = '${canary(1)}' })`,
+    `await page.locator('#p').evaluate((e, v) => e.value = v, '${canary(2)}')`,
+    `await page.$eval('#p', (e) => { e.value = '${canary(3)}' })`,
+    `const el = document.getElementById('p'); el.value='${canary(4)}'`,
+    `el['value'] = "${canary(5)}"`,
+    `await page.fill ('#p', '${canary(6)}')`,
+    `const f = page.fill.bind(page); await f('#p', '${canary(7)}')`,
+    `for (const c of '${canary(8)}') await page.keyboard.down(c)`,
+  ];
+  const kept = ["if (el.value === 'x') done()", "await page.click('#go')"];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  const calls = [...scripts.map((code) => ["run", { code }]), ["write", { path: "login.js", content: scripts[0] }], ...kept.map((code) => ["run", { code }]), ["run", { actions: [{ Op: "FILL", id: "e1", VALUE: canary(9) }, { ACTION: "type", Text: canary(10) }] }]];
+  calls.forEach(([name, args], n) => {
+    trace.event({ type: "tool_start", callId: `call-${n}`, name, args: JSON.stringify(args) });
+    trace.event({ type: "tool_end", callId: `call-${n}`, isError: false, result: "done" });
+  });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String)).join("\n");
+  for (let n = 1; n <= 10; n++) assert.ok(!values.includes(canary(n)), `canary ${n} is on no span`);
+  const argsOf = (n) => JSON.parse(spans.find((span) => span.attributes["gen_ai.tool.call.id"] === `call-${n}`).attributes["gen_ai.tool.call.arguments"]);
+  scripts.forEach((code, i) => assert.deepEqual(argsOf(i), { code: scriptMarker(code) }, `script ${i + 1} replaced whole`));
+  assert.deepEqual(argsOf(scripts.length), { path: "login.js", content: scriptMarker(scripts[0]) }, "a file a non-browser tool writes is masked too");
+  kept.forEach((code, i) => assert.deepEqual(argsOf(scripts.length + 1 + i), { code }, `kept: ${code}`));
+  assert.deepEqual(argsOf(scripts.length + 1 + kept.length), { actions: [{ Op: "FILL", id: "e1", VALUE: `[typed text, ${canary(9).length} chars]` }, { ACTION: "type", Text: `[typed text, ${canary(10).length} chars]` }] }, "keys in any case");
+});
+
+test("the typing test is linear by construction: every quantifier in SCRIPT_TYPING is bounded ({0,N}, ?), none is nested, and hostile inputs return the rule's answer", async () => {
+  const { SCRIPT_TYPING, typesIntoAPage } = await import("../dist/otel/content.js");
+  const source = SCRIPT_TYPING.source.replaceAll(/\\./g, "x");
+  assert.ok(!/[*+]/.test(source), `no unbounded * or +: ${SCRIPT_TYPING.source}`);
+  assert.ok(!/\{\d+,\}/.test(source), "no open-ended {n,}");
+  assert.ok(!/\)[?{]/.test(source.replaceAll("(?:", "(").replaceAll(/\(\?[!=]/g, "(")), "no quantified group, so nothing nests");
+  const hostile = [["\\".repeat(100_000), false], [".".repeat(100_000), false], [`.${" ".repeat(100_000)}fill(`, false], [`${". ".repeat(50_000)}value =`, true], [`page.fill('${"\\".repeat(100_000)}`, true], [`[${" ".repeat(100_000)}'value'] =`, false]];
+  for (const [text, typing] of hostile) assert.equal(typesIntoAPage(text), typing, text.slice(0, 40));
+});

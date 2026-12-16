@@ -125,14 +125,24 @@ export const TYPING_OPS: ReadonlySet<string> = new Set(["fill", "type", "type_te
 /** Tools named for typing (`browser_type`, `mcp__browser__fill_form`, `fill`, the name after its last `__` and any
  *  `browser_` prefix): their TYPED_TEXT_KEYS hold typed text, at the top and in each object of a list (a form's fields). */
 const TYPING_TOOLS: ReadonlySet<string> = new Set([...TYPING_OPS].filter((op) => op !== "press_text"));
-const TYPED_TEXT_KEYS = ["value", "values", "text", "keys", "key", "input", "option", "options"] as const;
-const ACTION_KEYS = ["op", "action", "kind", "command", "type"] as const;
-// A string holding any of these is a program (or a fragment of one) that types into a page: it is replaced whole, since
-// a program's typed text can sit in a variable, a template or an argument in any order. Plain substring tests and one
-// regular expression with bounded quantifiers only, so the cost stays linear in the string's length.
-const SCRIPT_TYPING_CALLS = [".fill(", ".type(", "presssequentially(", ".inserttext(", ".selectoption(", ".press(", ".settext(", "send_keys(", "sendkeys(", "fill_form"];
+/** An object's typed fields and its action keys, named in any case (`Value`, `OP`). */
+const TYPED_TEXT_KEYS: ReadonlySet<string> = new Set(["value", "values", "text", "keys", "key", "input", "option", "options"]);
+const ACTION_KEYS: ReadonlySet<string> = new Set(["op", "action", "kind", "command", "type"]);
+// A string that types into a page is a program (or a fragment of one) that calls a typing method (`.fill(`, `.fill (`,
+// `.fill.bind(`, `.evaluate(` and `$eval(`, which can set a value directly, `keyboard.down(`), assigns a `value`
+// (`.value =`, `['value'] =`), quotes a typing action, or has an action key naming type, select or press. It is
+// replaced whole, since a program's typed text can sit in a variable, a template or an argument in any order. Plain
+// substring tests and one regular expression whose quantifiers are all bounded, so the cost stays linear in its length.
+const SCRIPT_TYPING_NAMES = ["fill_form", "sendkeys(", "send_keys("];
 const SCRIPT_TYPING_LITERALS = [...TYPING_OPS].filter((op) => !["type", "select", "press"].includes(op)).flatMap((op) => ["'", '"', "`"].map((quote) => `${quote}${op}${quote}`));
-const SCRIPT_ACTION_TYPE = /\b(?:op|action|kind|command)["']?\s{0,8}[:=]\s{0,8}["'`](?:type|select|press)["'`]/;
+export const SCRIPT_TYPING = new RegExp(
+  [
+    String.raw`\.\s{0,16}(?:fill|type|press|presssequentially|inserttext|selectoption|settext|evaluate|evaluatehandle|evalonselector|\$eval|\$\$eval|sendkeys|send_keys|down)\s{0,16}(?:\(|\.\s{0,16}(?:bind|call|apply)\b)`,
+    String.raw`\.\s{0,16}value\s{0,16}=(?!=)`,
+    String.raw`\[\s{0,8}["'` + "`" + String.raw`]value["'` + "`" + String.raw`]\s{0,8}\]\s{0,16}=(?!=)`,
+    String.raw`\b(?:op|action|kind|command)["']?\s{0,8}[:=]\s{0,8}["'` + "`" + String.raw`](?:type|select|press)["'` + "`" + "]",
+  ].join("|"),
+);
 
 /** What stands in for typed text on a span: a fixed marker and the text's length. */
 export function typedTextMarker(text: unknown): string {
@@ -149,19 +159,18 @@ export function unparsedArgumentsMarker(text: string): string {
   return `[unparsed arguments, ${text.length} chars]`;
 }
 
-/** Whether `text` types into a page: a Playwright-style typing call, a quoted typing action, or an action key naming
- *  type, select or press. */
+/** Whether `text` types into a page (SCRIPT_TYPING and the names and literals beside it), in any case. */
 export function typesIntoAPage(text: string): boolean {
   const lowered = text.toLowerCase();
-  return SCRIPT_TYPING_CALLS.some((call) => lowered.includes(call)) || SCRIPT_TYPING_LITERALS.some((literal) => lowered.includes(literal)) || SCRIPT_ACTION_TYPE.test(lowered);
+  return SCRIPT_TYPING_NAMES.some((name) => lowered.includes(name)) || SCRIPT_TYPING_LITERALS.some((literal) => lowered.includes(literal)) || SCRIPT_TYPING.test(lowered);
 }
 
 type Node = Record<string, unknown>;
 const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && !Array.isArray(value);
 
 function maskFields(node: Node): void {
-  for (const key of TYPED_TEXT_KEYS) {
-    const value = node[key];
+  for (const [key, value] of Object.entries(node)) {
+    if (!TYPED_TEXT_KEYS.has(key.toLowerCase())) continue;
     if (typeof value === "string") node[key] = typedTextMarker(value);
     else if (Array.isArray(value)) node[key] = typedTextMarker(value.map(String).join(""));
   }
@@ -172,7 +181,7 @@ function maskNode(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(maskNode);
   if (!isNode(node)) return node;
   const out: Node = Object.fromEntries(Object.entries(node).map(([key, value]) => [key, maskNode(value)]));
-  if (ACTION_KEYS.some((key) => typeof node[key] === "string" && TYPING_OPS.has((node[key] as string).toLowerCase()))) maskFields(out);
+  if (Object.entries(node).some(([key, value]) => ACTION_KEYS.has(key.toLowerCase()) && typeof value === "string" && TYPING_OPS.has(value.toLowerCase()))) maskFields(out);
   return out;
 }
 
