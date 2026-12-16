@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
-import { createHarnessRunner, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { createHarnessRunner, HOST_CALL_STOP_MS, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { foldSession, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
 import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -407,13 +407,13 @@ test("an interrupt as a never tool's outcome is still being written: the next tu
   const session = await adapter.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
   await session.send('pay');
   await until(() => held, 'the charge outcome in flight');
-  // The interrupt halts the drive; the harness gives a call in flight 5 s (harness.ts, `settled`), and the next turn
-  // opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
+  // The interrupt halts the drive; the harness gives a call in flight HOST_CALL_STOP_MS (harness.ts, `settled`), and the
+  // next turn opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
   // harness's last flush writes through the same drive's queue, behind the held outcome, so it cannot finish (and the
   // next drive cannot open) before the outcome lands. The serialized writer (serial.ts, K11 in serial.test.mjs) makes
   // that ordering the writer's, not the harness's habit; this test keeps the end-to-end property.
   const next = (async () => { await session.interrupt(); await session.send('and then?'); return session.turnEnd(); })();
-  await new Promise((resolve) => setTimeout(resolve, 6_000));
+  await new Promise((resolve) => setTimeout(resolve, HOST_CALL_STOP_MS + 1_000));
   release();
   await next;
   await session.close();
