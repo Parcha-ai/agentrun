@@ -906,3 +906,55 @@ test("a purge keeps a seeded revision's K for unpurged runs in every state until
   assert.deepEqual(await ledger(), [], "no seeded run remains; the unseeded run never kept the entry");
   assert.equal((await store.runs.get("run_no_flow")).state, "queued");
 });
+
+// A run offered a workflow can serve its older champion from the champion record's commit while a newer challenger's
+// check is replaying. Purging the older champion's writer must pin that champion's K for the offered run, not only the
+// seed's newest digest, and drop the entry once that run is purged.
+test("a purge keeps an older champion's K for a run offered its workflow while a newer challenger waits", async (t) => {
+  const { store } = await storeOn(t);
+  const { championOf, recordPromotion, resetLedgerKey } = await import("../dist/learn/promote.js");
+  await endedWith(store, [["run_champion", 0.1, { path: "agent" }], ["run_challenger", 0.1, { path: "agent" }]]);
+  const learning = learningOf(store, AGENT);
+  const champion = await merge(learning, { runId: "run_champion", files: flow("x", "CHAMPION") });
+  const challenger = await merge(learning, { runId: "run_challenger", files: flow("x", "CHALLENGER") });
+  const [challengerDigest, championDigest] = (await store.learning.versions(AGENT, "workflow", "x")).map((one) => one.digest);
+  assert.equal((await recordPromotion(store.learning, AGENT, { ...promoted("x", championDigest, 5), commit: champion.commit }, () => true)).won, true);
+  assert.equal((await recordPromotion(store.learning, AGENT, {
+    workflow: "x", digest: challengerDigest, at: "2026-11-26T00:00:00.000Z", decided: "replaying",
+    reason: "checking the newer revision", commit: challenger.commit, runs: [],
+  }, () => true)).won, true);
+  const records = (await store.learning.records(AGENT, "promotion")).map((one) => one.data);
+  assert.equal(championOf(records, "x")?.digest, championDigest, "the older champion serves while the challenger replays");
+  const seed = (await store.learning.newest(AGENT)).save.id;
+  await store.runs.create({ id: "run_live", agentId: AGENT, revisionId: "rev-1" }, {
+    body: { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning: { seed, section: "", workflows: ["x"] } },
+  });
+  const live = await store.claim("run_live", "runner-b", { leaseMs: 60_000 });
+  const purge = (id) => store.runs.purge(id, { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null });
+  const ledger = async () => (await store.settings.get(resetLedgerKey(AGENT)))?.items ?? [];
+  await purge("run_champion");
+  assert.deepEqual(await ledger(), [{ workflow: "x", digest: championDigest, k: 5, runs: ["run_live"] }]);
+  await store.runs.update(live, { state: "ended", costUsd: 0.1, metrics: { path: "workflow", workflow: "x", workflow_digest: championDigest } });
+  await purge("run_live");
+  assert.deepEqual(await ledger(), [], "the offered run's purge takes the last hold on the champion");
+});
+
+// The reset ledger's runs can grow past what one IN statement binds (SQLite: 32,766 parameters; Postgres: 65,535).
+// A purge reads saved run ids in bounded groups so it still completes and keeps only the runs that remain unpurged.
+test("a purge reads a large ledger of seeded runs in bounded groups and keeps only unpurged runs", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  const { resetLedgerKey } = await import("../dist/learn/promote.js");
+  await endedWith(store, [["run_purge", 0.1, { path: "agent" }], ["run_live", 0.1, { path: "agent" }], ["run_gone", 0.1, { path: "agent" }]]);
+  const purge = (id) => store.runs.purge(id, { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null });
+  await purge("run_gone");
+  // More than both stores bind in one statement, with the one surviving run past every group boundary.
+  const missing = Array.from({ length: 66_000 }, (_, i) => `run_missing_${i}`);
+  const digest = "f".repeat(40);
+  await store.settings.put(resetLedgerKey(AGENT), {
+    v: 1,
+    items: [{ workflow: "x", digest, k: 5, runs: ["run_purge", "run_gone", ...missing, "run_live"] }],
+  });
+  await purge("run_purge");
+  const items = (await store.settings.get(resetLedgerKey(AGENT)))?.items ?? [];
+  assert.deepEqual(items, [{ workflow: "x", digest, k: 5, runs: ["run_live"] }]);
+});
