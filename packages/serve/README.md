@@ -6469,6 +6469,9 @@ stays in every total.
   `DELETE` then waits for that, up to 30 seconds, and purges it.
 - A message, a trigger's message or a grade sent to the run while its `DELETE` runs waits for it, then is `410 purged`:
   nothing opens the run again or keeps a grade of it under its purge.
+- With Archil placement or a regional key enabled, an older launch may name an agent disk by ID alone.
+  Serve uses the disk's recorded region even if the owner agent has since been removed. If the owner
+  belongs to another workspace, `DELETE` returns `403 forbidden` and leaves the run and its files in place.
 - `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
   `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.

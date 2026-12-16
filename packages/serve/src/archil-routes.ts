@@ -316,8 +316,8 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   /** Delete agents/<agent>/runs/<run> and everything under it (the work folder and exec spill).
    *  On a workspace disk the rest belongs to the users. Elsewhere remove empty parent folders too,
    *  and on a caller's disk scrub legacy learning. A missing folder or a disk Archil confirms
-   *  is gone needs no more work. Archil off or a missing key gives 503. An upstream failure
-   *  gives 424 so the next DELETE can finish the job. */
+   *  is gone needs no more work. Another workspace's agent disk gives 403 on a legacy launch.
+   *  Archil off or a missing key gives 503. An upstream failure gives 424 so the next DELETE can finish the job. */
   async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
     const regional = archilRegionsEnabled(env);
     const dir = agentDirName(agentId);
@@ -326,11 +326,16 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     async function folderRegion(defaultRegion: string): Promise<string> {
       if (region || !regional) return region ?? defaultRegion;
       const owner = whose === "agent" ? agentId : whose === "launch" ? (await agentsOnDisk(store, diskId))[0] : undefined;
-      if (owner !== undefined && owner !== agentId && await store.agents.workspace(owner) !== await store.runs.workspace(runId)) {
-        throw new ApiError("unavailable", `The Archil disk ${diskId} belongs to an agent outside this run's workspace.`);
-      }
       const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
         : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, defaultRegion, true);
+      if (owner !== undefined && owner !== agentId) {
+        // A removed agent has no workspace row, but its disk record still names the
+        // account. An existing owner in another workspace rules out this deletion.
+        const workspace = await store.agents.workspace(owner);
+        if (workspace !== undefined && workspace !== await store.runs.workspace(runId)) {
+          throw new ApiError("forbidden", `Cannot purge this run. The Archil disk ${diskId} belongs to an agent in another workspace.`);
+        }
+      }
       return managed?.diskId === diskId ? managed.region : defaultRegion;
     }
     // With a single account, purge the run and legacy learning in their original order, each with its

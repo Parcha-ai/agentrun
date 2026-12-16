@@ -15,3 +15,6 @@ available so Serve can reach those disks and the janitor can retry unused disk d
 With placement or a regional key configured, deleting a run on a workspace disk removes only that
 run's folder. With neither configured, new disk writes and run deletion keep their previous behavior
 and the janitor skips unused disk cleanup.
+When regional accounts are enabled, deleting a run that named another agent's disk by ID uses the
+disk's recorded region even after that agent is removed. If the owner belongs to another workspace,
+the server refuses the deletion with `403 forbidden`.
