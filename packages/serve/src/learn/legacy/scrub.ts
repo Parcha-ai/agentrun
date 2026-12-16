@@ -5,9 +5,8 @@
 //     folder whole.
 //   - the settings keys learning.grades.<agent> (its grades dropped) and learning.promotions.<agent> (its copies in the
 //     promotion records blanked).
-// On an Archil disk the run's launch named, the purge deletes the agent's folder there whole (archil-routes.ts
-// removeLearningFolder), and an agent's purge removes its folder here and both keys (server.ts forgetAgent), each as
-// before. Nothing else of it is removed, and no reader opens it.
+// On a caller's Archil disk a purge removes the legacy learning folder (archil-routes.ts removeLearningFolder).
+// The same path on a workspace disk belongs to the user. An agent's purge removes its local folder and both keys.
 import { join } from "node:path";
 import { ApiError } from "../../errors.js";
 import { purgedRows } from "../../purged-workflow.js";
