@@ -209,22 +209,29 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   };
   const died = new AbortController();
   const a = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: died.signal, onEvent: () => {} });
-  await a.send('pay');
-  await held;
-  // A yielded script runs on while the model answers its yield: `hold` says the script got there, not that the model has
-  // waited on its cell yet. The crash comes once the wait is in the log, as the test that yields means it to.
-  for (let i = 0; yielded && !waitOut && !(await waitLogged(store, spec.key)); i++) {
-    assert.ok(i < 600, 'setup: the model waited on the cell before the crash');
-    await new Promise((r) => setTimeout(r, 50));
+  try {
+    await a.send('pay');
+    await held;
+    // A yielded script runs on while the model answers its yield: `hold` says the script got there, not that the model has
+    // waited on its cell yet. The crash comes once the wait is in the log, as the test that yields means it to.
+    for (let i = 0; yielded && !waitOut && !(await waitLogged(store, spec.key)); i++) {
+      assert.ok(i < 600, 'setup: the model waited on the cell before the crash');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (waitOut) {
+      let timer;
+      const asked = await Promise.race([answerOut.promise.then(() => 'out'), new Promise((r) => { timer = setTimeout(r, 30_000, 'not asked'); })]);
+      clearTimeout(timer);
+      assert.equal(asked, 'out', "setup: the model's answer to the yield is out when the process dies");
+    }
+    // Under an answer the proxy could not read to its end the never call is declined, never run.
+    assert.equal(charged, pad ? 0 : 1, pad ? 'the never call was declined' : 'the charge completed before the crash');
+  } catch (err) {
+    // A check that fails before the crash still ends the first process: left running, it keeps the file from exiting.
+    died.abort(err);
+    await a.close().catch(() => {});
+    throw err;
   }
-  if (waitOut) {
-    let timer;
-    const asked = await Promise.race([answerOut.promise.then(() => 'out'), new Promise((r) => { timer = setTimeout(r, 30_000, 'not asked'); })]);
-    clearTimeout(timer);
-    assert.equal(asked, 'out', "setup: the model's answer to the yield is out when the process dies");
-  }
-  // Under an answer the proxy could not read to its end the never call is declined, never run.
-  assert.equal(charged, pad ? 0 : 1, pad ? 'the never call was declined' : 'the charge completed before the crash');
   died.abort(new Error('the process died'));
   await a.turnEnd();
   await a.close();
@@ -232,21 +239,28 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   resumed = true;
   let live = new AbortController();
   let b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
-  if (again) {
-    // The recovery turn itself is cut off, after the note was injected: the same interrupted turn, resumed once more.
-    const recovering = b.recover();
-    for (let i = 0; i < 600 && !hung; i++) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(hung, 'the recovery turn reached the model');
-    live.abort(new Error('the process died again'));
-    await recovering.catch(() => {});
-    await b.turnEnd();
-    await b.close();
-    live = new AbortController();
-    b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
+  try {
+    if (again) {
+      // The recovery turn itself is cut off, after the note was injected: the same interrupted turn, resumed once more.
+      const recovering = b.recover();
+      for (let i = 0; i < 600 && !hung; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(hung, 'the recovery turn reached the model');
+      live.abort(new Error('the process died again'));
+      await recovering.catch(() => {});
+      await b.turnEnd();
+      await b.close();
+      live = new AbortController();
+      b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
+    }
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    if (then) await then(b);
+  } catch (err) {
+    // The same for the resumed process: a failed check closes it before the test reports.
+    live.abort(err);
+    await b.close().catch(() => {});
+    throw err;
   }
-  await b.recover();
-  assert.equal((await b.turnEnd()).status, 'completed');
-  if (then) await then(b);
   await b.close();
   return { charged: () => charged, looked: () => looked, seen, before, nestedRecords: async () => journalRecords(foldSession(spec.key, await store.read(spec.key)), 'codex.nested').map((r) => r.data) };
 }

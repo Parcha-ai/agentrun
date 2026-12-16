@@ -189,4 +189,18 @@ test("a running journal reports the booked model amount once and leaves local fl
   assert.deepEqual(next.lines, sample.lines);
   await usage.recordSource(next);
   assert.equal((await usage.cut(runId, 2)).lines.length, 1);
+
+  // Each model makes its own cumulative group. 0.0001245 * 1e6 falls just below 124.5.
+  const edges = [0, 0.0000005, 0.0000015, 0.0000025, 1.0000025, 0.0001245, 0.000124499999, -0.01];
+  for (const [i, usd] of edges.entries()) {
+    const turn = i + 2;
+    await commitWrites(journal, [
+      await entry(conversation, "runner.request", { turn, model: "example/edge-" + i }),
+      await entry(conversation, "runner.turn", { turn, usd, bookedUsd: usd, rule: "answered" }),
+    ], BACKGROUND_CONTEXT);
+  }
+  const measured = await usageJournalSample(store, runId, T0);
+  const amounts = new Map(measured.lines.map(l => [l.model, l.providerMicros]));
+  assert.deepEqual(edges.map((_, i) => amounts.get("example/edge-" + i)), [0, 1, 2, 3, 1000003, 125, 124, null]);
+  assert.equal(measured.complete, false);
 });
