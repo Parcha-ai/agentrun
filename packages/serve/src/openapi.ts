@@ -5756,7 +5756,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
         model: { type: "string", description: "The model the job was sent to, as the program named it." },
         status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
-        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
         outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
         meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
         runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },
@@ -7038,13 +7038,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
     doc.paths[path] = ops;
   }
-  // shed/1: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused 503
-  // `unavailable`, retryable, with Retry-After, while the server is behind: nothing of it was read.
+  // shed/2: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused,
+  // retryable, with Retry-After, nothing of it read: 503 `unavailable` while the server is behind or full, 429
+  // `rate_limited` while its caller has as many reads in flight as its lane takes.
   for (const [path, item] of Object.entries(doc.paths)) {
     const get = item.get as (Json & { responses?: Record<string, Json> }) | undefined;
-    if (!get?.responses || NEVER_SHED.has(get.operationId as string) || get.responses["503"] !== undefined) continue;
+    if (!get?.responses || NEVER_SHED.has(get.operationId as string)) continue;
+    const added = { ...(get.responses["429"] === undefined ? { "429": ref("responses/RateLimited") } : {}), ...(get.responses["503"] === undefined ? { "503": ref("responses/Unavailable") } : {}) };
+    if (!Object.keys(added).length) continue;
     const marks = (get["x-agentrun-serve-changed"] ?? {}) as Json;
-    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, "503": ref("responses/Unavailable") }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/1" } } : {}) } };
+    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, ...added }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/2" } } : {}) } };
     if (get["x-agentrun-serve"] === undefined && !changed.includes(`GET ${path}`)) changed.push(`GET ${path}`);
   }
   // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
