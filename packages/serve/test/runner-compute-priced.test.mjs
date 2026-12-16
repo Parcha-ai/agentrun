@@ -395,7 +395,7 @@ test("the same run books the same seconds and the same money on the runner's own
  *  `capture(signal)` stands in for that capture, under the project's `timeoutMs`, and `endCheckout` for the pull
  *  request's checkout the end lets go after it. The ended row, its interval, the cap's pauses and whether a pause was
  *  kept pending on its root. */
-async function captureRun(t, { captureMs = 0, capUsd, capture, timeoutMs = 10_000, endCheckout }) {
+async function captureRun(t, { captureMs = 0, capUsd, capture, timeoutMs = 10_000, endCheckout, rested }) {
   const { KINDS } = await import("../dist/runner/journal-kinds.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-compute-capture-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -427,14 +427,15 @@ async function captureRun(t, { captureMs = 0, capUsd, capture, timeoutMs = 10_00
     return {
       ...spec,
       projectCheckpoint: { capture: capture ? (signal) => capture(signal).then(discarded) : async () => (clock.pass(captureMs), discarded()), uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }), timeoutMs },
-      ...(endCheckout ? { endCheckout } : {}),
+      ...(endCheckout ? { endCheckout: () => endCheckout({ close: (stopping) => runner.close(stopping) }) } : {}),
     };
   };
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => captured(claim, await adapterRunSpecFromLaunch(given, run, deps, claim))) : undefined) }),
   });
-  const row = await until(async () => {
+  // `rested`: the test says when the run is at rest (a runner closed mid-end leaves it running, with no runner).
+  const row = rested ? (await rested(), await server.runs.get(RUN)) : await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
   }, "the run rests", 60_000);
@@ -459,9 +460,9 @@ for (const captureMs of [5_000, 20_000]) {
   });
 }
 
-test("a checkout that throws after the capture at the run's end leaves the computers' settle owed, and the release that follows books it: the capture's time is the run's, none of it unheld", { timeout: 120_000 }, async (t) => {
-  // The end's own settle comes after the checkout, so a throw there skips it. What the end left owed (releaseHost's
-  // `end`) is the next release's to settle, once.
+test("a checkout that throws after the capture at the run's end skips the end's settle, and the failed end's own settle books it: the capture's time is the run's, none of it unheld", { timeout: 120_000 }, async (t) => {
+  // The end's settle comes after the checkout, so a throw there skips it. The loop then writes the run's end as failed,
+  // a second end of its own, and that end's settle books what the first left owed, once.
   let checkouts = 0;
   const endCheckout = async () => {
     if ((checkouts += 1) === 1) throw new Error("the checkout could not be let go");
@@ -469,6 +470,32 @@ test("a checkout that throws after the capture at the run's end leaves the compu
   const { interval } = await captureRun(t, { captureMs: 20_000, endCheckout });
   assert.ok(checkouts >= 1, "the end reached the checkout");
   assert.ok(interval.bookedMs >= 20_000, `the capture's 20000 ms booked by the owed settle: ${interval.bookedMs} ms`);
+  assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs < 1_000, `no capture time unheld: life ${interval.endedAt - interval.startedAt} ms, booked ${interval.bookedMs} ms`);
+});
+
+test("a shutdown that lands during the run's end, its checkout throwing: no end follows, and the claim's release settles what the end left owed, the capture's time booked once", { timeout: 120_000 }, async (t) => {
+  // The runner closes while the end is at its checkout, and the checkout then throws. The stop seals the loop, so no
+  // failed end is written after it, and the run is left to the next runner. The settle the end skipped is the release's:
+  // the session is already let go there, so the release books the time owed rather than drop it.
+  let checkouts = 0;
+  let closing;
+  const endCheckout = async ({ close }) => {
+    if ((checkouts += 1) > 1) return;
+    let told;
+    const stopping = new Promise((resolve) => (told = resolve));
+    closing = close(() => told());
+    await stopping;
+    throw new Error("the checkout could not be let go");
+  };
+  const rested = async () => {
+    await until(async () => closing !== undefined, "the runner's close began", 30_000);
+    await closing;
+  };
+  const { row, interval } = await captureRun(t, { captureMs: 20_000, endCheckout, rested });
+  assert.equal(checkouts, 1, "the end reached the checkout once, and no second end followed");
+  assert.deepEqual([row.state, row.runner], ["running", null], `the run is left to the next runner: ${JSON.stringify(row)}`);
+  assert.ok(interval.bookedMs >= 20_000, `the capture's 20000 ms booked by the release's settle: ${interval.bookedMs} ms`);
+  assert.ok(interval.bookedMs <= interval.endedAt - interval.startedAt + 1_000, `booked once: ${interval.bookedMs} ms over a life of ${interval.endedAt - interval.startedAt} ms`);
   assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs < 1_000, `no capture time unheld: life ${interval.endedAt - interval.startedAt} ms, booked ${interval.bookedMs} ms`);
 });
 
