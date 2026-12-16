@@ -10277,6 +10277,7 @@
                             "type": "object",
                             "additionalProperties": false,
                             "required": [
+                              "network",
                               "provider",
                               "unmeasured",
                               "in_region",
@@ -10298,6 +10299,81 @@
                               "ports"
                             ],
                             "properties": {
+                              "network": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "mode",
+                                      "managed_by",
+                                      "hosts"
+                                    ],
+                                    "properties": {
+                                      "mode": {
+                                        "const": "allow"
+                                      },
+                                      "managed_by": {
+                                        "const": "server"
+                                      },
+                                      "hosts": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "mode",
+                                      "managed_by"
+                                    ],
+                                    "properties": {
+                                      "mode": {
+                                        "const": "none"
+                                      },
+                                      "managed_by": {
+                                        "const": "server"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "mode",
+                                      "managed_by"
+                                    ],
+                                    "properties": {
+                                      "mode": {
+                                        "const": "open"
+                                      },
+                                      "managed_by": {
+                                        "enum": [
+                                          "server",
+                                          "vendor"
+                                        ]
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "mode"
+                                    ],
+                                    "properties": {
+                                      "mode": {
+                                        "const": "unknown"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                              },
                               "provider": {
                                 "type": "string",
                                 "description": "The provider's id, as GET /computers lists it."
@@ -10736,6 +10812,7 @@
                                   "type": "object",
                                   "additionalProperties": false,
                                   "required": [
+                                    "network",
                                     "provider",
                                     "unmeasured",
                                     "in_region",
@@ -10757,6 +10834,81 @@
                                     "ports"
                                   ],
                                   "properties": {
+                                    "network": {
+                                      "oneOf": [
+                                        {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "mode",
+                                            "managed_by",
+                                            "hosts"
+                                          ],
+                                          "properties": {
+                                            "mode": {
+                                              "const": "allow"
+                                            },
+                                            "managed_by": {
+                                              "const": "server"
+                                            },
+                                            "hosts": {
+                                              "type": "array",
+                                              "items": {
+                                                "type": "string"
+                                              }
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "mode",
+                                            "managed_by"
+                                          ],
+                                          "properties": {
+                                            "mode": {
+                                              "const": "none"
+                                            },
+                                            "managed_by": {
+                                              "const": "server"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "mode",
+                                            "managed_by"
+                                          ],
+                                          "properties": {
+                                            "mode": {
+                                              "const": "open"
+                                            },
+                                            "managed_by": {
+                                              "enum": [
+                                                "server",
+                                                "vendor"
+                                              ]
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "additionalProperties": false,
+                                          "required": [
+                                            "mode"
+                                          ],
+                                          "properties": {
+                                            "mode": {
+                                              "const": "unknown"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                                    },
                                     "provider": {
                                       "type": "string",
                                       "description": "The provider's id, as GET /computers lists it."
@@ -11438,6 +11590,7 @@
                     "id",
                     "provider",
                     "kind",
+                    "network",
                     "until",
                     "image",
                     "gpu",
@@ -11465,6 +11618,81 @@
                         "phone"
                       ],
                       "description": "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone."
+                    },
+                    "network": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by",
+                            "hosts"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "allow"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            },
+                            "hosts": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "none"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "open"
+                            },
+                            "managed_by": {
+                              "enum": [
+                                "server",
+                                "vendor"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "unknown"
+                            }
+                          }
+                        }
+                      ],
+                      "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
                     },
                     "until": {
                       "type": [
@@ -11634,6 +11862,7 @@
                           "type": "object",
                           "additionalProperties": false,
                           "required": [
+                            "network",
                             "provider",
                             "unmeasured",
                             "in_region",
@@ -11655,6 +11884,81 @@
                             "ports"
                           ],
                           "properties": {
+                            "network": {
+                              "oneOf": [
+                                {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "mode",
+                                    "managed_by",
+                                    "hosts"
+                                  ],
+                                  "properties": {
+                                    "mode": {
+                                      "const": "allow"
+                                    },
+                                    "managed_by": {
+                                      "const": "server"
+                                    },
+                                    "hosts": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "mode",
+                                    "managed_by"
+                                  ],
+                                  "properties": {
+                                    "mode": {
+                                      "const": "none"
+                                    },
+                                    "managed_by": {
+                                      "const": "server"
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "mode",
+                                    "managed_by"
+                                  ],
+                                  "properties": {
+                                    "mode": {
+                                      "const": "open"
+                                    },
+                                    "managed_by": {
+                                      "enum": [
+                                        "server",
+                                        "vendor"
+                                      ]
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "mode"
+                                  ],
+                                  "properties": {
+                                    "mode": {
+                                      "const": "unknown"
+                                    }
+                                  }
+                                }
+                              ],
+                              "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                            },
                             "provider": {
                               "type": "string",
                               "description": "The provider's id, as GET /computers lists it."
@@ -12093,6 +12397,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": [
+                    "network",
                     "id",
                     "kind",
                     "state",
@@ -12106,6 +12411,81 @@
                     "tried"
                   ],
                   "properties": {
+                    "network": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by",
+                            "hosts"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "allow"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            },
+                            "hosts": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "none"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "open"
+                            },
+                            "managed_by": {
+                              "enum": [
+                                "server",
+                                "vendor"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "unknown"
+                            }
+                          }
+                        }
+                      ],
+                      "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
                     "id": {
                       "$ref": "#/components/schemas/Id"
                     },
@@ -12310,6 +12690,7 @@
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
+                          "network",
                           "id",
                           "provider",
                           "kind",
@@ -12325,6 +12706,81 @@
                           "gpu_seconds"
                         ],
                         "properties": {
+                          "network": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "mode",
+                                  "managed_by",
+                                  "hosts"
+                                ],
+                                "properties": {
+                                  "mode": {
+                                    "const": "allow"
+                                  },
+                                  "managed_by": {
+                                    "const": "server"
+                                  },
+                                  "hosts": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "mode",
+                                  "managed_by"
+                                ],
+                                "properties": {
+                                  "mode": {
+                                    "const": "none"
+                                  },
+                                  "managed_by": {
+                                    "const": "server"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "mode",
+                                  "managed_by"
+                                ],
+                                "properties": {
+                                  "mode": {
+                                    "const": "open"
+                                  },
+                                  "managed_by": {
+                                    "enum": [
+                                      "server",
+                                      "vendor"
+                                    ]
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "mode"
+                                ],
+                                "properties": {
+                                  "mode": {
+                                    "const": "unknown"
+                                  }
+                                }
+                              }
+                            ],
+                            "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                          },
                           "id": {
                             "$ref": "#/components/schemas/Id"
                           },
@@ -12554,6 +13010,7 @@
                     "kind",
                     "state",
                     "ended_by",
+                    "network",
                     "until",
                     "image",
                     "gpu",
@@ -12609,6 +13066,81 @@
                         null
                       ],
                       "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say."
+                    },
+                    "network": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by",
+                            "hosts"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "allow"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            },
+                            "hosts": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "none"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "open"
+                            },
+                            "managed_by": {
+                              "enum": [
+                                "server",
+                                "vendor"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "unknown"
+                            }
+                          }
+                        }
+                      ],
+                      "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
                     },
                     "until": {
                       "type": [
@@ -12878,6 +13410,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": [
+                    "network",
                     "id",
                     "kind",
                     "state",
@@ -12891,6 +13424,81 @@
                     "tried"
                   ],
                   "properties": {
+                    "network": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by",
+                            "hosts"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "allow"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            },
+                            "hosts": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "none"
+                            },
+                            "managed_by": {
+                              "const": "server"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode",
+                            "managed_by"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "open"
+                            },
+                            "managed_by": {
+                              "enum": [
+                                "server",
+                                "vendor"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "mode"
+                          ],
+                          "properties": {
+                            "mode": {
+                              "const": "unknown"
+                            }
+                          }
+                        }
+                      ],
+                      "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
                     "id": {
                       "$ref": "#/components/schemas/Id"
                     },
