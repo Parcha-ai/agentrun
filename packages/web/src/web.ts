@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { WebDecider } from "./decide/decider.js";
 import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
 import { BROWSER_WINDOWS, fence, guardPage, guardParts, guardPolicy, guardWindows, type GuardCheck, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
-import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, type StepOptions } from "./decide/record.js";
+import { DECIDE_MS, decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, type StepOptions } from "./decide/record.js";
 import { type Ranking, siftSearch } from "./decide/search.js";
 import type { Trim } from "./decide/trim.js";
 import { type Admit, missesOf, Pages, PAGES_HELD, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
@@ -324,18 +324,36 @@ export function createWeb(config: WebConfig): Web {
   // Only a definitive page refusal can skip the host question.
   const checkRead = async (tool: string, url: string, text: string, signal: AbortSignal, verdict: GuardCheck): Promise<GuardCheck> => {
     if (!checkResult || verdict.withheld) return verdict;
+    const record = async (harm: "refuse" | "unjudged") => {
+      try {
+        await config.log?.("result_guard", { mode: resultMode, surface: "web", tool, harm, action: gateResult ? "withhold" : "would_withhold" });
+      } catch { /* A log failure cannot change delivery. */ }
+    };
+    if (!gateResult) {
+      // Shadow has its own deadline. A check that ignores cancellation cannot delay delivery or log twice.
+      const shadow = new AbortController();
+      const timer = setTimeout(() => {
+        shadow.abort();
+        void record("unjudged");
+      }, config.bounds?.decideMs ?? DECIDE_MS);
+      timer.unref();
+      void Promise.resolve().then(() => checkResult({ tool, url, text, signal: shadow.signal })).then(refusal => {
+        clearTimeout(timer);
+        if (refusal && !shadow.signal.aborted) void record("refuse");
+      }, () => {
+        clearTimeout(timer);
+        if (!shadow.signal.aborted) void record("unjudged");
+      });
+      return verdict;
+    }
     let refusal: PageGuard["refusal"];
     try {
       refusal = await checkResult({ tool, url, text, signal });
     } catch {
-      const mode = resultMode;
-      try {
-        config.log?.("result_guard", { mode, surface: "web", tool, harm: "unjudged", action: mode === "gate" ? "withhold" : "would_withhold" });
-      } catch { /* A log failure cannot change delivery. */ }
+      void record("unjudged");
       refusal = { withheld: withheldLine(tool, true), retryable: true };
     }
-    if (gateResult && refusal) return { ...verdict, withheld: true, refusal };
-    return verdict;
+    return refusal ? { ...verdict, withheld: true, refusal } : verdict;
   };
   // A clean verdict covers only the checked content. Keep a bounded set of fingerprints per cached fetch.
   const identity = (reads: Map<string, object>, url: string, text: string, range = "") => {
