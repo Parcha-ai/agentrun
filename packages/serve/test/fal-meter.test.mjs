@@ -3,7 +3,7 @@
 // sent, refused unsent when the cap can't take it, and settled at what its reply says of it. A fake MCP server stands in
 // for fal's, with fal's tool names, its get_pricing answers for these endpoints (read 2026-11-20) and its reply shapes.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -176,7 +176,7 @@ async function setup(t, { resultGuard, store = memorySessionStore(), capUsd = 1,
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -1694,7 +1694,7 @@ for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecor
   const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => submittedReply(known), ends: () => poll });
   await run.call("submit_job", NANO_JOB);
   const read = () => run.call("get_submission", { request_id: id.toUpperCase() });
-  for (const fields of [{ endpoint_id: "owner/".padEnd(64, "a"), ...urls }, urls, { endpoint_id: KLING }]) {
+  for (const fields of [{ endpoint_id: "owner/".padEnd(64, "a"), ...urls }, { status_url: base }, { response_url: base }, { cancel_url: base }, { endpoint_id: KLING }]) {
     poll = asText({ ...safe, ...fields });
     assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
   }
@@ -1706,12 +1706,20 @@ for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecor
   poll = asText({ ...safe, endpoint_id: "Notes" });
   assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
   assert.deepEqual(questions, mode === "gate" ? [] : [textOf(poll)]);
-  if (mode === "shadow") return;
-  for (const row of [{ ...safe, request_id: receiptId(3) }, { ...safe, result: { text: "RESULT-A" } }, { status: "IN_QUEUE" }]) {
+  if (mode === "shadow") {
+    poll = waitedReply({ status: "IN_QUEUE", endpoint_id: NANO });
+    assert.deepEqual(await wait(), poll);
+    assert.equal(questions.at(-1), textOf(poll));
+    return;
+  }
+  for (const row of [{ ...safe, request_id: receiptId(3) }, { ...safe, result: { text: "RESULT-A" } }, { status: "IN_QUEUE" }, { ...safe, all_terminal: true }]) {
     poll = asText({ ...row, endpoint_id: NANO, ...urls });
     assert.equal(textOf(await read()), "LINE-A");
     assert.equal(questions.pop(), textOf(poll));
   }
+  poll = asText({ ...safe, ...urls, jobs: [recorded] });
+  assert.equal(textOf(await wait()), "LINE-A\n" + JSON.stringify({ jobs: [recorded] }));
+  assert.deepEqual(JSON.parse(questions.pop()), { ...safe, ...urls, jobs: [] });
 });
 
 for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a stripped row beside checked output on " + verdict, async t => {
@@ -1720,7 +1728,18 @@ for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a str
   const run = await setup(t, { resultGuard: receiptGuard(questions, verdict), ends: () => waitedReply(done, row) });
   const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, row.request_id] });
   assert.deepEqual(JSON.parse(questions[0]).jobs, [done]);
+  assert.deepEqual(await readdir(run.work), []);
   assert.equal(textOf(reply), verdict === "allow" ? textOf(waitedReply(done, safe)) : "LINE-A\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal ID recovery leaves an allowed structured result unfiled when its pending row needs stripping", async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), pending = runningEntry(receiptId(2), 1);
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const structuredContent = { jobs: [done, pending] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => ({ ...text, structuredContent }) });
+  assert.deepEqual(await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] }), text);
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  assert.deepEqual(await readdir(run.work), []);
 });
 
 test("fal key recovery checks a different structured ID", async t => {
