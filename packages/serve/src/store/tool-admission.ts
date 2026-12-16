@@ -135,7 +135,19 @@ async function setState(tx: Tx, c: Candidate, state: State) {
 }
 
 async function append(tx: Tx, observation: Observation): Promise<Receipt> {
-  const { sequence, ...event } = observation;
+  const { sequence, host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id,
+    outcome, batch_id, reason, provider_request_id, actual_provider_micros, credit_provider_micros, billable } = observation;
+  requireThat(["unsent", "accepted", "uncertain", "not_charged", "metered", "credited"].includes(outcome)
+    && (reason === undefined || validId(reason)) && (provider_request_id === undefined || validId(provider_request_id))
+    && (billable === undefined || typeof billable === "boolean") && (credit_provider_micros === undefined || amount(credit_provider_micros)));
+  const event: Observation = {
+    host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id, outcome,
+    ...(batch_id === undefined ? {} : { batch_id }), ...(reason === undefined ? {} : { reason }),
+    ...(provider_request_id === undefined ? {} : { provider_request_id }),
+    ...(actual_provider_micros === undefined ? {} : { actual_provider_micros }),
+    ...(credit_provider_micros === undefined ? {} : { credit_provider_micros }),
+    ...(billable === undefined ? {} : { billable }),
+  };
   const ids = [...key(event), event.call_id];
   const match = await tx.get<{ event: string }>(
     "SELECT event FROM tool_outcomes WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?",
@@ -171,7 +183,43 @@ async function retire(tx: Tx, c: Candidate, reason: string) {
 }
 
 const validId = (id: string) => typeof id === "string" && id.length > 0 && !/[\u0000\uD800-\uDFFF]/u.test(id);
-const amount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const amount = (n: number) => Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0);
+
+function validateDecision(c: Candidate, d: ToolDecision) {
+  requireThat(Number.isFinite(Date.parse(d.valid_until)) && amount(d.room_revision) && d.decision_id === c.decision_id);
+  const items = itemsOf(c);
+  const parts = "items" in d ? d.items : [d];
+  requireThat(("items" in c ? "items" in d && c.batch_id === d.batch_id : !("items" in d) && !("batch_id" in d))
+    && parts.length === items.length);
+  for (const [i, p] of parts.entries()) {
+    requireThat(p.call_id === items[i]!.call_id && amount(p.covered_provider_micros));
+    for (const n of [p.rated_cost_micros, p.rated_cash_micros, p.reserved_provider_micros, p.provider_ceiling_micros]) {
+      requireThat(items[i]!.provider_micros === null ? n === null : n !== null && amount(n));
+    }
+  }
+}
+
+// Called under the run lock. Purge leaves only the binding needed to deduplicate,
+// deliver and correct receipts. Physical removal also forgets those bindings.
+export async function dropToolContent(tx: Tx, runId: string, purge: boolean) {
+  await tx.run("DELETE FROM tool_intents WHERE run_id = ?", runId);
+  if (!purge) {
+    await tx.run("DELETE FROM tool_outcomes WHERE run_id = ?", runId);
+    await tx.run("DELETE FROM tool_decisions WHERE run_id = ?", runId);
+    return;
+  }
+  const rows = await tx.all<{ candidate: string }>("SELECT candidate FROM tool_decisions WHERE run_id = ?", runId);
+  for (const row of rows) {
+    const c: Candidate = JSON.parse(row.candidate);
+    const { host_scope, run_id, turn_id, decision_id, claim_epoch } = c;
+    const items = itemsOf(c).map(({ call_id, input_digest, quote_id, provider_micros }) =>
+      ({ call_id, input_digest, quote_id, provider_micros }));
+    const binding = { host_scope, run_id, turn_id, decision_id, claim_epoch,
+      ...("items" in c ? { batch_id: c.batch_id, items } : items[0]) };
+    await tx.run("UPDATE tool_decisions SET decision = NULL, candidate = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
+      JSON.stringify(binding), runId, turn_id, decision_id);
+  }
+}
 
 export function toolAdmissions(db: StoreConnection, now: () => number) {
   async function locked<T>(r: ToolKey, work: (tx: Tx) => Promise<T>, reconcile = false): Promise<T> {
@@ -185,8 +233,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const row = await tx.get<Row>("SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? LIMIT 1", ...key(r));
         requireThat(row && same(decode(row).candidate.host_scope, r.host_scope), "scope");
       } else {
-        requireThat(body?.features?.tool_admission_v1 === true, "tool admission disabled");
-        requireThat(body.host_scope && same(body.host_scope, r.host_scope), "scope");
+        requireThat(body?.host_scope && same(body.host_scope, r.host_scope), "scope");
+        requireThat(body.features?.tool_admission_v1 === true, "tool admission disabled");
       }
       return work(tx);
     }, { full: true });
@@ -261,7 +309,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           requireThat(same(saved.decision, decision));
           return;
         }
-        requireThat(c.decision_id === decision.decision_id);
+        validateDecision(c, decision);
         const state = decision.decision === "allow" ? "ready" : "unsent";
         requireThat(decision.dispatch_state === state);
         await tx.run(`UPDATE tool_decisions SET decision = ?, state = ?
@@ -312,6 +360,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         if (prior) return append(tx, event);
         // Only the trusted final sender may attest non-execution after consuming a claim.
         if (event.outcome === "unsent") {
+          await fence(tx, c.run_id, c.claim_epoch);
           requireThat(!("items" in c) && (state === "ready" || state === "dispatching") && event.reason
             && event.billable === false, "unsent proof required");
           await setState(tx, c, "unsent");

@@ -287,7 +287,7 @@ test("purge retains only reconciliation bindings and removal erases them", async
   await store.runs.purge(c.run_id, { meters: null, spend: { usd: 0 } });
   await assert.rejects(journal.history({ ...call, host_scope: { ...call.host_scope, id: "other" } }), /scope/);
   await assert.rejects(journal.begin(call, read));
-  await journal.ack(accepted);
+  await assert.doesNotReject(journal.ack(accepted));
   assert.equal((await journal.record(evidence("metered", c))).sequence, 2);
   const db = await raw(file, { readOnly: true });
   try {
@@ -300,6 +300,24 @@ test("purge retains only reconciliation bindings and removal erases them", async
     }
     await assert.rejects(journal.history(call));
     await assert.rejects(journal.record(evidence("credit", c)));
+  } finally {
+    await db.close();
+  }
+});
+
+test("removing a run directly erases even its open intents", async t => {
+  const { store, journal, file } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  const receipt = await journal.record(evidence("accepted", c));
+  await store.runs.update({ runId: c.run_id, runner: "runner", epoch: 3 }, { state: "ended" });
+  await store.runs.remove(c.run_id);
+  await assert.rejects(journal.ack(receipt));
+  const db = await raw(file, { readOnly: true });
+  try {
+    for (const table of ["tool_intents", "tool_decisions", "tool_outcomes"]) {
+      assert.deepEqual(await db.all(`SELECT * FROM ${table} WHERE run_id = ?`, c.run_id), []);
+    }
   } finally {
     await db.close();
   }

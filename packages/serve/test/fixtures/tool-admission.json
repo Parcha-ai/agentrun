@@ -9,7 +9,7 @@
       "provider_ceiling": "floor",
       "submicro_rate": "exact_quote_terms",
       "host_rating": "exact_cumulative_ceil_once",
-      "cost_plus": "group_by_margin_half_even_1e-10_USD",
+      "cost_plus": "provider_USD_before_margin_half_even_1e-10_unreachable_for_integer_micros",
       "unit_cost_plus_time": "18_decimal_places_until_rating"
     }
   },
@@ -164,7 +164,7 @@
       }
     },
     "refused": {
-      "given": {"cash_room_micros": 100000},
+      "given": {"cash_room_micros": 100000, "coverage_status": "positive_shortfall"},
       "request": {
         "hook": "admitTool",
         "body": {
@@ -305,7 +305,7 @@
       "expect": {"new_posts": 1, "forwarded_items": 2, "rated_total_micros": 40000}
     },
     "batch_short": {
-      "given": {"cash_room_micros": 20000},
+      "given": {"cash_room_micros": 20000, "coverage_status": "positive_shortfall"},
       "request": {
         "hook": "admitTool",
         "body": {
@@ -506,6 +506,52 @@
         }
       },
       "expect": {"new_credits": 0, "additional_debits": 0, "new_posts": 0}
+    },
+    "cash_and_budget_zero": {
+      "given": {"cash_room_micros": 0, "coverage_status": "empty"},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": 0, "guard_remaining_micros": 1000000000, "call_id": "call-zero", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "quote_id": "quote-zero", "price_version": "card-1", "quote_basis": "live", "provider_micros": 10, "unit_price_micros": 10,
+          "unit": "image", "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-zero", "decision_id": "decision-zero", "decision": "pause_balance", "reason": "confirmed_empty", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 20, "rated_cost_micros": 20,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 0, "reserved_provider_micros": 0, "dispatch_state": "unsent",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 0, "new_exposures": 0, "pause": true}
+    },
+    "both_short_cash_tighter": {
+      "given": {"rate_multiplier": "1", "cash_room_micros": 30000, "coverage_status": "positive_shortfall"},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": 50000, "guard_remaining_micros": 1000000000, "call_id": "call-tight", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+          "quote_id": "quote-tight", "price_version": "card-1", "quote_basis": "live", "provider_micros": 60000, "unit_price_micros": 60000,
+          "unit": "image", "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-tight", "decision_id": "decision-tight", "decision": "refuse_step", "reason": "price_exceeds_room",
+          "retryable": false, "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 60000,
+          "rated_cost_micros": 60000, "covered_provider_micros": 0, "provider_ceiling_micros": 30000, "reserved_provider_micros": 0,
+          "dispatch_state": "unsent", "replayed": false
+        }
+      },
+      "expect": {"new_posts": 0, "new_exposures": 0, "pause": false}
     }
   }
 }
