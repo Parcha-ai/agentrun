@@ -127,6 +127,7 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
         // so the picker never offers one a save would refuse. None for a harness that does not run here.
         const entry = harnessOf(env, offer.id)!;
         const models: string[] = [];
+        const modelEffortLevels: Record<string, string[]> = {};
         // Those of them a run takes now: its provider connected here (its key, or the ChatGPT sign-in where that is how
         // it runs), not one that lacks only a key. The console's Model picker lists these first (GRE: filter by provider).
         const ready: string[] = [];
@@ -165,6 +166,9 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
             // (model_key). Without the server's, a run that brings none is 422 model_key_required, so it is not ready.
             if (!lacksKey && "model" in chosen && serverKeyMissing(env, { kind: "agentic", model: chosen.model })) lacksKey = true;
             models.push(id);
+            // Keep the picker's id as the key, but validate the resolved route just as prepareLaunch does.
+            const route = "model" in chosen ? `${chosen.model.provider}/${chosen.model.modelId}` : id;
+            modelEffortLevels[id] = nativeEffortLevels(env, offer.id, route) ?? [];
             if (!lacksKey) ready.push(id);
             // A model of the Ollama here that takes no tools stays pickable, and a run on it gets its tools as text, but
             // text tools are unreliable on small models: it is no model a run of this harness has now, as the host's
@@ -180,7 +184,7 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
         const needs: HarnessNeed[] = wantsKey ? ["key", ...(planWouldRun(env, offer.id) ? (["chatgpt"] as const) : [])] : [];
         const defaultModel = resolved && "model" in resolved ? `${resolved.model.provider}/${resolved.model.modelId}` : null;
         const effortLevels = nativeEffortLevels(env, offer.id, defaultModel) ?? [];
-        const modelEffortLevels = Object.fromEntries([...new Set([...models, ...(defaultModel ? [defaultModel] : [])])].map((model) => [model, nativeEffortLevels(env, offer.id, model) ?? []]));
+        if (defaultModel) modelEffortLevels[defaultModel] = effortLevels;
         return { ...offer, ...sayWhy, default_model: defaultModel, effort_levels: effortLevels, model_effort_levels: modelEffortLevels, models, ready_models: ready, free_models: free.filter((m) => models.includes(m.id)), run_memory_mib: entry.runMib, ...(needs.length ? { needs } : {}), ...(offer.available && needs.length && !runsOne ? { noModelRuns: true as const } : {}) };
       }));
     }));

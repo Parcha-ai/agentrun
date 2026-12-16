@@ -28,5 +28,8 @@ test("translated models never offer a level their provider would ignore or clamp
   }
   assert.deepEqual(nativeEffortLevels({}, "codex", "openrouter/deepseek/deepseek-v3.2"), ["low", "medium", "high"]);
   assert.deepEqual(nativeEffortLevels({}, "codex", "agent-model/openrouter/deepseek/deepseek-v3.2"), ["low", "medium", "high"]);
+  assert.deepEqual(nativeEffortLevels({}, "codex", "agent-model/team/openrouter/deepseek/deepseek-v3.2"), ["low", "medium", "high"]);
+  assert.equal(nativeEffortLevels({}, "pi", "team/openai/gpt-6.1-sol"), undefined, "only a gateway can carry an alias");
+  assert.equal(nativeEffortLevels({}, "pi", "agent-model/team/unknown/gpt-6.1-sol"), undefined, "a familiar name alone is insufficient");
   assert.deepEqual(nativeEffortLevels({}, "codex", "agent-model/ollama/local:latest"), ["low", "medium", "high", "xhigh"]);
 });

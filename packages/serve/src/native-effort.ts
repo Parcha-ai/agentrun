@@ -6,7 +6,7 @@ import { withLocalModels } from "./local-models.js";
 import { OLLAMA_PROVIDER } from "./ollama-provider.js";
 import { routedId } from "./wires.js";
 import { factsOf } from "./harness-table.js";
-import { MODEL_PROVIDER, THINKING_LEVELS, type ThinkingLevel } from "./model.js";
+import { gatewayEffortEntry, MODEL_PROVIDER, THINKING_LEVELS, type ThinkingLevel } from "./model.js";
 
 const catalog = () => withLocalModels(builtinModels());
 let known: ReturnType<typeof catalog> | undefined;
@@ -25,14 +25,15 @@ export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?
   if (!gateway && route === OLLAMA_PROVIDER) return [];
   const models = known ??= catalog();
   const lookup = (vendor: string, key: string) => models.getModel(vendor, key) ?? models.getModel(vendor, key.replaceAll(".", "-"));
-  const model = segments.length
-    ? lookup(route === PLAN_PROVIDER ? "openai" : route, segments.join("/"))
-    : gateway ? FEATURED.map(({ vendor }) => lookup(vendor, id)).find(Boolean) : undefined;
+  const model = gateway && segments.length
+    ? gatewayEffortEntry(id, (vendor, key) => models.getModel(vendor === PLAN_PROVIDER ? "openai" : vendor, key))
+    : gateway ? FEATURED.map(({ vendor }) => lookup(vendor, id)).find(Boolean)
+    : lookup(route === PLAN_PROVIDER ? "openai" : route, segments.join("/"));
   if (!model) return supported && [...supported];
   if (!model.reasoning) return [];
   // Codex and the CLI adapters own their wire-level options. The target catalog can disallow a level or alias two
   // logical levels to one backend setting; Pi derives its full list from the actual model's capabilities.
-  const translated = !adapter || routedId(adapter.wire, id);
+  const translated = !adapter || routedId(adapter.wire, gateway ? `${model.provider}/${model.id}` : ref);
   const pi = getSupportedThinkingLevels(model);
   const map = model.thinkingLevelMap;
   const candidates = THINKING_LEVELS.filter((level) =>
