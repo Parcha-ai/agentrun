@@ -54,7 +54,7 @@ test("warn and shadow keep the page, warn and log only its host, path, score and
     assert.match(answer.warning, /addressed to an AI reader/);
     await web.fetch(url, { part: { offset: 200 } });
     assert.equal(calls().length, 1);
-    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", score: "0.98", chars: "16000" }]);
+    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", chars: "16000" }]);
   }
 });
 
