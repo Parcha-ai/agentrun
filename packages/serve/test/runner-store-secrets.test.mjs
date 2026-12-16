@@ -181,7 +181,11 @@ const PLANES = [
   }],
   ["the server's outbound webhook signing secret, in its spellings (trigger_settings, adapter webhook-out)", async (server) => {
     // As the server makes it: minted at the first PUT, sealed in the store under the scope its setting names.
-    const hooks = new Webhooks(server, SEAL_KEY, () => {});
+    // The save checks the URL's name is not a private address; its lookup is answered here (no such name), never asked of DNS.
+    const lookup = async (host) => {
+      throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: "ENOTFOUND" });
+    };
+    const hooks = new Webhooks(server, SEAL_KEY, () => {}, { lookup });
     await hooks.load();
     const { secret } = await hooks.save({ url: "https://hooks.invalid/agentrun" });
     await hooks.close();
