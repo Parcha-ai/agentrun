@@ -24,11 +24,11 @@ import (
 func TestTheListeningFilter(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self, netListening)
+			ins, err := paneFilter(a, self, netListening, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			only, err := paneFilter(a, self, netOnly)
+			only, err := paneFilter(a, self, netOnly, false)
 			if err != nil {
 				t.Fatal(err)
 			}

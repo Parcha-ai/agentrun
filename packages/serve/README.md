@@ -1398,6 +1398,11 @@ That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says 
 `pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
 of the network-only jail other than the host's facts fails the pane, as the jail's does.
 
+Both jail modes give Codex's `app-server` and its version probe 2 TiB of virtual address space per process and
+limit private writable mappings to 4 GiB per process. The code-mode host reserves about 1.35 TiB of virtual space
+on its first script. The jail accepts this larger address space only with the data limit. Other pane CLIs keep
+the 32 GiB address-space default. Update the jail and server together. An older jail refuses the new probe.
+
 A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
 jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
 of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says

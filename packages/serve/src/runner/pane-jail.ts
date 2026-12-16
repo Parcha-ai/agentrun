@@ -66,6 +66,8 @@ export type PaneJailed = {
   readonly read: readonly string[];
   readonly write: readonly string[];
   readonly connect: readonly number[];
+  /** Codex app-server and its probe need room for the code-mode host's virtual reservation. */
+  readonly codeModeHost?: boolean;
   /** Under the network-only jail, how many listening sockets the jail makes for it (`--listen`): its binds of 127.0.0.1
    *  are answered with them, and nothing can connect to them. The jail at a tier takes none. */
   readonly listens?: number;
@@ -98,6 +100,7 @@ export function portOf(url: string): number {
  *  network-only jail, which confines no file, so no read or write, and makes the CLI's listening sockets (`listens`). */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
+  if (cli.codeModeHost) args.push("--memory", String(2 ** 41), "--data", String(4 * 2 ** 30));
   if (networkOnly && cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
   for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
@@ -169,7 +172,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "program" | "args" | "cwd" | "read" | "listens" | "codeModeHost"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 

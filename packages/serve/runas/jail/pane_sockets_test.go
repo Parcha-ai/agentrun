@@ -514,11 +514,11 @@ func schedNs(b *testing.B, tid int) uint64 {
 // jail (the port rule alone), and answers every other call as the held filter does.
 func TestThePortRuleFilterDiffersInTCPSocketsAlone(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
-		held, err := paneFilter(a, self, netHeld)
+		held, err := paneFilter(a, self, netHeld, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		portRule, err := paneFilter(a, self, netPortRule)
+		portRule, err := paneFilter(a, self, netPortRule, false)
 		if err != nil {
 			t.Fatal(err)
 		}

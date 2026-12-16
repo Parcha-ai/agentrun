@@ -719,15 +719,13 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
-    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)], codeModeHost: true };
     const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
-      program: binary,
+      ...probe,
       args: ["app-server", "--listen", "stdio://"],
-      cwd: opts.dir,
       env: { PATH: path, HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
-      read: [installOf(binary)],
       write: [home, opts.dir],
       connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
     }, isolation, jail);

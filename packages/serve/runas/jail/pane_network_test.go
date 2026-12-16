@@ -20,11 +20,11 @@ import (
 // A network-only pane's filter is a held pane's: its TCP sockets handed to the jail, every other call answered alike.
 func TestTheNetworkOnlyFilterIsTheHeldOne(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
-		held, err := paneFilter(a, self, netHeld)
+		held, err := paneFilter(a, self, netHeld, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		only, err := paneFilter(a, self, netOnly)
+		only, err := paneFilter(a, self, netOnly, false)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -34,9 +34,12 @@ for (; at < rest.length && rest[at] !== "--"; at += 2) {
   else if (flag === "--connect") given.connect.push(Number(value));
   else if (flag === "--keep-env") given.keepEnv.push(value);
   else if (flag === "--listen") given.listens = Number(value);
+  else if (flag === "--memory") given.memory = Number(value);
+  else if (flag === "--data") given.data = Number(value);
   else refuse(`no flag ${flag}`);
 }
 const [program, ...args] = rest.slice(at + 1);
+if (("memory" in given || "data" in given) && (given.memory !== 2 ** 41 || given.data !== 2 ** 32)) refuse("unexpected memory limits");
 if (given.parent !== process.ppid) refuse(`parent: its caller, pid ${given.parent}, is not its parent (pid ${process.ppid})`);
 if (!program) refuse("no program");
 // Every --read and --write path is opened for its rule, as the real one opens it: one missing refuses the pane.

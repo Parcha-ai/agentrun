@@ -22,7 +22,7 @@ import (
 func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self, netHeld)
+			ins, err := paneFilter(a, self, netHeld, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,6 +137,26 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPaneDataLimitUsesTheScriptMappingRules(t *testing.T) {
+	for _, a := range []*arch{amd64, arm64} {
+		for _, net := range []paneNet{netHeld, netOnly, netPortRule, netListening} {
+			ins, err := paneFilter(a, self, net, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for flags, want := range map[uint64]uint32{
+				syscall.MAP_PRIVATE | syscall.MAP_ANON:                         retAllow,
+				syscall.MAP_SHARED | syscall.MAP_ANON:                          retEPERM,
+				syscall.MAP_PRIVATE | syscall.MAP_ANON | syscall.MAP_GROWSDOWN: retEPERM,
+			} {
+				if got := run(t, ins, a.audit, a.nums["mmap"], 0, 0, 0, flags); got != want {
+					t.Errorf("%s network %d mmap %#x: %#x, want %#x", a.name, net, flags, got, want)
+				}
+			}
+		}
 	}
 }
 
@@ -301,6 +321,11 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"--parent", "1", "--keep-env", "A=1", "--", "/bin/true"}, exitRefused, "not a variable's name"},
 		{[]string{"--parent", "1", "--keep-fd", "2", "--", "/bin/true"}, exitRefused, "stdio is kept anyway"},
 		{[]string{"--parent", "1", "--fsize", "0", "--", "/bin/true"}, exitRefused, "--fsize 0"},
+		{[]string{"--parent", "1", "--memory", "34359738369", "--", "/bin/true"}, exitRefused, "--data"},
+		{[]string{"--parent", "1", "--network-only", "--memory", "2199023255552", "--", "/bin/true"}, exitRefused, "--data"},
+		{[]string{"--parent", "1", "--data", "4294967296", "--", "/bin/true"}, exitRefused, "--memory"},
+		{[]string{"--parent", "1", "--memory", "2199023255552", "--data", "4294967297", "--", "/bin/true"}, exitRefused, "--data"},
+		{[]string{"--parent", "1", "--memory", "2199023255552", "--data", "0", "--", "/bin/true"}, exitRefused, "--data"},
 		{[]string{"--parent", "01", "--", "/bin/true"}, exitRefused, "is not a decimal"},
 		{[]string{"--parent", "1", "--nope", "1", "--", "/bin/true"}, exitUsage, "usage"},
 		{[]string{"--parent", "1"}, exitUsage, "usage"},
@@ -324,6 +349,52 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 	p, program, code = parsePane([]string{"--parent", "7", "--network-only", "--connect", "4000", "--", "/bin/cli"}, io.Discard)
 	if code != 0 || !p.networkOnly || fmt.Sprint(p.connect, program) != "[4000] [/bin/cli]" {
 		t.Errorf("--network-only: %+v %q %d", p, program, code)
+	}
+}
+
+// Lower both hard limits only in a disposable child. Check the kernel's answers as well as the parser's.
+func TestPaneMemoryLimits(t *testing.T) {
+	mode := os.Getenv("TEST_PANE_LIMITS")
+	if mode == "" {
+		for _, mode := range []string{"default", "code", "network-only"} {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPaneMemoryLimits$")
+			cmd.Env = append(os.Environ(), "TEST_PANE_LIMITS="+mode)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%s: %v\n%s", mode, err, out)
+			}
+		}
+		return
+	}
+	get := func(resource int) syscall.Rlimit {
+		var limit syscall.Rlimit
+		if err := syscall.Getrlimit(resource, &limit); err != nil {
+			t.Fatal(err)
+		}
+		return limit
+	}
+	args := []string{"--parent", "1"}
+	as := syscall.Rlimit{Cur: 32 << 30, Max: 32 << 30}
+	data := get(syscall.RLIMIT_DATA)
+	if mode != "default" {
+		args = append(args, "--memory", "2199023255552", "--data", "4294967296")
+		as = syscall.Rlimit{Cur: 2 << 40, Max: 2 << 40}
+		data = syscall.Rlimit{Cur: 4 << 30, Max: 4 << 30}
+	}
+	if mode == "network-only" {
+		args = append(args, "--network-only")
+	}
+	p, _, code := parsePane(append(args, "--", "/bin/cli"), os.Stderr)
+	if code != 0 || p.threads != 1024 {
+		t.Fatalf("parsePane: %d, threads %d", code, p.threads)
+	}
+	if _, err := paneLimits(p); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(syscall.RLIMIT_AS); got != as {
+		t.Errorf("AS: %+v, want %+v", got, as)
+	}
+	if got := get(syscall.RLIMIT_DATA); got != data {
+		t.Errorf("DATA: %+v, want %+v", got, data)
 	}
 }
 

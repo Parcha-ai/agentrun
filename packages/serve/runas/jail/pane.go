@@ -9,7 +9,7 @@
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
 //	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
-//	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
+//	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
 // folders and reaches its own services, then stays as the pane's reaper: it starts PROGRAM as its child, in a Landlock
@@ -86,6 +86,7 @@ type panePolicy struct {
 	keepFds []int
 	cpu     uint64
 	memory  uint64
+	data    uint64
 	files   uint64
 	threads uint64
 	fsize   uint64
@@ -100,7 +101,11 @@ const (
 	paneCPU = maxCPU
 	// Node reserves address space per WebAssembly memory (a TUI's layout engine, a parser): measured per CLI.
 	paneMemory = 32 << 30
-	paneFiles  = 4096
+	// Codex's code-mode host reserves about 1.35 TiB of inaccessible address space on its first script.
+	// Only with this reservation allowance does the jail set DATA, bounding private writable mappings.
+	paneCodeMemory = 2 << 40
+	paneCodeData   = 4 << 30
+	paneFiles      = 4096
 	// Headroom over the uid's tasks at the start: a backstop against a fork bomb, not a count of what it runs.
 	paneThreads = 1024
 	// A runaway write stops here, never at the runner's disk.
@@ -189,6 +194,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 			p.cpu = n
 		case "--memory":
 			p.memory = n
+		case "--data":
+			if n != paneCodeData {
+				return refuse("--data must be %d", paneCodeData)
+			}
+			p.data = n
 		case "--files":
 			p.files = n
 		case "--threads":
@@ -215,6 +225,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	}
 	if p.fsize == 0 {
 		return refuse("--fsize 0 leaves the CLI no file to write")
+	}
+	if (p.memory > paneMemory || p.data != 0) && (p.memory != paneCodeMemory || p.data != paneCodeData) {
+		return refuse("a larger address space requires --memory %d and --data %d together", paneCodeMemory, paneCodeData)
 	}
 	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
 		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
@@ -773,6 +786,7 @@ func paneLimits(p panePolicy) (string, error) {
 		resource int
 		value    uint64
 	}{
+		{"DATA", syscall.RLIMIT_DATA, p.data},
 		{"AS", syscall.RLIMIT_AS, p.memory},
 		{"CORE", syscall.RLIMIT_CORE, 0},
 		{"FSIZE", syscall.RLIMIT_FSIZE, p.fsize},
@@ -785,6 +799,9 @@ func paneLimits(p panePolicy) (string, error) {
 	}
 	var said []string
 	for _, l := range limits {
+		if l.resource == syscall.RLIMIT_DATA && l.value == 0 {
+			continue
+		}
 		if err := syscall.Setrlimit(l.resource, &syscall.Rlimit{Cur: l.value, Max: l.value}); err != nil {
 			return "", fmt.Errorf("RLIMIT_%s: %w", l.name, err)
 		}
@@ -941,7 +958,13 @@ func (n paneNet) networkOnly() bool { return n == netOnly || n == netListening }
 // paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
 // the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
 func paneSeccomp(net paneNet) (int, error) {
-	ins, err := paneFilter(native, uint32(os.Getpid()), net)
+	// The reaper set both limits before starting this child. Use the inherited hard limit to select
+	// the script jail's mapping rules, independently of the program's name and environment.
+	var as syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_AS, &as); err != nil {
+		return -1, fmt.Errorf("RLIMIT_AS: %w", err)
+	}
+	ins, err := paneFilter(native, uint32(os.Getpid()), net, as.Max == paneCodeMemory)
 	if err != nil {
 		return -1, err
 	}
@@ -1006,7 +1029,7 @@ var paneGuarded = append(append([]string{}, selfOrCaller...), "setpriority", "io
 // clone3's ENOSYS, another process's limits, scheduling and priority, fcntl and personality), with the pane's own lists
 // and guards. Not a script's death-signal check: a pane's processes set their own (Codex's spawn does, and fails
 // without), and clearing one holds nothing back (a forked child starts with none).
-func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
+func paneFilter(a *arch, self uint32, net paneNet, guardData bool) ([]insn, error) {
 	sockets := "notify" // each TCP socket the jail's, held to loopback (pane_sockets.go)
 	if net == netPortRule {
 		sockets = "allow" // the port rule alone
@@ -1040,8 +1063,14 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	for _, name := range paneGuarded {
 		p.emit(bpfJeq, a.nums[name], "check "+name, "")
 	}
+	if guardData {
+		p.emit(bpfJeq, a.nums["mmap"], "check mmap", "")
+	}
 	p.emit(bpfRet, retAllow, "", "")
 
+	if guardData {
+		p.checkDataMappings()
+	}
 	if listening {
 		// setsockopt: never a TCP-MD5 or TCP-AO key (taking its listener's key off would let any peer connect), nor
 		// SO_REUSEPORT (another socket on its listener's port).
