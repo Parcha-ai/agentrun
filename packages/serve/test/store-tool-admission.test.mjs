@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { readUsageCut, readUsageHead } from "../dist/store/usage-snapshots.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { sqliteOnly } from "./store-target.mjs";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
@@ -19,6 +20,44 @@ const evidence = (name, candidate) => ({ ...request(name), decision_id: candidat
 test("a scope alone cannot enable admission", async (t) => {
   const { journal } = await scenario(t, false);
   await assert.rejects(journal.begin(call, read), /disabled/);
+});
+
+test("the claim pins the latest usage revision and the earliest source expiry", async (t) => {
+  const { store, journal, clock } = await scenario(t);
+  const usage = store.usageSnapshots;
+  const sample = {
+    runId: call.run_id, turnId: call.turn_id, claimEpoch: call.claim_epoch,
+    observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [],
+  };
+  const gateway = { ...sample, source: "gateway", unmatched: [], validUntil: new Date(clock.now + 5000).toISOString() };
+  let revision = 0;
+  for (const source of ["compute_time", "browser_time"]) {
+    assert.equal(await usage.recordTimeSample({ ...sample, source, revision: ++revision }), "stored");
+  }
+  for (const source of ["journal", "tools"]) {
+    assert.equal(await usage.recordSource({ ...sample, source, unmatched: [], revision: ++revision }), "stored");
+  }
+  assert.equal(await usage.recordSource({ ...gateway, revision: ++revision }), "stored");
+  const limits = async (tx, runId) => {
+    const head = await readUsageHead(tx, runId);
+    const cut = await readUsageCut(tx, runId, head.sequence);
+    return { turnId: head.turnId, usageSequence: head.sequence, complete: cut.complete,
+      validUntil: cut.validUntil, capRemainingMicros: null, stopped: false };
+  };
+  for (const reason of ["revision_changed", "expired"]) {
+    const { candidate } = await journal.begin({ ...call, call_id: reason }, limits);
+    assert.equal(candidate.usage_sequence, revision);
+    await journal.decide(candidate, { ...response("equality"), call_id: reason, decision_id: candidate.decision_id });
+    if (reason === "revision_changed") {
+      assert.equal(await usage.recordSource({ ...gateway, revision: ++revision }), "stored");
+    } else {
+      clock.now += 5000;
+    }
+    const result = await journal.claim(candidate, limits, current);
+    assert.equal(result.won, false);
+    assert.equal(result.reason, reason);
+    assert.equal(result.proofs[0].outcome, "unsent");
+  }
 });
 
 test("crash before the marker preserves the intent and assessment key, a new epoch needs proof", async (t) => {

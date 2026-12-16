@@ -13,7 +13,7 @@ export const read = async () => ({
 export async function scenario(t, enabled = true) {
   const clock = { now: Date.parse(context.as_of) - 120_002 };
   const { store, file } = await storeOn(t, { clock });
-  const body = { host_scope: call.host_scope, ...(enabled ? { features: { tool_admission_v1: true } } : {}) };
+  const body = { host_scope: call.host_scope, turn_id: call.turn_id, ...(enabled ? { features: { tool_admission_v1: true } } : {}) };
   await store.runs.createInline({
     agent: { id: "agent", name: "Example", ref: "example:program:42" },
     revision: { id: "revision", version: "1", kind: "agentic", body: { instructions: "Render." }, skills: {} },
