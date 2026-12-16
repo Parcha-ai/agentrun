@@ -119,6 +119,7 @@ async function paidRun(t, withModel) {
   const steps = [];
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     const { pathname, searchParams } = new URL(url);
@@ -139,6 +140,10 @@ async function paidRun(t, withModel) {
     const headers = { "idempotency-key": request.run_id };
     const start = await answered(inFirst("POST", route, request, headers), 202);
     const id = start.body.run_id;
+    // A retry can carry a fresh turn key. It still answers the original run and submits no second job.
+    const retry = await answered(inFirst("POST", route, { ...request, model_key: "replacement-turn-key" }, headers), 202);
+    assert.equal(retry.headers.get("idempotent-replayed"), "true");
+    assert.equal(retry.body.run_id, id);
     await follow(inFirst, id, ["completed", "failed"]);
     const { body: result } = await answered(inFirst("GET", "/runs/" + id), 200);
     assert.equal(result.cost.cap_usd, max);

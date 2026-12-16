@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { decodeRouteParam } from "../http-request.js";
 import { apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn } from "../api-only.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { API_ONLY_ENV } from "../env-switch.js";
@@ -142,17 +143,17 @@ export function triggerRoutes({
     },
 
     async getTriggerFiring(res: ServerResponse, id: string, second: string | undefined) {
-      return send(res, 200, await triggers.firing(id, decodeURIComponent(second!)));
+      return send(res, 200, await triggers.firing(id, decodeRouteParam(second!, "getTriggerFiring")));
     },
 
     async getTriggerConversation(res: ServerResponse, id: string, second: string | undefined) {
-      return send(res, 200, await triggers.conversation(id, decodeURIComponent(second!)));
+      return send(res, 200, await triggers.conversation(id, decodeRouteParam(second!, "getTriggerConversation")));
     },
 
     async releaseTriggerFiring(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {
       // The launch hook's host took the firing and will start no run for it: failed now, its trigger's room free. Its
       // words are kept and sent on (trigger.failed) as any stored string is, cut of every secret the server holds.
-      return send(res, 200, await triggers.release(id, decodeURIComponent(second!), await bodyOf(req), (text) => cutRelease(text)));
+      return send(res, 200, await triggers.release(id, decodeRouteParam(second!, "releaseTriggerFiring"), await bodyOf(req), (text) => cutRelease(text)));
     },
   };
 }

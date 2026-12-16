@@ -336,6 +336,9 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
  *  origins (apiOnlyMcpPreview).
  *
+ *  An inline start (createInlineRun) names its agent by its external reference. The first run makes both rows in
+ *  the workspace. A reference already held outside it reads as a missing agent (routes/run-create.ts).
+ *
  *  A workspace's held computers (HELD_COMPUTER_ROUTES) are its own: each is a run it started (computers-held.ts, called
  *  in process under its workspace), so a computer's routes read another workspace's as one no computer has, its list
  *  holds its own alone, and its named volumes are keyed and mounted as its own (volume-owner.ts; the claim's
@@ -354,7 +357,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
-  "createRun", "createMediaRun", "sendMessage", "stopRun", "cancelRun",
+  "createRun", "createInlineRun", "createMediaRun", "sendMessage", "stopRun", "cancelRun",
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",

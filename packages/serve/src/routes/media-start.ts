@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { BODY_FIELDS, MEDIA_REQUIRED } from "../body-fields.js";
 import { ApiError, invalid } from "../errors.js";
-import type { Dispatch } from "../in-process.js";
+import { type Dispatch, MEDIA_SOURCE } from "../in-process.js";
 import { type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -33,7 +33,7 @@ export async function startMedia(
     if (issues.length) throw invalid(issues);
     body = {
       ...given,
-      external: { source: "media", kind: "program", id: createHash("sha256").update(workspace).digest("hex"), version: DEFINITION_VERSION },
+      external: { source: MEDIA_SOURCE, kind: "program", id: createHash("sha256").update(workspace).digest("hex"), version: DEFINITION_VERSION },
       definition: DEFINITION,
     };
   }

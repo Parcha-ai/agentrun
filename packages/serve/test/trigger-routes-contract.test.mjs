@@ -319,9 +319,9 @@ test("history, conversation and release decode the second segment once and cut t
   await request("GET", path + "/firings", 200, { firings: rows });
   await request("GET", path + "/firings/" + segment, 200, { triggerId: id, key });
   await request("GET", path + "/conversations/" + segment, 200, { triggerId: id, key, state: "open" });
-  const malformed = failure("internal", "URI malformed");
-  await request("GET", path + "/firings/%ZZ", 500, malformed);
-  await request("POST", path + "/firings/%ZZ/release", 500, malformed, { body: "{" });
+  const malformed = failure("bad_request", "the path is not percent-encoded right");
+  await request("GET", path + "/firings/%ZZ", 400, malformed);
+  await request("POST", path + "/firings/%ZZ/release", 400, malformed, { body: "{" });
   const endpoint = path + "/firings/" + segment + "/release";
   await request("POST", endpoint, 400, failure("bad_request", "the body is not JSON"), { body: "{" });
   assert.equal(release.mock.callCount(), 0);

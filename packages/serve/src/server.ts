@@ -74,6 +74,7 @@ import { scriptRoute } from "./remote-script.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
 import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
+import { decodeRouteParam } from "./http-request.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -151,7 +152,7 @@ import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
+import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
 import { startCostHeal } from "./cost-heal.js";
 import { startLedgerRerecord } from "./jobs/ledger-rerecord.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -3948,9 +3949,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serverReads = serverReadRoutes({
     store, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
     ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
-    runningViews: () => {
+    runningViews: (shared?: Store) => {
       const vd = viewDepsFor(ownOriginOf());
-      return (id) => viewOverStore(store, id, vd);
+      const reader = shared ?? store;
+      return async (id) => {
+        const status = await statusOverStore(reader, id, vd);
+        return status === undefined ? undefined : { status };
+      };
     },
   });
   const outbound = outboundRoutes({
@@ -4192,7 +4197,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url, requestIds);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
-    const id = first ? decodeURIComponent(first) : "";
+    const id = first ? decodeRouteParam(first, found.name) : "";
     // A scoped request (workspace-scope.ts) reads another workspace's run or agent as a missing one, before its purge or
     // anything else of it is said.
     if (id && ID.test(id) && workspaceNow() !== undefined) {

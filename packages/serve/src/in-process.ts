@@ -14,6 +14,12 @@ export type AgentlessStart = Agentless | { readonly media: true };
  *  A symbol, so no client's header or body can say it. Set only on a route's own in-process request
  *  (Call.agentless), never on an MCP tool's. */
 export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
+/** The `external.source` of a held computer's inline run (computers-held.ts attemptBody). */
+export const HELD_SOURCE = "computers";
+export const MEDIA_SOURCE = "media";
+/** Every `external.source` this server's own in-process starts use. A scoped request may not name one
+ *  (routes/run-create.ts): a workspace that took such a reference first would own the server's shared agent. */
+export const SERVER_SOURCES: ReadonlySet<string> = new Set([HELD_SOURCE, MEDIA_SOURCE]);
 
 /** On a route's own call in process (`where` "request"), never one off the wire or an MCP tool's: the call is part of the
  *  request that made it, so load shedding (load-shed.ts) counts that request alone, not its calls again. */
