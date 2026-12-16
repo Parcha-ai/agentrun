@@ -58,3 +58,26 @@ test("the decoder build adds no protocols or audio encoder and checks the final 
   assert.deepEqual(section.match(/--enable-\S+/g), ["--enable-cross-compile", "--enable-demuxer=mov", "--enable-decoder=aac"]);
   assert.match(text, /RUN node \/opt\/agentrun\/packages\/serve\/docker\/audio-samples-check.mjs/);
 });
+
+test("two active readers leave a third file unread until completion or cancellation frees a slot", async (t) => {
+  const { audioSamples } = await import("../dist/audio-samples.js");
+  const first = new AbortController();
+  const second = new AbortController();
+  const waiting = await reader(t, 'setInterval(() => {}, 1000)');
+  const ready = await reader(t, 'console.log("1.500000")');
+  const read = () => audioSamples(input, new AbortController().signal, { binary: ready });
+  const one = audioSamples(input, first.signal, { binary: waiting });
+  const two = audioSamples(input, second.signal, { binary: waiting });
+  try {
+    assert.equal(await read(), undefined, "both slots held");
+    first.abort();
+    assert.equal(await one, undefined);
+    assert.equal(await read(), 1.5, "cancellation released the first slot");
+    assert.equal(await read(), 1.5, "completion released the same slot");
+  } finally {
+    first.abort();
+    second.abort();
+    await Promise.all([one, two]);
+  }
+  assert.deepEqual(await Promise.all([read(), read()]), [1.5, 1.5]);
+});
