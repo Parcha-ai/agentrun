@@ -338,7 +338,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
             continue;
           }
           if (held !== workspace) {
-            throw new ApiError("forbidden", `Cannot purge this run. The Archil disk ${diskId} belongs to an agent in another workspace.`);
+            throw new ApiError("forbidden", `Cannot delete agent ${agentId} or purge run ${runId}. The Archil disk ${diskId} belongs to an agent in another workspace. Ask the server operator to verify disk ownership and correct the workspace assignment before retrying.`);
           }
           owner = id;
         }

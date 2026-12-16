@@ -18,3 +18,5 @@ and the janitor skips unused disk cleanup.
 When regional accounts are enabled, deleting a run that named another agent's disk by ID uses the
 disk's recorded region even after that agent is removed. If any current owner belongs to another
 workspace, the server refuses the deletion with `403 forbidden`, even when the launch recorded a region.
+Deleting the agent also stops at that folder. The error names the agent and explains how to resolve the
+workspace mismatch. Serve keeps the run's launch record so deletion can finish after the correction.
