@@ -70,7 +70,13 @@ export const browserKey = (runId: string, tag: string) =>
 async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
   const resources = await tx.all<{ provider: string; provider_id: string; kind: string; started_at: number; gpu_type: string | null }>(
     "SELECT provider, provider_id, kind, started_at, gpu_type FROM computer_intervals WHERE run_id = ? AND ended_at IS NULL", runId);
+  // A late create may need a second local release. Keep each generation on
+  // its original command even when the runner takes both commands together.
+  const pending = pause.release_id.startsWith("local:") ? await tx.all<{ body: string }>(
+    `SELECT body FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId) : [];
+  const others = pending.map(row => JSON.parse(row.body) as ReleaseRecord).filter(p => p.release_id !== pause.release_id);
   const add = (resource: Resource) => {
+    if (others.some(p => p.resources.some(r => sameResource(resource, r)))) return;
     if (!pause.resources.some(r => sameResource(resource, r))) pause.resources.push(resource);
   };
   for (const r of resources) add({ provider: r.provider, kind: r.gpu_type ?? r.kind, id: r.provider_id, startedAt: Number(r.started_at) });
@@ -121,22 +127,23 @@ export function unfinished(d: Tx["dialect"]) {
 
 /** Caller holds the run update lock and verifies the deadline generation
  * and claim in this same transaction. Only signalRelease after commit. */
-export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }) {
+export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }, onlyNew = false) {
   const { runId, turnId, releaseId, ...start } = input;
   const release_id = "local:" + releaseId;
   if (await tx.get(`SELECT id FROM commands WHERE run_id = ? AND kind = 'resource_release'
     AND ${tx.dialect.jsonText(readableJson(tx.dialect, "body"), ["release_id"])} = ?`, runId, release_id)) return;
-  const run = await tx.get<{ runner: string | null }>(`SELECT runner FROM runs WHERE id = ? AND purged_at IS NULL
-    AND state IN ('queued','running','parked')`, runId);
+  const run = await tx.get<{ runner: string | null }>("SELECT runner FROM runs WHERE id = ? AND purged_at IS NULL", runId);
   if (!run || (await readUsageHead(tx, runId))?.turnId !== turnId) throw new TurnConflict();
   const release: ReleaseRecord = { ...start, release_id, turn_id: turnId, resources: [] };
   await capture(tx, runId, release);
+  if (onlyNew && !release.resources.length) return;
   if (!run.runner) {
-    await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
+    await tx.run("UPDATE runs SET state = 'parked' WHERE id = ? AND ended_at IS NULL", runId);
     release.finished = !release.resources.length;
   }
   await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, 'resource_release', ?, ?, ?)",
     runId, JSON.stringify(release), start.startedAt, run.runner ? null : start.startedAt);
+  return true;
 }
 
 export function balanceControls(db: StoreConnection, now: () => number, wake: (runId: string, what: "queued" | "written") => void,

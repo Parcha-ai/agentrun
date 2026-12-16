@@ -19,10 +19,9 @@ const admissions = new Map<string, Admission>();
 export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, "where" | "gpuDeadlines">>,
   claim: { runId: string; epoch: number }, entry: string): ComputerProvider {
   const deadlines = store.gpuDeadlines;
-  if (!deadlines) return provider;
   const create: ComputerProvider["create"] = async (spec, context) => {
-    if (!spec.gpu || !await deadlines.protected(claim.runId)) return provider.create(spec, context);
-    const admit = admissions.get(store.where!);
+    if (!spec.gpu || (deadlines && !await deadlines.protected(claim.runId))) return provider.create(spec, context);
+    const admit = deadlines && admissions.get(store.where!);
     const admission = await admit?.(claim.runId, { epoch: claim.epoch, provider: entry, requestId: context.requestId,
       type: spec.gpu.type, count: spec.gpu.count }).catch(() => undefined);
     if (!admission || admission.ms <= 0 || context.signal?.aborted || admission.signal.aborted) {
@@ -35,9 +34,11 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
     const result = await provider.create(spec, { ...context, signal: AbortSignal.any(signals) }).finally(admission.done);
     // The caller still needs the provider ref to record and clean up a paid create.
     // An unbound generation gets the short recovery deadline, never the quoted one.
-    if (result.ok) await deadlines.created(claim.runId, admission.id, result.value.id).catch(() => {
-      console.warn("Unable to bind the GPU deadline to the created computer.");
-    });
+    if (result.ok || ["refused", "denied", "invalid", "unsupported", "limit"].includes(result.error.code)) {
+      await deadlines!.settleCreate(claim.runId, admission.id, result.ok ? result.value.id : null).catch(() => {
+        console.warn("Unable to record the GPU create outcome.");
+      });
+    }
     return result;
   };
   return new Proxy(provider, {
@@ -91,7 +92,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
       alarms.delete(runId);
       await run(async () => { await inspect(runId, id); });
     };
-    const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(0, at - time.now())));
+    const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(1, at - time.now())));
     alarms.set(runId, { id, timer });
   }
 
@@ -130,7 +131,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
   async function scan() {
     for (const runId of await deadlines.runs()) {
       if (signal.aborted) return;
-      await inspect(runId);
+      await run(async () => { await inspect(runId); });
       if (host) void run(() => refresh(runId));
     }
   }
@@ -139,6 +140,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
     if (!signal.aborted) poll = time.setTimeout(tick, 5000);
   };
   const stop = async () => {
+    if (signal.aborted) return;
     control.abort();
     if (admissions.get(store.where) === evaluate) admissions.delete(store.where);
     if (poll !== undefined) time.clearTimeout(poll);
@@ -149,7 +151,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
   try {
     host?.subscribe(id => run(() => refresh(id)), signal);
     const ids = await deadlines.runs();
-    for (const runId of ids) await inspect(runId);
+    for (const runId of ids) await run(async () => { await inspect(runId); });
     if (host) await Promise.all(ids.map(id => run(() => refresh(id))));
     poll = time.setTimeout(tick, 5000);
     if (host) admissions.set(store.where, evaluate);

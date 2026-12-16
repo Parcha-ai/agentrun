@@ -37,11 +37,12 @@ function scratch() {
   return root;
 }
 
-/** The store's three parts the claim reads: no revision, sealed keys in memory, a ledger in memory. */
+/** These legacy runs have no negotiated GPU deadlines, no revision and in-memory keys and ledger. */
 function memoryStore() {
   const keys = new Map();
   const ledger = new Map();
   return {
+    gpuDeadlines: { protected: async () => false },
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => keys.get(name), put: async (name, sealed) => void keys.set(name, sealed), remove: async (name) => void keys.delete(name), all: async () => [...keys].map(([name]) => ({ name })) },
     computerLedger: { put: async (p, id, labels, detail) => void ledger.set(`${p}/${id}`, { sessionId: id, labels, detail }), get: async (p, id) => ledger.get(`${p}/${id}`), list: async () => [...ledger.values()], remove: async (p, id) => void ledger.delete(`${p}/${id}`) },

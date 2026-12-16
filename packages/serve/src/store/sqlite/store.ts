@@ -1071,7 +1071,11 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
-  if (await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
+  const openGpu = await tx.get<{ body: string }>(`SELECT l.body FROM computer_intervals i JOIN run_launch l ON l.run_id = i.run_id
+    WHERE i.run_id = ? AND i.ended_at IS NULL AND (i.gpu_type IS NOT NULL OR i.gpu_count > 0) LIMIT 1`, runId);
+  const features = openGpu && JSON.parse(openGpu.body)?.features;
+  if ((features?.turn_budget_v1 === true && features.live_usage_v1 === true) ||
+      await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
     throw new StoreConstraint("The run still has pending provider releases.");
   }
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
@@ -3689,6 +3693,9 @@ class SqliteStore implements Store, LeaseStore {
       // Postgres 0043): that runner held its claim until this epoch moved, so its last write is in. Rewritten here, in the
       // claim that fences it, before any journal of the new epoch reads a key. A store with none reads no row.
       if (rows.length > 0) {
+        // A replacement quote grants exactly one claim. A later GPU start has its own check.
+        await tx.run(`DELETE FROM settings WHERE key IN (${rows.map(() => "?")}) AND ${tx.dialect.jsonText("value", ["state"])} = 'ready'`,
+          ...rows.map(row => "gpu-deadline." + row.id));
         const left = await tx.all<{ run_id: string; id: number; key_value: string; record: string }>(
           `SELECT run_id, id, key_value, record FROM ${PI_TABLE.documents} WHERE run_id IN (${rows.map(() => "?").join(", ")}) AND family = 1 AND kind IN (${EFFECT_KEY_KINDS.map(() => "?").join(", ")}) AND key_value LIKE ? ESCAPE '!'`,
           ...rows.map((row) => row.id), ...EFFECT_KEY_KINDS, "%\\u0000%",

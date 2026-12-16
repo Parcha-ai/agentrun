@@ -15,8 +15,10 @@ function requested(c: Candidate): Resource {
   return { provider: c.provider, providerId: c.requestId, startedAt: c.epoch, gpuType: c.type, gpuCount: c.count };
 }
 
+const unpriced = (r: Resource) => !r.gpuType?.trim() || !Number.isSafeInteger(r.gpuCount) || r.gpuCount! < 1;
+
 function devices(r: Resource, state: "starting" | "open"): GpuRoomRequest["resources"] {
-  if (!r.gpuType || !Number.isSafeInteger(r.gpuCount) || r.gpuCount! < 1) throw new Error("Unpriced GPU generation.");
+  if (unpriced(r)) return [];
   return Array.from({ length: r.gpuCount! }, (_, index) => ({
     resource_id: r.gpuCount === 1 ? r.providerId : JSON.stringify([r.providerId, index]),
     generation: r.startedAt, class: r.gpuType!, provider: r.provider, state,
@@ -52,8 +54,8 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   let saved: Saved | undefined = stored && JSON.parse(stored.value);
   if (expected && expected !== saved?.id) return {};
   const head = await readUsageHead(tx, runId);
-  const row = await tx.get<{ epoch: number; body: string; claimed_until: number | null }>(
-    "SELECT r.epoch, r.claimed_until, l.body FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ? AND r.purged_at IS NULL AND r.state IN ('queued','running','parked')", runId);
+  const row = await tx.get<{ epoch: number; ended_at: number | null; body: string; claimed_until: number | null }>(
+    "SELECT r.epoch, r.ended_at, r.claimed_until, l.body FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ? AND r.purged_at IS NULL", runId);
   if (!row) return {};
   if (!head?.turnBudgetV1 || JSON.parse(row.body)?.features?.live_usage_v1 !== true) return { legacy: true };
   const { turnId, sequence } = head;
@@ -68,19 +70,21 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   };
 
   const sameOwner = saved?.turnId === turnId && saved.claimEpoch === claimEpoch;
+  const known = new Set(saved?.resources.map(canonical));
+  const subset = resources.length > 0 && resources.every(r => known.has(canonical(r)));
   const sameSet = saved && canonical(resources) === canonical(saved.resources);
   const starting = saved?.candidate;
   const arrived = starting?.providerId && sameOwner && resources.length === saved!.resources.length + 1 &&
     resources.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
-      r.gpuCount === starting.count && r.gpuType === starting.type &&
+      r.gpuCount === starting.count && r.gpuType?.trim().toLowerCase() === starting.type.trim().toLowerCase() &&
       canonical(resources.filter(other => other !== r)) === canonical(saved!.resources));
-  if (expected && (!sameOwner || (!sameSet && !arrived))) return {};
+  if (expected && (!sameOwner || (!sameSet && !arrived && !subset))) return {};
   if (candidate && (candidate.epoch !== claimEpoch || at >= Number(row.claimed_until) ||
       saved?.state === "released" || saved?.candidate)) return {};
   const pending = sameSet && sameOwner ? saved?.candidate : undefined;
-  const release = async (deadline: Saved): Promise<Result> => {
+  const release = async (deadline: Saved, onlyNew = false): Promise<Result> => {
     const { enqueueRelease } = await import("./balance-control.js");
-    await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start });
+    if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew)) return {};
     // If a create was interrupted before an interval opened, keep its class for
     // the next admission check. Only actual intervals enter the release command.
     const targets = deadline.candidate ? [...deadline.resources, requested(deadline.candidate)] : deadline.resources;
@@ -95,12 +99,19 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     if (saved) await tx.run("DELETE FROM settings WHERE key = ?", key);
     return {};
   }
-  if (saved?.state === "released" && resources.length) return {};
-  if (resources.length && (!sameOwner || !sameSet || saved?.state === "ready")) {
-    const shared = saved?.resources.some(old => resources.some(r => canonical(old) === canonical(r)));
+  if (resources.length && (saved?.state === "released" || saved?.state === "ready" || row.ended_at !== null || resources.some(unpriced))) {
+    return release({ id: randomUUID(), at, resources, claimEpoch, turnId, sequence, revision: saved?.revision ?? -1,
+      state: "released" }, saved?.state === "released" || row.ended_at !== null);
+  }
+  if (row.ended_at !== null) {
+    if (saved) await tx.run("DELETE FROM settings WHERE key = ?", key);
+    return {};
+  }
+  if (resources.length && (!sameOwner || !sameSet)) {
+    const shared = resources.some(r => known.has(canonical(r)));
     // Retain the authorized instant for the same hardware across a handoff.
     // An unexpected generation must obtain a price within the lookup bound.
-    const carry = saved && (arrived || sameSet);
+    const carry = saved && (arrived || subset);
     saved = await write({ id: randomUUID(), resources, claimEpoch, turnId,
       at: carry ? saved!.at : Math.min(at + 2000, shared ? saved!.at : Infinity),
       state: carry ? "armed" : "pending", revision: saved?.revision ?? -1, sequence: saved?.sequence ?? -1 });
@@ -122,6 +133,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     resources: replacement ? saved!.resources.flatMap(r => devices(r, "starting")) : resources.flatMap(r => devices(r, "open")),
   };
   const proposed = candidate ?? pending;
+  if (proposed && unpriced(requested(proposed))) return retained;
   if (proposed) request.resources.push(...devices(requested(proposed), "starting"));
   if (!request.resources.length) return retained;
   if (!update) return { ...retained, request };
@@ -151,14 +163,16 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
 export function gpuDeadlines(db: StoreConnection, now: () => number) {
   return {
     recovering: async () => !!await db.get("SELECT 1 FROM settings WHERE key LIKE 'gpu-deadline.%' LIMIT 1"),
-    created: (runId: string, id: string, providerId: string) => db.transaction(async tx => {
+    settleCreate: (runId: string, id: string, providerId: string | null) => db.transaction(async tx => {
       await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
       const key = prefix + runId;
       const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
       if (!row) return;
       const saved: Saved = JSON.parse(row.value);
       if (saved.candidate?.admissionId !== id || saved.candidate.providerId) return;
-      saved.candidate.providerId = providerId;
+      if (providerId !== null) saved.candidate.providerId = providerId;
+      else if (saved.resources.length) delete saved.candidate;
+      else { await tx.run("DELETE FROM settings WHERE key = ?", key); return; }
       await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify(saved), key);
     }, { full: true }),
     protected: async (runId: string) => {
