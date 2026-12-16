@@ -25,8 +25,10 @@ const shedLaneOf = (req: IncomingMessage, operation: string, url: URL, ids: Requ
   return { kind: "host", key: token, source: "host" };
 };
 
-/** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
- *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
+/** Lets read `operation` in, in flight until its answer is over, or refuses it, retryable, with `retry_after_ms`,
+ *  Retry-After and why in `details.reason`: 429 `rate_limited` when the caller already has as many reads in flight as its
+ *  lane takes (`caller_busy`, its own doing, which its callers back off from), 503 `unavailable` when the server is
+ *  behind or full (`loop_behind`, `server_busy`). An event stream or a long poll is not counted in flight. */
 export function shedRead(shed: Pick<LoadShed, "admit">, req: IncomingMessage, res: ServerResponse, operation: string, url: URL, ids: RequestIds): void {
   // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
   // or a stream is read at once, so it is counted as any read.
@@ -35,5 +37,5 @@ export function shedRead(shed: Pick<LoadShed, "admit">, req: IncomingMessage, re
   if ("release" in verdict) return void res.once("close", verdict.release);
   const seconds = verdict.retryAfterMs / 1000;
   const why = verdict.refused === "loop_behind" ? "this server is behind on its work" : verdict.refused === "server_busy" ? "this server has as many reads under way as it takes" : "this caller has as many reads under way as it takes";
-  throw new ApiError("unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
+  throw new ApiError(verdict.refused === "caller_busy" ? "rate_limited" : "unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
 }

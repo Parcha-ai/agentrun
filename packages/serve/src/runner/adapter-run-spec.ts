@@ -97,7 +97,7 @@ import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
 import { archilClaim, archilWhereHeld, type ArchilClaimOptions, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { agentDiskOf, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
@@ -1027,7 +1027,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
   // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
   // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  // An inline media program uses its run key for fal only. No text model is pinned or called.
+  const noModel = heldRefusal ?? (launch.mediaProgram && !launch.model ? "A media program cannot call a text model." : undefined);
+  const route = noModel !== undefined ? heldRefusedRoute(heldModelOf(body.model), noModel) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
   mark("child.route", at);
   at = stepNow();
@@ -1231,8 +1233,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const life = hostLifecycle();
   // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
-  // holds the time. The release that deletes them comes after the end.
-  registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log });
+  // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
+  // release that deletes them comes after the end.
+  registerComputerRelease(life.register, computer, { runId: claim.runId, log });
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
   if (mcp) life.register.beforeRelease(() => mcp.settleOpen());
@@ -1247,7 +1250,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
     ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
     : undefined;
-  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1692,6 +1695,7 @@ export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue
  *  session's viewer over through (the store, never files), and the run's own Workspace (`workspace`: in Mode 2 its folder
  *  on the run's disk), where a tool files what the run's read finds later. */
 export function buildToolHost(opts: {
+  readonly archilRun?: { agentId: string; disk: string | null };
   readonly root: string;
   readonly workspace: Workspace;
   readonly claim: Claim;
@@ -1734,6 +1738,18 @@ export function buildToolHost(opts: {
     env: opts.env,
     install: (extension) => run.registry.install(extension),
     onConversation: life.register.onConversation,
+    ...(run.falDelivery ? {
+      falDelivery: run.falDelivery,
+      falWorkspace: async () => {
+        const workspace = await opts.store.runs.workspace(claim.runId);
+        // A separate run process has the workspace, while its parent owns the disk handle.
+        // Read the same launch or agent disk identity the runner used to open the folder.
+        const location = opts.archilRun
+          ? opts.archilRun.disk ?? (await agentDiskOf(opts.store, opts.archilRun.agentId))?.diskId
+          : root;
+        return workspace === undefined || !location ? undefined : JSON.stringify([workspace, location]);
+      },
+    } : {}),
     beforeResume: life.register.beforeResume,
     beforeRelease: life.register.beforeRelease,
     releaseCut: life.register.releaseCut,

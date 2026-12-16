@@ -11000,6 +11000,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     operator_system: bool
     media_program: bool
+    inline_media_program: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
