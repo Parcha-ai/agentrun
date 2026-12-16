@@ -911,6 +911,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       const signal = toolContext.abortSignal ?? io.signal;
       // A call told to stop (an interrupt aborts pi's task) has HOST_CALL_STOP_MS to settle, so a paid one reads back what
       // it was charged; one that ignores its stop longer is answered as let go, so the turn settles and the stop ends it.
+      const letGo = { text: LET_GO_TEXT, isError: true };
       const answer = await letGoAfter(signal, tool.call(args ?? {}, {
         callId: api.callId, signal,
         ...(model ? { model } : {}),
@@ -919,11 +920,12 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
         output: boundedProgress((chunk) => api.output(chunk), max),
         ...(attempt === undefined ? {} : { attempt }),
         ...(tool.nests ? { nested: piNested(api, toolContext, touched, nestedRefusals, io.nestedEnded) } : {}),
-      }), { text: LET_GO_TEXT, isError: true });
+      }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
       const { text, truncated } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
-      io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
+      // A call let go has no outcome: it gets no tool_end, so the run's end closes it as interrupted, never as failed.
+      if (answer !== letGo) io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
       const images = (answer.images ?? []).map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }));
       // A nested call's (its id `<callId>/<key>`) value in the result's details (which the model never reads), recorded
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
