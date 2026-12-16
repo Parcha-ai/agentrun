@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-The server's log lines that report trouble now say their level, and their OTLP log records carry it. Until now every line the server wrote was an `info` record, a failed store write or a 500 included, so a log alert on severity never matched the server. A line in `at=… event=…` form may end with a `level` field: `error` when an operation of the server's own failed (a store or file read or write, a sweep or tick that threw, an undo) or a request was answered 500; `warn` when one was retried later, degraded or dropped something (a setting refused or unreadable, an outside service unavailable or refusing, messages dropped) or a request was answered 502, 503 or 504. Its record is at that level, never lower than the level its writer gives it. A run or request that fails for its own reasons (a run's error, a 4xx or 501, a refused credential) still says no level and stays `info`, as does a race the next read repairs. Behaviour change: a log alert or query on severity `warn` or `error` starts matching these server lines, and the lines themselves gain the `level=` field.
