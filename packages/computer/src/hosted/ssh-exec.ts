@@ -177,6 +177,8 @@ export interface SshExecOptions {
 	 * its credential never leaves. For a host whose login is itself a credential (InstaBox's token as the username).
 	 */
 	pinned?: boolean;
+	/** Run the PID wrapper and its cleanup with the same non-interactive sudo login. */
+	sudo?: boolean;
 }
 
 /** The pause between two logins an sshd refused, while deniedUntil says the key may still reach it. */
@@ -215,18 +217,20 @@ export class SshExec {
 	readonly #tunnelOf: SshTunnelOf;
 	readonly #deniedUntil: ((id: string) => number) | undefined;
 	readonly #pinned: boolean;
+	readonly #sudo: boolean;
 	/**
 	 * The SSH connections to each machine, opening, open, or done and still held, until each ends: one, and a second
 	 * past CHANNELS_PER_CONNECTION channels. A done one takes no new channel; closeAll ends them all.
 	 */
 	readonly #links = new Map<string, Link[]>();
 
-	constructor({ ssh2, loginOf, tunnelOf, deniedUntil, pinned = false }: SshExecOptions) {
+	constructor({ ssh2, loginOf, tunnelOf, deniedUntil, pinned = false, sudo = false }: SshExecOptions) {
 		this.#ssh2 = ssh2;
 		this.#loginOf = loginOf;
 		this.#tunnelOf = tunnelOf;
 		this.#deniedUntil = deniedUntil;
 		this.#pinned = pinned;
+		this.#sudo = sudo;
 	}
 
 	/** Ends every connection to machine id, channels and all: the vendor calls it once the machine is deleted. */
@@ -503,7 +507,9 @@ export class SshExec {
 	 * connection takes no new channel.
 	 */
 	async exec(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess> {
-		const opened = await this.#start(id, shellLine([...PID_WRAPPER, ...argv]), ctx, `the exec in ${id}`).catch((error: unknown) => {
+		// Elevate before capturing the PID, so it names the command rather than a sudo monitor.
+		const command = (args: string[]) => shellLine(this.#sudo ? ["sudo", "-n", "--", ...args] : args);
+		const opened = await this.#start(id, command([...PID_WRAPPER, ...argv]), ctx, `the exec in ${id}`).catch((error: unknown) => {
 			throw this.#redacted(id, error);
 		});
 		const { link: held, channel } = opened;
@@ -525,7 +531,9 @@ export class SshExec {
 			};
 		});
 		void opened.closed.then(done);
+		let confirmed = false;
 		return {
+			...(this.#sudo ? { killConfirmed: () => confirmed } : {}),
 			stdout,
 			stderr,
 			write: (bytes) =>
@@ -540,18 +548,22 @@ export class SshExec {
 			},
 			wait: () => exited,
 			kill: async () => {
-				if (closed) return;
+				if (closed) {
+					confirmed = true;
+					return;
+				}
 				// The pid is the machine's, so the kill's channel goes on any connection with room, counted like an exec's. No
 				// pid line within the grace (or the process ended meanwhile): closing the channel below is what is left.
 				const target = await pid(KILL_GRACE_MS);
+				confirmed = closed;
 				if (target !== undefined && !closed) try {
-					const killer = await this.#start(id, shellLine(pidKill(target)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
+					const killer = await this.#start(id, command(pidKill(target, this.#sudo)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
 					killer.channel.resume();
 					killer.channel.stderr.resume();
 					killer.channel.eof();
 					const grace = boundOf(KILL_GRACE_MS, undefined, `the kill in ${id}`);
 					try {
-						await Promise.race([killer.closed, grace.promise]);
+						confirmed = (await Promise.race([killer.closed, grace.promise])) === 0;
 					} catch {
 						try {
 							killer.channel.close();

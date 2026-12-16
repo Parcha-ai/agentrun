@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { runToExit } from "../dist/hosted/process.js";
 import { create, capacity } from "../dist/lambda.js";
 import { PROVIDERS, routeComputer, sweep } from "../dist/index.js";
 import { HostedProvider } from "../dist/hosted/provider.js";
@@ -108,7 +110,7 @@ test("the GPU model selects the daemon architecture and the vendor gives a whole
 	assert.equal(provider.hostFor(gpu).facts.arch, "amd64");
 });
 
-for (const mismatch of [true, false]) test("cloud-init pins the SSH host before login, mismatch " + mismatch, async (t) => {
+async function sshMachine(t, mismatch = false) {
 	const f = fakeLambda();
 	let dial;
 	const host = (await create({ ...f.options, connect: (...args) => dial(...args) })).host;
@@ -117,6 +119,11 @@ for (const mismatch of [true, false]) test("cloud-init pins the SSH host before 
 	const key = f.launches[0].user_data.match(/-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]+?-----END OPENSSH PRIVATE KEY-----/)[0].replace(/^\s+/gm, "");
 	const log = { users: [], commands: [], destinations: [], publicKey: Buffer.from(f.keys[0].public_key.split(" ")[1], "base64") };
 	dial = await listen(t, mismatch ? pemOf(newEd25519()) : key, log);
+	return { host, id, log, f, replace: async () => { dial = await listen(t, pemOf(newEd25519()), log); } };
+}
+
+for (const mismatch of [true, false]) test("cloud-init pins the SSH host before login, mismatch " + mismatch, async (t) => {
+	const { host, id, log } = await sshMachine(t, mismatch);
 	const process = host.exec(id, ["id"], { timeoutMs: 3000 });
 	if (mismatch) {
 		await assert.rejects(process, /host key|verification|handshake/i);
@@ -261,4 +268,110 @@ test("the five tags alone recover a plain run, but a malformed epoch, lease or d
 	assert.equal(machine.labels["agentrun.epoch"], tags.epoch);
 	assert.equal(machine.labels["agentrun.agent"], tags.agent);
 	assert.equal(machine.endsAt.toISOString(), tags.deadline);
+});
+
+test("a port reconnects after both instance reads and still refuses a changed SSH host key", async (t) => {
+	const { host, id, log, replace } = await sshMachine(t);
+	const { url, auth } = await host.port(id, 8080, ctx);
+	const request = async () => {
+		const response = await fetch(url, { headers: { [auth.header]: auth.value } });
+		await response.text();
+		return response.status;
+	};
+	assert.equal(await request(), 200);
+	for (const read of [() => host.list({}, ctx), () => host.get(id, ctx)]) {
+		await read();
+		await log.disconnect();
+		const before = log.users.length;
+		assert.equal(await request(), 200);
+		assert.ok(log.users.length > before);
+	}
+	await host.get(id, ctx);
+	await log.disconnect();
+	await replace();
+	const before = log.users.length;
+	assert.equal(await request(), 502);
+	assert.equal(log.users.length, before, "the changed host sees no login");
+	assert.equal(log.destinations.length, 3);
+});
+
+test("a different lease under the same id inherits neither the connection nor its pin", async (t) => {
+	const { host, id, log, f } = await sshMachine(t);
+	const { url, auth } = await host.port(id, 8080, ctx);
+	const headers = { [auth.header]: auth.value };
+	assert.equal(await (await fetch(url, { headers })).text(), "ok");
+	const lease = f.instances[0].tags.find((tag) => tag.key === "agentrun-lease");
+	lease.value = "a".repeat(64);
+	await host.get(id, ctx);
+	await assert.rejects(host.exec(id, ["id"], ctx), /SSH pin is gone from this server; release it/);
+	const response = await fetch(url, { headers }).catch(() => undefined);
+	if (response) assert.equal(response.status, 502);
+	assert.equal(log.destinations.length, 1);
+});
+
+// Run only the fixture's command and PID script as our test user. The fake sshd
+// models the privilege boundary without invoking sudo on the test machine.
+for (const mode of ["timeout", "denied", "signal"]) test("SSH stops a privileged command and its child or reports an uncertain kill: " + mode, async (t) => {
+	const { host, id, log } = await sshMachine(t);
+	const stop = new AbortController();
+	const started = Promise.withResolvers();
+	const waiting = Promise.withResolvers();
+	const exec = host.exec.bind(host);
+	t.mock.method(host, "exec", async (...args) => {
+		const proc = await exec(...args);
+		const wait = proc.wait.bind(proc);
+		proc.wait = () => { waiting.resolve(); return wait(); };
+		return proc;
+	});
+	let group;
+	let guest = [];
+	t.after(() => {
+		if (group) try { process.kill(-group, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+	});
+	log.exec = (command, channel) => {
+		const killing = log.commands.length > 1;
+		if (killing && (mode === "denied" || !command.startsWith("sudo -n -- "))) {
+			channel.exit(1);
+			channel.end();
+			return;
+		}
+		let line = command.replace("sudo -n -- ", "");
+		// The fake guest contains only this command and its child. Use their real
+		// stat files without walking every process on the machine running the test.
+		if (killing) line = line.replace("/proc/[0-9]*/stat", guest.map((pid) => `/proc/${pid}/stat`).join(" "));
+		// Exercise the script's own exit status when the final signal fails.
+		if (killing && mode === "signal") line = line.replaceAll("kill -KILL", "false -KILL");
+		const child = spawn("sh", ["-c", line], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		if (!killing) {
+			group = child.pid;
+			child.stdout.once("data", (data) => {
+				guest = data.toString().trim().split(" ").map(Number);
+				started.resolve(guest);
+			});
+		}
+		child.stderr.pipe(channel.stderr, { end: false });
+		channel.on("error", () => {});
+		child.on("close", (code) => {
+			if (channel.destroyed) return;
+			channel.exit(code ?? 137);
+			channel.end();
+		});
+	};
+	const result = runToExit(host, id, ["sh", "-c", "sleep 600 & echo $$ $!; wait"], {
+		ms: mode === "timeout" ? 1000 : 30000, signal: stop.signal, what: "a command",
+	});
+	const [pids] = await Promise.all([started.promise, waiting.promise]);
+	assert.equal(pids.length, 2);
+	for (const pid of pids) assert.ok(process.kill(pid, 0));
+	if (mode !== "timeout") stop.abort();
+	const answer = await result;
+	assert.equal(answer.error.code, mode === "timeout" ? "timeout" : "aborted");
+	assert.equal(log.commands.length, 2);
+	if (mode === "timeout") {
+		for (const command of log.commands) assert.match(command, /^sudo -n -- sh -c /);
+		assert.doesNotMatch(answer.error.message, /may still be running/);
+		for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+	} else {
+		assert.match(answer.error.message, /process may still be running/);
+	}
 });

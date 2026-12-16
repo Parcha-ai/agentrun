@@ -717,7 +717,7 @@ export const PID_WRAPPER = ["sh", "-c", `${PID_ECHO} >&2; exec "$@"`, "sh"];
  * So it ignores SIGHUP and SIGPIPE and writes nowhere, and never leaves what it stopped stopped. (A SIGKILL mid-walk
  * still can: nothing in the walk outlives it.)
  */
-export const PID_KILL = [
+const PID_WALK = [
 	'trap "" HUP PIPE',
 	"exec </dev/null >/dev/null 2>&1",
 	"pid=$1 start=$2",
@@ -738,8 +738,19 @@ export const PID_KILL = [
 	'\t\tall="$all$p " new="$new $p"; kill -STOP "$p" 2>/dev/null',
 	"\tdone",
 	"done",
-	"kill -KILL $all 2>/dev/null",
-	"exit 0",
+];
+
+export const PID_KILL = [...PID_WALK, "kill -KILL $all 2>/dev/null", "exit 0"].join("\n");
+
+// A bulk kill can succeed for just one of its targets. Check every remaining
+// member, allowing for children that exited before the signal.
+const CHECKED_PID_KILL = [
+	...PID_WALK,
+	"failed=0",
+	"for p in $all; do",
+	'\tkill -KILL "$p" 2>/dev/null || [ ! -e "/proc/$p/stat" ] || failed=1',
+	"done",
+	'exit "$failed"',
 ].join("\n");
 
 /** A process's pid and start time, from PID_WRAPPER's line. */
@@ -749,7 +760,7 @@ export interface PidOf {
 }
 
 /** The argv that kills a process started under PID_WRAPPER, and every process under it, while its pid has that start time. */
-export const pidKill = ({ pid, start }: PidOf): string[] => ["sh", "-c", PID_KILL, "sh", pid, start];
+export const pidKill = ({ pid, start }: PidOf, checked = false): string[] => ["sh", "-c", checked ? CHECKED_PID_KILL : PID_KILL, "sh", pid, start];
 
 /** What pidLine and pidStderr answer: the pid and start time once the line ends, waited for at most ms. */
 export type PidWithin = (ms: number) => Promise<PidOf | undefined>;

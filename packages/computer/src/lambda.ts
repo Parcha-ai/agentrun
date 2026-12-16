@@ -170,8 +170,8 @@ class LambdaHost implements MachineHost {
 		this.#sleep = options.sleep ?? ((ms, signal) => sleep(ms, undefined, { signal }));
 		this.#slots = slotsFor(this.#now, hash(this.#url + options.apiKey));
 		this.#ssh = new SshExec({
-			ssh2: options.ssh2, pinned: true,
-			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)!.hostKey! }),
+			ssh2: options.ssh2, pinned: true, sudo: true,
+			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)?.hostKey! }),
 			tunnelOf: (id) => {
 				const host = this.#instances.get(id)!.ip;
 				const duplex = options.connect?.(host, 22) ?? createConnection({ host, port: 22 });
@@ -303,7 +303,7 @@ class LambdaHost implements MachineHost {
 	#owned(row: Instance): Machine | undefined {
 		const owner = ownership(row.name, row.tags);
 		if (!owner || row.status === "terminated") {
-			this.#instances.delete(row.id);
+			this.#forget(row.id);
 			return;
 		}
 		const { lease, endsAt, labels } = owner;
@@ -311,8 +311,16 @@ class LambdaHost implements MachineHost {
 		const specs = row.instance_type?.specs;
 		const type = model(row.instance_type?.name ?? "");
 		const gpu = type && specs ? { type, count: specs.gpus } : undefined;
-		if (running) this.#instances.set(row.id, { ip: row.ip!, lease, gpu });
-		else this.#instances.delete(row.id);
+		const previous = this.#instances.get(row.id);
+		// Preserve the verified pin (including a session loading it during this
+		// read) only for the same lease. An open relay must never change owners.
+		if (!running || (previous && previous.lease !== lease)) this.#forget(row.id);
+		if (running) {
+			if (previous?.lease === lease) {
+				previous.ip = row.ip!;
+				previous.gpu = gpu;
+			} else this.#instances.set(row.id, { ip: row.ip!, lease, gpu });
+		}
 		// The shared list excludes machines still starting. An expired boot is a
 		// stopped attempt that the janitor must be able to terminate.
 		const stopped = endsAt.getTime() <= this.#now() || ["terminating", "unhealthy"].includes(row.status);
@@ -330,6 +338,7 @@ class LambdaHost implements MachineHost {
 			if (data.id === id) return this.#owned(data);
 		} catch (error) {
 			if (!(error instanceof HostError && error.code === "not_found")) throw error;
+			this.#forget(id);
 		}
 	}
 
@@ -350,15 +359,20 @@ class LambdaHost implements MachineHost {
 		return result;
 	}
 
-	async delete(id: string, ctx: HostCall) {
+	#forget(id: string) {
+		this.#instances.delete(id);
 		for (const { server } of this.#ports.get(id)?.values() ?? []) {
 			server.close();
 			server.closeAllConnections();
 		}
 		this.#ports.delete(id);
 		this.#ssh.closeAll(id);
+	}
+
+	async delete(id: string, ctx: HostCall) {
+		this.#forget(id);
 		if (await this.get(id, ctx)) await this.#api("/instance-operations/terminate", ctx, { instance_ids: [id] });
-		this.#instances.delete(id);
+		this.#forget(id);
 	}
 
 	async session(id: string, ctx: HostCall) {
@@ -373,12 +387,13 @@ class LambdaHost implements MachineHost {
 			if (!saved || !pemOf(saved)) throw new HostError("denied", "Lambda SSH login unavailable");
 			this.#key = pemOf(saved)!;
 		}
+		if (this.#instances.get(id) !== instance) throw new HostError("gone", "The Lambda computer changed during login");
 		return instance.gpu;
 	}
 
 	async exec(id: string, argv: readonly string[], ctx: HostCall) {
 		await this.session(id, ctx);
-		return this.#ssh.exec(id, ["sudo", "-n", "--", ...argv], ctx);
+		return this.#ssh.exec(id, argv, ctx);
 	}
 
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
@@ -407,7 +422,7 @@ class LambdaHost implements MachineHost {
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
 		const at = server.address();
-		if (!at || typeof at === "string" || !this.#instances.has(id) || ports.has(port)) {
+		if (!at || typeof at === "string" || !this.#instances.has(id) || this.#ports.get(id) !== ports || ports.has(port)) {
 			server.close();
 			const winner = ports.get(port);
 			if (winner) return winner.opened;

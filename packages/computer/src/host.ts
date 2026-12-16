@@ -378,6 +378,8 @@ export interface MachineProcess {
 	wait(): Promise<number>;
 	/** Ends it, best effort, and lets go of its streams; never throws. */
 	kill(): Promise<void>;
+	/** Where the host checks the signal, whether kill confirmed that the process was stopped. */
+	killConfirmed?(): boolean;
 }
 
 /**

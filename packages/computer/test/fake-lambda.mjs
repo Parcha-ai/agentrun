@@ -81,6 +81,7 @@ export async function listen(t, hostKey, log) {
 		client.on("session", (accept) => accept().on("exec", (yes, _no, { command }) => {
 			log.commands.push(command);
 			const channel = yes();
+			if (log.exec) return log.exec(command, channel);
 			channel.exit(0);
 			channel.end();
 		}));
@@ -98,6 +99,12 @@ export async function listen(t, hostKey, log) {
 	t.after(() => server.close());
 	return (host, port) => {
 		assert.deepEqual([host, port], ["192.0.2.7", 22]);
-		return connect(server.address().port, "127.0.0.1");
+		const socket = connect(server.address().port, "127.0.0.1");
+		log.disconnect = async () => {
+			const closed = once(socket, "close");
+			socket.destroy();
+			await closed;
+		};
+		return socket;
 	};
 }
