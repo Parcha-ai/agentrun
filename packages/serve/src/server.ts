@@ -3308,7 +3308,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
    *  as the run's own check says it (runnable, at the place the run resolves to): its message and fields, for the agent
-   *  page to show before Run. Null when nothing keeps it from running, for an agent with no revision or archived (its
+   *  page to show before Run. An Archil sandbox that can run on the workspace's planned pane disk is available here.
+   *  Null when nothing keeps it from running, for an agent with no revision or archived (its
    *  page says so), or when the check is not one a read makes: a native or SDK agent's (which launches or asks its
    *  backend), and a revision whose MCP tools its first run pins (pinFirst writes the pin; until then a read would warn
    *  of a pin the run makes). A read asks no other service, so it prices by readDecisionPrice. */
@@ -3428,14 +3429,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
     // GET agent doesn't name a run kind. If the ordinary run can't use its Archil sandbox,
-    // check whether a pane can use it on the workspace disk. A start checks only its own disk.
+    // check the region a pane would use, even before the workspace creates its disk.
+    // A start still needs a ready disk where required and checks only its own region.
     const checkComputer = async (setting: RevisionComputer) => {
       const ready = await computerReady(setting, { noFolder, disk });
       if (!reading || "ok" in ready || setting.kind !== "sandbox" || setting.provider !== "archil" ||
           !agent || !defaults || process.env[CODEX_TUI_FLAG] !== "1" || !archilPlacementEnabled(process.env)) return ready;
       const workspace = await workspaceDiskForAgent(agent, defaults.region);
-      if (!workspace || workspace.pending) return ready;
-      const region = placedDiskRegion("workspace", workspace.region, defaults, process.env);
+      const region = placedDiskRegion("workspace", workspace?.region, defaults, process.env);
       if (region === disk?.region) return ready;
       const paneReady = await computerReady(setting, { disk: { region } });
       return "ok" in paneReady ? paneReady : ready;
