@@ -555,6 +555,8 @@ export function archilUploads(options: ArchilUploadsOptions) {
     const took = (step: string, startedAt: number, fields?: StepFields): void => stepMarks(runId, (line) => void steps.push(line))(step, startedAt, fields);
     // All of the placing (the records read, the run's disk, the marks, the copy) is one piece of work, raced against the
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
+    // The start's workspace, read in its request: neither row says it before the start writes them.
+    const startedIn = workspaceNow();
     const work = (async () => {
       const uploads = (await here(false))!;
       // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
@@ -564,7 +566,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
         uploads.readyFiles(ids),
         // The claim's resolver, without the run (its row is not written yet): the disk then rides the launch, so every
         // claim of the run mounts this one.
-        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs }),
+        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), ...(startedIn !== undefined ? { workspace: startedIn } : {}), control: open.control, signal, availableMs: timeoutMs }),
       ]);
       if (records.status === "rejected") throw records.reason;
       if (resolved.status === "rejected") {

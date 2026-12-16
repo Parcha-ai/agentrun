@@ -1776,6 +1776,7 @@ export type Features = {
   tool_quota_check?: boolean;
   operator_system?: boolean;
   media_program?: boolean;
+  inline_media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
