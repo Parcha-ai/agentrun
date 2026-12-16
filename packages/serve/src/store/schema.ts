@@ -497,6 +497,7 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     claimed_at INTEGER NOT NULL,
     died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
     fault TEXT CHECK (fault IS NULL OR fault = 'store'),
+    version TEXT,
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
 /** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
@@ -513,6 +514,12 @@ export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT 
  *  RUN_ATTEMPTS, and at a server open to a table an earlier build of this version made; a runner of this build waits for
  *  the server that adds it. */
 export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEXT CHECK (fault IS NULL OR fault = 'store')";
+/** The claiming runner's build (its runners row's version, the serve package's) when it claimed; null when it had no row
+ *  saying one, and on every claim before this column. The claim rule reads it on a run its runner handed back for its
+ *  drain (store.ts DRAIN_HAND_BACK_HELD_MS): a runner of the same build, which may be the next one a roll drains, leaves
+ *  the run to a runner of another build that is there. Added as RUN_ATTEMPTS_FAULT is: in RUN_ATTEMPTS, and at a server
+ *  open to a table an earlier build of this version made; a runner of this build waits for the server that adds it. */
+export const RUN_ATTEMPTS_VERSION = "ALTER TABLE run_attempts ADD COLUMN version TEXT";
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the

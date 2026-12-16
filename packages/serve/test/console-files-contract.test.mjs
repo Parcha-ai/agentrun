@@ -92,9 +92,11 @@ test("console file refusals keep the raw path and the request id", async (t) => 
   const { dir, data, page } = await fixture(t);
   await mkdir(join(dir, "assets", "folder.js"));
   await writeFile(join(dir, "assets", ".hidden.js"), "hidden");
+  await writeFile(join(dir, "assets", "a%20b.js"), "literal percent");
   await writeFile(join(data, "outside.js"), "outside");
   await symlink(join(data, "outside.js"), join(dir, "assets", "link.js"));
   for (const name of ["missing.js", "folder.js", ".hidden.js", "link.js", "a%20b.js", "a.txt"]) await missing(page, "/assets/" + name);
+  await missing(shareHost({ data, console: dir }), "/r/_assets/a%20b.js");
 });
 
 test("a missing console keeps a refusal status and the exact installation advice", async (t) => {
@@ -134,14 +136,24 @@ test("hosted pages rewrite only asset attributes and keep their own status and p
 test("hosted assets retain noindex and refuse HTML even when it exists", async (t) => {
   const { data, dir } = await fixture(t);
   const host = shareHost({ data, console: dir });
-  await writeFile(join(dir, "assets", "a.js"), "asset");
+  for (const name of ["a.js", "bundle.JS"]) {
+    await writeFile(join(dir, "assets", name), "asset");
+    await check(host, "/r/_assets/" + name, 200, "text/javascript; charset=utf-8", "asset", {
+      cache: immutable, policy: sharePolicy, extra: [["x-robots-tag", "noindex"]],
+    });
+  }
   await writeFile(join(dir, "assets", "a.html"), "html");
-  await check(host, "/r/_assets/a.js", 200, "text/javascript; charset=utf-8", "asset", {
-    cache: immutable, policy: sharePolicy, extra: [["x-robots-tag", "noindex"]],
-  });
   await missing(host, "/r/_assets/a.html");
   await missing(host, "/r/_assets/not-here.js");
 });
+
+for (const name of ["upper.HTML", "mixed.HtMl"]) {
+  test(`hosted assets refuse ${name} even when the file exists`, async (t) => {
+    const { data, dir } = await fixture(t);
+    await writeFile(join(dir, "assets", name), "html");
+    await missing(shareHost({ data, console: dir }), "/r/_assets/" + name);
+  });
+}
 
 test("page and moved-host redirects keep distinct statuses and the same header order", async (t) => {
   const { page } = await fixture(t);

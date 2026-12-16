@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { send } from "../http-reply.js";
+import { decodeRouteParam } from "../http-request.js";
 import { type AgentEntry, agentView } from "../agents-store.js";
 import type { ApiToken } from "../api-token.js";
 import { CliLearningConnections } from "../cli-learning/connections.js";
@@ -56,7 +57,7 @@ export function nativeRoutes({
   }
 
   async function revokeRemoteConnector(req: IncomingMessage, res: ServerResponse, found: Match, path: string) {
-    const connectorId = decodeURIComponent(found.pattern.exec(path)![1]!);
+    const connectorId = decodeRouteParam(found.pattern.exec(path)![1]!, found.name);
     const broker = new RemoteConnectors(store);
     await broker.authenticate(connectorId, String(req.headers.authorization).slice(7));
     return send(res, 200, await broker.revoke(connectorId));
@@ -64,7 +65,7 @@ export function nativeRoutes({
 
   async function connectorRequest(req: IncomingMessage, res: ServerResponse, found: Match, path: string) {
     const parts = found.pattern.exec(path)!;
-    const connectorId = decodeURIComponent(parts[1]!);
+    const connectorId = decodeRouteParam(parts[1]!, found.name);
     const broker = new RemoteConnectors(store);
     await broker.authenticate(connectorId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
     // History pages and command completions have separate bounded contracts; other JSON keeps MAX_BODY.
@@ -72,9 +73,9 @@ export function nativeRoutes({
       : found.name === "completeRemoteCommand" ? REMOTE_COMPLETION_BODY_BYTES : found.name === "publishSourceSync" ? SOURCE_BODY_BYTES : MAX_BODY;
     const body = await bodyOf(req, limit);
     if (found.name === "importRemoteTarget") return send(res, 200, await broker.importTarget(connectorId, body, cliAdoptionResolver(store, new CliLearningConnections(store, sdkSecret))));
-    if (found.name === "importRemoteHistory") return send(res, 200, await broker.importHistory(connectorId, decodeURIComponent(parts[2]!), body, [...tokens.map((entry) => entry.token),String(req.headers.authorization??"").replace(/^Bearer /,"")]));
+    if (found.name === "importRemoteHistory") return send(res, 200, await broker.importHistory(connectorId, decodeRouteParam(parts[2]!, found.name), body, [...tokens.map((entry) => entry.token),String(req.headers.authorization??"").replace(/^Bearer /,"")]));
     if (["grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
-      const targetId = decodeURIComponent(parts[2]!), target = await broker.syncAuthority(connectorId, targetId);
+      const targetId = decodeRouteParam(parts[2]!, found.name), target = await broker.syncAuthority(connectorId, targetId);
       const scoped = sources.forConnector(broker, connectorId, targetId);
       if (found.name === "grantSourceSync") {
         if (Object.keys(body).length) throw new ApiError("input_invalid", "A sync grant takes an empty object; export authority comes from connector enrollment.");
@@ -111,7 +112,7 @@ export function nativeRoutes({
       }
     }
     if (found.name === "pollRemoteConnector") return send(res, 200, await broker.poll(connectorId, body));
-    const commandId = decodeURIComponent(parts[2]!);
+    const commandId = decodeRouteParam(parts[2]!, found.name);
     return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
   }
 

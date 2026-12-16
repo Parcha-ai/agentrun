@@ -11,6 +11,7 @@ import { type ComputersDeps, execStarted, type HELD_OPERATIONS, heldComputersRou
 import { MAX_PUSH_BYTES, pushAnswer } from "../computers-push.js";
 import { ApiError, invalid } from "../errors.js";
 import { DEFAULT_HARNESS } from "../harness.js";
+import { decodeRouteParam } from "../http-request.js";
 import type { Dispatch } from "../in-process.js";
 import { isObject, type Json, unknownFields } from "../validate.js";
 import { VIEWER_PARAM } from "../viewer-credential.js";
@@ -147,7 +148,7 @@ export function runComputerRoutes(deps: RunComputerDeps) {
       }
       const body = name === "startHeldComputer" ? await bodyOf(req) : undefined;
       const key = req.headers["idempotency-key"];
-      const processId = name === "getHeldComputerExec" && second ? decodeURIComponent(second) : undefined;
+      const processId = name === "getHeldComputerExec" && second ? decodeRouteParam(second, name) : undefined;
       const answer = await heldComputersRoute(name, call, deps.heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
       return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
     },
