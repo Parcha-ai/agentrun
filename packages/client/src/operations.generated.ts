@@ -899,6 +899,7 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  github?: "operator";
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
@@ -1221,6 +1222,7 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1337,6 +1339,7 @@ export type RunCreate = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1795,6 +1798,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  github_operator?: boolean;
   operator_system?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
