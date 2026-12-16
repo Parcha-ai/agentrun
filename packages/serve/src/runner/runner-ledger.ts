@@ -134,10 +134,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     let settled = was?.settled ?? 0;
     const awaiting = { ...was?.awaiting };
     // A keyed dispatch may still prove nonexecution. Keep it counted and
-    // addressable across a reclaim until that exact generation is retired.
+    // addressable until that generation is retired, unless a provider receipt
+    // already identifies the send. A successor can amend that receipt.
     const open: Record<string, Open> = {};
     for (const [id, step] of Object.entries(was?.open ?? {})) {
-      if (step.admittedUsd !== undefined) { open[id] = step; continue; }
+      if (step.admittedUsd !== undefined && !step.receipt) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       const { receipt, ...amount } = step;
@@ -319,11 +320,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
                 ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            // An admitted tool still needs the exact acknowledgement to close its journal.
+            const retry = mismatch && held.admittedUsd !== undefined;
+            const next = { ...row, ...(retry ? {} : { awaiting }), ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
             await persist(next);
             row = next;
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
-            return usd;
+            return retry ? undefined : usd;
           } finally {
             live = false;
             await writing;

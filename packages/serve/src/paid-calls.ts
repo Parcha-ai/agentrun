@@ -325,7 +325,8 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
         holdUsd, pending: true, ...(item.carrier === "monid" ? { reported: true } : {}), ...(item.route === "gateway" ? { onModelKey: true } : {}),
-        ...(item.provider_micros === null ? { pendingEstimate: true } : {}),
+        // Even a priced Monid request can leave a receipt before its final bill.
+        ...(item.provider_micros === null || item.carrier === "monid" ? { pendingEstimate: true } : {}),
       }) as { fitUsd?: number } | undefined;
       open.set(item.call_id, id);
       if (answer?.fitUsd !== undefined && answer.fitUsd < holdUsd) throw new Error("incomplete tool booking");

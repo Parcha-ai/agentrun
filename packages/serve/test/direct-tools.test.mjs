@@ -551,3 +551,45 @@ test("an estimate cannot authorize a partial reservation on the direct route", a
     async () => ({ provider_micros, estimated, quote_basis }), assert.fail, assert.fail), /invalid tool assessment/);
   assert.deepEqual(booked, []);
 });
+
+test("reclaimed Monid receipts wait for both ledgers after a crash between remember and awaiting", async t => {
+  const { toolLedger } = await import("./support.mjs");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { bookToolDecision } = await import("../dist/paid-calls.js");
+  const { observation } = await import("../dist/direct-tools.js");
+  const { receipts } = await import("../dist/runner/monid-direct.js");
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const { request } = await import("./tool-admission-support.mjs");
+  const { direct, store, reclaim, restart, events } = await fixture(t);
+  const paid = await toolLedger(1);
+  const action = { ...request("equality"), carrier: "monid", provider: "monid", route: "direct", provider_micros: 3000 };
+  const { candidate: c } = await direct.journal.begin(action, read);
+  const decision = { ...await direct.host.assessTool(c), call_id: c.call_id, decision: "allow", dispatch_state: "ready" };
+  await direct.journal.decide(c, decision);
+  const booking = await bookToolDecision(direct.runner, paid, c, decision);
+  assert.ok((await direct.journal.claim(c, read, direct.roomRevision)).won);
+  const id = "example-run";
+  await direct.journal.record(observation(c, "accepted", id));
+  await booking.remember(c.call_id, { key: "monid:run:" + id });
+
+  const epoch = await reclaim();
+  direct.key = { ...key, claim_epoch: epoch };
+  direct.runner = runnerLedger(store, { ...claim, epoch }, undefined);
+  direct.journal = await restart();
+  const child = await runCap({ sessions: paid.store, capUsd: () => 1, modelOf: () => undefined }).tools(await paid.store.open(TOOL_SESSION));
+  const client = { async lookup(runId) { assert.equal(runId, id); return { runId, cost: { value: 0.002 } }; } };
+  const recover = ledger => receipts(direct, ledger, client, new AbortController().signal).replay(c);
+  await recover({ ...child, amend: async () => undefined });
+  assert.equal((await direct.journal.accepted(direct.key)).length, 1, "missing acknowledgement must keep the receipt discoverable");
+  await recover({ ...child, amend: async (key, price) => { await price(undefined, key); return 0.001; } });
+  assert.equal((await direct.journal.accepted(direct.key)).length, 1, "a different acknowledgement is not confirmation");
+  await recover(child);
+  assert.deepEqual(await direct.journal.accepted(direct.key), []);
+  assert.equal(events.at(-1).actual_provider_micros, 2000);
+  assert.equal(await direct.runner.spentUsd(), 0.003);
+  const row = await store.settings.get(runnerLedgerKey(claim.runId));
+  assert.deepEqual(row.open, {});
+  assert.deepEqual(row.awaiting, {});
+  const charges = (await paid.store.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge");
+  assert.deepEqual(charges.map(r => r.data.usd), [0.002]);
+});

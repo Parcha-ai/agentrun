@@ -18,7 +18,9 @@ export function receipts(tools: DirectTools, paid: PaidBooking, client: ReturnTy
       if (found) {
         const amount = chargeOf(found);
         if (amount !== null) {
-          await decisionLedger(tools.runner, paid).amend?.(receipt(id).key, async () => amount ?? 0);
+          const charge = amount ?? 0;
+          const confirmed = await decisionLedger(tools.runner, paid).amend?.(receipt(id).key, async () => charge);
+          if (confirmed !== charge) return original ?? found;
           await metered(c, id, amount);
           await flushDirect({ ...tools, key: c });
           return found;
