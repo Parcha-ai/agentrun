@@ -11,7 +11,7 @@ import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { type Held, heldIn } from "./mcp-listing-check.js";
-import { heldOffPath } from "./mcp-listing-pool.js";
+import { heldOffPath, listingCheck } from "./mcp-listing-pool.js";
 import { bareToken, capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
 import { MIN_SECRET } from "./redact/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
@@ -567,35 +567,73 @@ export const MAX_CHECKED_TOOL_BYTES = 512 * 2 ** 10;
  *  whole (mcp-wire.ts echoedIn): a value its strings hold only together. Such a tool is left out of the listing, or, when
  *  `keep` keeps it (a save's granted tool), the listing is refused as one that does not list it: a pin never stands
  *  without a tool its grant names. Such info or instructions refuse the listing, as does a value its tools still hold
- *  together. Read here, on the caller's thread; listServer reads it with unechoedOff, in the listing worker past
- *  INLINE_CHECK_BYTES. */
+ *  together. Read here, on the caller's thread; listServer reads it with unechoedOff, where its estimated time puts it. */
 export function unechoed(whole: Listed, values: readonly string[], keep?: Keep): Listed {
   const chosen = selected(whole, values, keep);
   return chosen.sent.length ? settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep) : chosen.listed;
 }
 
-/** The most a listing takes, as JSON, to be checked on the caller's thread (unechoedOff): one past it is checked in the
- *  listing worker. Measured with heldIn on a 48-core host at load 140: a listing of this size made all of strings that
- *  each hold every escape the matcher reads through (its slowest shape per byte) takes 35 ms, of short strings 7 ms, of
- *  prose 2 ms; a whole MCP server's listing in the tests (4 tools, 952 bytes) takes 1 ms. */
-export const INLINE_CHECK_BYTES = 8 * 2 ** 10;
+/** A check's time estimated from what it reads (heldIn): ms per KiB of the listing checked (its info, instructions and
+ *  each tool, as JSON), plus ms per KiB of listing per header value past the first it is checked for, and per KiB of those
+ *  values. Measured with heldIn on a 48-core host at load 110-155, best of 3, listings sized to an estimate of 1.5 s, on
+ *  adversarial shapes: strings that each hold every escape the matcher reads through, \u escapes and entities of a
+ *  value's letters, 4-byte UTF-8, schemas nested 64 deep, thousands of tiny tools, strings that start like a value sent or
+ *  hold its pieces, and prose; against 1 to 8 values of 27 to 8,000 bytes. The estimate is at or above every shape
+ *  measured (the closest, escapes at load 150, measured 0.92 of it), and is in bytes, so the same listing gets the same
+ *  answer however busy the host; a check that runs past its estimate is still stopped at mcp-listing-pool.ts
+ *  LISTING_CHECK_MS. */
+const CHECK_MS_PER_KIB = 7;
+const CHECK_MS_PER_KIB_PER_MORE_VALUE = 0.75;
+const CHECK_MS_PER_KIB_PER_VALUE_KIB = 1.25;
 
-/** unechoed, with a listing past INLINE_CHECK_BYTES read off the request path (mcp-listing-pool.ts heldOffPath): refused,
- *  424 upstream_failed, when its check does not finish in time (mcp-listing-pool.ts listingCheck): within `timeMs` (what
- *  the listing has left) waiting for the listing worker and running, and within listingCheck.ms running. */
+/** At most this estimated, a listing is checked on the caller's thread (unechoedOff): about 3.5 KiB of listing against one
+ *  bearer token. A whole MCP server's listing in the tests (4 tools, 952 bytes) takes 1 ms. */
+export const INLINE_CHECK_MS = 25;
+/** Under this estimated, a check is light (mcp-listing-pool.ts): taken in the listing worker ahead of every heavier one.
+ *  It covers the listings of real servers measured, against a bearer token: 40 tools of 62 KB, GitHub's size, estimate
+ *  431 ms, and the largest real schema in the tests (57 KB, one tool) 395 ms: about 70 KiB of listing in all. */
+export const LIGHT_CHECK_MS = 500;
+/** Past this estimated, a listing is not checked: refused at once (422 too_large_to_check), before it takes the listing
+ *  worker. About 285 KiB of listing against one bearer token; 22 KiB against the most header values a server takes. */
+export const MAX_CHECK_MS = 2_000;
+
+/** The time a check of `listingBytes` against `values` header values of `valueBytes` in all is estimated to take (ms). */
+export const checkEstimateMs = (listingBytes: number, values: number, valueBytes: number): number =>
+  (listingBytes / 1024) *
+  (CHECK_MS_PER_KIB + CHECK_MS_PER_KIB_PER_MORE_VALUE * Math.max(0, values - 1) + CHECK_MS_PER_KIB_PER_VALUE_KIB * (valueBytes / 1024));
+
+/** What a check of `whole` for `values` (with `keep`, as unechoedOff checks it) is estimated to take (ms): 0 when nothing
+ *  is checked. */
+export function checkEstimateOf(whole: Listed, values: readonly string[], keep?: Keep): number {
+  const chosen = selected(whole, values, keep);
+  return chosen.sent.length ? checkEstimateMs(chosen.bytes, chosen.sent.length, chosen.valueBytes) : 0;
+}
+
+/** unechoed, with the listing read where its estimated time (checkEstimateMs) puts it: at most INLINE_CHECK_MS, on the
+ *  caller's thread; past MAX_CHECK_MS, nowhere (refused, 422 input_invalid, too_large_to_check); else off the request path
+ *  (mcp-listing-pool.ts heldOffPath), light under LIGHT_CHECK_MS, and refused, 424 upstream_failed, when its check does
+ *  not finish in time: within `timeMs` (what the listing has left) waiting for the listing worker and running, and within
+ *  mcp-listing-pool.ts listingCheck.ms running. */
 export async function unechoedOff(whole: Listed, values: readonly string[], keep?: Keep, timeMs?: number): Promise<Listed> {
   const chosen = selected(whole, values, keep);
   if (!chosen.sent.length) return chosen.listed;
-  return settled(chosen.listed, chosen.bytes <= INLINE_CHECK_BYTES ? heldIn(chosen.listed, chosen.sent) : await heldOffPath(chosen.listed, chosen.sent, timeMs), keep);
+  const estimate = checkEstimateMs(chosen.bytes, chosen.sent.length, chosen.valueBytes);
+  if (estimate <= INLINE_CHECK_MS) return settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep);
+  if (estimate > listingCheck.maxEstimateMs) {
+    const kib = (bytes: number) => Math.ceil(bytes / 1024);
+    throw invalid([{ field: "url", reason: "too_large_to_check", message: `This server's listing is too large to check: ${kib(chosen.bytes)} KiB of tools against ${kib(chosen.valueBytes)} KiB of header values. Grant named tools, so only those are checked, or send shorter headers.` }]);
+  }
+  return settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs, estimate < LIGHT_CHECK_MS ? "light" : "heavy"), keep);
 }
 
-/** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, the values it is checked for, and its size as JSON
- *  (its info and instructions and each tool's, those checked; 0 when nothing is checked). */
-function selected(whole: Listed, values: readonly string[], keep?: Keep): { listed: Listed; sent: string[]; bytes: number } {
+/** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, the values it is checked for, its size as JSON
+ *  (its info and instructions and each tool's, those checked) and those values' (0 when nothing is checked). */
+function selected(whole: Listed, values: readonly string[], keep?: Keep): { listed: Listed; sent: string[]; bytes: number; valueBytes: number } {
   const kept = keep && whole.tools.filter((tool) => keep(tool.name));
   const listed = kept && kept.length >= keep.named ? { ...whole, tools: kept } : whole;
   const sent = values.filter((value) => [...bareToken(value)].length >= MIN_SECRET);
-  if (!sent.length) return { listed, sent, bytes: 0 };
+  if (!sent.length) return { listed, sent, bytes: 0, valueBytes: 0 };
+  const valueBytes = sent.reduce((sum, value) => sum + Buffer.byteLength(value), 0);
   const { tools, ...server } = listed;
   const budget = MAX_CHECKED_TOOL_BYTES / 2 ** 10;
   const serverBytes = Buffer.byteLength(JSON.stringify(server));
@@ -603,11 +641,11 @@ function selected(whole: Listed, values: readonly string[], keep?: Keep): { list
   const sizes = tools.map((tool) => Buffer.byteLength(JSON.stringify(tool)));
   const bytes = serverBytes + sizes.reduce((sum, size) => sum + (size > MAX_CHECKED_TOOL_BYTES ? 0 : size), 0);
   const over = tools.filter((_, at) => sizes[at]! > MAX_CHECKED_TOOL_BYTES);
-  if (!over.length) return { listed, sent, bytes };
+  if (!over.length) return { listed, sent, bytes, valueBytes };
   const granted = keep ? over.filter((tool) => keep(tool.name)) : [];
   // Named by the grant's own name alone, as a held tool is (settled).
   if (granted.length) throw new ApiError("upstream_failed", keep!.named ? `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool comes to more than ${budget} KiB.` : `The MCP server does not list every tool in a form that can be pinned: a tool comes to more than ${budget} KiB.`);
-  return { listed: { ...listed, tools: tools.filter((_, at) => sizes[at]! <= MAX_CHECKED_TOOL_BYTES) }, sent, bytes };
+  return { listed: { ...listed, tools: tools.filter((_, at) => sizes[at]! <= MAX_CHECKED_TOOL_BYTES) }, sent, bytes, valueBytes };
 }
 
 /** `listed` answered from what its check found (`held`, mcp-listing-check.ts heldIn), or refused. */
