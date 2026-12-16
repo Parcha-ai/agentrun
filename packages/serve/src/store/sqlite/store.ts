@@ -21,7 +21,7 @@ import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from ".
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { AGENT_ATTACHES, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -1871,9 +1871,11 @@ class SqliteStore implements Store, LeaseStore {
           // Hold the external reference, so two first uses of the same expert serialize (SQLite's one writer already does).
           await d.lockKey(tx, `external:${agent.ref}`);
           // The agent, one per external reference: written on its first run, read on every later one.
-          await tx.run(`${d.insertOrIgnore} INTO agents (id, name, description, created_at, external_ref) VALUES (?, ?, ?, ?, ?)${d.onConflictIgnore}`,
-            agent.id, agent.name, agent.description ?? null, at, agent.ref);
-          const mapped = (await tx.get<{ id: string; current_revision: string | null }>("SELECT id, current_revision FROM agents WHERE external_ref = ?", agent.ref))!;
+          await tx.run(`${d.insertOrIgnore} INTO agents (id, name, description, created_at, external_ref, workspace) VALUES (?, ?, ?, ?, ?, ?)${d.onConflictIgnore}`,
+            agent.id, agent.name, agent.description ?? null, at, agent.ref, agent.workspace ?? null);
+          const mapped = (await tx.get<{ id: string; current_revision: string | null; workspace: string | null }>("SELECT id, current_revision, workspace FROM agents WHERE external_ref = ?", agent.ref))!;
+          // Another workspace may have written the reference since the start checked it. Never move its agent.
+          if (agent.workspace !== undefined && mapped.workspace !== agent.workspace) throw new ExternalWorkspaceConflict();
           // An agent being deleted takes no run, nor a revision: the reference names it until its delete commits.
           await refuseDeleting(tx, mapped.id);
           // The revision, one per version: a version already stored keeps its body (a different body is refused); a new

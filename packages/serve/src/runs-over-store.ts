@@ -44,7 +44,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -727,9 +727,8 @@ export interface StartOptions {
    *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT), and its lifetime
    *  cap where it has one (Agentless.cap, kept as its launch's hold.cap). */
   readonly agentless?: Agentless;
-  /** The workspace a computer held with no agent was started in (workspace-scope.ts), written as its run's own
-   *  (store.runs.createInline `run.workspace`): its agent is every held computer's of its kind and provider, in no
-   *  workspace, so the run alone says whose it is, and only that workspace reads, lists, calls or lets it go. */
+  /** The workspace of an inline start, written on its run and its new agent. For a computer held with no agent
+   *  only the run says whose it is: its agent is shared by kind and provider, in no workspace. */
   readonly workspace?: string;
 }
 
@@ -1100,6 +1099,15 @@ export interface InlineAgent {
   readonly stored?: RevisionRow;
 }
 
+const missingInlineAgent = (): ApiError => new ApiError("not_found", "no agent for this external reference");
+
+/** Check before reading a version on the request and again before preparing the launch, in case a first start raced it. */
+export async function inlineAgentOf(store: Pick<Store, "agents">, ref: string, workspace?: string) {
+  const mapped = await store.agents.byExternal(ref);
+  if (mapped && workspace !== undefined && await store.agents.workspace(mapped.id) !== workspace) throw missingInlineAgent();
+  return mapped;
+}
+
 /** 409 external_body_conflict: a version that already ran here, given with a different definition. */
 const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): ApiError =>
   new ApiError("external_body_conflict", `${source} ${kind} ${id} version ${version} already ran here with a different definition. A version's definition never changes here: publish a new version and run that.`, { details: { external: { source, kind, id, version } } });
@@ -1141,7 +1149,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
   if (storedRevision && canonical(storedRevision.body) !== canonical(revision.body)) throw bodyConflict(external);
-  const mapped = await store.agents.byExternal(ref);
+  const agentWorkspace = agentless ? undefined : workspace;
+  const mapped = await inlineAgentOf(store, ref, agentWorkspace);
   const stored = mapped ? await getAgent(store, mapped.id) : null;
   // Another system's agent is archived only by its delete (its archive route is refused): it starts nothing more, before
   // anything is prepared. The store refuses it again in the run's own transaction (AgentDeleting), for a delete since.
@@ -1171,12 +1180,13 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const labels = labelsOf(body.labels);
   try {
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
-      agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref },
+      agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref, ...(agentWorkspace !== undefined ? { workspace: agentWorkspace } : {}) },
       revision: { id: revision.id, version: external.version, kind: revision.kind, body: revision.body, skills: revision.skills, ...(revision.note !== undefined ? { note: revision.note } : {}), ...(revision.mcpPin !== undefined ? { mcpPin: revision.mcpPin } : {}), ...(revision.monidPin !== undefined ? { monidPin: revision.monidPin } : {}) },
       run: { id: runId, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}), ...(workspace !== undefined ? { workspace } : {}) },
       launch: { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) },
     }));
   } catch (error) {
+    if (error instanceof ExternalWorkspaceConflict) throw missingInlineAgent();
     if (error instanceof ExternalBodyConflict) throw bodyConflict(external);
     if (error instanceof StoreConstraint) {
       const row = await refusedStart(store, runId, origin);

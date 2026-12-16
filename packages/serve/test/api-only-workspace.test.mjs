@@ -152,6 +152,7 @@ const TABLE = {
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
+  createInlineRun: { made: true },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },
   updateDefinition: { method: "PUT", path: "/v2/agents/{agent}/definition", row: "agent", body: { definition: { version: 1, name: "W2 edit", instructions: "Answer.", skills: [], tools: [] } } },
   setCurrent: { method: "POST", path: "/v2/agents/{agent}/current", row: "agent", body: { revision_id: "rev_none" } },
@@ -1360,8 +1361,113 @@ async function launchDiskServer(t, disks) {
   const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
   const a2 = (await inW2(server, "POST", "/v2/agents", { body: definition("W2 agent") })).body.agent_id;
   const start = (request, agent, disk) => request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: disk } } });
-  return { server, control, a1, a2, start };
+  return { server, control, a1, a2, start, region: REGION };
 }
+
+const inline = (id, version = "1") => ({
+  external: { source: "crm", kind: "agent", id, version },
+  definition: { name: "Reader", instructions: "Answer.", skills: [], tools: [] },
+  input: { content: "Hello." },
+});
+
+test("a scoped inline run names its workspace's launch disk and the claim finds it there", async (t) => {
+  const { launchOf } = await import("../dist/handed-values.js");
+  const { runDiskOf } = await import("../dist/workspace/run-disk.js");
+  const disk = "dsk-0000000000000a11";
+  const { server, control, region } = await launchDiskServer(t, [disk]);
+  const started = await inW1(server, "POST", "/v2/runs", { body: { ...inline("reader"), archil_disk: { disk_id: disk } } });
+  assert.equal(started.status, 202, started.text);
+  const { agent_id: agentId, run_id: runId } = started.body;
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${disk}`), { workspace: W1 });
+  const launch = (await launchOf(server.store, runId)).archilDisk;
+  assert.deepEqual(await runDiskOf({
+    store: server.store, agentId, runId, launch,
+    control: { region, key: () => process.env.ARCHIL_API_KEY, baseUrl: control.baseUrl, fetch: control.fetch },
+  }), { kind: "launch", diskId: disk });
+});
+
+test("a scoped inline start makes its agent and run in the workspace, reuses its versions and replays only its own key", async (t) => {
+  const server = await scopedServer(t);
+  const headers = { "idempotency-key": "once" };
+  const start = (request, body, headers) => request(server, "POST", "/v2/runs", { body, headers });
+  const first = await start(inW1, inline("reader"), headers);
+  assert.equal(first.status, 202, first.text);
+  const { agent_id: agent, run_id: run, revision } = first.body;
+  for (const path of [`/v2/agents/${agent}`, `/v2/runs/${run}`]) {
+    for (const read of [inW1, unscoped]) {
+      const answer = await read(server, "GET", path);
+      assert.equal(answer.status, 200, answer.text);
+      assert.equal(answer.body.agent_id, agent);
+    }
+    assert.equal((await inW2(server, "GET", path)).status, 404);
+  }
+  if (!onPostgres) {
+    const db = await raw(join(server.data, "store.sqlite"), { readOnly: true });
+    t.after(() => db.close());
+    assert.equal((await db.get("SELECT workspace FROM runs WHERE id = ?", run)).workspace, W1);
+  }
+  const replay = await start(inW1, inline("reader"), headers);
+  assert.deepEqual([replay.status, replay.body.run_id, replay.headers.get("idempotent-replayed")], [202, run, "true"]);
+  const other = await start(inW2, inline("writer"), headers);
+  assert.equal(other.status, 202, other.text);
+  assert.notEqual(other.body.run_id, run);
+  assert.equal(await server.store.runs.workspace(other.body.run_id), W2);
+  const again = await start(inW1, inline("reader"));
+  assert.deepEqual([again.status, again.body.agent_id, again.body.revision], [202, agent, revision]);
+  assert.notEqual(again.body.run_id, run);
+  const next = await start(inW1, inline("reader", "2"));
+  assert.deepEqual([next.status, next.body.agent_id], [202, agent]);
+  assert.notEqual(next.body.revision, revision);
+  assert.equal((await server.store.agents.revisions(agent)).length, 2);
+});
+
+test("an inline reference in another workspace or in none reads as missing before a version, run or disk binding is written", async (t) => {
+  const disk = "dsk-0000000000000a12";
+  const { server } = await launchDiskServer(t, [disk]);
+  for (const [request, id, owner] of [[unscoped, "free", null], [inW1, "reader", W1]]) {
+    const first = await request(server, "POST", "/v2/runs", { body: inline(id) });
+    assert.equal(first.status, 202, first.text);
+    const agent = first.body.agent_id;
+    const before = await server.store.agents.list();
+    for (const version of ["1", "2"]) {
+      const body = { ...inline(id, version), archil_disk: { disk_id: disk } };
+      body.definition.instructions = "Another answer.";
+      const refused = await inW2(server, "POST", "/v2/runs", { body });
+      assert.deepEqual([refused.status, refused.body.error?.code], [404, "not_found"], refused.text);
+      for (const word of [agent, W1]) assert.ok(!refused.text.includes(word));
+    }
+    assert.deepEqual(await server.store.agents.list(), before);
+    assert.equal(await server.store.agents.workspace(agent), owner);
+    assert.equal((await server.store.agents.revisions(agent)).length, 1);
+    assert.deepEqual((await server.store.runs.list({ agentId: agent })).map((run) => run.id), [first.body.run_id]);
+    assert.equal(await server.store.settings.get(`archil.launch.${disk}`), undefined);
+  }
+});
+
+test("two workspaces first naming the same inline agent get one run and one missing agent", async (t) => {
+  const server = await scopedServer(t);
+  const starts = await Promise.all([inW1, inW2].map((request) => request(server, "POST", "/v2/runs", { body: inline("reader") })));
+  assert.deepEqual(starts.map((one) => one.status).sort(), [202, 404]);
+  assert.equal(starts.find((one) => one.status === 404).body.error.code, "not_found");
+  const winner = starts[0].status === 202 ? W1 : W2;
+  const agents = await server.store.agents.list();
+  assert.equal(agents.length, 1);
+  assert.equal(await server.store.agents.workspace(agents[0].id), winner);
+  const runs = await server.store.runs.list({});
+  assert.equal(runs.length, 1);
+  assert.equal(await server.store.runs.workspace(runs[0].id), winner);
+});
+
+test("a scoped inline agent's first version is checked in its workspace before it is saved", async (t) => {
+  const server = await scopedServer(t);
+  await pairPhone(server, "cmp-pixel");
+  const body = inline("reader");
+  body.definition.computer = { kind: "phone", provider: "cmp-pixel" };
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 422, refused.text);
+  assert.ok(refused.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), refused.text);
+  assert.deepEqual(await server.store.agents.list(), []);
+});
 
 /** Run `id` of `agent` on launch disk `disk`, written to the store as a server that kept no launch disk's workspace wrote
  *  it: the run row (its `disk`) and its launch, and no binding row. */
@@ -1582,6 +1688,8 @@ test("an inline run's new version is checked in its agent's workspace: an extern
   const first = await unscoped(server, "POST", "/v2/runs", { body: inline("1") });
   assert.equal(first.status, 202, first.text);
   const agent = first.body.agent_id;
+  assert.equal(await server.store.agents.workspace(agent), null);
+  assert.equal(await server.store.runs.workspace(first.body.run_id), null);
   assert.deepEqual((await backfillWorkspaces(server.store, { [agent]: W1 }, true)).map((one) => one.outcome), ["set"]);
   const refused = await unscoped(server, "POST", "/v2/runs", { body: inline("2", { kind: "phone", provider: "cmp-pixel" }) });
   assert.equal(refused.status, 422, refused.text);
@@ -1591,6 +1699,9 @@ test("an inline run's new version is checked in its agent's workspace: an extern
   const next = await unscoped(server, "POST", "/v2/runs", { body: inline("3") });
   assert.equal(next.status, 202, next.text);
   assert.equal(next.body.agent_id, agent);
+  assert.equal(await server.store.runs.workspace(next.body.run_id), W1);
+  assert.equal((await inW1(server, "GET", `/v2/runs/${next.body.run_id}`)).status, 200);
+  assert.equal((await inW2(server, "GET", `/v2/runs/${next.body.run_id}`)).status, 404);
 });
 
 test("a scoped request's capabilities count no paired computer's kind; the operator's count it", { timeout: 120_000 }, async (t) => {
