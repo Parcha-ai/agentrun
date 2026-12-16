@@ -59,9 +59,17 @@ const KNOWN_REGIONS = Object.keys(ARCHIL_S3_URLS).join(", ").replace(/, ([^,]+)$
  *  deploy, where no owner's session can save it). The region is required; the S3 URL only for a region serve doesn't know
  *  (regionS3Url), and one given for a known region is used over the region's; the image is optional. */
 export const ARCHIL_SETTINGS_ENV = { region: "AGENTRUN_ARCHIL_REGION", s3Url: "AGENTRUN_ARCHIL_S3_URL", image: "AGENTRUN_ARCHIL_IMAGE" } as const;
+export const ARCHIL_API_KEY_ENV = "ARCHIL_API_KEY";
+export const archilKeyEnv = (region: string): string => `${ARCHIL_API_KEY_ENV}_${region.toUpperCase().replaceAll("-", "_")}`;
 export const ARCHIL_PLACEMENT_ENV = "AGENTRUN_ARCHIL_PLACEMENT";
 /** Placement opts the server and runner into writing regional disk records. A default account alone doesn't. */
 export const archilPlacementEnabled = (env: KeyEnv = {}): boolean => envValue(env, ARCHIL_PLACEMENT_ENV) !== undefined;
+
+/** A disk or box can outlive a placement change. Keep its account while any regional key is configured.
+ *  Look up the known names directly because the launcher can supply non-enumerable keys. */
+export function archilRegionsEnabled(env: KeyEnv = {}): boolean {
+  return archilPlacementEnabled(env) || Object.keys(ARCHIL_S3_URLS).some(region => envValue(env, archilKeyEnv(region)) !== undefined);
+}
 
 /** The Archil settings in the server's environment are not whole or not right: the start stops, in these words. */
 export class ArchilSettingsEnvInvalid extends Error {

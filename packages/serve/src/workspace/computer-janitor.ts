@@ -52,7 +52,7 @@
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
 import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
-import { archilPlacementEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf } from "../archil-settings.js";
+import { archilRegionsEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
@@ -744,7 +744,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       // An empty disk scan shouldn't keep a finished provider sweep open through the next tick.
       // Start both together and wait for both even if one fails, so passes never overlap.
       const [disks, boxes] = await Promise.allSettled([
-        archilPlacementEnabled(deps.env) ? sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets, said) : undefined,
+        archilRegionsEnabled(deps.env) ? sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets, said) : undefined,
         sweepServerComputers(deps, cut.signal, scopedCursor, secrets),
       ]);
       if (disks.status === "rejected" && !cut.signal.aborted) deps.log(`the computer janitor could not sweep unused Archil disks: ${redactedProviderText(disks.reason, [...secrets])}`);

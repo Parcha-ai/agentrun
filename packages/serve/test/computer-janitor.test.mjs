@@ -763,18 +763,20 @@ test("the janitor retries unused Archil disks in their own accounts and clears o
   const home = archilControlFetch({ region: west, strict: true });
   const log = [];
   const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? old : home).fetch(url, init);
-  const pass = async () => {
-    const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: line => log.push(line) });
+  const pass = async (env) => {
+    const janitor = startJanitor({ store: db, computers: computers([], {}), env, mountControl: { fetch }, log: line => log.push(line) });
     await janitor.first;
     await janitor.close();
   };
-  await pass();
+  await pass(diskEnv);
   assert.equal(await db.settings.get(workspace), undefined, "404 is already gone");
   assert.equal(home.requests[0].authorization, `Bearer ${westKey}`);
   assert.equal((await db.settings.get(agent)).diskId, id, "503 is retried");
   assert.match(log.join("\n"), /try later/);
   refuse = false;
-  await pass();
+  // Removing the placement rule leaves both accounts and their outstanding deletes.
+  const { AGENTRUN_ARCHIL_PLACEMENT, ...keysOnly } = diskEnv;
+  await pass(keysOnly);
   assert.ok(!old.disks.has(id));
   assert.equal(await db.settings.get(agent), undefined);
   assert.deepEqual(old.requests.map(r => [r.method, r.authorization]), [["DELETE", `Bearer ${eastKey}`], ["DELETE", `Bearer ${eastKey}`]]);
