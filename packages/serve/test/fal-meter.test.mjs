@@ -1783,6 +1783,19 @@ test("fal ID recovery files an allowed structured result even when the text only
   await assertFiledJob(run, done);
 });
 
+test("fal ID recovery leaves a cut structured result unfiled and keeps its pending ID", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"),
+    ends: () => ({ ...text, structuredContent: { jobs: [done, pending] } }) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.match(textOf(reply), /rest of this result was not read/);
+  assert.ok(textOf(reply).includes(pending.request_id));
+  assert.deepEqual(await readdir(run.work), []);
+});
+
 test("fal key recovery checks a different structured ID", async t => {
   const questions = [], receipt = runningEntry(receiptId(1));
   let structuredContent = receipt;
