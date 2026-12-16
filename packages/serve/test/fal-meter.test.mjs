@@ -1535,7 +1535,8 @@ test("a submitted job never waited on whose settle at the claim's release the le
 });
 
 test("a submitted job whose settle on the wait the ledger's store fails to write stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
-  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 1 });
+  // Refused on its first try and on the runner's two retries of it (run-adapters runner.ts TURN_WRITE_RETRY_MS).
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 3 });
   await run.call("submit_job", NANO_JOB);
   await run.call("wait_for_jobs", { request_ids: ["req-1"] });
   assert.deepEqual(await run.turns(), [], "the store refused the wait's settle: nothing booked yet");
