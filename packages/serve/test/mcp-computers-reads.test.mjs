@@ -240,3 +240,13 @@ test("a read that begins with a byte order mark and crosses the cap keeps it, an
   assert.equal(value.nextOffset, Buffer.byteLength(value.data));
   assert.ok(Buffer.from(value.data, "utf8").equals(content.subarray(0, value.nextOffset)));
 });
+
+test("a method named for an inherited property is sent as given, never taken for a read", async () => {
+  for (const method of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+    const server = computer(() => ({ ok: false, error: { code: "unknown_method", message: `no method ${method}` } }));
+    const result = await call.run({ id: "run-1", method, params: { path: "/f" } }, server.context);
+    assert.deepEqual(server.sent, [{ method, params: { path: "/f" } }], method);
+    assert.equal(result.isError, true, method);
+    assert.equal(result.structuredContent.error.code, "unknown_method", method);
+  }
+});

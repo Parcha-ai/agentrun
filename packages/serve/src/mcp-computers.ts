@@ -330,7 +330,8 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
       throw new ArgumentError("params.expect.timeoutMs", "too_long", `${words}: give expect.timeoutMs ${Math.max(0, EXEC_MS - budget.steps - budget.settle)} or less (it is ${DEFAULT_EXPECT_MS} when left out), then act again with steps [] and the expect (timeoutMs ${rest} or less) to wait for the rest`);
     }
   }
-  const most = READ_MOST[method];
+  // Its own entries only: a method named for an inherited property (toString, __proto__) is no read.
+  const most = Object.hasOwn(READ_MOST, method) ? READ_MOST[method] : undefined;
   if (most) {
     const [field, bytes] = most;
     const asked = given?.[field];
