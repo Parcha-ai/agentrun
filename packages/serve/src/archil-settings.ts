@@ -1,7 +1,8 @@
-// Archil mode (Mode 2) as the owner configured it: the account key's region, the region's S3 URL and an optional pinned
-// exec image (absent: DEFAULT_ARCHIL_EXEC_IMAGE), kept as one row in store.settings. The one kept credential is the account key (the file API, exec and the
-// control plane), a sealed key (server-keys.ts) under the name below. No disk token is kept: a computer's mount
-// credential is minted per run from the account key. Mode 2 = these settings present; absent, the server is in Mode 1 (a
+// The default Archil account (Mode 2): the account key's region, the region's S3 URL and an optional pinned
+// exec image (absent: DEFAULT_ARCHIL_EXEC_IMAGE), kept as one row in store.settings. Only this account can use a
+// saved key (server-keys.ts). Additional accounts use environment keys and share the pinned exec image.
+// A computer's mount credential is minted per run from the account key. No disk token is kept.
+// Mode 2 = these settings present; absent, the server is in Mode 1 (a
 // local folder). The owner sets them through the Archil routes (archil-routes.ts), or the operator in the server's
 // environment (ARCHIL_SETTINGS_ENV), which wins over a saved row as ARCHIL_API_KEY wins over the saved key, and is never
 // written to the store: unset again, the saved row (or Mode 1) is back.
@@ -32,7 +33,7 @@ export { ARCHIL_API_KEY_ROW };
 export const DEFAULT_ARCHIL_EXEC_IMAGE = "buildpack-deps@sha256:4f34e1d673fdb65371de9f88bdd32c4e30152fe692b35604aef5c0b3c0e6da10";
 
 export interface ArchilSettings {
-  /** The account key's region: the control plane every disk is made, read and minted on. */
+  /** The account key's region determines the control plane for this account's disks. */
   readonly region: string;
   /** The region's S3 endpoint (the disks' file API): the one given, else the region's (regionS3Url). */
   readonly s3Url: string;
