@@ -73,6 +73,15 @@ async function nothingLeft(fake, what) {
 
 // --- capabilities and check ---
 
+test("keeping an agent's computer needs pause and an opt-in: a host without it refuses owner and detach in words", async () => {
+	const { provider } = setup();
+	assert.deepEqual(provider.check({ ...SPEC, owner: { agent: "a1" } }), [{ field: "owner", message: "the Fakehost provider keeps no computer for an agent (it declares no persistence), so spec.owner is refused: leave it out for a run's computer" }]);
+	const ref = made(await create(provider));
+	assert.deepEqual((await provider.release(ref, "detach")).error, { code: "unsupported", message: "the Fakehost provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete" });
+	made(await provider.release(ref, "delete"));
+	assert.throws(() => setup({}, { facts: { keeps: "pause" } }), /parks/);
+});
+
 test("capabilities come from the host's descriptor (network, mounts, the kind's groups and GPUs), its facts and the adapter's options alone", () => {
 	const { provider } = setup({ kind: "desktop" });
 	assert.deepEqual(provider.capabilities(), {

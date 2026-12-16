@@ -57,6 +57,16 @@ const onFalHost = (url: string): boolean => URL.parse(url)?.hostname === FAL_MCP
  *  `fal` or its URL is on fal's MCP host; the `meter` a save pins (mcp-gateway.ts mcpPinOf). */
 export const meterNamed = (url: string, named?: string | null): FalMeterName | undefined => (named === FAL_METER || onFalHost(url) ? FAL_METER : undefined);
 
+/** A single job's admission and settlement rules, including the index before any budget split. */
+export type FalBatchItem = {
+  index: number;
+  holdUsd: number | null;
+  basis: string;
+  unitUsd?: number;
+  estimate: boolean;
+  result(item: unknown): McpOpenJob;
+};
+
 /** One job a call submits: its endpoint and input as the call gives them, and its index in a submit_jobs call. */
 export type FalJob = { endpoint: string | undefined; input: unknown; index?: number };
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1023,7 +1033,7 @@ async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2
   const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
   if (!answer) return { why: "upload_file did not answer" };
   if (answer.isError === true) return { why: "upload_file answered an error" };
-  const body = bodyOf(answer);
+  const body = falReplyBody(answer);
   const target = put && isObject(body) ? body.upload_url : undefined;
   if (put && (typeof target !== "string" || !target)) return { why: "upload_file answered no upload_url to PUT the file to" };
   const given = isObject(body) ? (put ? body.file_url : (body.cdn_url ?? body.file_url ?? body.url)) : undefined;
@@ -1094,8 +1104,10 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 /** A job held at the most it can cost, from its input alone: `units` of fal's unit at `rate` USD each (the rate fal's
  *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
  *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
- *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). */
-type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
+ *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
+ *  most its OpenAPI lets the job run because its own media's length could not be read, so its quote's words start
+ *  "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads that as a hold, never a charge. */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
@@ -1616,11 +1628,9 @@ function refusedBy(rules: readonly FieldRule[], input: Record<string, unknown>):
   }
   return undefined;
 }
-/** A job of `table` held at the rate of the settings it names, each it leaves out at its OpenAPI default (or, with none
- *  stated, at its dearest value), times its count or its length in whole seconds, plus its extras and fixed charge; or
- *  why it can't be held: a setting its page names no rate for, a count or length out of range, or an input that leaves
- *  the price to what the job makes (refuse_when). */
-function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+/** Pick the rate before multiplying by duration or count. Only admission can use the dearest
+ *  alternative for a setting without a stated default. */
+function tableRate(table: RateTable, input: Record<string, unknown>): { rate: number; words: string[] } | { why: string } {
   const refused = refusedBy(table.refuse_when, input);
   if (refused) return refused;
   const words: string[] = [];
@@ -1655,7 +1665,15 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   }
   const rates = keys.map((key) => table.rates[key.join("|")]).filter((rate): rate is number => typeof rate === "number");
   if (!rates.length) return { why: `names settings together (${words.join(", ")}) that fal's model page names no rate for` };
-  const rate = Math.max(...rates);
+  return { rate: Math.max(...rates), words };
+}
+
+/** A job of `table` held at its settings' rate times its count or length in whole seconds,
+ *  plus its extras and fixed charge. */
+function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+  const selected = tableRate(table, input);
+  if ("why" in selected) return selected;
+  const { rate, words } = selected;
   let count = 1;
   if (table.count) {
     const asked = input[table.count.field] ?? table.count.default;
@@ -1713,6 +1731,34 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
+
+// A count of billed seconds can replace a duration estimate only when it measures
+// the table's entire charge. Frame counts, minimums and composite fees need more.
+const SECOND_RATES = new Map(RATE_TABLES.filter((table) =>
+  table.unit === "seconds" && table.per === "second" && table.seconds?.field === "duration" &&
+  !table.seconds.least && !table.count && !table.per_length && !table.fixed_usd && !table.extras.length &&
+  table.settings.length && new Set(Object.values(table.rates)).size > 1
+).map((table) => [table.id, table]));
+
+/** Keep the same increase over the table's base for both admission and collection. */
+const boundScale = (live: number, base: number) => Math.max(1, live / base);
+
+function reportedSecondRate(endpoint: string, price: { unit: string; unitPrice: number }, input: unknown): number | undefined {
+  const table = SECOND_RATES.get(endpoint);
+  if (!table || price.unit !== table.unit || !isObject(input)) return;
+  for (const setting of table.settings) {
+    const value = input[setting.field];
+    if (value === null || (value === undefined && setting.default_unknown)) return;
+    // Voice control is selected by the presence of a list of voice IDs.
+    if (setting.present && value !== undefined) {
+      if (setting.field !== "voice_ids" || !Array.isArray(value) || !value.every((id) => typeof id === "string" && id.trim())) return;
+    }
+  }
+  const selected = tableRate(table, input);
+  if ("why" in selected) return;
+  const rate = selected.rate * boundScale(price.unitPrice, table.base);
+  return positive(rate) ? rate : undefined;
+}
 
 /** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
  *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
@@ -1890,7 +1936,10 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
           ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${unread}`
           : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
       const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
-      return heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
+      const held = heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
+      // Held at the longest its OpenAPI takes because this job's audio could not be read: a worst case
+      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is unchanged.
+      return heard && read === undefined && !("why" in held) ? { ...held, estimated: true } : held;
     },
   };
 }
@@ -2645,7 +2694,7 @@ export function priceIn(answer: unknown, endpoint: string): { unitPrice: number;
 export const unitOf = (unit: string): string => unit.trim();
 
 /** A tool result's body: its structured content, else its text as JSON; undefined when it is neither. */
-function bodyOf(result: Record<string, unknown>): unknown {
+export function falReplyBody(result: Record<string, unknown>): unknown {
   if (isObject(result.structuredContent)) return result.structuredContent;
   const text = (Array.isArray(result.content) ? result.content : []).flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [])).join("");
   try {
@@ -2858,7 +2907,7 @@ const ENDS_JOBS = new Set(["wait_for_jobs", "get_submission"]);
  *  and a request_id twice in one answer is read from its first ended entry. Any other tool's answer ends none. */
 export function falEnded(tool: string, reply: Record<string, unknown>): McpEnded[] {
   if (!ENDS_JOBS.has(tool)) return [];
-  const body = bodyOf(reply);
+  const body = falReplyBody(reply);
   if (!isObject(body)) return [];
   const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
   const seen = new Set<string>();
@@ -2880,7 +2929,7 @@ export const falResults: McpResults = {
   dir: FAL_RESULTS_DIR,
   of(tool, reply) {
     if (!WITH_RESULTS.has(tool)) return [];
-    const body = bodyOf(reply);
+    const body = falReplyBody(reply);
     if (!isObject(body)) return [];
     const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
     const seen = new Set<string>();
@@ -3278,10 +3327,10 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
-  const scale = Math.max(1, price.unitPrice / bound.base);
+  const scale = boundScale(price.unitPrice, bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
-  const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
+  const words = `${held.estimated ? "estimated: " : ""}fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
   const { book } = held;
   return {
     job,
@@ -3374,7 +3423,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       const said = errorWordsOf(answer);
       return unread(said ? `answered ${said}` : "answered an error");
     }
-    const price = priceIn(bodyOf(answer), endpoint);
+    const price = priceIn(falReplyBody(answer), endpoint);
     if (!price) return unread("lists no USD price for it");
     // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (booked as unknown).
     if (price.unitPrice === 0) return unread(`states $0 per ${oneOf(price.unit)} for it, which is no price`);
@@ -3430,10 +3479,15 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if ("why" in quoted || quoted.admissionOnly) {
       // Preserve a genuine rate separately from any estimated settings. A highest-tier
       // bound for an unknown setting is never a rate for settlement.
-      const rate = rateOf(job.endpoint, price.unit, job.input);
-      if (!("unknown" in rate) && !BOUNDED.has(job.endpoint)) {
-        const { rated } = ratedOf(job.endpoint, price, rate);
-        if (positive(rated)) quoted.unitUsd = rated;
+      if (BOUNDED.has(job.endpoint)) {
+        const rate = reportedSecondRate(job.endpoint, price, job.input);
+        if (rate !== undefined) quoted.unitUsd = rate;
+      } else {
+        const rate = rateOf(job.endpoint, price.unit, job.input);
+        if (!("unknown" in rate)) {
+          const { rated } = ratedOf(job.endpoint, price, rate);
+          if (positive(rated)) quoted.unitUsd = rated;
+        }
       }
     }
     if (!price.omitted || "why" in quoted) return quoted;
@@ -3442,6 +3496,17 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   return {
     bills: falBills,
     refused(tool, args) {
+      if (tool === "submit_jobs" && Array.isArray(args.requests) && args.requests.length > 1) {
+        const indices = new Set<number>();
+        for (const [at, item] of args.requests.entries()) {
+          if (!isObject(item)) return "each batch job must be an object";
+          const index = Object.hasOwn(item, "index") ? item.index : at;
+          if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || indices.has(index)) {
+            return "each job needs a distinct nonnegative integer index (omitted indices use the input position)";
+          }
+          indices.add(index);
+        }
+      }
       // Check the whole batch. A missing price for one job must not mask an excluded endpoint later in it.
       for (const { endpoint } of falJobsOf(tool, args) ?? []) {
         if (!endpoint) return "this job names no endpoint_id to price";
@@ -3481,14 +3546,32 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       /** Each job's own entry of `reply`: the reply itself for one job, submit_jobs' entry of its index; undefined for a
        *  submit_jobs reply that lists no job by its index (read as one: each job at its hold). */
       const itemsOf = (reply: Record<string, unknown>): unknown[] | undefined => {
-        const body = bodyOf(reply);
+        const body = falReplyBody(reply);
         if (tool !== "submit_jobs") return [body];
         // submit_jobs: each job by its own entry of the reply, matched by the index the call gave it.
         const lists = isObject(body) ? Object.values(body).filter((value): value is Record<string, unknown>[] => Array.isArray(value) && value.length > 0 && value.every((item) => isObject(item) && Number.isInteger(item.index))) : [];
         const items = lists[0];
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
+      const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
+        return {
+          requestId: item.request_id as string,
+          atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null,
+          chargeOf: (entry) => chargeOfJob(quote, entry),
+        };
+      };
       return {
+        ...(tool === "submit_jobs" && quotes.length > 1 ? {
+          batch: quotes.map((quote, at): FalBatchItem => ({
+            index: quote.job.index ?? at,
+            holdUsd: "holdUsd" in quote ? quote.holdUsd : null,
+            basis: "words" in quote ? quote.words : "a reservation for a job without a known price",
+            ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }),
+            estimate: "admissionOnly" in quote && !!quote.admissionOnly,
+            result: (item) => jobResult(quote, item),
+          })),
+        } : {}),
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
         // A multi-job booking cannot be replaced by one item's charge.
@@ -3522,11 +3605,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
               openOf(reply): McpOpenJob[] | undefined {
                 const items = reply ? itemsOf(reply) : undefined;
                 if (!items || !items.some((item) => isObject(item) && running(item))) return undefined;
-                return quotes.map((quote, at) => {
-                  const item = items[at];
-                  if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
-                  return { requestId: item.request_id as string, atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null, chargeOf: (entry: Record<string, unknown>) => chargeOfJob(quote, entry) };
-                });
+                return quotes.map((quote, at) => jobResult(quote, items[at]));
               },
             }
           : {}),

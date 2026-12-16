@@ -19,6 +19,7 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
+import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -275,6 +276,38 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   assert.equal(meta.length, 1, "sync.json written once at the release, read through c2");
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]], "the new one let go at the run's end");
 });
+
+for (const [where, noExec] of [["where the disk runs commands", undefined], ["in a region with no serverless exec", "gcp-us-central1"]]) {
+  test(`an Archil-mounted sandbox's park ${where}, whose listing of the folder's modes and links takes longer than a synced folder's final-sync bound, still keeps it: that listing has its own bound, not FINAL_SYNC_MS`, async (t) => {
+    const disk = new FakeArchilDisk();
+    const { record, answer, store } = await claim({ archil: disk, ...(noExec ? { noExec } : {}) });
+    const LISTING_MS = FINAL_SYNC_MS + 1_000;
+    // Each listing of the folder through the sandbox answers LISTING_MS late.
+    record.fail = (id, method) => (method === "files.list" ? new Promise((resolve) => setTimeout(() => resolve(undefined), LISTING_MS)) : undefined);
+    const turns = async (n) => {
+      for (let turn = 0; turn < n; turn++) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const listings = () => record.calls.filter((method) => method === "files.list").length;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let parked;
+    try {
+      void answer.park("approval").then((kept) => (parked = { kept }));
+      for (let turn = 0; turn < 200 && listings() === 0; turn++) await turns(1);
+      assert.equal(listings(), 1, "the park lists the folder through the sandbox");
+      t.mock.timers.tick(FINAL_SYNC_MS);
+      await turns(20);
+      assert.equal(parked, undefined, "still listing past a synced folder's final-sync bound");
+      t.mock.timers.tick(LISTING_MS - FINAL_SYNC_MS);
+      for (let turn = 0; turn < 400 && parked === undefined; turn++) await turns(1);
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.deepEqual(parked, { kept: true }, "kept once its listing answered");
+    assert.equal(listings(), 1, "one listing, none started again by a release");
+    assert.equal((await readKept(store.settings, "run-1"))?.folder, "archil");
+    assert.deepEqual(record.released, [], "the sandbox stays");
+  });
+}
 
 /** The folder of a claim (`root`, the local stand-in for the Archil folder) given a script, a private folder and a link. */
 function modesAndLinks(root) {

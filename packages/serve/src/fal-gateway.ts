@@ -77,7 +77,7 @@ export const FAL_PRICING_PATH = "/fal-pricing";
 export const FAL_COST_HEADER = "x-litellm-response-cost";
 /** The header fal states the units it billed a request in (its "billable units"), set by the model's app on its answer
  *  and replayed on the queue's result read: read there, on the gateway (which passes it on) and direct. A record of fal's
- *  own figure only: no price and no booking reads it. */
+ *  own figure. It can settle an unknown charge when the receipt carries a matching unit rate. */
 export const FAL_BILLABLE_UNITS_HEADER = "x-fal-billable-units";
 /** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
 export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
