@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { serve } from "./support.mjs";
+import { serve, serveWithAnswerRunner } from "./support.mjs";
 
 const TASKS = "io.modelcontextprotocol/tasks";
 const SCHEMA_FILE = new URL("./fixtures/ext-tasks-2026-07-28.schema.json", import.meta.url);
@@ -113,7 +113,7 @@ test("runs_start answers a task only to a caller that declares the extension; ta
 });
 
 test("a run's question: input_required with a form for its answer to a caller that can show one, answered with tasks/update; a caller that can't show a form sees it working, with the question in its statusMessage", async (t) => {
-  const server = await serve(t);
+  const server = await serveWithAnswerRunner(t);
   await agent(server, "asker", ["ask_person"]);
   const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
   const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
@@ -148,7 +148,7 @@ test("an answer reaches only its question: two tasks/update at once send one ans
   const submits = [];
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  const server = await serve(t, { beforeSubmit: async (_runId, content) => (submits.push(content), held) });
+  const server = await serveWithAnswerRunner(t, { beforeSubmit: async (_runId, content) => (submits.push(content), held) });
   await agent(server, "asker", ["ask_person"]);
   const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
   const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
@@ -171,7 +171,7 @@ test("an answer reaches only its question: two tasks/update at once send one ans
 });
 
 test("an answer the message route refuses is the caller's error, the question still outstanding: blank, or over the route's length", { timeout: 120_000 }, async (t) => {
-  const server = await serve(t);
+  const server = await serveWithAnswerRunner(t);
   await agent(server, "asker", ["ask_person"]);
   const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
   const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });

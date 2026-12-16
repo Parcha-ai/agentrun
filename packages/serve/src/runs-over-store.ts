@@ -283,7 +283,7 @@ export async function message(
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
-  if (steerOnly) await refuseExpectModeWhileEarlierRunner(store.runners);
+  if (steerOnly || questionMark !== undefined) await refuseExpectModeWhileEarlierRunner(store.runners);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.

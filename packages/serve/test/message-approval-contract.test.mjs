@@ -453,3 +453,20 @@ test("a replacement server resolves the original answer without a process-local 
   assert.deepEqual(recovered.body, first.json);
   assert.equal((await next.store.commands("sample", 0)).length, 1);
 });
+
+test("an answer without expect_mode waits until no earlier runner can reopen the run", async (t) => {
+  const { store, seed, post, token, rows } = await fixture(t);
+  await seed();
+  await park(store, true);
+  const headers = { ...token, "idempotency-key": "answer-floor" };
+  const body = { content: "east", question_asked_at: asked };
+  await store.runners.put({ runner: "old", incarnation: "first", refused: null, slots: 1, version: "0.1.0-beta.569" });
+  const blocked = await post(messages, body, headers);
+  assert.equal(blocked.status, 503);
+  assert.match(blocked.json.error.message, /expect_mode/);
+  assert.deepEqual(await rows(), []);
+  await store.runners.remove("old", "first");
+  const accepted = await post(messages, body, headers);
+  sent(accepted, accepted.json.message_id, "answer");
+  assert.equal((await rows())[0].body.reopens, false);
+});

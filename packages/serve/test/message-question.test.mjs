@@ -4,7 +4,7 @@
 // or a follow-up; two sent at once write one. On the faux model, whose asker asks "Which region should I use?".
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { serve } from "./support.mjs";
+import { serve, serveWithAnswerRunner } from "./support.mjs";
 
 /** The run's read until `check` holds on it. */
 async function until(api, runId, check, what) {
@@ -24,7 +24,7 @@ test("a message naming its question is sent only while that question is the one 
   const submits = [];
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  const server = await serve(t, {
+  const server = await serveWithAnswerRunner(t, {
     beforeSubmit: async (runId, content) => {
       submits.push(content);
       await held;

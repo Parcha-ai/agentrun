@@ -184,7 +184,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
-        const question = asked ?? run.questionAskedAt;
+        const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
         const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
         const now = question === undefined && expected === undefined ? run : await needRun(run.id);
         if (target && (!now.terminal || now.terminalKind !== "completed")) throw modeNotExpected(modeOf(now));
