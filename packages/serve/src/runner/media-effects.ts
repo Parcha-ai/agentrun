@@ -27,6 +27,7 @@ export interface MediaHost {
   runId: string;
   signal: AbortSignal;
   gateway: FalJobDeps;
+  tools?: import("../media-tools.js").MediaTools;
   paid: PaidBooking;
   capUsd?: number;
   cancelled(): boolean;
@@ -287,12 +288,22 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         }
         const job = await driveMediaJob({
           ...(host.capUsd !== undefined ? { capUsd: host.capUsd } : {}),
-          runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway,
+          runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway, ...(host.tools ? { tools: host.tools } : {}),
           paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
           persist: (job) => host.persist({ type: "job", job }),
           input: async () => {
-            const staged = await assets.stage(input, await runSchema(host, model));
+            // Only a proven unused decision can need fresh input on replay. Polls
+            // never rerun the program, and the placeholder input must never leave.
+            let original = input;
+            if (prior) {
+              const replay = await execute();
+              if (replay.status !== "pending" || replay.call.kind !== "run" || replay.call.index !== index ||
+                  replay.call.digest !== digest || replay.call.args.model !== model) throw new Error("Media replay diverged.");
+              original = replay.call.args.input;
+              await admit();
+            }
+            const staged = await assets.stage(original, await runSchema(host, model));
             await admit();
             return staged;
           },

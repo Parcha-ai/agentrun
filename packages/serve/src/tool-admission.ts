@@ -27,13 +27,13 @@ export interface Admission {
   read: ReadTurnLimits;
   runner: RunnerLedger;
   paid: PaidBooking;
-  /** Trusted final inspection outside the transaction, before the one-use claim rechecks the cut. */
-  beforeClaim?: (candidate: Candidate) => Promise<void>;
   host: ToolHost;
   /** The trusted sender fences host room at the claim. No remote reads under the store lock. */
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  beforeClaim?: (candidate: Candidate) => Promise<void>;
+  rememberDecision?: (id: string) => Promise<void>;
 }
 
 const micros = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
@@ -142,6 +142,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (saved.decision) return saved.state === "ready" ? await recover(saved.decision)
       : { decision: { ...saved.decision, dispatch_state: saved.state, replayed: true } };
     signal.throwIfAborted();
+    await options.rememberDecision?.(c.decision_id);
     const reply = await host.assessTool(c, signal);
     if (reply.coverage_status === "retired") {
       check(reply.replayed === true && reply.decision_id === c.decision_id);
@@ -154,13 +155,16 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (!owner) return await recover(decision);
 
     const booking = await bookToolDecision(options.runner, options.paid, c, decision);
-    const claim = await (async () => {
+    // Spend a saved approval after booking. A wait here still precedes
+    // the final locked read. A refused or failed approval retires the group.
+    let claim;
+    try {
       await options.beforeClaim?.(structuredClone(c));
-      return journal.claim(c, read, () => options.roomRevision());
-    })().catch(async (error) => {
+      claim = await journal.claim(c, read, () => options.roomRevision());
+    } catch (error) {
       await booking.release();
       throw error;
-    });
+    }
     if (!claim.won) {
       await booking.release();
       if (claim.reason) {
@@ -172,10 +176,16 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
       return { decision, result: await send(c, booking, decision) };
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
-      for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
+      for (const { call_id, input_digest, quote_id, carrier, route } of itemsOf(c)) {
+        // A later failure cannot undo evidence already saved for this member.
+        if (carrier === "mcp" && (await journal.history({ host_scope, run_id, turn_id, call_id }))
+          .some(event => event.decision_id === decision_id)) continue;
         await journal.record({
           host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
-          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain", record_id: randomUUID(),
+          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain",
+          ...(carrier === "fal" && route === "gateway"
+            ? { record_id: `fal:${decision_id}:uncertain`, billable: true, actual_provider_micros: null }
+            : { record_id: randomUUID() }),
         });
       }
       throw error;
@@ -203,6 +213,7 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHos
   for (const event of await journal.pending(key)) {
     const ack = await host.toolOutcome(event, signal).catch(async error => {
       if (error?.status === 403 && error.hook === "toolOutcome") await journal.denyOutcome(event);
+      if (event.outcome === "unsent" && error?.status === 409) await journal.rejectRetirement(event);
       throw error;
     });
     if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");

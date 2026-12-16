@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 // A media run owns a normal claim and tool session. It never starts a model session.
 // Pending jobs return the claim to the runner's ordinary wake_at queue.
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -12,6 +13,8 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
+import { readUsageHead } from "../store/usage-snapshots.js";
+import { MediaWait } from "../media-tools.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
@@ -70,7 +73,7 @@ async function mediaWorkspace(host: AdapterSpecDeps, deps: LoopDeps, claim: Clai
   return mountRefused(ws.workspace);
 }
 
-async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, pending?: MediaJobState): Promise<MediaHost> {
+async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, activeTurn: string | undefined, pending?: MediaJobState): Promise<MediaHost> {
   const { runId } = claim;
   const { run, revision } = await runAndRevision(host, runId);
   if (!run || revision?.kind !== "agentic" || launch.native || launch.sdk || launch.hold || launch.pane ||
@@ -102,8 +105,20 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
     // Only a model matched by the host's authenticated exact lookup can be submitted.
     ...(settings?.only_listed ? {} : { find: async () => ({ found: true as const }) }),
   };
+  let tools: MediaHost["tools"];
+  if (launch.features?.tool_admission_v1) {
+    tools = await host.mediaTools?.(claim, launch, gateway);
+    if (!tools || !activeTurn || tools.key.turn_id !== activeTurn ||
+        (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
+        !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
+    const read = tools.read;
+    tools = { ...tools, read: async (tx, id) => {
+      if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
+      return read(tx, id);
+    } };
+  }
   const writer = await sessions.open(TOOL_SESSION);
-  const recovered = pending && await recoverMediaTurn(writer, { gateway, signal }, pending);
+  const recovered = pending && await recoverMediaTurn(writer, { gateway, signal, ...(tools ? { tools } : {}) }, pending);
   // Both normal and recovered settlements go through the same rated cap check. This
   // loop owns only the tool session. Even after an overrun, collect its accepted job.
   async function overrun() {
@@ -115,7 +130,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   }
   const paid = await cap.tools(writer, { flush: () => deps.flush() });
   return {
-    runId, signal, paid, gateway, cancelled, overrun, ...(recovered ? { recovered } : {}),
+    runId, signal, paid, gateway, cancelled, overrun, ...(tools ? { tools } : {}), ...(recovered ? { recovered } : {}),
     ...(launch.maxCostUsd !== undefined ? { capUsd: launch.maxCostUsd } : {}),
     async allow(call) {
       const current = await storeSettings(host.store);
@@ -124,7 +139,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
       if (await gate.decide("fal", call.args) !== "allow") throw new Error("The run cannot use fal.");
     },
     async persist(entry) {
-      await append(journal, MEDIA, entry);
+      await append(journal, MEDIA, activeTurn ? { ...entry, turn_id: activeTurn } : entry);
       await deps.flush();
     },
   };
@@ -162,13 +177,21 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
         const entries = await journalEntries(journal, ctx);
-        const history = entries.filter((entry) => entry.kind === MEDIA && entry.conversationId === root)
-          .map((entry) => entry.data as MediaEntry);
+        const activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
+        const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
+          .map(entry => entry.data as MediaEntry & { turn_id?: string });
+        // A new turn starts a new program history. Never skip an unresolved
+        // intent from a previous turn and interpret its step as a fresh call.
+        const previous = all.findLast(entry => entry.type === "answer" || entry.type === "job");
+        if (activeTurn && previous?.type === "job" && previous.job.turn_id !== activeTurn) {
+          throw new Error("Media turn binding changed.");
+        }
+        const history = all.filter(entry => !activeTurn || (entry.turn_id ?? launch.initialTurnId) === activeTurn);
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
         const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
-          () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", last?.type === "job" ? last.job : undefined);
+          () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
           const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
           await actions.persist(entry);
@@ -180,7 +203,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           const summary = "Waiting for a media job.";
           const reason = stop.snapshot.reason;
           if (reason?.kind === "command") {
-            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel }, { summary }, reason.commandId);
+            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
           }
           // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
           await append(journal, "agentrun.media.wait", { wakeAt: outcome.wakeAt }, { summary });
@@ -188,6 +211,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {
+        if (error instanceof MediaWait && !signal.aborted && !stop.snapshot.reason) {
+          const wake = error.reason === "retry" ? { wakeAt: Date.now() + 5000 } : {};
+          await append(journal, "agentrun.media.wait", { ...wake, reason: error.reason }, { summary: "Waiting for media admission." });
+          return { state: "parked", again: true, ...wake };
+        }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
         const summary = error instanceof MediaProblem ? error.message

@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve, @parcha/agentrun-web
 kind: feature
 ---
-On runs with tool admission enabled, Monid and paid web calls require host coverage before dispatch. A priced Monid request follows a zero-cost probe only after the host acknowledges that the probe did not execute. The runner checks accepted Monid receipts on recovery. A missing receipt leaves the charge unresolved and never authorizes another send.
+On runs with tool admission enabled, Monid and paid web calls require host coverage before dispatch. A priced Monid request follows a zero-cost probe only after the host acknowledges that the probe did not execute. The runner checks accepted Monid receipts on recovery. A missing receipt leaves the charge unresolved and never authorizes another send. Protected web calls refuse native search and unverified relays. A host denial stops further outcome delivery for the call and preserves the original receipt.

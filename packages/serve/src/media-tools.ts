@@ -1,0 +1,158 @@
+import type { Amounts, Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
+import { admitTool, deliverToolOutcomes, type Admission } from "./tool-admission.js";
+import type { PaidBooking } from "./paid-calls.js";
+
+export type MediaToolKey = ToolKey & { call_id: string; claim_epoch: number };
+export type MediaCandidate = Candidate & ToolItem;
+export type MediaDecision = ToolDecision & Amounts & { call_id: string; decision: "allow" };
+
+/** Only preflight receives the normalized inputs. The trusted sender binds them
+ * to the quote and verifies the exact approved terms again before forwarding.
+ * Lookup can recover observations after a restart but cannot forward a call. */
+export interface MediaToolAdapter {
+  preflight(key: MediaToolKey, model: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolItem>;
+  dispatchTool(candidate: MediaCandidate, decision: MediaDecision, signal: AbortSignal): Promise<readonly Observation[]>;
+  lookup(candidate: MediaCandidate, signal: AbortSignal): Promise<readonly Observation[]>;
+}
+
+
+export type MediaTools = Omit<Admission, "paid" | "signal"> & {
+  key: ToolKey & { claim_epoch: number };
+  adapter: MediaToolAdapter;
+};
+
+export class MediaWait extends Error {
+  constructor(readonly reason: "retry" | "pause_budget" | "pause_balance", message: string) { super(message); }
+}
+
+async function deliver(tools: MediaTools, signal: AbortSignal) {
+  try {
+    await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof Error && "status" in error && error.status === 403) throw error;
+    throw new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
+  }
+}
+
+class Retired extends Error {}
+const unknown = () => new MediaWait("retry", "Media submit outcome unknown. The job was not sent again.");
+
+function mediaCandidate(c: Candidate, model: string): asserts c is MediaCandidate {
+  if ("items" in c || c.carrier !== "fal" || c.provider !== "fal" || c.operation !== model || c.route !== "gateway") {
+    throw new Error("Invalid media binding.");
+  }
+}
+
+// The journal checks the full candidate binding and assigns the sequence. A
+// repeated provider record keeps its original number, even after a reclaim.
+async function observe(tools: MediaTools, c: MediaCandidate, events: readonly Observation[]) {
+  if (events.some(e => e.outcome === "unsent") && events.length !== 1) throw new Error("Invalid unsent proof.");
+  for (const { sequence: _, ...event } of events) {
+    if (event.decision_id !== c.decision_id || event.call_id !== c.call_id ||
+        (event.outcome === "accepted" && !event.provider_request_id)) throw new Error("Invalid media receipt.");
+    await tools.journal.record(event, tools.key.claim_epoch);
+  }
+}
+
+async function receipt(tools: MediaTools, c: MediaCandidate, signal: AbortSignal) {
+  await deliver(tools, signal);
+  const history = (await tools.journal.history(c)).filter(e => e.decision_id === c.decision_id);
+  const accepted = history.find(e => e.outcome === "accepted" && e.provider_request_id);
+  if (!accepted) {
+    const proof = history.find(e => e.outcome === "unsent");
+    if (proof) throw new Retired(proof.reason ?? "Media submit was not sent.");
+    throw unknown();
+  }
+  const actual = history.find(e => e.outcome === "metered")?.actual_provider_micros;
+  const credits = history.reduce((sum, e) => sum + (e.credit_provider_micros ?? 0), 0);
+  return { request_id: accepted.provider_request_id!, usd: actual == null ? null : (actual - credits) / 1e6 };
+}
+
+export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal) {
+  const saved = await tools.journal.lookup({ ...tools.key, call_id: "media-" + step });
+  if (!saved || saved.state === "ready" || saved.state === "unsent") throw unknown();
+  const c = saved.candidate;
+  mediaCandidate(c, model);
+  // A failed status read cannot revoke an earlier durable acceptance.
+  const events = await tools.adapter.lookup(c, signal).catch(() => {
+    signal.throwIfAborted();
+    return [];
+  });
+  await observe(tools, c, events);
+  return receipt(tools, c, signal);
+}
+
+export async function submitMedia(tools: MediaTools, model: string, step: string, input: () => Promise<Record<string, unknown>>,
+  paid: PaidBooking, signal: AbortSignal, allowRequote = true): Promise<{ request_id: string; usd: number | null }> {
+  const { journal, adapter } = tools;
+  const key = { ...tools.key, call_id: "media-" + step };
+  await deliver(tools, signal);
+  const saved = await journal.lookup(key);
+  let replace: string | undefined;
+  if (saved) {
+    mediaCandidate(saved.candidate, model);
+    if (saved.state === "ready" || !saved.decision) {
+      // An unanswered assessment may have registered. It has no send right.
+      // Fence the old owner before issuing any replacement.
+      if (saved.candidate.claim_epoch === key.claim_epoch) throw unknown();
+      if (!saved.decision) await journal.cancelAssessment(saved.candidate);
+      else await journal.retire(saved.candidate, key.claim_epoch, "stale_claim");
+      await deliver(tools, signal);
+    } else if (saved.state !== "unsent") {
+      try {
+        return await lookupMedia(tools, model, step, signal);
+      } catch (error) {
+        if (!(error instanceof Retired)) throw error;
+      }
+    } else if (saved.decision.decision === "refuse_step") {
+      throw new Error(saved.decision.decision);
+    }
+    replace = saved.candidate.decision_id;
+    if (saved.decision?.decision === "allow") await tools.runner.releaseUnusedTool?.(replace + ":0");
+  }
+  signal.throwIfAborted();
+  const payload = await input();
+  const item = await adapter.preflight(key, model, payload, signal);
+  if (item.call_id !== key.call_id || item.carrier !== "fal" || item.provider !== "fal" ||
+      item.route !== "gateway" || item.operation !== model || "items" in item || item.estimated !== false || item.quote_basis === "unknown") throw new Error("Invalid media binding.");
+  if (saved && "quote_id" in saved.candidate && saved.candidate.quote_id === item.quote_id && (await journal.history(key)).some(event =>
+    event.decision_id === replace && event.outcome === "unsent" && event.reason === "stale_quote")) throw new Error("stale_quote");
+  const answer = await admitTool({ ...tools, paid, signal }, { ...item, ...key }, async (c, booking, d) => {
+    mediaCandidate(c, model);
+    if ("items" in d || d.decision !== "allow" || d.call_id !== c.call_id) throw new Error("Invalid media decision.");
+    const events = await adapter.dispatchTool(c, { ...d, decision: "allow" }, signal).catch(error => {
+      signal.throwIfAborted();
+      throw new MediaWait("retry", error instanceof Error ? error.message : "Media submit outcome unknown.");
+    });
+    if (!events.length) throw unknown();
+    await observe(tools, c, events);
+    if (events.some(e => e.outcome === "accepted")) {
+      // Gateway receipts own this charge. Never debit the local tools ledger too.
+      await booking.settle(c.call_id, 0);
+    }
+    return { c, release: events[0]!.outcome === "unsent" ? booking.release : undefined };
+  }, replace).catch(async error => {
+    await deliver(tools, signal);
+    throw error;
+  });
+  if (!("result" in answer) || !answer.result) {
+    const { decision } = answer;
+    await deliver(tools, signal);
+    if (decision.decision === "allow") throw unknown();
+    if (decision.decision === "refuse_step") throw new Error("Media submission refused.");
+    throw new MediaWait(decision.decision, decision.reason);
+  }
+  // One bounded retry. A timeout, an expired lease or an empty lookup is
+  // never proof. Reenter through the journal, including the acknowledgement.
+  const { result } = answer;
+  if (result.release) {
+    // Unwind the local attempt. Its shared exposure stays live until the
+    // host accepts the proposal. A rejected proposal forces lookup.
+    await result.release();
+    await deliver(tools, signal);
+    if (allowRequote) return submitMedia(tools, model, step, async () => payload, paid, signal, false);
+    throw new MediaWait("retry", "Media quote unavailable.");
+  }
+  return receipt(tools, result.c, signal);
+}

@@ -273,3 +273,12 @@ test("a denied web assessment does not send or assess again", async t => {
   assert.equal(attempts, 1);
   assert.deepEqual(globalThis.fauxParallelBodies, []);
 });
+
+test("native search cannot be advertised as a protected direct web sender", async () => {
+  const { requiredCarriers } = await import("../dist/runner/tool-routes.js");
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope, plane: { web_search: "native" } };
+  for (const workflow of [false, true]) {
+    assert.throws(() => requiredCarriers(launch, { workflow, tools: ["web_search"] }), /unsupported/i);
+  }
+  assert.deepEqual(requiredCarriers(launch, { tools: ["web_fetch"] }), ["web"]);
+});

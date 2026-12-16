@@ -606,25 +606,3 @@ test("a resolver denial closes the step even after restart", async t => {
   await assert.rejects(admitTool({ ...options, journal: await restart() }, call, send), denied);
   assert.deepEqual([requests, sent.length], [1, 0]);
 });
-
-test("a denied provisional retirement never becomes evidence of non-execution", async t => {
-  const { options, file, restart } = await setup(t);
-  const { candidate } = await options.journal.begin(call, read);
-  await cancelTool(options.journal, candidate);
-  const [event] = await options.journal.pending(call);
-  const { raw } = await import("./store-target.mjs");
-  const db = await raw(file);
-  try {
-    // Seed the outbox as a provisional retirement awaiting host confirmation.
-    assert.equal((await db.run("UPDATE tool_outcomes SET acknowledged = -1 WHERE record_id = ?", event.record_id)).changes, 1);
-  } finally {
-    await db.close();
-  }
-  const denied = { status: 403, hook: "toolOutcome" };
-  const host = { toolOutcome: async () => { throw Object.assign(new Error("denied"), denied); } };
-  await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), denied);
-  const journal = await restart();
-  assert.deepEqual(await journal.pending(call), []);
-  assert.deepEqual(await journal.history(call), []);
-  await assert.rejects(journal.ack(event), /denied/);
-});

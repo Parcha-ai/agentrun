@@ -37,6 +37,8 @@ import { SECRET_NAMES } from "../secrets.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { held } from "./held.js";
+import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -168,6 +170,19 @@ async function savedNamesOver(deps: AdapterSpecDeps): Promise<NodeJS.ProcessEnv>
   return out;
 }
 
+const directToolsOf = (deps: AdapterSpecDeps) =>
+  "directTools" in deps && typeof deps.directTools === "function" ? deps.directTools : undefined;
+
+/** Check the effective revision before handing a claim to its process and
+ * when choosing a loop. Only the parent needs a direct sender and seal key. */
+export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
+  const required = requiredCarriers(launch, await toolingOf(revision));
+  const isolated = deps.sealKey === undefined && held() !== undefined;
+  if (required.some(c => c === "web" || c === "monid") && !directToolsOf(deps) && !isolated) {
+    throw new Error("Protected direct tool route is unavailable.");
+  }
+}
+
 /** The loop a claimed run runs on, over `deps` (the saved gateway laid over its environment). */
 async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch, runId: string): Promise<LoopFactory | undefined> {
   // A workflow revision runs on the workflow loop whatever the harness its body names (its default is pi): read the
@@ -175,6 +190,11 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  const directTools = directToolsOf(deps);
+  if (launch.features?.tool_admission_v1) {
+    if (!revision) throw new Error("Protected tool grants are unavailable.");
+    await checkProtectedRoutes(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  }
   if (launch.mediaProgram) {
     const { createMediaLoop } = await import("./media-loop.js");
     return createMediaLoop(launch, launch.mediaProgram, deps);
@@ -188,7 +208,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
     const [{ createWorkflowLoop }, { workflowSpecOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js")]);
-    return createWorkflowLoop(workflowSpecOf({ ...(deps.directTools ? { directTools: deps.directTools } : {}), store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
+    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.

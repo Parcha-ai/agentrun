@@ -203,6 +203,10 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  readonly mcpTools?: import("./mcp-run.js").McpToolsFor;
+  /** Installed only on a runner that can verify keyed submissions for this claim. */
+  readonly mediaTools?: (claim: import("../store/store.js").Claim, launch: import("../run-launch.js").RunLaunch,
+    gateway: import("../fal-gateway.js").FalJobDeps) => Promise<import("../media-tools.js").MediaTools>;
   /** The run's environment: the runner's, without the server's token (as the old per-run process read it). */
   readonly env: NodeJS.ProcessEnv;
   /** The data directory (--data): a Mode 1 run's folder sits under it (workspace/paths runFolder). */
