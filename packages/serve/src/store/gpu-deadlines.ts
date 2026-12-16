@@ -5,7 +5,7 @@ import { canonical } from "./agent-body.js";
 import { storeNow, type StoreNow } from "./fence.js";
 import type { Dialect } from "./dialect.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
-import { readUsageCut, readUsageHead } from "./usage-snapshots.js";
+import { readUsageCut, releaseIdentity } from "./usage-snapshots.js";
 
 const prefix = "gpu-deadline.";
 type Resource = { provider: string; providerId: string; startedAt: number; gpuType: string | null; gpuCount: number | null };
@@ -53,12 +53,14 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const stored = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
   let saved: Saved | undefined = stored && JSON.parse(stored.value);
   if (expected && expected !== saved?.id) return {};
-  const head = await readUsageHead(tx, runId);
-  const row = await tx.get<{ epoch: number; ended_at: number | null; body: string; claimed_until: number | null }>(
-    "SELECT r.epoch, r.ended_at, r.claimed_until, l.body FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ? AND r.purged_at IS NULL", runId);
+  const row = await tx.get<{ initial: number | null; epoch: number; ended_at: number | null; body: string; claimed_until: number | null }>(
+    `SELECT r.epoch, r.ended_at, r.claimed_until, l.body, u.sequence AS initial FROM runs r JOIN run_launch l ON l.run_id = r.id
+     LEFT JOIN usage_cuts u ON u.run_id = r.id AND u.sequence = 0 WHERE r.id = ? AND r.purged_at IS NULL`, runId);
   if (!row) return {};
-  if (!head?.turnBudgetV1 || JSON.parse(row.body)?.features?.live_usage_v1 !== true) return { legacy: true };
-  const { turnId, sequence } = head;
+  const features = JSON.parse(row.body)?.features;
+  if (features?.turn_budget_v1 !== true || features.live_usage_v1 !== true) return { legacy: true };
+  const { turnId, sequence, turnBudgetV1 } = await releaseIdentity(tx, runId);
+  const missingUsage = row.initial === null || !turnBudgetV1;
   const claimEpoch = Number(row.epoch);
   const resources = await active(tx, runId);
   const clock = storeNow(tx.dialect, now);
@@ -71,17 +73,16 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
 
   const sameOwner = saved?.turnId === turnId && saved.claimEpoch === claimEpoch;
   const known = new Set(saved?.resources.map(canonical));
-  const subset = resources.length > 0 && resources.every(r => known.has(canonical(r)));
-  const sameSet = saved && canonical(resources) === canonical(saved.resources);
+  const added = resources.filter(r => !known.has(canonical(r)));
+  const sameSet = !added.length && resources.length === saved?.resources.length;
   const starting = saved?.candidate;
-  const arrived = starting?.providerId && sameOwner && resources.length === saved!.resources.length + 1 &&
-    resources.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
-      r.gpuCount === starting.count && r.gpuType?.trim().toLowerCase() === starting.type.trim().toLowerCase() &&
-      canonical(resources.filter(other => other !== r)) === canonical(saved!.resources));
-  if (expected && (!sameOwner || (!sameSet && !arrived && !subset))) return {};
+  const arrived = starting?.providerId && sameOwner && added.length === 1 &&
+    added.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
+      r.gpuCount === starting.count && r.gpuType?.trim().toLowerCase() === starting.type.trim().toLowerCase());
+  if (expected && (!sameOwner || (added.length && !arrived))) return {};
   if (candidate && (candidate.epoch !== claimEpoch || at >= Number(row.claimed_until) ||
-      saved?.state === "released" || saved?.candidate)) return {};
-  const pending = sameSet && sameOwner ? saved?.candidate : undefined;
+      saved?.state === "released")) return {};
+  const pending = sameOwner && !arrived ? starting : undefined;
   const release = async (deadline: Saved, onlyNew = false): Promise<Result> => {
     const { enqueueRelease } = await import("./balance-control.js");
     if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew)) return {};
@@ -93,26 +94,33 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   };
   // A committed create consumes room before the provider replies. Until its
   // interval appears, no second candidate may spend against that generation.
-  if (saved?.candidate && sameSet && at >= saved.at) return release(saved);
+  if (saved?.candidate && (!sameOwner || at >= saved.at)) {
+    return release({ ...saved, turnId, claimEpoch, resources, candidate: arrived ? undefined : saved.candidate });
+  }
   const replacement = !resources.length && !candidate && (saved?.state === "released" || saved?.state === "ready");
   if (!resources.length && !replacement && !candidate && !pending) {
     if (saved) await tx.run("DELETE FROM settings WHERE key = ?", key);
     return {};
   }
-  if (resources.length && (saved?.state === "released" || saved?.state === "ready" || row.ended_at !== null || resources.some(unpriced))) {
+  // A claim consumes its ready quote, but the release command survives it.
+  // After a stop, only a matching current admission can introduce a generation.
+  const revoked = added.length && !arrived && await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'resource_release' LIMIT 1", runId);
+  if (resources.length && (revoked || missingUsage || saved?.state === "released" || saved?.state === "ready" ||
+      row.ended_at !== null || resources.some(unpriced))) {
     return release({ id: randomUUID(), at, resources, claimEpoch, turnId, sequence, revision: saved?.revision ?? -1,
       state: "released" }, saved?.state === "released" || row.ended_at !== null);
   }
+  if (missingUsage) return {};
   if (row.ended_at !== null) {
     if (saved) await tx.run("DELETE FROM settings WHERE key = ?", key);
     return {};
   }
-  if (resources.length && (!sameOwner || !sameSet)) {
+  if ((resources.length || pending) && (!sameOwner || !sameSet)) {
     const shared = resources.some(r => known.has(canonical(r)));
     // Retain the authorized instant for the same hardware across a handoff.
     // An unexpected generation must obtain a price within the lookup bound.
-    const carry = saved && (arrived || subset);
-    saved = await write({ id: randomUUID(), resources, claimEpoch, turnId,
+    const carry = saved && (arrived || !added.length);
+    saved = await write({ id: randomUUID(), resources, claimEpoch, turnId, candidate: pending,
       at: carry ? saved!.at : Math.min(at + 2000, shared ? saved!.at : Infinity),
       state: carry ? "armed" : "pending", revision: saved?.revision ?? -1, sequence: saved?.sequence ?? -1 });
   }
@@ -132,9 +140,9 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     host_scope: cut.hostScope, run_id: runId, turn_id: turnId, claim_epoch: claimEpoch, usage_sequence: sequence,
     resources: replacement ? saved!.resources.flatMap(r => devices(r, "starting")) : resources.flatMap(r => devices(r, "open")),
   };
-  const proposed = candidate ?? pending;
-  if (proposed && unpriced(requested(proposed))) return retained;
-  if (proposed) request.resources.push(...devices(requested(proposed), "starting"));
+  // Quote both starts, but never replace an unsettled admission with a second one.
+  if (candidate && (unpriced(requested(candidate)) || (pending && update))) return retained;
+  for (const start of [pending, candidate]) if (start) request.resources.push(...devices(requested(start), "starting"));
   if (!request.resources.length) return retained;
   if (!update) return { ...retained, request };
   const { room } = update;
@@ -182,8 +190,10 @@ export function gpuDeadlines(db: StoreConnection, now: () => number) {
       return features?.turn_budget_v1 === true && features?.live_usage_v1 === true;
     },
     runs: async () => (await db.all<{ run_id: string }>(
-      `SELECT DISTINCT i.run_id FROM computer_intervals i JOIN usage_cuts u ON i.run_id = u.run_id AND u.sequence = 0
+      `SELECT DISTINCT i.run_id FROM computer_intervals i JOIN run_launch l ON l.run_id = i.run_id
        WHERE i.ended_at IS NULL AND (i.gpu_type IS NOT NULL OR i.gpu_count > 0)
+         AND ${db.dialect.jsonText("l.body", ["features", "turn_budget_v1"])} IS NOT NULL
+         AND ${db.dialect.jsonText("l.body", ["features", "live_usage_v1"])} IS NOT NULL
        UNION SELECT r.id FROM runs r JOIN settings s ON s.key = 'gpu-deadline.' || r.id`
     )).map(r => r.run_id),
     reconcile: (runId: string, start: Start, expected?: string, update?: Update, candidate?: Candidate) =>

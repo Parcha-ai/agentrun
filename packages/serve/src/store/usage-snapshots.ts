@@ -179,6 +179,17 @@ async function requireSaved(tx: Tx, runId: string, sequence?: number): Promise<S
   return value;
 }
 
+// Cleanup may still owe the provider a release when usage evidence is missing.
+// The launch supplies identity only. It cannot authorize another charge.
+export async function releaseIdentity(tx: Tx, runId: string) {
+  const latest = await saved(tx, runId);
+  if (latest) return latest.head;
+  const launch = await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  const turnId = launch && JSON.parse(launch.body)?.turn_id;
+  if (typeof turnId !== "string" || !turnId) throw new UsageCutUnavailable(runId);
+  return { turnId, sequence: -1, turnBudgetV1: false };
+}
+
 export async function readUsageHead(tx: Tx, runId: string): Promise<UsageHead | undefined> {
   const value = await saved(tx, runId);
   if (value) return value.head;

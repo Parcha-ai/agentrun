@@ -26,6 +26,7 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
       type: spec.gpu.type, count: spec.gpu.count }).catch(() => undefined);
     if (!admission || admission.ms <= 0 || context.signal?.aborted || admission.signal.aborted) {
       admission?.done();
+      if (admission) await deadlines!.settleCreate(claim.runId, admission.id, null);
       return { ok: false, error: { code: "refused", message: "The GPU start has no current room within its deadline." } };
     }
     const bound = AbortSignal.timeout(Math.min(admission.ms, 2147483647));
@@ -92,7 +93,8 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
       alarms.delete(runId);
       await run(async () => { await inspect(runId, id); });
     };
-    const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(1, at - time.now())));
+    // A store clock behind this process may repeatedly return the same future instant.
+    const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(250, at - time.now())));
     alarms.set(runId, { id, timer });
   }
 
@@ -119,7 +121,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
     });
     if (bound.aborted) return;
     const result = await inspect(runId, undefined, { request, room }, candidate);
-    if (candidate && result.allowed && result.alarm && !signal.aborted) {
+    if (candidate && result.allowed && result.alarm) {
       const controller = new AbortController();
       creating.set(runId, controller);
       return { id: result.alarm.id, ms: result.alarm.at - time.now(), signal: AbortSignal.any([controller.signal, signal]),

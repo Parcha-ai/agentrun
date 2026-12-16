@@ -9,7 +9,7 @@ import { commitReceipt, reserveReceipt, turnScope, type MutationKey, type Mutati
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
 import { type Command, TurnConflict } from "./store.js";
-import { advanceUsageControl, readUsageCut, readUsageHead, type PinnedUsageCut } from "./usage-snapshots.js";
+import { advanceUsageControl, readUsageCut, readUsageHead, releaseIdentity, type PinnedUsageCut } from "./usage-snapshots.js";
 
 export type Resource = {
   provider: string; kind: string; id: string; startedAt: number;
@@ -133,7 +133,7 @@ export async function enqueueRelease(tx: Tx, input: Start & { runId: string; tur
   if (await tx.get(`SELECT id FROM commands WHERE run_id = ? AND kind = 'resource_release'
     AND ${tx.dialect.jsonText(readableJson(tx.dialect, "body"), ["release_id"])} = ?`, runId, release_id)) return;
   const run = await tx.get<{ runner: string | null }>("SELECT runner FROM runs WHERE id = ? AND purged_at IS NULL", runId);
-  if (!run || (await readUsageHead(tx, runId))?.turnId !== turnId) throw new TurnConflict();
+  if (!run || (await releaseIdentity(tx, runId)).turnId !== turnId) throw new TurnConflict();
   const release: ReleaseRecord = { ...start, release_id, turn_id: turnId, resources: [] };
   await capture(tx, runId, release);
   if (onlyNew && !release.resources.length) return;

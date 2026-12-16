@@ -62,7 +62,7 @@ async function setup(t, { count = 1, cap = 10, at = T0 } = {}) {
     t.after(() => watcher.stop());
     return watcher;
   };
-  return { ...fixture, claim, turnId, timer, open, observe, watch, commands, host };
+  return { ...fixture, tx, claim, turnId, timer, open, observe, watch, commands, host };
 }
 
 function fakeClock(clock) {
@@ -167,9 +167,7 @@ test("a timer for a deleted computer cannot release a replacement or a successor
 });
 
 test("a local stop outlives cleanup until a fresh deadline, and that permission expires", async t => {
-  const { file, store, clock, observe, host } = await setup(t);
-  const tx = await raw(file);
-  t.after(() => tx.close());
+  const { tx, store, clock, observe, host } = await setup(t);
   const { request } = await store.gpuDeadlines.reconcile(runId, releaseStart());
   const prior = JSON.parse((await tx.get("SELECT value FROM settings WHERE key = ?", "gpu-deadline." + runId)).value);
   const saved = { ...prior, state: "released", at: T0, sequence: request.usage_sequence, id: "release", revision: 5 };
@@ -342,9 +340,13 @@ test("a tighter cut interrupts a pending GPU create before its interval appears"
   assert.deepEqual(await store.runs.claimable(), [runId]);
 });
 
-test("restart without a room adapter keeps the original release instant", async t => {
+test("restart preserves the deadline and backs off when the store clock lags", async t => {
   const { store, watch, clock, timer, commands } = await setup(t);
   await (await watch()).stop();
+  const delays = [];
+  const skew = { ...timer, now: () => T0 + 60000, setTimeout: (_, ms) => delays.push(ms) };
+  await (await watchGpuDeadlines(store, undefined, skew)).stop();
+  assert.equal(delays[0], 250);
   clock.now += 53000;
   const recovery = await watchGpuDeadlines(store, undefined, timer);
   t.after(() => recovery.stop());
@@ -353,21 +355,29 @@ test("restart without a room adapter keeps the original release instant", async 
   assert.deepEqual(await commands(), ["resource_release"]);
 });
 
-test("a create returning after abort is captured once and needs confirmed closure", async t => {
-  const { store, claim, host, watch, timer, open, commands, clock } = await setup(t, { count: 0 });
+for (const replace of [false, true]) test("late success is released once after " + (replace ? "a replacement claim" : "abort"), async t => {
+  const { store, claim, host, watch, timer, open, commands, clock, observe, tx } = await setup(t, { count: 0 });
   host.readRoom = async request => reading(request, 255000, "5000");
   const watcher = await watch();
   const guarded = gpuGuard({ async create(_, { signal }) {
     await timer.advance(1000);
     assert.ok(signal.aborted);
+    await store.release(claim, { wakeAt: clock.now });
+    if (replace) {
+      await store.runs.wake(runId);
+      await observe();
+      await watcher.refresh(runId);
+      assert.ok(await store.claim(runId, "replacement", { leaseMs: 30000 }));
+    }
     return { ok: true, value: { id: "late" } };
   } }, store, claim, "example");
   const result = await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "first" });
-  await store.release(claim, { wakeAt: clock.now });
   await open(result.value.id);
   await watcher.refresh(runId);
   await watcher.refresh(runId);
   assert.deepEqual(await commands(), ["resource_release", "resource_release"]);
+  const row = await tx.get("SELECT value FROM settings WHERE key = ?", "gpu-deadline." + runId);
+  assert.equal(JSON.parse(row.value).state, "released");
   const calls = [];
   await releasePending(store, async ({ resource }) => {
     calls.push(resource.id);
@@ -389,6 +399,52 @@ test("a surviving GPU keeps the shared deadline when a peer closes", async t => 
   assert.deepEqual(await commands(), ["resource_release"]);
 });
 
+for (const handoff of [false, true]) test(handoff ? "claim fencing releases an unsettled start" : "peer closure keeps an unsettled start in the quote", async t => {
+  const { store, claim, commands, observe } = await setup(t, { count: 2 });
+  const check = (owner, requestId, request) => store.gpuDeadlines.reconcile(runId, releaseStart(), undefined,
+    request && { request, room: reading(request, 1000000) },
+    requestId && { epoch: owner.epoch, provider: "example", requestId, type: "h100", count: 1 });
+  const first = await check(claim, "first");
+  assert.ok((await check(claim, "first", first.request)).allowed);
+  await store.computerIntervals.ended("example", "gpu-0", T0);
+  if (handoff) {
+    await store.computerIntervals.ended("example", "gpu-1", T0);
+    await store.release(claim);
+    assert.ok(await store.claim(runId, "next", { leaseMs: 30000 }));
+    await check();
+    assert.deepEqual(await commands(), ["resource_release"]);
+  } else {
+    await observe();
+    await check();
+    const { request } = await check(claim, "second");
+    assert.deepEqual(request.resources.map(r => r.resource_id), ["gpu-1", "first", "second"]);
+    assert.ok(!(await check(claim, "second", request)).allowed);
+  }
+});
+
+for (const cause of ["abort", "expiry"]) test("pre-dispatch " + cause + " frees the committed candidate", async t => {
+  const { store, claim, watch, timer, commands, host } = await setup(t, { count: 0 });
+  let calls = 0;
+  const provider = gpuGuard({ async create() { calls++; return { ok: false, error: { code: "denied" } }; } }, store, claim, "example");
+  await watch();
+  const start = signal => provider.create({ gpu: { type: "h100", count: 1 } }, { requestId: "attempt", signal });
+  const abort = new AbortController();
+  const now = timer.now;
+  host.readRoom = async request => {
+    if (cause === "abort") abort.abort();
+    else timer.now = () => T0 + 54000;
+    return reading(request);
+  };
+  assert.equal((await start(abort.signal)).error.code, "refused");
+  assert.equal(calls, 0);
+  timer.now = now;
+  host.readRoom = async request => reading(request);
+  assert.equal((await start()).error.code, "denied");
+  assert.equal(calls, 1);
+  await timer.advance(54000);
+  assert.deepEqual(await commands(), []);
+});
+
 test("a definite refusal frees admission but an ambiguous timeout holds it", async t => {
   const { store, claim, watch, timer, commands, observe } = await setup(t, { count: 0 });
   let calls = 0;
@@ -406,11 +462,16 @@ test("a definite refusal frees admission but an ambiguous timeout holds it", asy
   assert.equal(calls, 3);
 });
 
-for (const ended of [true, false]) test(ended ? "final runs release without reopening" : "unpriced intervals release at startup", async t => {
-  const { store, watch, claim, commands, timer, open } = await setup(t, { count: 0 });
-  await open("unknown", ended ? 1 : null);
+for (const [mode, ended] of [
+  ["final", true], ["unpriced", false], ["missing initial cut", true], ["no cuts", true],
+  ["missing initial cut", false], ["no cuts", false],
+]) test("verified release for " + mode + (ended ? " before purge" : " while running"), async t => {
+  const { store, watch, claim, commands, timer, open, tx } = await setup(t, { count: 0 });
+  await open("unknown", mode === "unpriced" ? null : 1);
+  if (ended) await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  if (mode === "no cuts") await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
+  if (mode === "missing initial cut") await tx.run("DELETE FROM usage_cuts WHERE run_id = ? AND sequence = 0", runId);
   if (ended) {
-    await store.runs.update(claim, { state: "ended", costUsd: 0 });
     await assert.rejects(store.runs.purge(runId, { meters: null, spend: { usd: 0 } }), /pending provider releases/);
   }
   await watch();
@@ -426,7 +487,7 @@ for (const ended of [true, false]) test(ended ? "final runs release without reop
 });
 
 test("GPU admission fences the claim, lease and stop, and counts every device", async t => {
-  const { store, file, claim, clock, open } = await setup(t, { count: 0 });
+  const { store, tx, claim, clock, open } = await setup(t, { count: 0 });
   await open("pair", 2);
   const check = (epoch, update) => store.gpuDeadlines.reconcile(runId, releaseStart(), undefined, update,
     { epoch, provider: "example", requestId: "new", type: "h100", count: 1 });
@@ -434,8 +495,6 @@ test("GPU admission fences the claim, lease and stop, and counts every device", 
   assert.equal(request.resources.length, 3);
   const update = { request, room: reading(request, 1000000) };
   assert.equal((await check(claim.epoch + 1)).request, undefined);
-  const tx = await raw(file);
-  t.after(() => tx.close());
   await tx.run("UPDATE runs SET claimed_until = ? WHERE id = ?", clock.now, runId);
   assert.equal((await check(claim.epoch)).request, undefined);
   await tx.run("UPDATE runs SET claimed_until = ? WHERE id = ?", claim.until, runId);
