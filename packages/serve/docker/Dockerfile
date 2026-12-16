@@ -368,7 +368,11 @@ RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
         -Wl,--wrap=setrlimit,--wrap=alarm,--wrap=av_max_alloc,--wrap=fread \
         libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
         -lm -pthread -o limits || exit 1; \
-      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73; \
+      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73 || exit 1; \
+      if [ "$TARGETARCH" = amd64 ]; then \
+        rc=0; CHECK_COMPAT_ARCH=1 ./limits </dev/null || rc=$?; \
+        test "$rc" = 159; \
+      fi; \
     fi
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2

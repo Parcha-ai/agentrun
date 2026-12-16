@@ -134,21 +134,26 @@ test("only clean audio asks for decoded M4A samples and keeps uncertain lengths 
   const rate = { unit: "minutes", unitPrice: 0.0125 };
   let reads = 0;
   const media = async () => { reads++; return input; };
-  for (const [report, want] of [["60.250000", 1], ["119.900000", 2], ["120.400000", 2], ["122.000000", 3], ["180.000000", 3], ["180.100000", null], ["unknown", null]]) {
+  for (const [report, want] of [["0.400000", 1], ["60.250000", 1], ["119.900000", 2], ["120.400000", 2], ["122.000000", 3], ["180.000000", 3], ["180.100000", null], ["unknown", null]]) {
     binary = await reader(t, `console.log("${report}")`);
     const quote = await falQuote(model, job, rate, { media });
     assert.equal(quote.words.startsWith("estimated:"), want === null, report);
     assert.equal(quote.units, want ?? 30);
     assert.equal(quote.usd, want === null ? 0.375 : Number((want * 0.0125).toFixed(6)));
   }
-  assert.equal(reads, 7);
-  assert.equal(runs, 7);
+  assert.equal(reads, 8);
+  assert.equal(runs, 8);
   binary = await reader(t, 'console.log("122.000000")');
   const price = async () => ({ structuredContent: { prices: [{ endpoint_id: model, unit: "minutes", unit_price: 0.0125, currency: "USD" }] } });
   const quote = await falMeter({ media }).quote("run_model", { endpoint_id: model, input: job }, price, new AbortController().signal);
   assert.equal(quote.holdUsd, 0.0375);
-  await falQuote("fal-ai/elevenlabs/speech-to-text", job, { unit: "minutes", unitPrice: 0.03 }, { media });
-  assert.equal(runs, 8, "no decoder for other models");
+  // OmniHuman reads the same audio input, but only Clean Audio can use the sample reader.
+  const before = reads;
+  const other = await falQuote("fal-ai/bytedance/omnihuman", { ...job, image_url: "https://v3b.fal.media/files/b/x/face.png" }, { unit: "seconds", unitPrice: 0.14 }, { media });
+  assert.equal(reads, before + 1);
+  assert.ok(other.words.startsWith("estimated:"), other.words);
+  assert.equal(other.usd, 4.34);
+  assert.equal(runs, 9, "no decoder for other models");
 
   const copied = "https://v3b.fal.media/files/b/up/input.m4a";
   const uploads = [];

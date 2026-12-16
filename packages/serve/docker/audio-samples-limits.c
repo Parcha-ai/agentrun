@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -37,7 +38,22 @@ size_t __wrap_fread(void *ptr, size_t size, size_t count, FILE *stream) {
     if (stream != stdin) return __real_fread(ptr, size, count, stream);
     if (limits != 15 || !alarm_seconds || alarm_seconds > 6 ||
         !allocation || allocation > 16 * 1024 * 1024) _exit(2);
-    // A harmless call outside the allowlist must already be refused.
+    // Invalid arguments keep the denial checks inert even without a filter.
     if (syscall(SYS_getppid) != -1 || errno != EPERM) _exit(3);
+    if (syscall(SYS_socket, -1, -1, 0) != -1 || errno != EPERM) _exit(4);
+    if (syscall(SYS_openat, -1, "", 0, 0) != -1 || errno != EPERM) _exit(5);
+    if (syscall(SYS_execve, "", NULL, NULL) != -1 || errno != EPERM) _exit(6);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (page == MAP_FAILED || munmap(page, 4096)) _exit(7);
+    if (mmap(NULL, 4096, PROT_READ | PROT_EXEC, flags, -1, 0) != MAP_FAILED || errno != EPERM) _exit(8);
+    if (mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0) != MAP_FAILED || errno != EPERM) _exit(9);
+#if defined(__x86_64__)
+    if (getenv("CHECK_COMPAT_ARCH")) {
+        // An invalid call through the compatibility ABI must end in SIGSYS.
+        __asm__ volatile ("int $0x80" : : "a" (-1) : "memory", "cc");
+        _exit(10);
+    }
+#endif
     _exit(73);
 }
