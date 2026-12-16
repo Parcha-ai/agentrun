@@ -123,7 +123,11 @@ async function job(t, ready, mode = "ok", child) {
       session: { ...base.session, tools: [{ ...base.session.tools[0], call }] },
     };
   }, { now: () => now });
-  const start = (store, name) => startRunner({ store, createLoop, name, ...STEADY_LEASE, pollMs: 10, commandPollMs: mode === "cancel-between" ? 60_000 : 20 });
+  // Simulate a lost command notification. The result read and save must check for a cancel
+  // in the store even if the runner's next periodic command poll is still a minute away.
+  const missedWake = ["cancel-between", "cancel-result", "cancel-save"].includes(mode);
+  if (missedWake) db.runners[0].watchCommands = () => () => {};
+  const start = (store, name) => startRunner({ store, createLoop, name, ...STEADY_LEASE, pollMs: 10, commandPollMs: missedWake ? 60_000 : 20 });
   const runner = start(db.runners[0], "runner-a");
   let successor;
   if (child) {
