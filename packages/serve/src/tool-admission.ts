@@ -34,6 +34,7 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  onDeliveryFailure?: (error: unknown) => void;
   rememberDecision?: (id: string) => Promise<void>;
 }
 
@@ -198,7 +199,8 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     throw error;
   } finally {
     if (owner) owners.delete(c.decision_id);
-    await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    const failure = await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    if (failure) options.onDeliveryFailure?.(failure.error);
   }
 }
 
@@ -217,13 +219,15 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHos
   for (const event of await journal.pending(key)) {
     if (blocked.has(event.call_id) || (callIds && !callIds.includes(event.call_id))) continue;
     try {
-      const ack = await host.toolOutcome(event, signal);
+      const ack = await host.toolOutcome(event, signal).catch(async error => {
+        if (event.outcome === "unsent" && error?.status === 409) await journal.rejectRetirement(event);
+        throw error;
+      });
       if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
       await journal.ack(event);
     } catch (error) {
       if (error instanceof Error && "status" in error && typeof error.status === "number"
         && error.status >= 400 && error.status < 500) {
-        if (event.outcome === "unsent" && error.status === 409) await journal.rejectRetirement(event);
         await journal.parkOutcome(event, error.status);
       }
       if (!blocked.size || (error instanceof Error && "status" in error && error.status === 403)) failure = error;

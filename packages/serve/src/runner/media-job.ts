@@ -129,7 +129,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
       try { return await reconcile(job, intent); }
       catch (error) {
         signal.throwIfAborted();
-        if (error instanceof Error && error.message === "tool receipt conflict") throw error;
+        if (error instanceof Error && (error.message === "tool receipt conflict" || ("status" in error && error.status === 403))) throw error;
         return undefined;
       }
     };
