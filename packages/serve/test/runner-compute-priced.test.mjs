@@ -20,7 +20,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { Agent37Provider } from "@parcha/agentrun-computer/agent37";
 import { API_URL, fakeRest, KEY, keyPair, PROXY } from "../../computer/test/fake-agent37.mjs";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { closeOpenSessions, hostTools, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 
 // No host model setting or model key from this process reaches the runs below: their model is the loopback gateway's.
@@ -39,6 +39,8 @@ const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { HOST_CALL_STOP_MS } = await import("@parcha/agentrun-kernel");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -101,8 +103,10 @@ function fauxVendor() {
 }
 
 /** run-1 on a priced faux desktop, run by a runner on the pi spec with a scripted model that answers at once, until it
- *  rests (within `ms`); `patch` changes the vendor first, and `spec` is the sizes its create asks. Its row and vendor. */
-async function pricedRun(t, { patch = () => {}, ms = 60_000, env = PRICES, spec = { cpus: 2, memoryMb: 4096 } } = {}) {
+ *  rests (within `ms`); `patch` changes the vendor first, and `spec` is the sizes its create asks. `script` is the
+ *  model's, `tools` host tools beside the run's own (the conformance suite's form), and a person's stop is sent once
+ *  `stopWhen()` holds. Its row and vendor, and when the stop was sent and the run rested (ms since the epoch). */
+async function pricedRun(t, { patch = () => {}, ms = 60_000, env = PRICES, spec = { cpus: 2, memoryMb: 4096 }, script = [{ say: "done" }], tools, stopWhen } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-compute-priced-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -116,20 +120,28 @@ async function pricedRun(t, { patch = () => {}, ms = 60_000, env = PRICES, spec 
   await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: { kind: "desktop", provider: "faux-desktop" }, tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   await server.flush?.();
-  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ say: "done" }], []), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
+  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, []), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const vendor = fauxVendor();
   patch(vendor);
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", ...spec }), check: { readBackOf } };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
+      const built = await adapterRunSpecFromLaunch(given, run, deps, claim);
+      if (!tools) return built;
+      // The test's own tools are allowed: the run's gate knows only the revision's.
+      const gate = Object.assign((call, ...rest) => (call.tool in tools ? "allow" : built.gate(call, ...rest)), built.gate);
+      return { ...built, gate, session: { ...built.session, tools: [...built.session.tools, ...hostTools(tools)] } };
+    }) : undefined) }),
   });
+  let stoppedAt;
   const row = await until(async () => {
+    if (stopWhen && stoppedAt === undefined && stopWhen()) (stoppedAt = Date.now()), await sendCommand(server, RUN, { kind: "stop", body: {} });
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
   }, "the run rests", ms);
-  return { server, vendor, row };
+  return { server, vendor, row, stoppedAt, restedAt: Date.now() };
 }
 
 test("a priced computer whose connect fails after its create is deleted, and the run fails in its words: its setup never waits on a cap that will not come (#3338 review)", { timeout: 120_000 }, async (t) => {
@@ -175,6 +187,42 @@ test("a run on a priced computer runs (its computer is made before the cap can j
   const [interval] = await server.computerIntervals.forRun(RUN);
   assert.ok(interval.bookedMs > 0, "its interval says how much was booked");
   assert.ok(Math.abs(lines[0].usd - 2 * 0.01 * (interval.bookedMs / 1000)) < 1e-9, "the vCPU line is 2 vCPUs at $0.01 for the booked seconds");
+});
+
+// A stop with a host call still out (a paid call reading back what it was charged) waits for the call, so the computer is
+// held that much longer. Its time is booked once, through the run's end and no further: the interval's booked
+// seconds are within the span from its start to the run's rest, and the end's cost holds them all.
+test("a person's stop with a host call out holds the computer until the call settles: its time is booked once, through the end and no further", { timeout: 120_000 }, async (t) => {
+  const WINDS_DOWN_MS = 4_000;
+  let out = false;
+  const tools = { lookup: { name: "lookup", replaySafe: false, run: async (_args, signal) => {
+    out = true;
+    await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
+    // Told to stop, it reads back what it was charged before it settles, as monid does.
+    await new Promise((resolve) => setTimeout(resolve, WINDS_DOWN_MS));
+    return "stopped, its charge read";
+  } } };
+  const { server, row, stoppedAt, restedAt } = await pricedRun(t, { script: [{ call: "lookup" }, { say: "done" }], tools, stopWhen: () => out, ms: 90_000 });
+  assert.ok(stoppedAt !== undefined && row.state !== "ended", `stopped with its call out: ${JSON.stringify(row)}`);
+  const took = restedAt - stoppedAt;
+  assert.ok(took >= WINDS_DOWN_MS - 250 && took < HOST_CALL_STOP_MS + 2_000, `the stop waited for the call, within the bound: ${took} ms`);
+  const intervals = await server.computerIntervals.forRun(RUN);
+  assert.equal(intervals.length, 1, "one computer");
+  const [interval] = intervals;
+  // Booked once, through the run's rest and no further: at most the span from the computer's start to the run's rest,
+  // and at least through the call's wind-down after the stop.
+  const span = restedAt - interval.startedAt;
+  assert.ok(interval.bookedMs <= span, `booked at most from its start to the run's rest, once: ${interval.bookedMs} of ${span} ms`);
+  assert.ok(interval.bookedMs >= stoppedAt + WINDS_DOWN_MS - interval.startedAt - 1_000, `booked through the call's wind-down: ${interval.bookedMs} ms`);
+  const usage = await runUsageOverStore(server, RUN);
+  const lines = usage.lines.filter((line) => line.meter === "compute_time");
+  assert.ok(Math.abs(lines[0].usd - 2 * 0.01 * (interval.bookedMs / 1000)) < 1e-9, "the vCPU line is the booked seconds, once");
+  assert.ok(Math.abs(lines.reduce((sum, line) => sum + line.usd, 0) - row.costUsd) < 1e-9, "the end's cost holds every booked second");
+  // Nothing is booked after the end.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const [later] = await server.computerIntervals.forRun(RUN);
+  assert.equal(later.bookedMs, interval.bookedMs, "no second booked after the end");
+  t.diagnostic(`computer: started to rest ${span} ms, booked ${interval.bookedMs} ms; stop to rest ${took} ms`);
 });
 
 test("a run on a computer whose resources the operator priced at $0 reads $0 on its compute lines, never unpriced (#3338 review)", { timeout: 120_000 }, async (t) => {

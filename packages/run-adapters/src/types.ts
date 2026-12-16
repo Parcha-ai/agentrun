@@ -33,6 +33,14 @@ export interface ToolImage {
 export const HOST_RESULT_MAX_CHARS = 120_000;
 
 /**
+ * How long a harness's end waits for the host calls still running in it once they were told to stop (their signal
+ * aborted): a stop, an interrupt, a close. A paid call told to stop may read back what its provider charged before it
+ * settles (monid reads a stopped run for up to 15 s), so an end that let it go sooner would leave it unbooked. A call
+ * still running past this is let go. No wait at all when no call is running.
+ */
+export const HOST_CALL_STOP_MS = 20_000;
+
+/**
  * The error a turn ends with when its provider stopped the answer on its content filter (Anthropic's `refusal` stop, an
  * OpenAI answer `incomplete` for `content_filter`): a harness's model proxy reads the stop in the answer it passes
  * (`ProviderPolicy.filtered`) and the harness halts the turn with this text at once, so its CLI never asks for the refused
