@@ -1835,7 +1835,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
           const step = pending.figures?.step;
           const cap = capNow();
-          if (!step || cap === undefined || pending.figures?.allowance) return pending;
+          if (spec.runCap.turnBudget || !step || cap === undefined || pending.figures?.allowance) return pending;
           const beside = await capSessions.beside();
           if (beside === null) return pending;
           let spent = beside;
@@ -2502,7 +2502,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const chats = new Map<number, ReturnType<RunTrace["request"]>>();
         const counted: typeof port = {
           // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
-          measures: () => capNow() !== undefined,
+          measures: () => spec.runCap.turnBudget !== undefined || capNow() !== undefined,
           beforeRequest: async (request) => {
             requireAdmission();
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
@@ -2885,7 +2885,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Its allowances the same way (allowancesNowOf: the same raise's, else the launch's from the spec).
         if (spec.cap) {
           const entries = await entriesOf(gate.journal, root.id, context);
-          raisedCapUsd = capNowOf(spec.cap.capUsd, entries) ?? raisedCapUsd;
+          // The park rule can name the guard even without a run cap.
+          // Only an explicit launch cap can be restored or raised.
+          const launched = spec.runCap.turnBudget ? spec.runCap.capUsd() : spec.cap.capUsd;
+          raisedCapUsd = capNowOf(launched, entries) ?? raisedCapUsd;
           raisedAllowances = allowancesNowOf(entries) ?? raisedAllowances;
           // Its ceiling and its model key the same way (ceilingNowOf, keyNowOf: the same raise's, else the launch's).
           raisedCeiling = { usd: ceilingNowOf(spec.runCap?.ceilingUsd?.(), entries) };

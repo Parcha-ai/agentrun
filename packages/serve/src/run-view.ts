@@ -287,7 +287,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
 
 /** An `agentrun.budget` entry's data: the pending budget the kernel cap parked the run with (parkOf), and the cap's words
  *  as the run row's summary says them. */
-type BudgetEntry = { pending: { kind: "budget"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance }; words: string; node?: string | null };
+type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance }; words: string; node?: string | null };
 /** On a run with allowances, what the refused step could draw (the kernel's PendingAllowance). */
 export type BudgetAllowance = { provider: string | null; allowance_left_usd: number | null; pool_left_usd: number };
 
@@ -371,14 +371,16 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   const p = mark.pending;
   const cap = run.meta.max_cost_usd ?? p.cap_usd;
   const held = p.held_usd ?? 0;
+  const ceiling = p.ceiling ?? Infinity;
+  const offer = p.limit !== "guard" && cap < ceiling && (p.least_cap_usd ?? 0) <= ceiling;
   const figures = p.spent_usd !== undefined && p.needs_usd !== undefined
-    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), suggested_cap_usd: suggestedCap(cap, p.spent_usd + held, p.needs_usd) }
+    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), ...(offer ? { suggested_cap_usd: Math.min(ceiling, suggestedCap(cap, p.spent_usd + held, p.needs_usd)) } : {}) }
     : {};
   // On a run with allowances, what the refused step could draw, as the park recorded it; a park written before it was kept
   // has none.
   const allowance = p.allowance ? { allowance: p.allowance } : {};
   // A workflow's pause names the node whose step waits (null when not known); an agentic run's names none.
-  return { kind: "budget", cap_usd: cap, ...figures, ...allowance, said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt, ...(mark.node !== undefined ? { node: mark.node } : {}) };
+  return { kind: "budget", ...(p.limit && { limit: p.limit }), cap_usd: cap, ...figures, ...allowance, said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt, ...(mark.node !== undefined ? { node: mark.node } : {}) };
 }
 
 /** The metadata the status and pending views read from the store projection. */
@@ -539,7 +541,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
 export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
   const last = meaningful(rows);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;

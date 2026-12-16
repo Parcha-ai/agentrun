@@ -69,6 +69,8 @@ export interface RunSessions {
 }
 
 export interface RunBookingOptions {
+  /** Include the journal identity when reconciling local holds with a saved cut. */
+  readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
   reports?: PendingCharges;
   /** Whether the run has parked (a step refused for room it could not wait for, a paid call's refusal): a request waiting
@@ -205,6 +207,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         admitted.set(idOf(request.key, request.turn), {
           at: Date.now(),
           key: request.key,
+          ...(options.identifyFlights ? { usageId: JSON.stringify([request.key, request.turn]) } : {}),
           turn: request.turn,
           model: request.model,
           ...(request.inputTokensMax === undefined ? {} : { inputTokensMax: request.inputTokensMax }),

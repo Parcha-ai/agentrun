@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { prepareLaunch } from "../dist/runs-over-store.js";
+
+function prepare(maxCostUsd, overrides, options = { features: { turn_budget_v1: true } }) {
+  const revision = { id: "r", agentId: "a", kind: "agentic", body: {
+    instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, maxCostUsd,
+  } };
+  const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
+  const deps = {
+    runFeatures: options.features,
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
+    inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
+    runnable: async () => undefined, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
+    serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
+    mediaReady: async () => true,
+  };
+  return prepareLaunch(deps, entry, { host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
+}
+
+test("the tighter explicit cap wins only on protected launches", async () => {
+  assert.equal((await prepare(5, { max_cost_usd: 8 }, {})).launch.maxCostUsd, 8);
+  assert.equal((await prepare(5, { max_cost_usd: 8 })).launch.maxCostUsd, 5);
+  assert.equal((await prepare(8, { max_cost_usd: 5 })).launch.maxCostUsd, 5);
+  assert.equal((await prepare(8, {})).launch.maxCostUsd, 8);
+  assert.equal((await prepare(undefined, {})).launch.maxCostUsd, undefined);
+});
+
+test("a protected launch rejects any explicit amount above the guard", async () => {
+  for (const [limit, body] of [
+    [1000.000001, {}], [1, { max_cost_usd: 1000.000001 }],
+    [undefined, { limits: { time_usd: 500, other_usd: 500.000001 } }],
+    [undefined, { max_cost_usd: 2, ceiling_usd: 1001 }],
+  ]) await assert.rejects(prepare(limit, body), { status: 422 });
+  assert.equal((await prepare(undefined, { max_cost_usd: 1000 })).launch.maxCostUsd, 1000);
+});
+
+test("a protected inline media program needs no invented cap", async () => {
+  const media_program = { version: 1, language: "javascript", code: "return 42" };
+  const options = { ownModelKey: true, agentless: { media: true } };
+  await assert.rejects(prepare(undefined, { media_program }, options), { status: 422 });
+  const { launch } = await prepare(undefined, { media_program }, { ...options, features: { turn_budget_v1: true } });
+  assert.equal(launch.maxCostUsd, undefined);
+  assert.deepEqual(launch.mediaProgram, media_program);
+});
+
+test("split amounts are summed in micros before comparing with the definition", async () => {
+  const split = { limits: { time_usd: 0.1, other_usd: 0.2 } };
+  assert.equal((await prepare(0.3, split)).launch.maxCostUsd, 0.3);
+  await assert.rejects(prepare(0.299999, split), { status: 422 });
+});
+
+import { ratedTurn } from "../dist/turn-budget.js";
+
+// The host rounds the provider charge once and applies any per-call floor.
+// The snapshot carries the resulting integer amounts, never a wallet or a rate card.
+function rated(actual, pending = 0, rate = 2) {
+  const common = { turnId: "active", provider: "example" };
+  const cut = {
+    ...common,
+    lines: [{ ...common, billable: true, providerMicros: actual }],
+    unmatched: [{ ...common, reservedProviderMicros: pending }],
+  };
+  return ratedTurn(cut, { rates: { example: rate } });
+}
+
+test("87.086 units at 21400 micros have a higher admission bound than the settled charge", () => {
+  assert.equal(rated(0, 1_863_641).turnMicros, 3_727_282);
+  assert.equal(rated(1_863_640).spentMicros, 3_727_280);
+  assert.equal(rated(1, 0, 1.1).spentMicros, 2);
+});
+
+test("correction across a per-call floor consumes only the difference of the two rated amounts", () => {
+  const before = rated(20_000 + 30_000);
+  const after = rated(60_000);
+  assert.equal(before.runMicros, 100_000);
+  assert.equal(after.runMicros - before.runMicros, 20_000);
+});
+
+import { budgetOf } from "../dist/run-view.js";
+import { turnPolicy } from "../dist/runner/turn-limits.js";
+
+test("the guard never offers a raise and the definition still binds at application", () => {
+  for (const [maxCostUsd, limit, ceiling] of [[undefined, "guard", undefined], [5, "user", 6], [5, "user", 10]]) {
+    const policy = turnPolicy({ features: { turn_budget_v1: true }, maxCostUsd }, { maxCostUsd: ceiling });
+    const cap = maxCostUsd ?? 1000;
+    const refusal = { message: "No room.", forGood: false, figures: { spentUsd: cap, needsUsd: 2, leastCapUsd: cap + 2 } };
+    const park = policy.park(refusal, cap);
+    const pending = budgetOf([{ kind: "agentrun.budget", data: park }], { meta: {}, rows: [] });
+    assert.equal(pending.limit, limit);
+    assert.equal(pending.suggested_cap_usd !== undefined, ceiling === 10);
+    assert.ok(policy.checkRaise({ capUsd: cap }, 1000.000001).refused);
+    if (ceiling === 6) assert.ok(policy.checkRaise({ capUsd: cap }, 7).refused);
+    if (ceiling === 10) assert.ok(policy.checkRaise({ capUsd: cap }, 7).raised);
+  }
+});
+
+import { privateBudget } from "../dist/turn-limits.js";
+
+test("protected budget pauses express the binding amount in whole micros", () => {
+  const pending = (limit, cap) => privateBudget(budgetOf([{ kind: "agentrun.budget", data: {
+    pending: { kind: "budget", limit, cap_usd: cap, spent_usd: cap, needs_usd: 1, least_cap_usd: cap + 1 },
+    words: "Waiting.",
+  } }], { meta: {}, rows: [] })).pending;
+  const user = pending("user", 5);
+  assert.equal(user.cap_micros, 5_000_000);
+  assert.equal(user.spent_micros, 5_000_000);
+  assert.equal(user.suggested_cap_micros, Math.round(user.suggested_cap_usd * 1e6));
+  const guard = pending("guard", 1000);
+  assert.equal(guard.spent_micros, 1_000_000_000);
+  assert.ok(!("suggested_cap_micros" in guard));
+  assert.ok(!("cap_micros" in pending(undefined, 5)));
+});
+
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+
+test("the runner cannot spend past the guard while current holds are absent from the cut", async () => {
+  let row;
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+  };
+  let turn = { guardUsd: 1000, turnId: "second", spentUsd: 998, heldUsd: 0, earlierUsd: 500, earlierHeldUsd: 0 };
+  const claim = (epoch) => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
+    undefined, undefined, undefined, async () => turn).over(undefined);
+  const step = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+  const booking = claim(2);
+  await booking.admit(step("open", 2));
+  await assert.rejects(booking.admit(step("too much", 0.000001)), { name: "CapRefusal" });
+  await booking.settle("open", 2);
+  turn = { ...turn, spentUsd: 1000 };
+  await assert.rejects(claim(3).admit(step("reclaimed", 1)), { name: "CapRefusal" });
+  turn = { ...turn, turnId: "third", spentUsd: 0, earlierUsd: 1500 };
+  await claim(4).admit(step("fresh", 1000));
+});

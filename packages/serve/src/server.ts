@@ -1,3 +1,4 @@
+import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
@@ -4323,7 +4324,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createMediaRun": {
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        const answer = await startMedia(req, call, runStartBody);
+        const answer = await startMedia(req, call, runStartBody, readyRunFeatures.turn_budget_v1);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {
@@ -4351,6 +4352,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
+          const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
+          if (extra.length) throw invalid(extra);
+          if (!byHost(req)) throw new ApiError("forbidden", "A protected raise requires the host.");
+          if (!body.expected_turn_id) throw invalid([{ field: "expected_turn_id", reason: "missing", message: "Name the current turn." }]);
+          const result = await keyedMessage(store, req, id, body, Boolean(options.apiOnly),
+            key => raiseTurn(store, id, body, key!, needRun, knownProviders, runStatusState), "raise");
+          return send(res, result.status, result.body, result.headers);
+        }
         const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
         // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the

@@ -1,3 +1,4 @@
+import { turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
 // they are (Codex's own; `agentrun pi`'s for pi).
@@ -713,7 +714,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               keys: () => (paidConversation === undefined ? [PANE_SESSION] : [PANE_SESSION, TOOL_SESSION]),
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
-            const cap = runCap({ sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...turnAdmission(launch, host.store, claim), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();

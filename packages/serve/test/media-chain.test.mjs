@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, guarded = false } = {}) {
   const { store, dir, clock } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -262,6 +262,10 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     mediaProgram: { version: 1, language: "javascript", code: twice },
   });
   const launch = readLaunchBody(body);
+  if (guarded) {
+    launch.features = { turn_budget_v1: true };
+    store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+  }
   assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
   assert.deepEqual(body.media_place, { mode: "runner" });
   assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
@@ -313,6 +317,9 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: Promise.resolve(), signal: controller.signal,
     });
+    if (guarded) for (const row of await store.commands(id, 0)) {
+      if (row.kind === "raise" && row.takenAt === null) await loop.command(row);
+    }
     const answer = loop.start(claim);
     if (command) await loop.stop({ kind: "command", commandId: command.id, cancel: true });
     return answer;
@@ -323,7 +330,12 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
     clock.now = end.wakeAt + 1;
   }
-  return { start, release, calls, steps, clock, queue: () => { queued = true; }, complete: () => { queued = false; },
+  return { start, release, calls, steps, clock,
+    async raise(capUsd) {
+      await store.release(claim, { state: "parked" });
+      await store.command(id, { kind: "raise", body: { capUsd } });
+    },
+    queue: () => { queued = true; }, complete: () => { queued = false; },
     row: () => store.runs.get(id), entries: () => journalEntries(store.readJournal(id), BACKGROUND_CONTEXT) };
 }
 
@@ -929,4 +941,22 @@ test("a media run whose output is refused fails as the platform's, its run error
   assert.equal(lines.length, 1, JSON.stringify(lines));
   assert.match(lines[0], /^media run run-1 failed: cause=platform kind=output_unsaved error=Error: fal finished this media job.* unsaved=\["refused: not saved: fal says it is application\/x-unknown/);
   assert.doesNotMatch(lines[0], /https?:|cdn\.example| at=/);
+});
+
+
+test("protected media waits for a raise and rechecks only the proven unsent job", async (t) => {
+  const f = await durable(t, 0.15, { guarded: true });
+  await f.release(await f.start());
+  const pause = await f.start();
+  assert.equal(pause.state, "parked", JSON.stringify(pause));
+  assert.equal(f.steps.length, 1);
+  const mark = (await f.entries()).find(e => e.kind === "agentrun.budget");
+  assert.equal(mark.data.pending.limit, "user");
+  assert.equal(mark.data.pending.spent_usd, 0.125);
+  await f.raise(0.30);
+  await f.release(await f.start());
+  assert.equal((await f.start()).state, "ended");
+  assert.equal(new Set(f.steps).size, 2);
+  assert.equal(f.steps.length, 2);
+  assert.equal((await f.row()).costUsd, 0.25);
 });

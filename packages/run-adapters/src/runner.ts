@@ -135,7 +135,7 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
  *  one. `stays`: a hold-only step (ModelRequest.paid.hold, a browser session's reserve), let go only when its holder says,
  *  never by settling on its own, or a pending step (ModelRequest.paid.pending), settled only by a later call: no request
  *  waits for it. `chargedBy`: on a run with allowances, who charges for it, whose allowance its hold counts against. */
-export type InFlight = { turn: number; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
+export type InFlight = { turn: number; usageId?: string; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
 /** A host's admission: what it holds for the request (`holdUsd`), and the most output tokens, thinking included, it may
  *  be sent with (`outputTokensMax`, what is left of a cap can buy), which its ticket carries to the model proxy. A
  *  request its client stops part way (`ModelUsage.stoppedAfterBytes`), its cost unknown, counts at `stoppedUsd` of what

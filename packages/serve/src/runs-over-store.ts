@@ -1,3 +1,4 @@
+import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
@@ -1289,9 +1290,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (undeclared.length) throw invalid(undeclared);
   // The run's own cap, else the agent's default: the caller chose its own.
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
-  const cap = capOfBody(body) ?? rbody.maxCostUsd;
+  const protectedTurn = !!hostScope && deps.runFeatures?.turn_budget_v1 === true;
+  const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
   if (mediaProgram) {
-    if (!ownModelKey || cap === undefined) {
+    if (!ownModelKey || (cap === undefined && !protectedTurn)) {
       throw invalid([{ field: "media_program", reason: "not_allowed", message: "A media program requires a run key and a spending cap." }]);
     }
     if (!await deps.mediaReady?.()) throw new ApiError("unavailable", "Media programs require live runners on this build with a working script jail.");
@@ -1427,7 +1429,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(limits ? { limits } : {}),
     // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
     // room answers the agent, and the run goes on.
-    ...(body.raises === "never" ? { raises: "never" as const } : {}),
+    ...(!protectedTurn && body.raises === "never" ? { raises: "never" as const } : {}),
     // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
     // checked with the body's fields).
     ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),

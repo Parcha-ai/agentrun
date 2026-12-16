@@ -16,7 +16,7 @@ import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX,
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
-import { consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
+import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { TurnConflict } from "../store.js";
 import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -1854,6 +1854,11 @@ class SqliteStore implements Store, LeaseStore {
 
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
+      turnBudget: async (claim) => {
+        // Rating loads the model catalog, which itself uses the store.
+        const { readClaimBudget } = await import("../turn-limits.js");
+        return db.transaction((tx) => readClaimBudget(tx, claim, now));
+      },
       create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace, pane, fetchGroup }, launch, initialSetting) => {
         // sign_in_handed is not written here: the runner writes it at its claim (runs.update under the epoch fence).
         const labelled = labelsColumn(labels);
@@ -3952,20 +3957,35 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt }: CommandWrite = {}): Promise<Command> {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, turnRaise }: CommandWrite = {}) {
+    if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
+    const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
-      if (receipt) await reserveReceipt(tx, receipt, this.#now);
+      if (slot) await reserveReceipt(tx, slot, this.#now);
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       if (after) {
         // Number: Postgres answers a bigint as text.
         const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, after.kind);
         if (Number(newest?.id ?? 0) !== after.id) throw new CommandRaced(runId, after.kind);
       }
+      if (kind === "raise") {
+        await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+        const head = await readUsageHead(tx, runId);
+        if (head?.turnBudgetV1 || turnRaise) {
+          if (!head?.turnBudgetV1 || head.turnId !== turnRaise?.expectedTurnId ||
+              turnRaise.key.scope !== turnScope(runId) || turnRaise.key.lifetimeMs !== null ||
+              !await tx.get(`SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND state = ? AND NOT EXISTS
+              (SELECT 1 FROM commands WHERE run_id = ? AND kind IN ('stop','cancel') AND refused IS NULL AND taken_at IS NULL)`,
+              runId, turnRaise.epoch, turnRaise.state, runId)) throw new TurnConflict();
+          const cut = await advanceUsageControl(tx, runId, head.turnId);
+          receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
+        }
+      }
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt && kind !== "raise" ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
         params: [kind, json(body), this.#now(), runId],
         expect: { kind: "final", runId },
       });
@@ -3973,9 +3993,9 @@ class SqliteStore implements Store, LeaseStore {
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
       if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
-    }, receipt ? { full: true } : {});
+    }, slot ? { full: true } : {});
     wakeCommands(this.where, { runId, what: "written" });
-    return commandOf(result.rows[0] as CommandRecord);
+    return { ...commandOf(result.rows[0] as CommandRecord), ...(turnRaise && receipt && { acknowledgement: receipt.answer }) };
   }
 
   watchCommands(listener: (event: { readonly runId: string; readonly what: "written" | "answered" | "queued" }) => void): () => void {

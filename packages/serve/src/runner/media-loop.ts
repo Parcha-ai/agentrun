@@ -1,3 +1,6 @@
+import { foldCapRaiseState } from "./cap-raise-state.js";
+import { GUARD_USD } from "../turn-limits.js";
+import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // A media run owns a normal claim and tool session. It never starts a model session.
 // Pending jobs return the claim to the runner's ordinary wake_at queue.
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -12,15 +15,15 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
-import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
+import { MediaBudget, recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
 import { servedProviderOfHost } from "../model-charger.js";
 import { absorbedProviders } from "../prices.js";
 import type { RunLaunch } from "../run-launch.js";
-import { rateOfLimits } from "../run-limits.js";
+import { limitsNowOf, rateOfLimits } from "../run-limits.js";
 import { inLogOrder } from "../store-reads/journal.js";
-import type { RunPatch } from "../store/store.js";
+import type { Command, RunPatch } from "../store/store.js";
 import { runGate } from "../tool-gate.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { openRunWorkspace, mountRefused } from "../workspace/run-workspace.js";
@@ -90,6 +93,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const allowances = launch.limits?.allowances;
   const absorbed = absorbedProviders(env);
   const cap = runCap({
+    ...turnAdmission(launch, host.store, claim),
     sessions: sessions as unknown as RunSessions, capUsd: () => launch.maxCostUsd, modelOf: () => undefined,
     stopped: signal, ...(rateOf ? { rateOf } : {}), servedBy: servedProviderOfHost,
     ...(allowances?.length ? { allowances: () => allowances } : {}), absorbs: (provider) => absorbed.has(provider),
@@ -107,7 +111,10 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   // Both normal and recovered settlements go through the same rated cap check. This
   // loop owns only the tool session. Even after an overrun, collect its accepted job.
   async function overrun() {
-    if (launch.maxCostUsd === undefined) throw new Error("Missing media cap.");
+    if (launch.maxCostUsd === undefined) {
+      if (launch.features?.turn_budget_v1) return false;
+      throw new Error("Missing media cap.");
+    }
     const records = await writer.read();
     const rated = rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records;
     const charged = sessionSpendOf(withoutAbsorbed(rated, absorbed)).chargedUsd;
@@ -116,7 +123,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const paid = await cap.tools(writer, { flush: () => deps.flush() });
   return {
     runId, signal, paid, gateway, cancelled, overrun, ...(recovered ? { recovered } : {}),
-    ...(launch.maxCostUsd !== undefined ? { capUsd: launch.maxCostUsd } : {}),
+    ...(launch.maxCostUsd !== undefined || launch.features?.turn_budget_v1 ? { capUsd: launch.maxCostUsd ?? GUARD_USD } : {}),
     async allow(call) {
       const current = await storeSettings(host.store);
       const gate = runGate({ root: "/workspace", work: "/workspace", facts: undefined }, runId,
@@ -151,23 +158,58 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
     const stop = new LoopStop("escalate");
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, deps.signal]);
+    const raises: Command[] = [];
+    let accepting = true;
     async function start(claim: Claim): Promise<LoopEnd> {
       const holds = new SpecHolds();
       const journal = deps.journal(claim);
       let harness: Harness | undefined;
       let end: EndData;
       let cancelled: boolean | undefined;
+      let policy: ReturnType<typeof turnPolicy> | undefined;
+      let effective = launch;
       try {
         await deps.delivered;
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
         const entries = await journalEntries(journal, ctx);
-        const history = entries.filter((entry) => entry.kind === MEDIA && entry.conversationId === root)
-          .map((entry) => entry.data as MediaEntry);
+        const history: MediaEntry[] = [];
+        for (const entry of entries) {
+          if (entry.conversationId !== root) continue;
+          if (entry.kind === MEDIA) history.push(entry.data as MediaEntry);
+          if (entry.kind !== KINDS.budget || !launch.features?.turn_budget_v1) continue;
+          const unsent = (entry.data as { unsent?: string }).unsent;
+          const intent = history.at(-1);
+          if (intent?.type !== "job" || "request_id" in intent.job || intent.job.step !== unsent) {
+            throw new Error("Media pause does not match the unsent intent.");
+          }
+          history.pop();
+        }
+        accepting = false;
+        if (launch.features?.turn_budget_v1) {
+          const { revision } = await runAndRevision(host, claim.runId);
+          if (!revision) throw new Error("Missing media definition.");
+          policy = turnPolicy(launch, revision.body);
+          const { budget, lastRaise } = foldCapRaiseState(entries);
+          let pause = budget?.id;
+          let capUsd = lastRaise?.to ?? launch.maxCostUsd;
+          for (const command of raises) {
+            const amount = (command.body as { capUsd: number }).capUsd;
+            if (!policy.checkRaise({ capUsd, pause }, amount).raised) throw new Error("Invalid media cap raise.");
+            await append(journal, KINDS.raise, { capUsd: amount, takes: [command.id], pause }, { summary: "Media budget raised." }, command.id);
+            capUsd = amount;
+            pause = undefined;
+          }
+          if (pause && !stop.snapshot.reason) return { state: "parked", again: true };
+          if (capUsd !== undefined) {
+            const limits = launch.limits && limitsNowOf(launch.limits, await host.store.commands(claim.runId, 0));
+            effective = { ...launch, maxCostUsd: capUsd, limits };
+          }
+        }
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
-        const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
+        const actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
           () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
           const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
@@ -188,6 +230,15 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {
+        if (error instanceof MediaBudget && policy && !signal.aborted && !stop.snapshot.reason && cancelled === undefined) {
+          const park = policy.park({ message: error.refusal.refuse, forGood: false, figures: error.refusal.figures },
+            effective.maxCostUsd ?? GUARD_USD);
+          if (park.outcome === "parked") {
+            await append(journal, KINDS.budget, { pending: park.pending, words: park.words, unsent: error.step },
+              { state: "parked", summary: park.words });
+            return { state: "parked" };
+          }
+        }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
         const summary = error instanceof MediaProblem ? error.message
@@ -229,7 +280,13 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         stop.move({ type: "attach", settled });
         return settled;
       },
-      async command() { return { refused: "A media program accepts cancellation only." }; },
+      async command(command) {
+        if (command.kind === "raise" && launch.features?.turn_budget_v1) {
+          if (accepting) raises.push(command);
+          return { later: "A media raise applies at a claim boundary." };
+        }
+        return { refused: "A media program accepts cancellation only." };
+      },
       async stop(reason) {
         stop.move({ type: "stop", reason });
         if (reason.kind !== "command") abort.abort();

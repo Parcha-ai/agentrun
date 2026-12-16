@@ -1,0 +1,64 @@
+// All reads use the caller's transaction and run lock. Recheck these limits
+// when consuming a decision. A stop can arrive without a new usage revision.
+import { ratedTurn, TURN_GUARD_MICROS } from "../turn-budget.js";
+import { rateOfLimits, runLimitsOf } from "../run-limits.js";
+import { hasActiveBalanceStop } from "./balance-stop.js";
+import { claimFence, storeNow } from "./fence.js";
+import type { Tx } from "./sqlite/connection.js";
+import { type Claim, Fenced } from "./store.js";
+import { readUsageCut, readUsageHead, UsageCutUnavailable } from "./usage-snapshots.js";
+
+async function current(tx: Tx, runId: string) {
+  const head = await readUsageHead(tx, runId);
+  if (!head) throw new UsageCutUnavailable(runId);
+  const cut = await readUsageCut(tx, runId, head.sequence);
+  const row = await tx.get<{ state: string; runner: string | null; body: string; raised: string | null }>(
+    `SELECT r.state, r.runner, l.body,
+       (SELECT body FROM commands WHERE run_id = r.id AND kind = 'raise' AND taken_at IS NOT NULL
+         AND refused IS NULL ORDER BY id DESC LIMIT 1) AS raised
+     FROM runs r JOIN run_launch l ON l.run_id = r.id WHERE r.id = ? AND r.purged_at IS NULL`, runId);
+  if (!row || cut.turnId !== head.turnId || cut.sequence !== head.sequence) throw new UsageCutUnavailable(runId);
+  const launch = JSON.parse(row.body);
+  const cap = row.raised === null ? launch.max_cost_usd : JSON.parse(row.raised).capUsd;
+  if (cap !== undefined && (!Number.isFinite(cap) || cap <= 0 || (head.turnBudgetV1 && cap > TURN_GUARD_MICROS / 1e6))) {
+    throw new UsageCutUnavailable(runId);
+  }
+  const stopped = row.state !== "running" || row.runner === null ||
+    !!await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop','cancel','pause') LIMIT 1", runId) ||
+    await hasActiveBalanceStop(tx, runId);
+  const limits = runLimitsOf(launch.limits);
+  if (launch.limits !== undefined && !limits) throw new UsageCutUnavailable(runId);
+  return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits) };
+}
+
+export async function readTurnLimits(tx: Tx, runId: string) {
+  const { head, cut, cap, stopped, rated } = await current(tx, runId);
+  const room = (limit: number, used: number) => cut.complete ? Math.max(0, limit - used) : 0;
+  return {
+    turnId: head.turnId, usageSequence: head.sequence, complete: cut.complete, validUntil: cut.validUntil, stopped,
+    capRemainingMicros: cap === undefined ? null : room(Math.round(cap * 1e6), rated.runMicros),
+    ...(head.turnBudgetV1 ? { guardRemainingMicros: room(TURN_GUARD_MICROS, rated.turnMicros) } : {}),
+  };
+}
+
+/** The runner receives only the amounts, never a scope or a reusable permission. */
+export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoch">, now: () => number) {
+  await tx.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
+  const { head, cut, stopped, rated, limits } = await current(tx, claim.runId);
+  const clock = storeNow(tx.dialect, now);
+  const fence = claimFence(claim, clock);
+  const row = await tx.get<{ at: number | string }>(`SELECT ${clock.sql} AS at FROM runs WHERE ${fence.where}`, ...clock.params, ...fence.params);
+  if (!row || stopped) throw new Fenced(claim.runId, claim.epoch);
+  if (!head.turnBudgetV1 || !cut.complete || !(Number(row.at) < Date.parse(cut.validUntil))) throw new UsageCutUnavailable(claim.runId);
+  const rate = rateOfLimits(limits);
+  const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId).map(one =>
+    [one.callId, one.reservedProviderMicros! * (rate?.(one.charged_by ?? one.provider ?? undefined) ?? 1) / 1e6]));
+  return {
+    turnId: head.turnId, heldByFlight,
+    guardUsd: TURN_GUARD_MICROS / 1e6,
+    spentUsd: rated.spentMicros / 1e6,
+    heldUsd: (rated.turnMicros - rated.spentMicros) / 1e6,
+    earlierUsd: rated.earlierMicros / 1e6,
+    earlierHeldUsd: rated.earlierHeldMicros / 1e6,
+  };
+}

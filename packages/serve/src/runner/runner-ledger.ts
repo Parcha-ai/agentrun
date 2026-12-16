@@ -38,9 +38,9 @@ export const reportDigest = (observed: string, usd: number) => digest(JSON.strin
 type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
-type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
+type Pending = { turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
 type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
-type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+type Row = { readonly turn?: { id: string; settled: number }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** Provider dollars before the cap's rate. A settled total includes other steps and
  * cannot reconstruct these amounts for older runs. */
@@ -82,7 +82,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
@@ -127,14 +127,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
     stored = was;
     let settled = was?.settled ?? 0;
+    const turn = was?.turn && { ...was.turn };
     const awaiting = { ...was?.awaiting };
     for (const [id, step] of Object.entries(was?.open ?? {})) {
       if (step.hold) continue;
       settled += step.usd;
+      if (turn) turn.settled += step.usd;
       const { receipt, ...amount } = step;
-      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
+      if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
     }
-    const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh: Row = { ...(turn && { turn }), epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -164,16 +166,25 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const rate = rateOf?.(request.chargedBy);
     const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
     if (!owed) {
-      const cap = await capNow();
+      const turn = await turnBudget?.();
+      if (turn && at.turn?.id !== turn.turnId) at = { ...at, turn: { id: turn.turnId, settled: 0 } };
+      const explicit = await capNow();
+      const cap = explicit ?? turn?.guardUsd;
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
-        const spent = spentOf(at);
+        // The runner only sees a subset of all charges. Never subtract
+        // unrelated, earlier model spend from this ledger's open holds.
+        const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
+        const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
+        const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
+        const settled = Math.max(own, measured);
+        const spent = settled + (spentOf(at) - at.settled) + heldElsewhere;
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
         if (micro(counted(askedUsd)) > room) {
           const least = request.least?.usd;
           if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(counted(least)) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
-            const { text, figures } = paidRefusal(cap, at.settled / 1e6, (spent - at.settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
+            const { text, figures } = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
             throw new CapRefusal(text, figures);
           }
         }
@@ -222,7 +233,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
+      ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge } }),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -278,7 +290,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const next = { ...at, awaiting, settled: at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
+              const delta = micro(amount * (held.rate ?? 1)) - held.usd;
+              const next = { ...at, awaiting, settled: at.settled + delta,
+                ...(at.turn && at.turn.id === held.turnId && { turn: { ...at.turn, settled: at.turn.settled + delta } }) };
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (live) return (usd = amount);

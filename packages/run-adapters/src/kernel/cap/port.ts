@@ -19,7 +19,20 @@ export const DECISION_KEY = "decision:";
 
 const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.code, forGood: error.forGood, ...(error.figures ? { figures: error.figures } : {}) });
 
+/** A single cumulative reading at admission. Earlier turns still draw on
+ * an explicit run limit. The guard belongs to the current user turn only. */
+export interface TurnBudget {
+  readonly guardUsd: number;
+  readonly spentUsd: number;
+  readonly heldUsd: number;
+  readonly earlierUsd: number;
+  readonly earlierHeldUsd: number;
+  /** Only exposures from the active logical turn, by journal request identity. */
+  readonly heldByFlight?: Readonly<Record<string, number>>;
+}
+
 export interface BeforeRequestOptions {
+  readonly turn?: TurnBudget;
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
   /** A model as the cap prices it, by its id and the route its request came by (ModelRequest.route; absent, the
@@ -133,13 +146,25 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
 /** The host's beforeRequest for a CLI harness's session: the runner's spend and holds, judged by the one rule. */
 export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
   return (request) => {
-    const capUsd = options.capUsd();
+    const turn = options.turn;
+    const explicit = options.capUsd();
+    // Every prior charge and hold is nonnegative. An explicit run limit
+    // no greater than the guard therefore binds first, including after raises.
+    const guard = turn && explicit === undefined;
+    const capUsd = explicit ?? turn?.guardUsd;
+    if (turn && (![turn.guardUsd, turn.spentUsd, turn.heldUsd, turn.earlierUsd, turn.earlierHeldUsd].every(isFigure) || turn.guardUsd <= 0 ||
+        (explicit !== undefined && (!isFigure(explicit) || explicit > turn.guardUsd)))) {
+      throw new Error("Invalid turn budget.");
+    }
     if (capUsd === undefined) return undefined;
     // `owed`: money already owed at the provider: booked and held, never asked of the rule; only for charges incurred
     // outside a call (a browser session's release, the time a person used). It counts in the run's spend and holds like
     // any paid step, so every refusable step after it sees it. Only a figure is money: one that is not goes to the rule.
     if (request.paid?.owed && isFigure(request.feeUsd ?? 0)) return { holdUsd: request.feeUsd ?? 0 };
     const asked = capRequestOf(`turn-${request.turn}`, request, options);
+    // A missing model price has no known amount to compare. The read above
+    // still enforces active stops. Never exempt a separate fee or paid call.
+    if (turn && !request.paid && asked.model.price === null && (request.feeUsd ?? 0) === 0) return undefined;
     const absorbed = (by: string | undefined): boolean => by !== undefined && options.absorbs?.(by) === true;
     // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
     const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
@@ -153,6 +178,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
     // On a run with rates, at its provider's rate.
     let inFlight = 0;
+    let overlap = 0;
     const flights: { chargedBy?: string; figure: number }[] = [];
     for (const flight of request.inFlight) {
       if (absorbed(flight.chargedBy)) continue;
@@ -160,6 +186,11 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       const figure = rateOf ? held * rateOf(flight.chargedBy) : held;
       inFlight += figure;
+      if (turn?.heldByFlight && flight.usageId && Object.hasOwn(turn.heldByFlight, flight.usageId)) {
+        const covered = turn.heldByFlight[flight.usageId];
+        if (!isFigure(covered)) throw new Error("Invalid flight bound.");
+        overlap += Math.min(figure, covered);
+      }
       flights.push({ ...(flight.chargedBy === undefined ? {} : { chargedBy: flight.chargedBy }), figure });
     }
     // The run's spend and holds: the runner's (its model requests) and the host's (its priced tools).
@@ -170,9 +201,19 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
     const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
-    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
+    let spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
     const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
-    const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    let heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    if (turn && spentUsd !== null && heldUsd !== null) {
+      // The journal can be ahead of the cut. Conversely, the cut includes
+      // sources outside this booking. Never add two views of the same cost.
+      // The prior amount comes from attributed lines, including corrections.
+      const journal = guard ? Math.max(0, spentUsd - turn.earlierUsd) : spentUsd;
+      const measured = turn.spentUsd + (guard ? 0 : turn.earlierUsd);
+      spentUsd = Math.max(journal, measured);
+      // Equal figures do not prove two holds identify the same request.
+      heldUsd += Math.max(0, turn.heldUsd - overlap) + (guard ? 0 : turn.earlierHeldUsd);
+    }
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
