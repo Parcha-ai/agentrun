@@ -567,34 +567,47 @@ export const MAX_CHECKED_TOOL_BYTES = 512 * 2 ** 10;
  *  whole (mcp-wire.ts echoedIn): a value its strings hold only together. Such a tool is left out of the listing, or, when
  *  `keep` keeps it (a save's granted tool), the listing is refused as one that does not list it: a pin never stands
  *  without a tool its grant names. Such info or instructions refuse the listing, as does a value its tools still hold
- *  together. Read here, on the caller's thread; listServer reads it in the listing worker (unechoedOff). */
+ *  together. Read here, on the caller's thread; listServer reads it with unechoedOff, in the listing worker past
+ *  INLINE_CHECK_BYTES. */
 export function unechoed(whole: Listed, values: readonly string[], keep?: Keep): Listed {
   const chosen = selected(whole, values, keep);
   return chosen.sent.length ? settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep) : chosen.listed;
 }
 
-/** unechoed, with the listing read off the request path (mcp-listing-pool.ts heldOffPath): refused, 424 upstream_failed,
- *  when its check does not finish within its deadline (mcp-listing-pool.ts listingCheck), or `timeMs` when that is less. */
+/** The most a listing takes, as JSON, to be checked on the caller's thread (unechoedOff): one past it is checked in the
+ *  listing worker. Measured with heldIn on a 48-core host at load 140: a listing of this size made all of strings that
+ *  each hold every escape the matcher reads through (its slowest shape per byte) takes 35 ms, of short strings 7 ms, of
+ *  prose 2 ms; a whole MCP server's listing in the tests (4 tools, 952 bytes) takes 1 ms. */
+export const INLINE_CHECK_BYTES = 8 * 2 ** 10;
+
+/** unechoed, with a listing past INLINE_CHECK_BYTES read off the request path (mcp-listing-pool.ts heldOffPath): refused,
+ *  424 upstream_failed, when its check does not finish in time (mcp-listing-pool.ts listingCheck): within `timeMs` (what
+ *  the listing has left) waiting for the listing worker and running, and within listingCheck.ms running. */
 export async function unechoedOff(whole: Listed, values: readonly string[], keep?: Keep, timeMs?: number): Promise<Listed> {
   const chosen = selected(whole, values, keep);
-  return chosen.sent.length ? settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs), keep) : chosen.listed;
+  if (!chosen.sent.length) return chosen.listed;
+  return settled(chosen.listed, chosen.bytes <= INLINE_CHECK_BYTES ? heldIn(chosen.listed, chosen.sent) : await heldOffPath(chosen.listed, chosen.sent, timeMs), keep);
 }
 
-/** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, and the values it is checked for. */
-function selected(whole: Listed, values: readonly string[], keep?: Keep): { listed: Listed; sent: string[] } {
+/** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, the values it is checked for, and its size as JSON
+ *  (its info and instructions and each tool's, those checked; 0 when nothing is checked). */
+function selected(whole: Listed, values: readonly string[], keep?: Keep): { listed: Listed; sent: string[]; bytes: number } {
   const kept = keep && whole.tools.filter((tool) => keep(tool.name));
   const listed = kept && kept.length >= keep.named ? { ...whole, tools: kept } : whole;
   const sent = values.filter((value) => [...bareToken(value)].length >= MIN_SECRET);
-  if (!sent.length) return { listed, sent };
+  if (!sent.length) return { listed, sent, bytes: 0 };
   const { tools, ...server } = listed;
   const budget = MAX_CHECKED_TOOL_BYTES / 2 ** 10;
-  if (Buffer.byteLength(JSON.stringify(server)) > MAX_CHECKED_TOOL_BYTES) throw new ApiError("upstream_failed", `The MCP server's info and instructions come to more than ${budget} KiB, so its listing is not kept.`);
-  const over = tools.filter((tool) => Buffer.byteLength(JSON.stringify(tool)) > MAX_CHECKED_TOOL_BYTES);
-  if (!over.length) return { listed, sent };
+  const serverBytes = Buffer.byteLength(JSON.stringify(server));
+  if (serverBytes > MAX_CHECKED_TOOL_BYTES) throw new ApiError("upstream_failed", `The MCP server's info and instructions come to more than ${budget} KiB, so its listing is not kept.`);
+  const sizes = tools.map((tool) => Buffer.byteLength(JSON.stringify(tool)));
+  const bytes = serverBytes + sizes.reduce((sum, size) => sum + (size > MAX_CHECKED_TOOL_BYTES ? 0 : size), 0);
+  const over = tools.filter((_, at) => sizes[at]! > MAX_CHECKED_TOOL_BYTES);
+  if (!over.length) return { listed, sent, bytes };
   const granted = keep ? over.filter((tool) => keep(tool.name)) : [];
   // Named by the grant's own name alone, as a held tool is (settled).
   if (granted.length) throw new ApiError("upstream_failed", keep!.named ? `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool comes to more than ${budget} KiB.` : `The MCP server does not list every tool in a form that can be pinned: a tool comes to more than ${budget} KiB.`);
-  return { listed: { ...listed, tools: tools.filter((tool) => !over.includes(tool)) }, sent };
+  return { listed: { ...listed, tools: tools.filter((_, at) => sizes[at]! <= MAX_CHECKED_TOOL_BYTES) }, sent, bytes };
 }
 
 /** `listed` answered from what its check found (`held`, mcp-listing-check.ts heldIn), or refused. */
