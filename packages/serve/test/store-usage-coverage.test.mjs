@@ -352,3 +352,42 @@ for (const ended of [false, true]) test(`a booking ahead of the journal needs an
   assert.equal(await usage.reportCoverage("tools", later), "stored");
   assert.equal((await read(T0 + 1000)).final, true);
 });
+
+test("a late booking waits for an end journal read and sends one final notice", async t => {
+  const { store, clock, usage, proof, read } = await fixture(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await writeTurn(store.journal(claim), { usd: 0.02, bookedUsd: 0.02 });
+  const finals = [];
+  const delivery = usageDelivery(store, async notice => {
+    if ((await read(clock.now)).final) finals.push(notice.sequence);
+  });
+  await delivery.scan(clock.now);
+  const prior = await read(clock.now);
+  const { source_line_id: sourceLineId, turn_id: turnId, provider_micros: providerMicros } = prior.lines[0];
+  assert.equal(providerMicros, 20000);
+  clock.now += 1000;
+  await store.runs.update(claim, { state: "ended", costUsd: 0.02 });
+  const { epoch: claimEpoch, endedAt } = await store.runs.get(runId);
+  const checkpoint = () => ({ ...proof, claimEpoch, observedThrough: iso(clock.now) });
+  const cover = journalRevision => usage.reportCoverage("gateway", { ...checkpoint(), coveredIds: ["one"],
+    bookings: [{ coveredId: "one", journalRevision, sourceLineId, turnId, providerMicros }] });
+  clock.now = endedAt + 100;
+  await assert.rejects(cover(prior.sequence), { name: "UsageCutUnavailable" });
+  assert.equal((await usage.head(runId)).sequence, prior.sequence);
+  await delivery.scan(clock.now);
+  const certified = await read(clock.now);
+  assert.equal(certified.final, false);
+  clock.now += 100;
+  for (const source of ["browser_time", "compute_time"]) {
+    await usage.recordTimeSample({ runId, turnId, claimEpoch, source, complete: true, observedThrough: iso(clock.now),
+      revision: (await usage.head(runId)).sequence + 1, lines: [] });
+  }
+  await usage.reportCoverage("tools", checkpoint());
+  assert.equal(await cover(certified.sequence), "stored");
+  await delivery.scan(clock.now);
+  await delivery.scan(clock.now + 120000);
+  const settled = await read(clock.now + 120000);
+  assert.equal(settled.final, true);
+  assert.deepEqual(settled.covered_gateway_request_ids, ["one"]);
+  assert.deepEqual(finals, [settled.sequence]);
+});
