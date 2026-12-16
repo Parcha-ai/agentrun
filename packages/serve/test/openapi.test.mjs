@@ -165,16 +165,25 @@ test("the contract's operations are as vendored; this server's own are added and
         if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
       }
     }
-    // shed/1: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
-    // server is behind; without it, the operation is what its other marks say.
+    // shed/2: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
+    // server is behind or full, and 429 rate_limited while its caller has as many reads in flight as its lane takes;
+    // without them, the operation is what its other marks say.
     if (method === "get" && !NEVER_SHED.has(op.operationId)) {
       assert.ok(op.responses?.["503"], `GET ${path}: 503 where a read may be shed`);
+      assert.ok(op.responses?.["429"], `GET ${path}: 429 where a caller's read may be shed`);
       if (!original?.responses?.["503"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["503"].$ref, "#/components/responses/Unavailable");
+      if (!original?.responses?.["429"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["429"].$ref, "#/components/responses/RateLimited");
       // A file's read had its 503 before (filecut/1, its cut's deadline), checked with it below.
+      if (original && !original.responses?.["429"]) {
+        op = structuredClone(op);
+        delete op.responses["429"];
+      }
       if (original && !original.responses?.["503"] && op.operationId !== "readRunFile") {
         op = structuredClone(op);
         delete op.responses["503"];
-        if (op["x-agentrun-serve-changed"]?.responses === "shed/1") {
+      }
+      if (original && (!original.responses?.["429"] || (!original.responses?.["503"] && op.operationId !== "readRunFile"))) {
+        if (op["x-agentrun-serve-changed"]?.responses === "shed/2") {
           assert.ok(doc.info["x-agentrun-serve"].changed.includes(`GET ${path}`), `${op.operationId} is listed as changed`);
           delete op["x-agentrun-serve-changed"].responses;
           if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
