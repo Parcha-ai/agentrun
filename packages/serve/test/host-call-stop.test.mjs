@@ -137,11 +137,95 @@ for (const [host, scripted] of [["codex", codexResponses], ["opencode", openCode
   });
 }
 
-test("codex: a person's stop with a host call that ignores its abort lets the call go at the bound", { timeout: 90_000 }, async (t) => {
+/** A `lookup` tool that ignores its abort and never answers until the test ends; `out()` once it was called. */
+function neverAnswers(t) {
   const gone = new AbortController();
   t.after(() => gone.abort());
-  let out = false;
-  const tools = () => ({ lookup: { name: "lookup", replaySafe: false, run: () => ((out = true), new Promise((resolve) => gone.signal.addEventListener("abort", () => resolve("never"), { once: true }))) } });
-  const { took } = await stoppedRun(t, "codex", { tools, ready: () => out });
-  assert.ok(took >= HOST_CALL_STOP_MS - 1_000 && took < HOST_CALL_STOP_MS + 1_000, `let go at the ${HOST_CALL_STOP_MS} ms bound: ${took} ms after the stop`);
+  let runs = 0;
+  const tools = () => ({ lookup: { name: "lookup", replaySafe: false, run: () => ((runs += 1), new Promise((resolve) => gone.signal.addEventListener("abort", () => resolve("never"), { once: true }))) } });
+  return { tools, out: () => runs > 0, runs: () => runs };
+}
+
+for (const host of Object.keys(HOSTS)) {
+  test(`${host}: a person's stop with a host call that ignores its abort lets the call go at the bound: the run ends stopped, nothing booked or absorbed`, { timeout: 90_000 }, async (t) => {
+    const lookup = neverAnswers(t);
+    const { took, row, usage, records } = await stoppedRun(t, host, { tools: lookup.tools, ready: lookup.out });
+    assert.ok(took >= HOST_CALL_STOP_MS - 1_000 && took < HOST_CALL_STOP_MS + 1_000, `let go at the ${HOST_CALL_STOP_MS} ms bound: ${took} ms after the stop`);
+    assert.equal(row.state, "stopped", `ended as stopped, not failed at the loop's ${STOP_SETTLE_MS} ms bound: ${row.summary}`);
+    assert.deepEqual(usage.lines.filter((line) => line.meter === "tools" || line.absorbed), [], JSON.stringify(usage.lines));
+    assert.deepEqual(records, []);
+  });
+}
+
+for (const host of Object.keys(HOSTS)) {
+  test(`${host}: a person's stop with a monid call whose figure comes after its read: absorbed once, never billable, and the run ends stopped`, { timeout: 120_000 }, async (t) => {
+    process.env.AGENTRUN_TEST_FAUX_MONID_WIND_DOWN_MS = "25000";
+    t.after(() => delete process.env.AGENTRUN_TEST_FAUX_MONID_WIND_DOWN_MS);
+    const from = monidCalls.length;
+    const { took, row, usage, records } = await stoppedRun(t, host, { tools: monidLookup("/winds-down"), ready: () => monidCalls.slice(from).some((call) => call.path === "/v1/run") });
+    assert.equal(row.state, "stopped", row.summary);
+    assert.ok(took < HOST_CALL_STOP_MS, `monid gave up its read at ${STOP_READ_MS} ms, inside the bound: ${took} ms after the stop`);
+    const tools = usage.lines.filter((line) => line.meter === "tools");
+    assert.deepEqual(tools.map((line) => [line.charged_by, line.usd, line.billable, line.absorbed]), [["monid", null, false, "cut_unpriced"]], JSON.stringify(usage.lines));
+    assert.deepEqual(records.filter((record) => record.kind === "runner.turn").map((record) => record.data.usd ?? null), [null], JSON.stringify(records));
+  });
+}
+
+test("opencode: the server's own stop with a host call that ignores its abort lets the call go at the bound, and the next runner resumes the turn with each model request booked once", { timeout: 150_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-host-stop-server-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Stopped" }, { id: "rev-1", kind: "agentic", body: {} });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const lookup = neverAnswers(t);
+  const requests = [];
+  /** Each session's close() settling, the drive's end included: when the first runner's let its call go. */
+  const closed = [];
+  const loopOn = () => {
+    const spec = openCodeSpec({ script: [{ call: "lookup" }, { say: "done" }], tools: lookup.tools(dir), hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } }, { requests, price: () => 0.0001 });
+    return createAdapterLoop(async (claim, run) => {
+      const made = await spec(claim, run);
+      const open = made.adapter.open;
+      const adapter = { ...made.adapter, open: async (...args) => {
+        const session = await open(...args);
+        const close = session.close.bind(session);
+        session.close = async () => { await close(); closed.push(Date.now()); };
+        return session;
+      } };
+      return { ...made, adapter, runCap: { capUsd: () => undefined, modelOf: () => undefined } };
+    }, { restartLimit: MAX_RESTARTS });
+  };
+  const start = (name) => {
+    const runner = startRunner({ store, createLoop: loopOn(), name, leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 });
+    runners.push(runner);
+    return runner;
+  };
+  const first = start("runner-a");
+  for (const until = Date.now() + 60_000; !lookup.out(); await sleep(20)) if (Date.now() > until) throw new Error("the call never went out");
+  const stoppedAt = Date.now();
+  await first.close();
+  for (const until = Date.now() + 60_000; closed.length === 0; await sleep(20)) if (Date.now() > until) throw new Error("the stopped session never closed");
+  const let_go = closed[0] - stoppedAt;
+  assert.ok(let_go >= HOST_CALL_STOP_MS - 1_000 && let_go < HOST_CALL_STOP_MS + 1_500, `the stopped drive let its call go at the ${HOST_CALL_STOP_MS} ms bound: its session closed ${let_go} ms after the stop`);
+  assert.equal((await server.runs.get("run-1")).state, "running", "the server's own stop leaves the run to the next runner");
+
+  start("runner-b");
+  let row;
+  for (const until = Date.now() + 60_000; !(["ended", "stopped", "failed"].includes((row = await server.runs.get("run-1")).state) && row.runner === null); await sleep(20)) if (Date.now() > until) throw new Error(`the run did not end: ${JSON.stringify(row)}`);
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(lookup.runs(), 1, "the resume reports the call, never runs it again");
+  const usage = await runUsageOverStore(server, "run-1");
+  const model = usage.lines.filter((line) => line.meter === "tokens");
+  // The same fetch carries the harness's own reads of OpenCode's local server (no body): only the model requests count.
+  const asked = requests.filter((body) => Array.isArray(body.input)).length;
+  assert.ok(asked >= 2, `the call's request and the resumed turn's: ${asked}`);
+  assert.equal(model.reduce((n, line) => n + (line.requests ?? 0), 0), asked, `each of the ${asked} model requests booked once across the resume: ${JSON.stringify(model)}`);
+  assert.deepEqual(usage.lines.filter((line) => line.absorbed), [], JSON.stringify(usage.lines));
 });
