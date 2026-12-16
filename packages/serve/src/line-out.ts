@@ -372,20 +372,21 @@ const STREAM_SHARE = 0.75;
  *  (flushLogRecords), or `boundMs` from now (false) if some still wait. A stdout or stderr that is a pipe or a terminal
  *  holds its lines in Node's stream, whoever wrote them (errLine, a run's output read through output-lines.ts): those
  *  are waited for too (streamWritten), within STREAM_SHARE of the bound, so a process.exit after this does not drop
- *  them. Those its reader has not taken by then are let go with the process, and said in a log record at warn
+ *  them. Those its reader has not taken by then are let go with the process, and said in a log record at warn (as
+ *  "up to": the count is the stream's at the end of its share, and the reader may take more of it before the exit)
  *  (shipLine, never to the stream that holds them: it has no room), sent within the rest of the bound. */
 export async function flushLines(boundMs: number): Promise<boolean> {
   const deadline = Date.now() + boundMs;
   const streams = ([[1, "stdout", process.stdout], [2, "stderr", process.stderr]] as const).filter(([fd]) => writerFor(fd) === null);
   const records = flushLogRecords(boundMs);
-  const written = await Promise.all([
-    ...[...writers.values()].map((writer) => writer?.flush(boundMs) ?? true),
-    ...streams.map(([, , stream]) => streamWritten(stream, boundMs * STREAM_SHARE)),
-  ]);
+  // A file's queue has the whole bound, beside the streams' waits: the note waits for the streams alone, so a file
+  // whose write never returns does not take the note's part of the bound.
+  const filesWritten = Promise.all([...writers.values()].map((writer) => writer?.flush(boundMs) ?? true));
+  const streamsWritten = await Promise.all(streams.map(([, , stream]) => streamWritten(stream, boundMs * STREAM_SHARE)));
   const held = streams.filter(([, , stream]) => stream.writableLength > 0 && !stream.destroyed);
-  if (held.length === 0) return [...written, await records].every(Boolean);
+  if (held.length === 0) return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
   const bytes = held.map(([, name, stream]) => `${stream.writableLength} bytes of ${name}`).join(" and ");
-  shipLine(`agentrun-serve runner: let go ${bytes} unwritten at the close: its reader had not taken it within ${Math.round(boundMs * STREAM_SHARE)} ms`, "warn");
-  const sent = await flushLogRecords(Math.max(0, deadline - Date.now()));
-  return [...written, await records, sent].every(Boolean);
+  shipLine(`agentrun-serve runner: up to ${bytes} unwritten at the close are let go: its reader had not taken them within ${Math.round(boundMs * STREAM_SHARE)} ms, and what it takes before the exit is still written`, "warn");
+  const sent = flushLogRecords(Math.max(0, deadline - Date.now()));
+  return [...(await filesWritten), ...streamsWritten, await records, await sent].every(Boolean);
 }

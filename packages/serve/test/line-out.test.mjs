@@ -228,16 +228,28 @@ async function collector(t) {
  *  kernel's pipe buffer holds), handed to stderr as a runner hands a run's lines on; then SIGTERM, and the runner's close
  *  as runner/main.ts makes it: flushLines within `boundMs`, then process.exit. Its log records go to `endpoint` over
  *  OTLP (one shipped at its start, as a runner's first line is). The reader starts reading once the child says it is
- *  stopping when `resume`, else only once it exited. Returns what the child said and every line read. */
-async function stoppedWithAPipeUnread({ boundMs, resume, endpoint }) {
+ *  stopping when `resume`, else only once it exited. With `stuckFile`, its stdout is that regular file and every write
+ *  to it never returns (a line is queued for it first). Returns what the child said and every line read. */
+async function stoppedWithAPipeUnread({ boundMs, resume, endpoint, stuckFile }) {
   const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
   const script = `
-    const { errLine, flushLines, shipLine } = await import(${JSON.stringify(lineOut)});
+    const { errLine, flushLines, outLine, shipLine } = await import(${JSON.stringify(lineOut)});
     shipLine("started", "info");
+    if (${Boolean(stuckFile)}) {
+      const fs = (await import("node:fs")).default;
+      const write = fs.write;
+      fs.write = (fd, ...rest) => (fd === 1 ? undefined : write(fd, ...rest));
+      outLine("a line for a file whose write never returns", null);
+    }
     for (let n = 0; n < 22000; n++) errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
     process.on("SIGTERM", async () => {
       process.send({ stopping: process.stderr.writableLength });
       const flushed = await flushLines(${boundMs});
+      // A stuck file's row exits as a runner's caller does, at once: what it says goes to a file beside the stuck one.
+      if (${Boolean(stuckFile)}) {
+        (await import("node:fs")).writeFileSync(${JSON.stringify(stuckFile ? stuckFile + ".said" : "")}, JSON.stringify({ flushed }));
+        process.exit(0);
+      }
       process.send({ flushed }, () => process.exit(0));
     });
     process.send({ queued: process.stderr.writableLength });
@@ -246,7 +258,9 @@ async function stoppedWithAPipeUnread({ boundMs, resume, endpoint }) {
   // The child's log records go to `endpoint` alone: none of this shell's OpenTelemetry or Sentry settings.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_") && name !== "AGENTRUN_OTLP_LOGS_ENDPOINT" && name !== "NODE_TEST_CONTEXT"));
   env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe", "ipc"], env });
+  const out = stuckFile ? openSync(stuckFile, "w") : "ignore";
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", out, "pipe", "ipc"], env });
+  if (stuckFile) closeSync(out);
   child.stderr.pause();
   const closed = new Promise((resolve) => child.stderr.on("close", resolve));
   const said = {};
@@ -261,6 +275,7 @@ async function stoppedWithAPipeUnread({ boundMs, resume, endpoint }) {
   const exit = await new Promise((resolve) => child.on("exit", resolve));
   if (!resume) read();
   await closed;
+  if (stuckFile) Object.assign(said, JSON.parse(readFileSync(`${stuckFile}.said`, "utf8")));
   // The run's lines, without the notice serve writes as its logs go on ("[otel] logs are on: ...").
   return { exit, said, lines: Buffer.concat(chunks).toString().split("\n").filter((line) => line.startsWith("line ")) };
 }
@@ -290,8 +305,21 @@ test("a runner stopped with its stderr a pipe no one reads still exits once the 
   // ...and the record that says so was sent, though the pipe never had room for a word.
   const notes = letGo(logs.bodies);
   assert.equal(notes.length, 1, JSON.stringify(logs.bodies));
-  assert.match(notes[0].body, /^agentrun-serve runner: let go \d+ bytes of stderr unwritten at the close/);
+  assert.match(notes[0].body, /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
   assert.equal(notes[0].severity, "WARN");
+});
+
+test("a runner stopped with its stderr a pipe no one reads and its stdout a file whose write never returns still says what it let go, within the close's bound", { timeout: 60_000 }, async (t) => {
+  const logs = await collector(t);
+  const dir = mkdtempSync(join(tmpdir(), "line-out-stuck-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { exit, said } = await stoppedWithAPipeUnread({ boundMs: LINES_FLUSH_MS, resume: false, endpoint: logs.endpoint, stuckFile: join(dir, "out.log") });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // The file's queue takes its whole bound; the note waits for the pipe's share alone, so it is sent before the exit.
+  const notes = letGo(logs.bodies);
+  assert.equal(notes.length, 1, JSON.stringify(logs.bodies));
+  assert.match(notes[0].body, /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
 });
 
 test("a stream's buffer is waited for until it is empty though it never says drain, until it closes, or false at the bound", async () => {
