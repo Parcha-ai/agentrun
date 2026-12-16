@@ -231,6 +231,7 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
 const directWeb = new WeakMap<NodeJS.ProcessEnv, Exclude<Direct, undefined>>();
+export const heldWeb = (env: NodeJS.ProcessEnv) => directWeb.get(env) === false ? held() : undefined;
 export const hasDirectWeb = (env: NodeJS.ProcessEnv) => directWeb.has(env);
 export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
   if (tools !== undefined) directWeb.set(env, tools);
@@ -355,11 +356,13 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   });
   // A separate run process cannot mint a quote. Its runner rebuilds the
   // provider request from the launch and the web tool's arguments.
-  const seam = directWeb.get(env) === false && held();
+  const seam = heldWeb(env);
   if (seam) {
-    web.search = (input, options) => seam.webSearch(input, { n: options?.n, signal: options?.signal });
-    web.fetch = (url, options) => seam.webFetch(url, { ...(options?.find !== undefined
-      ? { find: options.find, fallback: options.fallback } : { part: options?.part }), signal: options?.signal });
+    web.search = (input, options) => seam.webSearch({ ...input, n: input.n ?? options?.n }, options?.signal);
+    web.fetch = (url, options) => {
+      const part = options?.part ?? options?.fallback;
+      return seam.webFetch({ url, offset: part?.offset, max_chars: part?.maxChars, objective: options?.find }, options?.signal);
+    };
   }
   webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));

@@ -222,6 +222,7 @@ export const withinCarried = (carried: unknown, run: () => unknown, own?: { over
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
 export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.paid;
+export const paidCallId = (): string | undefined => ledgers.getStore()?.call;
 
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the

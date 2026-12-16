@@ -593,3 +593,56 @@ test("reclaimed Monid receipts wait for both ledgers after a crash between remem
   const charges = (await paid.store.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge");
   assert.deepEqual(charges.map(r => r.data.usd), [0.002]);
 });
+
+for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) {
+  test(`held ${path} ${tool} spends only the approved call ID and original tool arguments`, async t => {
+    const { duplexPair } = await import("node:stream");
+    const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
+    const { heldRedactor } = await import("../dist/runner/redact.js");
+    const { Channel } = await import("../dist/runner/run-channel.js");
+    const { setHeld } = await import("../dist/runner/held.js");
+    const { carriedLedger } = await import("../dist/paid-calls.js");
+    const { toolLedger } = await import("./support.mjs");
+    const { approvalCardDigest } = await import("../dist/approval-card.js");
+    const { TOOLS } = await import("../dist/tools.js");
+    const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+    const { bindDirectWeb } = await import("../dist/web-run.js");
+    const { CANARY } = await import("./fixtures/faux-parallel.mjs");
+    const { store, direct, assessed } = await fixture(t);
+    const args = tool === "web_search" ? { objective: "  example search  " }
+      : { url: "http://public.example/", ...(path === "agent" ? { offset: 0, max_chars: 3000 } : {}) };
+    const approval = "approved";
+    const card = approvalCardDigest(tool, args);
+    const commands = async () => [{ id: 1, kind: "approve", body: { approval, card }, refused: null }];
+    const plane = { web_search: "parallel", web_fetch: "parallel" };
+    const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null },
+      launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
+      revision: { kind: "agentic", body: { tools: [tool], toolSettings: { [tool]: { permission: "ask" } } } },
+      claimed: { ...env, PARALLEL_API_KEY: CANARY,
+        AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
+        AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname } };
+    const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {},
+      directTools: (_, runner) => ({ ...direct, runner }) }, reads, heldRedactor(text => text), () => {});
+    const [left, right] = duplexPair();
+    const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
+    const child = new Channel(right, { context: carriedLedger });
+    runner.expose("held", (method, input) => side.held[method](...input));
+    setHeld(child.remote("held"));
+    t.after(() => { setHeld(undefined); runner.close(); child.close(); });
+    const childEnv = { [TOOL_PLANE_ENV]: JSON.stringify(plane), [FAUX_ENV]: "1" };
+    bindDirectWeb(childEnv, false);
+    const paid = await toolLedger(1);
+    const { tools: [bound] } = await TOOLS[tool].bind({ env: childEnv, install() {} });
+    const ask = (callId, input) => path === "workflow"
+      ? TOOLS[tool].effect(input, { env: childEnv, ledger: { call: callId, paid } })
+      : bookedIn({ call: callId, paid }, () => bound.execute(input, { callId }, {}));
+    globalThis.fauxParallelBodies = [];
+    await assert.rejects(ask("wrong", args));
+    await assert.rejects(ask(approval, { ...args, objective: "changed" }));
+    assert.deepEqual(assessed, []);
+    await ask(approval, args);
+    await assert.rejects(ask(approval, args));
+    assert.equal(assessed.length, 1);
+    assert.equal(globalThis.fauxParallelBodies.length, 1);
+  });
+}

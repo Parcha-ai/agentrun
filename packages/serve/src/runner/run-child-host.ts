@@ -54,7 +54,7 @@ import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./r
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { type PaidBooking, withinCarried, paidLedger } from "../paid-calls.js";
+import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
@@ -117,6 +117,8 @@ import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
+import { searchArgs, TEXT_CAP } from "@parcha/agentrun-web/server";
+import { fetchAskOf } from "../web-fetch.js";
 import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf } from "../web-run.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
@@ -1104,7 +1106,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
         !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
     const checked = await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({
-      catalog: tool, args,
+      catalog: tool, args, callId: paidCallId(),
     });
     if ("refused" in checked || await checked.spend?.()) throw refusedSpend();
     if (!paidWeb) {
@@ -1245,19 +1247,22 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
-    webSearch: async (input, options) => {
-      const ask = dataOnly(input) as typeof input;
-      const web = await webFor("web_search", ask);
-      return cutDeep(await web.search(ask, { ...(typeof options?.n === "number" ? { n: options.n } : {}), ...(options?.signal instanceof AbortSignal ? { signal: options.signal } : {}) }), cut);
+    // The card and the request come from one copy of the tool input. No
+    // separately supplied provider parameters can change an approved call.
+    webSearch: async (input, signal) => {
+      const args = dataOnly(input);
+      if (!isObject(args)) throw refusedSpend();
+      const web = await webFor("web_search", args);
+      return cutDeep(await web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) }), cut);
     },
-    webFetch: async (input, options) => {
-      const url = typeof input === "string" ? input : "";
-      const ask = options && typeof options.find === "string"
-        ? { find: options.find, fallback: dataOnly(options.fallback) as typeof options.fallback }
-        : { part: dataOnly(options?.part) as NonNullable<typeof options>["part"] };
-      const web = await webFor("web_fetch", { url, ...ask });
-      return cutDeep(await web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
-        ...(options?.signal instanceof AbortSignal ? { signal: options.signal } : {}) }), cut);
+    webFetch: async (input, signal, workflow) => {
+      const args = dataOnly(input);
+      if (!isObject(args) || typeof args.url !== "string") throw refusedSpend();
+      const web = await webFor("web_fetch", args);
+      const ask = fetchAskOf({ offset: args.offset as number | undefined, objective: args.objective,
+        maxChars: (args.max_chars as number | undefined) ?? (workflow === true ? TEXT_CAP : undefined) });
+      return cutDeep(await web.fetch(args.url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
+        ...(signal instanceof AbortSignal ? { signal } : {}) }), cut);
     },
     monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
       undefined, deps.evalFakes?.(run.agentId)?.monid),

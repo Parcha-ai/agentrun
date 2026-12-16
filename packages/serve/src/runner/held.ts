@@ -128,8 +128,8 @@ export interface Held {
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
-  webSearch: Web["search"];
-  webFetch: Web["fetch"];
+  webSearch(args: Record<string, unknown>, signal?: AbortSignal): ReturnType<Web["search"]>;
+  webFetch(args: Record<string, unknown>, signal?: AbortSignal, workflow?: boolean): ReturnType<Web["fetch"]>;
   monidReceipts(): Promise<void>;
   /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
    *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
