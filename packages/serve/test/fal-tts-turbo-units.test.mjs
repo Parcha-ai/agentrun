@@ -38,6 +38,12 @@ const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-turbo-")));
 const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }), worstFor: async () => ({ why: "is not read in this test" }) };
 const units = (said) => (said === undefined ? {} : { "x-fal-billable-units": said });
 const appOf = (model) => model.split("/").slice(0, 2).join("/");
+/** The counted lines (fal_fractional_units_kept) logged while a test runs, without their timestamps. */
+const keptLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_fractional_units_kept")) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
 
 /** A job of `model` on `route` against a faux fal, on a run's real ledger. `billed`: the units its result states (none: no
  *  header). `cost`: the charge the gateway states for the submit. `operator`: an operator's flat price for the model.
@@ -157,12 +163,14 @@ test("an image job beside it: $0.003 + $0.0017 = $0.0047, $0.0094 at ×2", async
   near(bill.toolsUsd * 2, 0.0094, "at ×2");
 });
 
-test("an operator's flat $0.05 hold, 1,001 characters charged $0.10 on 2 quoted units, billed 1.001: lowered from the charge to $0.05005", async () => {
-  const { answer, paid, charges } = await falRun({ text: "a".repeat(1001), operator: 0.05, cost: "0.10", billed: "1.001" });
+test("an operator's flat $0.05 hold, 1,001 characters charged $0.10, billed 1.001: no quote read at its submit is evidence, so it keeps $0.10 and counts one line", async (t) => {
+  const lines = keptLines(t);
+  const { answer, paid, charges, calls } = await falRun({ text: "a".repeat(1001), operator: 0.05, cost: "0.10", billed: "1.001" });
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  near(answer.usd, 0.05005, "1.001 × ($0.10 / 2), never from the $0.05 hold");
-  near(paid.spentUsd(), 0.05005, "the run's spend");
-  assert.equal((await charges()).length, 1);
+  near(paid.spentUsd(), 0.1, "the charge: a price read at its collect never establishes the rate it was charged at");
+  assert.equal((await charges()).length, 0, "no report");
+  assert.equal(calls.filter((call) => call.url.includes("endpoint_id=")).length, 0, "no price read for its fraction");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });
 
 test("an operator's flat $0.05 with no quote read at the submit (the read timed out), billed 0.034: no runner amend, its keyed line kept and tools_usd 0", async () => {

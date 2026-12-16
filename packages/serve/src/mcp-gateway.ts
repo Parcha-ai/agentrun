@@ -86,6 +86,10 @@ export type McpQuote = {
   unitUsd?: number;
   /** The units a single job's own input pins it at, in the unit its price states (an exact quote alone). */
   units?: number;
+  /** fal's listed rate for that single job and the unit it is listed in, as its price was read beside `units` (an exact
+   *  quote alone): the evidence a receipt keeps of the quote it was charged at. */
+  listedUsd?: number;
+  listedUnit?: string;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
