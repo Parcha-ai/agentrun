@@ -77,6 +77,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 };
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
@@ -3259,6 +3260,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         let failedWith: string | undefined;
+        /** pi's model error its turn failed on, for the end's trace alone: pi's end says only that the run gave no
+         *  answer, its model error the journal's alone (loop-trace.ts withModelError). */
+        let modelError: string | undefined;
         /** The ask_person call the run parks on, its turn ended on it and no wait in the claim holding (parkOnAsk). */
         let parkOn: string | undefined;
         /** The ask_person call the run waits on in its claim, while it does. */
@@ -3384,6 +3388,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // refusedForItsWindow). Neither limit asked a provider.
             const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
+            // pi's: the newest answer's error, the one the run read serves (store-view.ts endErrorOf), held for the trace.
+            const answer = !said && spec.record !== "loop" ? (settledEntries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined).at(-1) : undefined;
+            if (answer?.stopReason === "error" && typeof answer.errorMessage === "string") modelError = answer.errorMessage;
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -3538,9 +3545,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A stop or cancel the runner took during the step (one that raced the read refusing it, its row written while the
         // run still read as going on) cuts the look-back alone: the run ends on its job's end, the row taken by that end.
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
-        if (step.kind === "stopped") return await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt);
+        if (step.kind === "stopped") return withModelError(await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt), modelError);
         if (step.kind === "interrupted") return await interrupted(loopStop.snapshot.reason?.kind ?? "its claim's signal aborted");
-        return await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt);
+        return withModelError(await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt), modelError);
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
