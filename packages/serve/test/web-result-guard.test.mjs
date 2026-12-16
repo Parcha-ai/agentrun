@@ -109,7 +109,9 @@ for (const mode of modes) for (const verdict of [allow, refuse]) {
     const [q] = calls;
     assert.equal(q.tool, "web_search");
     assert.deepEqual(q.arguments, {});
-    assert.equal(q.result_text, expected.output[0].text);
+    const [json, ...lines] = expected.output[0].text.split("\n");
+    const result = { ...JSON.parse(json), objective: "", queries: [] };
+    assert.equal(q.result_text, [JSON.stringify(result), ...lines].join("\n"));
     const { attributes } = logRecordOf(logs()[0], "info");
     assert.equal(attributes["agentrun.surface"], "agentrun_web");
     assert.equal(attributes["agentrun.run_id"], "run-a");

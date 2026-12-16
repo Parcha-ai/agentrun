@@ -188,5 +188,5 @@ test("web_search result moderation judges the selected hits and withholds their 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].tool, "web_search");
   assert.match(calls[0].text, /registry.example/);
-  assert.match(calls[0].text, /Notes/);
+  assert.doesNotMatch(calls[0].text, /Notes/);
 });

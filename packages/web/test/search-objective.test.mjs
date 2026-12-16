@@ -63,6 +63,27 @@ const parallelDays = (...days) => ({
   send: { parallel: keyed(() => json({ results: days.map((publish_date, i) => row(i, { publish_date, excerpts: ["An excerpt."] })) })).send },
 });
 
+test("web_search result moderation leaves caller words out and keeps the dropped line", async () => {
+  const checked = [];
+  const input = { objective: "OBJECTIVE-A", queries: ["QUERY-B"], after: "2024-01-01" };
+  const w = web.createWeb({
+    order: { search: ["parallel"], fetch: [] }, ...parallelDays(leapDay, "2023-01-01"),
+    judge: { decider: () => undefined, resultGuard: "gate", async checkResult({ text }) {
+      checked.push(text);
+      if (/OBJECTIVE-A|QUERY-B/.test(text)) return { withheld: "LINE-A" };
+    } },
+  });
+  const { answer } = await w.search(input);
+  assert.equal(answer.error, undefined);
+  assert.equal(answer.objective, input.objective);
+  assert.deepEqual(answer.queries, input.queries);
+  assert.deepEqual(answer.results.map(hit => hit.published), [leapDay]);
+  assert.equal(checked.length, 1);
+  assert.doesNotMatch(checked[0], /OBJECTIVE-A|QUERY-B/);
+  assert.match(checked[0], /\n1 result dropped by after=2024-01-01\n/);
+  assert.equal(checked[0], web.searchText({ ...answer, objective: "", queries: [] }));
+});
+
 test("web_search result moderation can withhold a Parallel hit by its publish_date alone", async () => {
   const w = web.createWeb({
     order: { search: ["parallel"], fetch: [] }, ...parallelDays(leapDay),
@@ -90,9 +111,9 @@ for (const [provider, config] of [
   ["exa-keyless", { send: { "exa-keyless": mcp(() => toolText("Title: A\nURL: https://a.example/\nPublished: N/A\nAuthor: N/A\nHighlights:\nAn excerpt.")).send } }],
   ["firecrawl", { keys: { firecrawl: KEY }, send: { firecrawl: keyed(() => firecrawlRows([row("a")])).send } }],
   ["firecrawl-keyless", { send: { "firecrawl-keyless": mcp(() => toolText({ success: true, data: { web: [row("a")] } })).send } }],
-  ["native", { native: async query => ({ answer: { provider: "native", objective: query, queries: [query], results: [row("a", { snippet: "An excerpt." })] } }) }],
+  ["native", { native: async query => ({ answer: { provider: "native", objective: query, queries: [query], text: "Native summary.", results: [row("a", { snippet: "An excerpt." })] } }) }],
 ]) {
-  test(`web_search result moderation checks the exact model answer for ${provider}`, async () => {
+  test(`web_search result moderation checks the exact model answer without caller fields for ${provider}`, async () => {
     const calls = [];
     const w = web.createWeb({
       order: { search: [provider], fetch: [] }, ...config,
@@ -101,7 +122,8 @@ for (const [provider, config] of [
     const { answer } = await w.search({ objective: OBJECTIVE, queries: [QUERIES[0]] });
     assert.equal(answer.provider, provider);
     assert.ok(answer.results.length || answer.text);
-    assert.deepEqual(calls.map(({ url, text }) => [url, text]), [["", web.searchText(answer)]]);
+    const expected = web.searchText({ ...answer, objective: "", queries: [] });
+    assert.deepEqual(calls.map(({ url, text }) => [url, text]), [["", expected]]);
   });
 }
 
