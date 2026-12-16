@@ -66,9 +66,11 @@ def _validate_native_id(native_id):
 # pin names the tools the harness may offer at all, so a user's allow rule, saved approval or MCP server cannot add one:
 # - Claude: plan mode with only Read, Glob and Grep, and no MCP server. Web tools stay out too: a turn that can read
 #   files and reach the network can send what it read anywhere.
-# - Codex: its read-only sandbox, with web search, every MCP server and every ChatGPT app turned off. Codex runs MCP
-#   servers outside its sandbox, and a user's per-tool approval would let one write; its sandbox keeps the shell off the
-#   network but not its web search tool, which the user may have set to live.
+# - Codex: its read-only sandbox, with web search, every MCP server, every ChatGPT app and every plugin turned off.
+#   Codex runs MCP servers outside its sandbox, and a user's per-tool approval would let one write; its sandbox keeps
+#   the shell off the network but not its web search tool, which the user may have set to live; disabling plugins also
+#   keeps plugin-provided MCP servers out of `codex mcp list` so `-c mcp_servers.<name>.enabled=false` only targets
+#   config-defined servers instead of failing config.toml validation with "invalid transport".
 # - pi: only its read, grep, find and ls tools, with no extension loaded (an extension runs code when it loads).
 # - Copilot: only its view, grep and glob tools, with its built-in MCP servers off and allow-all forced off.
 # - Goose: chat mode, with no tools.
@@ -80,7 +82,8 @@ CLAUDE_UNATTENDED = (
     "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch",
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
-CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "-c", 'web_search="disabled"', "--disable", "apps")
+CODEX_DISABLED_FEATURES = ("--disable", "apps", "--disable", "plugins")
+CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "-c", 'web_search="disabled"', *CODEX_DISABLED_FEATURES)
 PI_UNATTENDED = ("--tools", "read,grep,find,ls", "--no-extensions")
 COPILOT_UNATTENDED = (
     "--available-tools=view,grep,glob",
@@ -121,7 +124,7 @@ def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
-            [binary, "mcp", "list", "--json"],
+            [binary, "mcp", "list", *CODEX_DISABLED_FEATURES, "--json"],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -217,9 +220,9 @@ def _build_command(
         cmd.extend(["--", prompt])
         return cmd, None
     if harness == "goose":
-        cmd = [binary, "run"]
+        cmd = [binary, "run", "--output-format", "stream-json"]
         if native_id:
-            cmd.extend(["--name", native_id, "--resume"])
+            cmd.extend(["--session-id", native_id, "--resume"])
         cmd.append(f"--text={prompt}")
         return cmd, None
     if harness == "cursor":
@@ -229,10 +232,9 @@ def _build_command(
         cmd.extend(["--", prompt])
         return cmd, None
     if harness == "antigravity":
-        cmd = [binary, "-p", "--output-format", "stream-json"]
+        cmd = [binary, f"--print={prompt}", "--output-format", "stream-json"]
         if native_id:
             cmd.extend(["--conversation", native_id])
-        cmd.extend(["--", prompt])
         return cmd, None
     if harness == "copilot":
         cmd = [binary]
@@ -245,13 +247,27 @@ def _build_command(
     raise ValueError("unsupported_harness")
 
 
+_GOOSE_BANNER_SESSION_RE = re.compile(r"\\____\)\s+([A-Za-z0-9_-]+)\s+·")
+
+
+def _model_from_pair(provider, model_id):
+    if isinstance(provider, str) and isinstance(model_id, str) and provider and model_id and "/" not in model_id:
+        return f"{provider}/{model_id}"
+    if isinstance(model_id, str) and model_id:
+        return model_id
+    return None
+
+
 def _parse_stream_output(harness, stdout_text):
-    """Extract reply text, session id, model, and usage from NDJSON or plain CLI stdout."""
+    """Extract reply text, session id, model, usage, and any stream error from NDJSON or plain CLI stdout."""
     reply_parts = []
+    streamed_idx_by_id = {}
+    agy_deltas = []
     final_result = None
     session_id = None
     model = None
     usage = None
+    stream_error = None
     parsed_any_json = False
 
     for raw_line in stdout_text.splitlines():
@@ -261,17 +277,62 @@ def _parse_stream_output(harness, stdout_text):
         try:
             obj = json.loads(line)
         except ValueError:
+            if harness == "goose" and session_id is None:
+                m_sess = _GOOSE_BANNER_SESSION_RE.search(line)
+                if m_sess:
+                    session_id = m_sess.group(1)
             continue
         if not isinstance(obj, dict):
             continue
         parsed_any_json = True
 
-        # Session ID detection across harness JSON streams
-        for key in ("session_id", "sessionId", "thread_id", "conversation_id", "chatId"):
+        # Session ID detection across harness JSON streams (including OpenCode's capital sessionID).
+        for key in ("session_id", "sessionId", "sessionID", "thread_id", "conversation_id", "chatId"):
             if isinstance(obj.get(key), str) and obj[key]:
                 session_id = obj[key]
+        if isinstance(obj.get("part"), dict):
+            for key in ("session_id", "sessionId", "sessionID"):
+                if isinstance(obj["part"].get(key), str) and obj["part"][key]:
+                    session_id = obj["part"][key]
         if isinstance(obj.get("model"), str) and obj["model"]:
             model = obj["model"]
+        else:
+            paired = _model_from_pair(obj.get("providerID") or obj.get("provider"), obj.get("modelID"))
+            if paired:
+                model = paired
+
+        # Antigravity stream-json emits NDJSON keyed by "event" (init, step_update, result).
+        event_name = obj.get("event")
+        if event_name == "result" and isinstance(obj.get("result"), dict):
+            res_obj = obj["result"]
+            if isinstance(res_obj.get("conversation_id"), str) and res_obj["conversation_id"]:
+                session_id = res_obj["conversation_id"]
+            if isinstance(res_obj.get("model"), str) and res_obj["model"]:
+                model = res_obj["model"]
+            if isinstance(res_obj.get("usage"), dict):
+                usage = dict(res_obj["usage"])
+            res_status = res_obj.get("status")
+            if isinstance(res_status, str) and res_status.upper() in ("ERROR", "FAILED", "CANCELLED", "CANCELED"):
+                err_val = res_obj.get("error") or res_obj.get("message")
+                stream_error = str(err_val).strip() if err_val else f"{harness} turn {res_status.lower()}"
+                final_result = None
+                agy_deltas.clear()
+            else:
+                for rkey in ("response", "result", "text"):
+                    if isinstance(res_obj.get(rkey), str) and res_obj[rkey].strip():
+                        final_result = res_obj[rkey].rstrip("\r\n")
+                        stream_error = None
+                        break
+            continue
+        if event_name == "step_update" and isinstance(obj.get("step_update"), dict):
+            su = obj["step_update"]
+            if isinstance(su.get("conversation_id"), str) and su["conversation_id"]:
+                session_id = su["conversation_id"]
+            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+                agy_deltas.append(su["text_delta"])
+            if isinstance(su.get("usage"), dict):
+                usage = dict(su["usage"])
+            continue
 
         etype = obj.get("type")
         if etype == "session" and isinstance(obj.get("id"), str) and obj["id"]:
@@ -279,8 +340,10 @@ def _parse_stream_output(harness, stdout_text):
         if etype == "result":
             if isinstance(obj.get("result"), str) and obj["result"].strip():
                 final_result = obj["result"]
+                stream_error = None
             elif isinstance(obj.get("text"), str) and obj["text"].strip():
                 final_result = obj["text"]
+                stream_error = None
             if isinstance(obj.get("usage"), dict):
                 usage = dict(obj["usage"])
             if isinstance(obj.get("total_cost_usd"), (int, float)) and not isinstance(obj["total_cost_usd"], bool):
@@ -290,35 +353,93 @@ def _parse_stream_output(harness, stdout_text):
             msg = obj["message"]
             if etype == "message_end" and msg.get("role") != "assistant":
                 continue
-            prov, mid = msg.get("provider"), msg.get("model")
-            if isinstance(prov, str) and isinstance(mid, str) and prov and mid and "/" not in mid:
-                model = f"{prov}/{mid}"
-            elif isinstance(mid, str) and mid:
-                model = mid
+            paired = _model_from_pair(msg.get("provider"), msg.get("model"))
+            if paired:
+                model = paired
+            if etype == "message_end" and msg.get("stopReason") in ("error", "aborted"):
+                err_msg = msg.get("errorMessage")
+                stream_error = err_msg.strip() if isinstance(err_msg, str) and err_msg.strip() else f"{harness} turn {msg.get('stopReason')}"
+                continue
+            added_text = False
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
                 reply_parts.append(content)
+                added_text = True
             elif isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
                         reply_parts.append(block["text"])
+                        added_text = True
+            if added_text:
+                stream_error = None
             if isinstance(msg.get("usage"), dict):
                 raw_usage = dict(msg["usage"])
                 cost_obj = raw_usage.get("cost")
                 if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)) and not isinstance(cost_obj.get("total"), bool):
                     raw_usage["cost_usd"] = round(float(cost_obj["total"]), 8)
                 usage = raw_usage
+        elif etype == "message" and isinstance(obj.get("message"), dict):
+            # Goose stream-json emits chunked {"type":"message","message":{"id":...,"role":"assistant","content":[{"type":"text","text":...}]}}.
+            msg = obj["message"]
+            if msg.get("role") not in (None, "assistant"):
+                continue
+            meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+            inf = meta.get("inference") if isinstance(meta.get("inference"), dict) else {}
+            paired = _model_from_pair(
+                inf.get("provider") or msg.get("provider"),
+                inf.get("requestedModel") or inf.get("model") or msg.get("model"),
+            )
+            if paired:
+                model = paired
+            chunks = []
+            content = msg.get("content")
+            if isinstance(content, str):
+                chunks.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                        chunks.append(block["text"])
+            chunk_text = "".join(chunks)
+            if chunk_text:
+                mid = msg.get("id")
+                if isinstance(mid, str) and mid:
+                    if mid in streamed_idx_by_id:
+                        reply_parts[streamed_idx_by_id[mid]] += chunk_text
+                    else:
+                        streamed_idx_by_id[mid] = len(reply_parts)
+                        reply_parts.append(chunk_text)
+                else:
+                    reply_parts.append(chunk_text)
+                if chunk_text.strip():
+                    stream_error = None
+        elif etype == "complete":
+            comp_usage = {}
+            for ukey in (
+                "input_tokens", "output_tokens", "total_tokens",
+                "cache_read_input_tokens", "cache_write_input_tokens",
+                "cache_read_tokens", "cache_write_tokens",
+            ):
+                val = obj.get(ukey)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    comp_usage[ukey] = int(val) if isinstance(val, int) or float(val).is_integer() else val
+            if comp_usage:
+                usage = comp_usage
         elif etype == "item.completed" and isinstance(obj.get("item"), dict):
             item = obj["item"]
             if item.get("type") in ("agent_message", "message") and isinstance(item.get("text"), str):
                 reply_parts.append(item["text"])
         elif etype == "turn.completed" and isinstance(obj.get("usage"), dict):
             usage = dict(obj["usage"])
-        elif etype in ("text", "message", "assistant_message", "PLANNER_RESPONSE"):
-            part = obj.get("part") if isinstance(obj.get("part"), dict) else obj
+        elif etype in ("text", "message", "assistant_message", "assistant.message", "PLANNER_RESPONSE"):
+            part = (
+                obj["part"] if isinstance(obj.get("part"), dict)
+                else obj["data"] if isinstance(obj.get("data"), dict)
+                else obj
+            )
             for tkey in ("text", "content", "response"):
                 if isinstance(part.get(tkey), str) and part[tkey].strip():
                     reply_parts.append(part[tkey])
+                    stream_error = None
                     break
             if isinstance(obj.get("usage"), dict):
                 usage = dict(obj["usage"])
@@ -329,22 +450,38 @@ def _parse_stream_output(harness, stdout_text):
             if isinstance(part.get("cost"), (int, float)) and not isinstance(part["cost"], bool):
                 usage = dict(usage or {})
                 usage["cost_usd"] = round(float(part["cost"]), 8)
+        elif etype == "error":
+            err_obj = obj.get("error")
+            if isinstance(err_obj, str) and err_obj.strip():
+                stream_error = err_obj.strip()
+            elif isinstance(err_obj, dict):
+                err_data = err_obj.get("data") if isinstance(err_obj.get("data"), dict) else {}
+                msg_text = err_data.get("message") or err_obj.get("message") or err_obj.get("name")
+                if isinstance(msg_text, str) and msg_text.strip():
+                    stream_error = msg_text.strip()
+            elif isinstance(obj.get("message"), str) and obj["message"].strip():
+                stream_error = obj["message"].strip()
 
     if final_result is not None:
         reply_text = final_result
-    elif reply_parts:
-        reply_text = "\n\n".join(p for p in reply_parts if p.strip())
+    elif any(p.strip() for p in reply_parts):
+        reply_text = "\n\n".join(p.rstrip("\r\n") for p in reply_parts if p.strip())
+    elif "".join(agy_deltas).strip():
+        reply_text = "".join(agy_deltas).rstrip("\r\n")
     elif not parsed_any_json:
         reply_text = stdout_text.strip()
     else:
         reply_text = ""
 
-    return {
+    parsed_result = {
         "reply_text": reply_text,
         "native_session_id": session_id,
         "model": model,
         "usage": _with_valid_cost(usage),
     }
+    if stream_error:
+        parsed_result["error"] = stream_error
+    return parsed_result
 
 
 def _with_valid_cost(usage):
@@ -532,12 +669,22 @@ def execute_reply(
     parsed = _parse_stream_output(canonical, stdout)
     reply_text, _ = clipped(clean(parsed["reply_text"] or "", secrets))
     if process.returncode != 0:
-        err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
+        err_raw = (stderr or parsed.get("error") or stdout or f"{canonical} exited with status {process.returncode}").strip()
         err_clean, _ = clipped(clean(err_raw, secrets)[:2000])
         return {
             "status": "failed",
             "error": err_clean,
             "reply_text": reply_text,
+            "native_session_id": parsed["native_session_id"] or native_id,
+            "model": parsed["model"],
+            "elapsed_ms": elapsed_ms,
+        }
+    if parsed.get("error") and not reply_text:
+        err_clean, _ = clipped(clean(parsed["error"], secrets)[:2000])
+        return {
+            "status": "failed",
+            "error": err_clean,
+            "reply_text": "",
             "native_session_id": parsed["native_session_id"] or native_id,
             "model": parsed["model"],
             "elapsed_ms": elapsed_ms,

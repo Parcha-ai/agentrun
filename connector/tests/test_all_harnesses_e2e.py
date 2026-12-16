@@ -2015,3 +2015,313 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(reloaded["selections_revision"], 2)
         self.assertEqual(reloaded["selections"], [sel_a])
 
+    def test_antigravity_command_shape_stream_json_and_error_handling(self):
+        from agentrun_connector.replies import _build_command, _parse_stream_output
+
+        argv_new, stdin_new = _build_command("antigravity", "agy", "hello world", own_permissions=True)
+        self.assertEqual(argv_new, ["agy", "--print=hello world", "--output-format", "stream-json"])
+        self.assertIsNone(stdin_new)
+
+        argv_resume, _ = _build_command("antigravity", "agy", "--output-format text", native_id="conv-123", own_permissions=True)
+        self.assertEqual(
+            argv_resume,
+            ["agy", "--print=--output-format text", "--output-format", "stream-json", "--conversation", "conv-123"],
+        )
+
+        agy_bin = self.root / "fake-agy.sh"
+        agy_bin.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            "'{\"event\":\"init\",\"init\":{\"conversation_id\":\"conv-live-1\"}}' "
+            "'{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-live-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Hel\"}}' "
+            "'{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-live-1\",\"step_type\":\"agent_response\",\"text_delta\":\"lo!\"}}' "
+            "'{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-live-1\",\"status\":\"SUCCESS\",\"response\":\"Hello!\\n\",\"model\":\"gemini-3-pro\",\"usage\":{\"input_tokens\":120,\"output_tokens\":7}}}'\n"
+        )
+        agy_bin.chmod(agy_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_ANTIGRAVITY": str(agy_bin)}):
+            res = execute_reply("antigravity", "Say hello", project_path=str(self.project), own_permissions=True)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["reply_text"], "Hello!")
+        self.assertEqual(res["native_session_id"], "conv-live-1")
+        self.assertEqual(res["model"], "gemini-3-pro")
+        self.assertEqual(res["usage"], {"input_tokens": 120, "output_tokens": 7})
+
+        delta_only = _parse_stream_output(
+            "antigravity",
+            "\n".join([
+                json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-delta-1", "step_type": "agent_response", "text_delta": "Part 1 "}}),
+                json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-delta-1", "step_type": "agent_response", "text_delta": "Part 2\n"}}),
+            ]),
+        )
+        self.assertEqual(delta_only["reply_text"], "Part 1 Part 2")
+        self.assertEqual(delta_only["native_session_id"], "conv-delta-1")
+
+        secret_tok = "sk-" + "agyerrorsecret0123456789"
+        agy_err = self.root / "fake-agy-err.sh"
+        agy_err.write_text(
+            "#!/bin/sh\n"
+            "python3 -c 'import json; "
+            "print(json.dumps({\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-err-1\",\"step_type\":\"agent_response\",\"text_delta\":\"partial\"}})); "
+            f"print(json.dumps({{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-err-1\",\"status\":\"ERROR\",\"error\":\"A\" * 1995 + {json.dumps(secret_tok)}}}}}))'\n"
+        )
+        agy_err.chmod(agy_err.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_ANTIGRAVITY": str(agy_err)}):
+            err_res = execute_reply(
+                "antigravity", "Trigger error", project_path=str(self.project),
+                secrets=(secret_tok,), own_permissions=True,
+            )
+        self.assertEqual(err_res["status"], "failed")
+        self.assertEqual(err_res["reply_text"], "")
+        self.assertEqual(err_res["native_session_id"], "conv-err-1")
+        self.assertNotIn("agyerrorsecret", err_res["error"])
+
+    def test_antigravity_discovery_reads_conversation_summaries_and_blocks_symlinks(self):
+        from agentrun_connector.harnesses import _discover_antigravity
+
+        agy_root = self.root / "agy-summaries"
+        now = time.time()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        for cid in ("cid-idle", "cid-running", "cid-remote-uri"):
+            tdir = agy_root / "brain" / cid / ".system_generated" / "logs"
+            tdir.mkdir(parents=True)
+            tfile = tdir / "transcript.jsonl"
+            tfile.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": now_iso, "content": "hi"}) + "\n")
+            if cid == "cid-running":
+                old_ts = now - 120
+                os.utime(tfile, (old_ts, old_ts))
+
+        summary_db = agy_root / "conversation_summaries.db"
+        conn = sqlite3.connect(summary_db)
+        conn.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, workspace_uris TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+            ("cid-idle", "Fix connector replies", "CASCADE_RUN_STATUS_IDLE", json.dumps(["file:///tmp/my%20workspace"])),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+            ("cid-running", "Active turn", "CASCADE_RUN_STATUS_RUNNING", json.dumps(["file://localhost/tmp/run-repo"])),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+            ("cid-remote-uri", "Ignore remote host", "CASCADE_RUN_STATUS_IDLE", json.dumps(["file://evil.example/etc/passwd"])),
+        )
+        conn.commit()
+        conn.close()
+
+        by_id = {row["id"]: row for row in _discover_antigravity(agy_root, now - 600)}
+        self.assertEqual(by_id["cid-idle"]["cwd"], "/tmp/my workspace")
+        self.assertEqual(by_id["cid-idle"]["title"], "Fix connector replies")
+        self.assertEqual(by_id["cid-idle"]["activity"], "idle")
+        self.assertEqual(by_id["cid-running"]["cwd"], "/tmp/run-repo")
+        self.assertEqual(by_id["cid-running"]["activity"], "working")
+        self.assertEqual(by_id["cid-remote-uri"]["cwd"], str(agy_root))
+
+        # Symlinked conversation_summaries.db must be ignored.
+        outside_db = self.root / "outside-agy-summaries.db"
+        summary_db.rename(outside_db)
+        summary_db.symlink_to(outside_db)
+        by_id_sym = {row["id"]: row for row in _discover_antigravity(agy_root, now - 600)}
+        self.assertEqual(by_id_sym["cid-idle"]["cwd"], str(agy_root))
+        self.assertNotIn("title", by_id_sym["cid-idle"])
+
+    def test_opencode_parses_capital_session_id_and_stream_error(self):
+        oc_bin = self.root / "fake-opencode.sh"
+        oc_bin.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            "'{\"type\":\"step_start\",\"sessionID\":\"ses_real_123\",\"part\":{\"sessionID\":\"ses_real_123\",\"type\":\"step-start\"}}' "
+            "'{\"type\":\"text\",\"sessionID\":\"ses_real_123\",\"part\":{\"sessionID\":\"ses_real_123\",\"type\":\"text\",\"text\":\"OpenCode reply ok\"}}' "
+            "'{\"type\":\"step_finish\",\"sessionID\":\"ses_real_123\",\"part\":{\"sessionID\":\"ses_real_123\",\"type\":\"step-finish\",\"cost\":0.0025,\"tokens\":{\"input\":300,\"output\":25,\"cache\":{\"read\":100,\"write\":0}}}}'\n"
+        )
+        oc_bin.chmod(oc_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_OPENCODE": str(oc_bin)}):
+            res = execute_reply("opencode", "Check", project_path=str(self.project), own_permissions=True)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["reply_text"], "OpenCode reply ok")
+        self.assertEqual(res["native_session_id"], "ses_real_123")
+        self.assertEqual(res["usage"]["input"], 300)
+        self.assertAlmostEqual(res["usage"]["cost_usd"], 0.0025, places=6)
+
+        secret_tok = "sk-" + "opencodeerrsecret123456"
+        oc_err = self.root / "fake-opencode-err.sh"
+        oc_err.write_text(
+            "#!/bin/sh\n"
+            f"python3 -c 'import json; print(json.dumps({{\"type\":\"error\",\"sessionID\":\"ses_err_1\",\"error\":{{\"name\":\"APIError\",\"data\":{{\"message\":\"Auth failed \" + {json.dumps(secret_tok)}}}}}}}))'\n"
+        )
+        oc_err.chmod(oc_err.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_OPENCODE": str(oc_err)}):
+            err_res = execute_reply(
+                "opencode", "Fail", project_path=str(self.project),
+                secrets=(secret_tok,), own_permissions=True,
+            )
+        self.assertEqual(err_res["status"], "failed")
+        self.assertEqual(err_res["native_session_id"], "ses_err_1")
+        self.assertIn("Auth failed", err_res["error"])
+        self.assertNotIn("opencodeerrsecret", err_res["error"])
+
+    def test_pi_reports_failed_on_zero_exit_error_or_aborted_message_end(self):
+        secret_tok = "sk-" + "pierrorboundary987654321"
+        stdin_capture = self.root / "pi-stdin.txt"
+        args_capture = self.root / "pi-args.txt"
+        pi_err = self.root / "fake-pi-err.sh"
+        pi_err.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$@\" > {json.dumps(str(args_capture))}\n"
+            f"cat > {json.dumps(str(stdin_capture))}\n"
+            "python3 -c 'import json; "
+            "print(json.dumps({\"type\":\"session\",\"id\":\"pi-err-1\"})); "
+            f"print(json.dumps({{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"A\" * 1990 + \" 401 Unauthorized \" + {json.dumps(secret_tok)}}}}}))'\n"
+        )
+        pi_err.chmod(pi_err.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(pi_err)}):
+            res = execute_reply(
+                "pi", "--tools bash", project_path=str(self.project),
+                secrets=(secret_tok,), own_permissions=True,
+            )
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["reply_text"], "")
+        self.assertEqual(res["native_session_id"], "pi-err-1")
+        self.assertEqual(res["model"], "anthropic/claude-sonnet-4")
+        self.assertNotIn("pierrorboundary", res["error"])
+        self.assertEqual(stdin_capture.read_text(), "--tools bash")
+        self.assertNotIn("--", args_capture.read_text().splitlines())
+
+        pi_abort = self.root / "fake-pi-abort.sh"
+        pi_abort.write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"aborted\"}}'\n"
+        )
+        pi_abort.chmod(pi_abort.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(pi_abort)}):
+            abort_res = execute_reply("pi", "hi", project_path=str(self.project), own_permissions=True)
+        self.assertEqual(abort_res["status"], "failed")
+        self.assertEqual(abort_res["error"], "pi turn aborted")
+
+    def test_goose_stream_json_command_parser_and_sqlite_schema(self):
+        from agentrun_connector.harnesses import _discover_goose, _extract_goose_entries
+        from agentrun_connector.replies import _build_command, _parse_stream_output
+
+        argv, stdin_text = _build_command("goose", "goose", "hi", native_id="20261216_7")
+        self.assertEqual(
+            argv,
+            ["goose", "run", "--output-format", "stream-json", "--session-id", "20261216_7", "--resume", "--text=hi"],
+        )
+        self.assertIsNone(stdin_text)
+
+        goose_bin = self.root / "fake-goose.sh"
+        goose_bin.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            "'starting session | provider: claude-code model: sonnet' "
+            "'  __( o)>' "
+            "'  \\____)    20261216_9 · /tmp/proj' "
+            "'{\"type\":\"message\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello \"}],\"metadata\":{\"inference\":{\"provider\":\"claude-code\",\"requestedModel\":\"sonnet\"}}}}' "
+            "'{\"type\":\"message\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Goose!\"}]}}' "
+            "'{\"type\":\"complete\",\"total_tokens\":50,\"input_tokens\":40,\"output_tokens\":10,\"cache_read_input_tokens\":12,\"cache_write_input_tokens\":3}'\n"
+        )
+        goose_bin.chmod(goose_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_GOOSE": str(goose_bin)}):
+            res = execute_reply("goose", "Say hi", project_path=str(self.project))
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["reply_text"], "Hello Goose!")
+        self.assertEqual(res["native_session_id"], "20261216_9")
+        self.assertEqual(res["model"], "claude-code/sonnet")
+        self.assertEqual(res["usage"]["input_tokens"], 40)
+        self.assertEqual(res["usage"]["output_tokens"], 10)
+        self.assertEqual(res["usage"]["cache_read_input_tokens"], 12)
+        self.assertEqual(res["usage"]["cache_write_input_tokens"], 3)
+
+        # Real Goose 1.63 SQLite schema: empty description with populated name, model_config_json, cache tokens,
+        # accumulated_cost, and internal metadata_json userVisible=false messages.
+        goose_root = self.root / "goose-modern"
+        (goose_root / "sessions").mkdir(parents=True)
+        db_path = goose_root / "sessions" / "sessions.db"
+        now = time.time()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE sessions ("
+            "id TEXT PRIMARY KEY, name TEXT, description TEXT, working_dir TEXT, "
+            "provider_name TEXT, model_config_json TEXT, "
+            "input_tokens INTEGER, output_tokens INTEGER, "
+            "accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER, "
+            "accumulated_cache_read_tokens INTEGER, accumulated_cache_write_tokens INTEGER, "
+            "accumulated_cost REAL, created_at TEXT, updated_at TEXT);"
+            "CREATE TABLE messages ("
+            "id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, "
+            "created_timestamp TEXT, metadata_json TEXT);"
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "20261216_9", "Real Session Name", "", str(self.project),
+                "claude-code", json.dumps({"model_name": "sonnet"}),
+                999, 999,
+                100, 20, 50, 10, 0.0042, now_iso, now_iso,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "20261216_10", "Zero Input Session", "", str(self.project),
+                "claude-code", json.dumps({"model_name": "sonnet"}),
+                999, 999,
+                0, 20, 0, 0, 0.0, now_iso, now_iso,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO messages VALUES (?,?,?,?,?,?)",
+            (1, "20261216_9", "user", json.dumps([{"type": "text", "text": "<turn-context>internal</turn-context>"}]),
+             now_iso, json.dumps({"userVisible": False, "agentVisible": True})),
+        )
+        conn.execute(
+            "INSERT INTO messages VALUES (?,?,?,?,?,?)",
+            (2, "20261216_9", "user", json.dumps([{"type": "text", "text": "Visible prompt"}]),
+             now_iso, json.dumps({"userVisible": True, "agentVisible": True})),
+        )
+        conn.commit()
+        conn.close()
+
+        discovered = {r["id"]: r for r in _discover_goose(goose_root / "sessions", now - 600)}
+        self.assertEqual(discovered["20261216_9"]["title"], "Real Session Name")
+        self.assertEqual(discovered["20261216_9"]["model"], "claude-code/sonnet")
+
+        goose_state = self.root / "goose-modern-usage"
+        goose_state.mkdir()
+        queue = Queue(goose_state)
+        self.addCleanup(queue.close)
+        cand = SimpleNamespace(
+            id="ext-goose-9", harness="goose", native_id="20261216_9",
+            project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+        )
+        cand_zero = SimpleNamespace(
+            id="ext-goose-10", harness="goose", native_id="20261216_10",
+            project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+        )
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_root)}):
+            queue.observe("src-goose-mod", cand, collect_usage=True, collect_cost=True, since=now - 600, usage_workspace="e" * 64)
+            queue.observe("src-goose-zero", cand_zero, collect_usage=True, collect_cost=True, since=now - 600, usage_workspace="e" * 64)
+            by_ext = {e["external_session_id"]: e["usage"] for e in queue.batch() if e.get("usage")}
+            entries = _extract_goose_entries(cand)
+        self.assertEqual(by_ext["ext-goose-9"]["model"], "claude-code/sonnet")
+        self.assertEqual(by_ext["ext-goose-9"]["input_tokens"], 100)
+        self.assertEqual(by_ext["ext-goose-9"]["output_tokens"], 20)
+        self.assertEqual(by_ext["ext-goose-9"]["cache_read_tokens"], 50)
+        self.assertEqual(by_ext["ext-goose-9"]["cache_write_tokens"], 10)
+        self.assertAlmostEqual(by_ext["ext-goose-9"]["cost_usd"], 0.0042, places=6)
+        self.assertEqual(by_ext["ext-goose-10"]["input_tokens"], 0)
+        self.assertEqual(by_ext["ext-goose-10"]["output_tokens"], 20)
+        self.assertEqual([e[3]["text"] for e in entries], ["Visible prompt"])
+
+        # Copilot assistant.message nested data payload.
+        cop_parsed = _parse_stream_output(
+            "copilot",
+            json.dumps({"type": "assistant.message", "data": {"content": "Copilot answer"}}),
+        )
+        self.assertEqual(cop_parsed["reply_text"], "Copilot answer")
+
+

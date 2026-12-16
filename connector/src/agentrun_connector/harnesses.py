@@ -11,7 +11,7 @@ import re
 import sqlite3
 import stat
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from .codex_usage import MAX_COUNTER, MAX_READ_BYTES, valid_model
 
@@ -724,6 +724,20 @@ def _discover_opencode(root, since):
     return list(rows.values())
 
 
+def _goose_session_model(rdict):
+    direct = rdict.get("model") or rdict.get("model_name")
+    if isinstance(direct, str) and direct.strip():
+        return _sanitize_model(direct)
+    cfg = _loads_dict(rdict.get("model_config_json"))
+    mname = cfg.get("model_name") or cfg.get("model")
+    prov = rdict.get("provider_name")
+    if isinstance(prov, str) and prov.strip() and isinstance(mname, str) and mname.strip() and "/" not in mname:
+        return _sanitize_model(f"{prov.strip()}/{mname.strip()}")
+    if isinstance(mname, str) and mname.strip():
+        return _sanitize_model(mname)
+    return None
+
+
 def _discover_goose(root, since):
     if not root.is_dir():
         return []
@@ -737,7 +751,16 @@ def _discover_goose(root, since):
                 if "sessions" in tables:
                     cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
                     cwd_col = "working_dir" if "working_dir" in cols else ("cwd" if "cwd" in cols else "''")
-                    desc_col = "description" if "description" in cols else ("name" if "name" in cols else "''")
+                    if "description" in cols and "name" in cols:
+                        desc_col = "COALESCE(NULLIF(TRIM(description), ''), NULLIF(TRIM(name), ''))"
+                    elif "description" in cols:
+                        desc_col = "NULLIF(TRIM(description), '')"
+                    elif "name" in cols:
+                        desc_col = "NULLIF(TRIM(name), '')"
+                    else:
+                        desc_col = "''"
+                    model_cols = [c for c in ("model", "model_name", "provider_name", "model_config_json") if c in cols]
+                    extra_select = "".join(f", {c}" for c in model_cols)
                     if "updated_at" in cols and "created_at" in cols:
                         upd_expr = "COALESCE(updated_at, created_at)"
                     elif "updated_at" in cols:
@@ -749,19 +772,24 @@ def _discover_goose(root, since):
                     upd_select = upd_expr if upd_expr else "''"
                     order_clause = f" ORDER BY {upd_expr} DESC" if upd_expr else ""
                     for r in conn.execute(
-                        f"SELECT id, {cwd_col} AS cwd, {desc_col} AS title, {upd_select} AS updated FROM sessions{order_clause} LIMIT 256"
+                        f"SELECT id, {cwd_col} AS cwd, {desc_col} AS title, {upd_select} AS updated{extra_select} FROM sessions{order_clause} LIMIT 256"
                     ):
-                        sid = str(r["id"])
-                        dt = _parse_iso(r["updated"])
+                        rdict = dict(r)
+                        sid = str(rdict["id"])
+                        dt = _parse_iso(rdict["updated"])
                         if dt and dt.timestamp() < since:
                             continue
-                        rows[sid] = {
+                        row_entry = {
                             "id": sid,
-                            "cwd": str(r["cwd"] or str(root)),
+                            "cwd": str(rdict["cwd"] or str(root)),
                             "path": str(db_path),
-                            "title": r["title"] or None,
+                            "title": rdict["title"] or None,
                             "activity": "working" if dt and time.time() - dt.timestamp() < 30 else "idle",
                         }
+                        model = _goose_session_model(rdict)
+                        if model:
+                            row_entry["model"] = model
+                        rows[sid] = row_entry
             except sqlite3.Error:
                 pass
             finally:
@@ -849,9 +877,68 @@ def _discover_cursor(root, since):
     return rows
 
 
+def _workspace_from_file_uris(raw_uris):
+    if not isinstance(raw_uris, str) or not raw_uris.strip():
+        return None
+    try:
+        uris = json.loads(raw_uris)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(uris, list):
+        return None
+    for uri in uris:
+        if not isinstance(uri, str) or not uri.startswith("file://"):
+            continue
+        parsed = urlparse(uri)
+        if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+            continue
+        decoded = unquote(parsed.path)
+        if decoded and "\x00" not in decoded:
+            return decoded
+    return None
+
+
+def _antigravity_summaries(root):
+    db_path = root / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    conn = _open_sqlite_ro(db_path, root)
+    if conn is None:
+        return {}
+    summaries = {}
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "conversation_summaries" not in tables:
+            return {}
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
+        if "conversation_id" not in cols:
+            return {}
+        uri_col = "workspace_uris" if "workspace_uris" in cols else "''"
+        title_col = "title" if "title" in cols else "''"
+        status_col = "status" if "status" in cols else "''"
+        for r in conn.execute(
+            f"SELECT conversation_id, {uri_col} AS workspace_uris, {title_col} AS title, {status_col} AS status "
+            "FROM conversation_summaries"
+        ):
+            cid = r["conversation_id"]
+            if not isinstance(cid, str) or not cid:
+                continue
+            summaries[cid] = {
+                "cwd": _workspace_from_file_uris(r["workspace_uris"]),
+                "title": r["title"].strip() if isinstance(r["title"], str) and r["title"].strip() else None,
+                "status": r["status"] if isinstance(r["status"], str) else None,
+            }
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return summaries
+
+
 def _discover_antigravity(root, since):
     if not root.is_dir():
         return []
+    summaries = _antigravity_summaries(root)
     rows = {}
     candidates = []
     for pattern in ("brain/*/.system_generated/logs/transcript.jsonl", "conversations/*.jsonl"):
@@ -867,7 +954,8 @@ def _discover_antigravity(root, since):
             sid = path.parent.parent.parent.name
         else:
             sid = path.stem
-        cwd = str(root)
+        summary = summaries.get(sid) or {}
+        cwd = None
         model = None
         try:
             lines = _read_jsonl_safe(path, root, max_bytes=131072)
@@ -880,13 +968,25 @@ def _discover_antigravity(root, since):
                     model = _sanitize_model(obj["model"]) or model
         except OSError:
             pass
-        rows[sid] = {
+        if not cwd:
+            cwd = summary.get("cwd") or str(root)
+        status = summary.get("status")
+        if status in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_ACTIVE"):
+            activity = "working"
+        elif status == "CASCADE_RUN_STATUS_IDLE":
+            activity = "idle"
+        else:
+            activity = "working" if time.time() - mtime < 30 else "idle"
+        row_entry = {
             "id": sid,
             "cwd": cwd,
             "path": str(path),
             "model": model,
-            "activity": "working" if time.time() - mtime < 30 else "idle",
+            "activity": activity,
         }
+        if summary.get("title"):
+            row_entry["title"] = summary["title"]
+        rows[sid] = row_entry
     return list(rows.values())
 
 
@@ -1216,10 +1316,28 @@ def _goose_usage(db, candidate, since, checkpoint=None):
                 row = conn.execute("SELECT * FROM sessions WHERE id = ?", (candidate.native_id,)).fetchone()
                 if row:
                     rdict = dict(row)
-                    inp = _safe_int(rdict.get("accumulated_input_tokens") or rdict.get("input_tokens"))
-                    out = _safe_int(rdict.get("accumulated_output_tokens") or rdict.get("output_tokens"))
-                    model = _sanitize_model(rdict.get("model") or rdict.get("model_name") or "goose/default")
-                    cost_usd = _safe_cost(rdict.get("total_cost_usd") or rdict.get("cost_usd"))
+                    raw_in = rdict.get("accumulated_input_tokens")
+                    if raw_in is None:
+                        raw_in = rdict.get("input_tokens")
+                    raw_out = rdict.get("accumulated_output_tokens")
+                    if raw_out is None:
+                        raw_out = rdict.get("output_tokens")
+                    raw_cr = rdict.get("accumulated_cache_read_tokens")
+                    if raw_cr is None:
+                        raw_cr = rdict.get("cache_read_tokens")
+                    raw_cw = rdict.get("accumulated_cache_write_tokens")
+                    if raw_cw is None:
+                        raw_cw = rdict.get("cache_write_tokens")
+                    inp = _safe_int(raw_in)
+                    out = _safe_int(raw_out)
+                    cr = _safe_int(raw_cr)
+                    cw = _safe_int(raw_cw)
+                    model = _goose_session_model(rdict) or "goose/default"
+                    raw_cost = next(
+                        (rdict.get(k) for k in ("total_cost_usd", "cost_usd", "accumulated_cost") if rdict.get(k) is not None),
+                        None,
+                    )
+                    cost_usd = _safe_cost(raw_cost)
                     created_dt = _parse_iso(rdict.get("created_at"))
                     if created_dt is None and "messages" in tables:
                         mcols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
@@ -1235,9 +1353,14 @@ def _goose_usage(db, candidate, since, checkpoint=None):
                         since is not None and created_dt is not None and created_dt.timestamp() < int(since)
                     )
                     if inp is not None and out is not None and (inp + out > 0):
+                        counts = {"input_tokens": inp, "output_tokens": out}
+                        if cr is not None:
+                            counts["cache_read_tokens"] = cr
+                        if cw is not None:
+                            counts["cache_write_tokens"] = cw
                         ev = _commit_harness_request(
                             db, "goose", candidate, "session-total", rdict.get("updated_at") or rdict.get("created_at"),
-                            model, {"input_tokens": inp, "output_tokens": out}, cost_usd, since,
+                            model, counts, cost_usd, since,
                             seed_if_unseen=created_before_pairing,
                         )
                         if ev:
@@ -1665,10 +1788,14 @@ def _extract_goose_entries(candidate):
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
                 content_col = "content_json" if "content_json" in cols else "content"
                 ts_col = "created_timestamp" if "created_timestamp" in cols else ("timestamp" if "timestamp" in cols else "''")
+                meta_col = "metadata_json" if "metadata_json" in cols else "NULL"
                 for idx, r in enumerate(conn.execute(
-                    f"SELECT id, role, {content_col} AS content, {ts_col} AS ts FROM messages WHERE session_id = ? ORDER BY id ASC",
+                    f"SELECT id, role, {content_col} AS content, {ts_col} AS ts, {meta_col} AS metadata_json FROM messages WHERE session_id = ? ORDER BY id ASC",
                     (candidate.native_id,),
                 )):
+                    meta = _loads_dict(r["metadata_json"])
+                    if meta.get("userVisible") is False:
+                        continue
                     raw_c = r["content"]
                     try:
                         parsed = json.loads(raw_c) if isinstance(raw_c, str) and raw_c[:1] in ("[", "{") else raw_c
