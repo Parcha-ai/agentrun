@@ -152,8 +152,8 @@ test("superseding stops keep the first clock and reject impossible closure times
 test("a pending release does not swallow another interval end", async () => {
   const { server, now } = await stores();
   await setup(server, now);
-  await pauseForBalance(server, host, request);
-  await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt: now(),
+  const stop = await pauseForBalance(server, host, request);
+  await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt: stop.resources[0].startedAt,
     kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: null, gpuCount: null, diskGb: null });
   const end = now();
   await server.computerIntervals.ended("sample", "late", end);
