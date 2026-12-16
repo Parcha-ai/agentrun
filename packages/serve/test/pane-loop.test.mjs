@@ -2238,7 +2238,8 @@ test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP d
   const paneKey = "fake-pane-key";
   const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY,
     AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
-  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched: { repo: "example/notes" }, hosted: {
+  const launched = { repo: "example/notes", archil_disk: { kind: "workspace", disk_id: disk.id, region } };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched, hosted: {
     makeArchilDisk: (options) => { opened.push([options.disk, options.region, options.key()]); return disk; },
     mountControl: { fetch: control.fetch }, githubWeb: "http://127.0.0.1:9",
   } });
@@ -2322,14 +2323,15 @@ test("a pane that switches to a newly ready workspace disk releases its box in t
   const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
   const defaultKey = "fake-default", paneKey = "fake-pane";
   const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey, ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
-  // Placement was removed. Admission saw only the agent disk. The workspace disk is ready by the claim.
-  const launched = { archil_disk: { disk_id: "dsk-bbbbbbbbbbbbbbbb", kind: "agent", region: hostEnv.AGENTRUN_ARCHIL_REGION } };
+  // Admission checked the agent disk's region. The workspace disk is ready there by the claim.
+  const launched = { archil_disk: { disk_id: "dsk-bbbbbbbbbbbbbbbb", kind: "agent", region } };
   const setup = server => server.settings.put(workspaceDiskKey(null), { diskId: disk.id, region, scope: { kind: "workspace", id: null } });
   const revised = () => ({ body: { computer: { kind: "sandbox", provider: "archil" } } });
   const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched, revised,
     hosted: { makeArchilDisk: () => disk, mountControl: { fetch: control.fetch } } });
   await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "the pane's box");
   assert.deepEqual(sandbox.made.settings, [{ archilRegion: region }], logged.join("\n"));
+  assert.deepEqual(await server.settings.get(runDiskKey(RUN)), { diskId: disk.id, kind: "workspace", region });
   const { epoch, startedAt } = await server.runs.get(RUN);
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", "the stopped pane");

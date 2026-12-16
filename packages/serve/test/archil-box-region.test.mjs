@@ -5,11 +5,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
-import { agent, serve, withEnv } from "./support.mjs";
+import { agent, FAUX, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
-const { archilProviderSettings, archilRegionsEnabled, withArchilRegion, noExecRegionOf } = await import("../dist/archil-settings.js");
+const { archilProviderSettings, archilRegionsEnabled, withArchilRegion, noExecRegionOf, runDiskKey } = await import("../dist/archil-settings.js");
 
 const SRC = new URL("../src/", import.meta.url).pathname;
 const sources = (dir = SRC) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? sources(join(dir, entry.name)) : entry.name.endsWith(".ts") ? [join(dir, entry.name)] : []));
@@ -94,6 +94,46 @@ test("with regional keys alone pane readiness and the launch use the workspace d
   const other = await api("POST", "/agents/notes/runs", { input: { content: "Hi" } });
   assert.equal(other.body.error?.code, "agent_not_runnable", "a headless run still needs the GCP agent disk");
 });
+
+for (const pinned of [true, false]) {
+  test(`a pending workspace disk cannot move a pane into an unchecked region after admission on ${pinned ? "a saved agent disk" : "the default account"}`, { timeout: 60_000 }, async t => {
+    // Both accounts can run the box. Only the agent's region passed the computer check.
+    const east = "aws-us-east-1", west = "aws-us-west-2", eastKey = "fake-east-account", westKey = "fake-west-account";
+    withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: pinned ? west : east,
+      ARCHIL_API_KEY: pinned ? westKey : eastKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey, ARCHIL_API_KEY_AWS_US_WEST_2: westKey },
+    ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+    const disk = new FakeArchilDisk();
+    const control = archilControlFetch({ region: west, strict: true, disks: [{ id: disk.id }] });
+    const { api, data, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch } });
+    const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const agentDisk = "dsk-00000000000000ac";
+    if (pinned) await store.settings.put("archil.agent.notes", { diskId: agentDisk, region: east, scope: { kind: "agent", id: "notes" } });
+    const workspace = { diskId: disk.id, region: west, scope: { kind: "workspace", id: null } };
+    await store.settings.put("archil.workspace-disk", { ...workspace, pending: true });
+    const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "pi" });
+    assert.equal(start.status, 202, JSON.stringify(start.body));
+    const run = start.body.run_id;
+    assert.deepEqual((await store.runs.launch(run)).body.archil_disk, pinned ? { disk_id: agentDisk, kind: "agent", region: east } : undefined);
+    await store.settings.put("archil.workspace-disk", workspace);
+    let boxRequested = false;
+    const close = await startInProcessRunner(data, {
+      faux: FAUX, archil: { makeDisk: () => disk, control: { fetch: control.fetch } },
+      computerForClaim: async () => { boxRequested = true; throw new Error("The pane requested a box."); },
+    });
+    try {
+      await follow(api, run, ["failed"]);
+      const failed = await api("GET", `/runs/${run}`);
+      assert.equal(failed.status, 200);
+      assert.match(failed.body.error?.message ?? "", /workspace disk.*aws-us-west-2.*Start a new pane/);
+      assert.equal(boxRequested, false);
+      assert.equal(control.requests.length, 0);
+      assert.equal(await store.settings.get(runDiskKey(run)), undefined);
+    } finally {
+      await close();
+    }
+  });
+}
 
 test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",

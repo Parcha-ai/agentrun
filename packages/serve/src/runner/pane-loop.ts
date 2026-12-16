@@ -437,6 +437,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
             // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
             if (paneDisk && launch.archilDisk && launch.archilDisk.kind !== "agent" && launch.archilDisk.diskId !== paneDisk.diskId) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk.diskId));
+            // A workspace disk can become ready after admission checked the agent's computer.
+            // The runner's current default cannot tell us which region an unpinned start checked.
+            if (regional && paneDisk && launch.archilDisk?.region !== paneDisk.region) {
+              throw new Error(`This pane's launch did not confirm computer readiness for the workspace disk in ${paneDisk.region}. Start a new pane to check that region.`);
+            }
             const diskOfRun = paneDisk ? { launch: regional
               ? { kind: "workspace" as const, diskId: paneDisk.diskId, region: paneDisk.region }
               : { kind: "launch" as const, diskId: paneDisk.diskId } } : launch.archilDisk ? { launch: launch.archilDisk } : {};

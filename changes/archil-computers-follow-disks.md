@@ -9,6 +9,8 @@ stored region in `workspace_disk.region`, even after placement changes.
 In Mode 2 with an explicit workspace placement rule, a pane needs a ready workspace disk. Create it with
 `POST /v2/workspace/disk` before starting the pane. Even after the rule is removed, a configured regional key
 keeps pane admission and the runner on the ready workspace disk. An expired claim cannot replace its pin.
+If a workspace disk becomes ready after admission, the runner uses it only in the region recorded at launch.
+Otherwise it asks you to start a new pane so Serve can check the computer in that region.
 If the run's disk changes while the runner waits for the agent disk, the run fails with an explanation.
 A run that resumes in a different region gets a fresh box.
 At run end, cleanup checks both the current box region and any earlier parked box's region, including
