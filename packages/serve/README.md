@@ -3164,12 +3164,21 @@ comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browse
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
 shares the verdict for the same URL and checked prefix within a tool.
 
-**Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
+**Web result moderation.** With a launch hook configured, the runner sends a signed `connector_result`
 question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
 the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
-The question omits the URL query and fragment. All windows of one read go to the host together under
+For pages the location omits the URL query and fragment. For `web_search`, the question has no location.
+It covers the selected titles, URLs, snippets and any provider answer after ranking and size limits.
+The caller's objective and search queries are excluded as separate fields. A refusal covers the entire
+set. `AGENTRUN_WEB_JEV_OFF` controls ranking independently.
+
+All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
-decision per checked read, including the mode, verdict and reason class, without the page text or location.
+decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
+An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
+one warning per setting per process.
 
 Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
 the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
@@ -3203,7 +3212,7 @@ A gateway-only server logs each unavailable decision.
 With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
-The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
+The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
 for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.

@@ -4,7 +4,7 @@ import type { JudgeConfig } from "@parcha/agentrun-web";
 import { fetchRunOf } from "./fetch-budget.js";
 import { guardResult, type ResultGuardAsk, type ResultGuardDeps, type ResultGuardMode } from "./result-guard.js";
 
-export type WebResult = Pick<ResultGuardAsk, "agentId" | "labels"> & { check: NonNullable<ResultGuardDeps["check"]> };
+export type WebResult = Pick<ResultGuardAsk, "agentId" | "labels"> & { check: NonNullable<ResultGuardDeps["check"]>; redact?: (text: string) => string };
 const WEB_RESULT = Symbol.for("agentrun.web.result");
 
 export function withWebResult(env: NodeJS.ProcessEnv, result: WebResult): void {
@@ -27,6 +27,7 @@ export function webResultOf(env: NodeJS.ProcessEnv, mode: ResultGuardMode, log: 
   if (!runId || !host || mode === "off") return undefined;
   const { agentId, labels, check } = host;
   return async ({ tool, url, text, signal }) => {
+    if (tool === "web_search" && host.redact) text = host.redact(text);
     const result = await guardResult(
       { surface: "web", tool, arguments: locationOf(url), text, runId, agentId, labels },
       { mode, check, log, signal },

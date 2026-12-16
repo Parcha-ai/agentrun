@@ -37,7 +37,7 @@ export type Hit = { url: string; title: string; snippet: string; published?: str
 /** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), the
  *  earliest publish date its results were kept to (`after`, where the search asked one), and its results; or why there
  *  are none. */
-export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; results: Hit[]; text?: string; omitted?: number } | { error: string };
+export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; results: Hit[]; text?: string; omitted?: number } | { error: string; withheld?: true; retryable?: true };
 /** What a provider's failure said of the run's search: out of quota (until the reset `retryAfter` names, if it names
  *  one), or rate-limited, with the wait it named as it handed it back (a Retry-After header's value, delta-seconds or an
  *  HTTP date, or Exa's seconds). `repeatIsQuota`, the
@@ -230,6 +230,7 @@ export function fitSearch(answer: Search): Search {
  *  error's JSON alone. */
 export function searchText(answer: Search): string {
   const fitted = fitSearch(answer);
+  if ("error" in fitted && fitted.withheld) return fitted.error;
   return "error" in fitted ? JSON.stringify(fitted) : `${JSON.stringify(fitted)}\n${CITE}`;
 }
 

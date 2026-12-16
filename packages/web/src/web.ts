@@ -88,6 +88,8 @@ export type JudgeConfig = {
   find?: { chunks: number };
   pageGuard?: GuardSetting;
   resultGuard?: "off" | "shadow" | "gate";
+  /** Record delivery when result moderation has no configured host. */
+  uncheckedResult?: (tool: string) => void;
   checkResult?: (read: { tool: string; url: string; text: string; signal: AbortSignal }) => Promise<PageGuard["refusal"]>;
 } & Ranking;
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
@@ -321,6 +323,11 @@ export function createWeb(config: WebConfig): Web {
     }, forget);
     return shared.wait(step.signal);
   };
+  const unchecked = (tool: string) => {
+    if (!checkResult && resultMode !== "off") {
+      try { judge?.uncheckedResult?.(tool); } catch { /* Logging cannot change delivery. */ }
+    }
+  };
   // Only a definitive page refusal can skip the host question.
   const checkRead = async (tool: string, url: string, text: string, signal: AbortSignal, verdict: GuardCheck): Promise<GuardCheck> => {
     if (!checkResult || verdict.withheld) return verdict;
@@ -461,6 +468,7 @@ export function createWeb(config: WebConfig): Web {
         if ((policy.mode === "gate" || gateResult) && checked.length < text.length) limit = checked.length;
         if (verdict.withheld) return { withheld: withheldLine(url) };
       }
+      unchecked(form === "snapshot" || form === "run" ? form : "browser_read");
       const warning = verdict?.warning;
       return { ...(limit === undefined ? {} : { limit }), show(body) {
         const { untrusted_start, untrusted_end } = fence(body);
@@ -495,13 +503,26 @@ export function createWeb(config: WebConfig): Web {
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
       const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
-      const answer: Search & Sift = fitSearch(sifted.answer);
+      const selected: Search & Sift = fitSearch(sifted.answer);
+      let answer = selected;
+      if (!("error" in selected) && (selected.results.length || selected.text)) {
+        if (checkResult) {
+          // Check only the selected result set. The objective and search queries belong to the caller.
+          const text = [selected.text, ...selected.results.flatMap(hit => [hit.title, hit.url, hit.snippet])].filter(Boolean).join("\n");
+          const stop = gateResult && signal ? signal : new AbortController().signal;
+          const verdict = await checkRead("web_search", "", text, stop, unjudged);
+          if (verdict.refusal) {
+            const { withheld, retryable } = verdict.refusal;
+            answer = { error: withheld, withheld: true, ...(retryable && { retryable }) };
+          }
+        } else unchecked("web_search");
+      }
       const { classifier } = sifted;
       // As they stand: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
       const spent = fees.lines();
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
       // answers an error (searchInTurn), and its receipt still names the provider asked.
-      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
+      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult ? {} : unsifted(() => searchText(fitSearch(found)))) };
       return { answer, receipt };
     },
     // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the
@@ -572,6 +593,7 @@ export function createWeb(config: WebConfig): Web {
       // What the objective found names each provider asked ahead that gave no page, as the part does.
       const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       const { classifier, guard: verdicts } = decided;
+      if (whole.ok && !verdicts?.withheld) unchecked("web_fetch");
       // As they stand: a read this call stopped waiting for goes on, and its later turns and fees are not on this receipt.
       const spent = fees.lines();
       const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...(verdicts?.withheld || ((gatePage || gateResult) && "found" in answer) ? {} : unsifted(() => webFetchText(part))) };

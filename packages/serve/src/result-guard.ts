@@ -112,12 +112,16 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
 
 function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy") {
   try {
+    const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
+    const reason = skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
+      : result.retryable ? "unjudged" : result.action === "withhold" ? "refuse" : "allow");
     deps.log?.(logLine("result_guard", {
-      mode: deps.mode, surface: ask.surface, ...(ask.server && { server: ask.server }), tool: ask.tool,
+      mode: deps.mode, surface: `agentrun_${ask.surface}`, run_id: ask.runId, ...(ask.server && { server: ask.server }), tool: ask.tool,
       chars: ask.text.length, sent_chars: result.sentChars,
       ...(result.injection !== undefined && { injection: result.injection }),
       ...(result.harm && { harm: result.harm.verdict }),
-      ...(result.harm?.reason_class && { reason_class: result.harm.reason_class }),
+      reason_class: reason, route, judged_chars: result.sentChars,
+      ...(route === "none" && { judge: "none" }),
       ...(skipped && { skipped }),
       action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,

@@ -10,10 +10,15 @@ export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 /** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
 
+const warned = new Set<string>();
 function resultModeFrom(env: NodeJS.ProcessEnv, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
   const mode = env[name]?.trim() || "shadow";
-  if (mode !== "off" && mode !== "shadow" && mode !== "gate") throw new TypeError(`${name} must be off, shadow or gate (${MEANS[name]})`);
-  return mode;
+  if (mode === "off" || mode === "shadow" || mode === "gate") return mode;
+  if (!warned.has(name)) {
+    warned.add(name);
+    process.stderr.write(`at=${new Date().toISOString()} event=result_guard_setting level=warn setting=${name} mode=shadow reason=invalid meaning="${MEANS[name]}"\n`);
+  }
+  return "shadow";
 }
 
 export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env, "AGENTRUN_RESULT_GUARD");

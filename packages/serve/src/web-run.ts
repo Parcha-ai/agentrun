@@ -270,13 +270,22 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const ownerPaid = firecrawlProxy !== undefined && firecrawlTokenPaidBy(keys.firecrawl!) === "owner";
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
-  const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
+  const runId = fetchRunOf(env);
+  const budget = admitFetchOf(runId ?? randomUUID());
   const pageGuard = pageGuardFrom(env);
   const resultGuard = webResultGuardFrom(env);
+  const resultLog = (line: string) => errLine(line, "info", runId);
+  const checkResult = webResultOf(env, resultGuard, resultLog);
+  const uncheckedResult = runId && !checkResult && resultGuard !== "off" ? (tool: string) => {
+    resultLog(logLine("result_guard", {
+      mode: resultGuard, surface: "agentrun_web", tool, run_id: runId, judge: "none",
+      action: "deliver", reason_class: "none", latency_ms: 0, judged_chars: 0, route: "none",
+    }));
+  } : undefined;
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult: webResultOf(env, resultGuard, serverLog) },
+    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult, uncheckedResult },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
@@ -290,7 +299,10 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
     },
     words: { rateLimited: RATE_LIMITED },
-    log: (event, fields) => serverLog(logLine(event, fields)),
+    log: (event, fields) => {
+      if (event === "page_guard" || event === "result_guard") resultLog(logLine(event, { ...fields, ...(runId && { run_id: runId }) }));
+      else serverLog(logLine(event, fields));
+    },
     // robots.txt first, its fetch on the run's network (the faux one under --faux); then the budget, counted, and a
     // refusal logged, under the run its claim names (fetchRunOf), an id of this Web's own where no claim made the
     // environment.
