@@ -215,6 +215,14 @@ export function errLine(line: string, level: LineLevel | null = "info", run?: st
   if (level) ship(line, level, run);
 }
 
+/** A line of the runner's log (`agentrun-serve runner: <line>`) on stderr, a log record at info, as errLine writes it
+ *  (`write`; a test hands its own). `run`: the run the line is of (a run's own words, posted or written to its stdout or
+ *  stderr: run-child-host.ts childLoop), so its record is in that run's trace whatever the line says. Every runner's
+ *  log a run's process loop is handed (runner/main.ts, runner/beside.ts) is this one. */
+export function runnerLine(line: string, run?: string, write: typeof errLine = errLine): void {
+  write(`agentrun-serve runner: ${line}`, "info", run);
+}
+
 /** The most log lines that wait for the logs exporter to load at a process's first line: past it a line is left out of
  *  the export (never off its stream), and how many were is said once it has loaded. */
 const SHIP_WAITING = 1_000;

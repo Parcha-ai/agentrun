@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const { lineWriter } = await import("../dist/line-out.js");
+const { lineWriter, runnerLine } = await import("../dist/line-out.js");
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
@@ -144,4 +144,15 @@ test("a throw no one catches still writes the last lines queued for a file", asy
   assert.equal(exit, 1);
   assert.match(text, /the last line before the end\n/);
   assert.match(text, /Error: fatal/);
+});
+
+test("a runner's log line is written in the runner's name at info, and the run its writer names goes with it to its record", () => {
+  const written = [];
+  const write = (...args) => void written.push(args);
+  runnerLine("run r1 wrote: at=2026-12-16T00:00:00.000Z event=step run=other step=x ms=1", "r1", write);
+  runnerLine("a sweep failed", undefined, write);
+  assert.deepEqual(written, [
+    ["agentrun-serve runner: run r1 wrote: at=2026-12-16T00:00:00.000Z event=step run=other step=x ms=1", "info", "r1"],
+    ["agentrun-serve runner: a sweep failed", "info", undefined],
+  ]);
 });

@@ -8,6 +8,7 @@
 // run's process and writes down each request's start.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -63,11 +64,12 @@ function pidIn(file) {
 const lines = (file) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
 
 /** The CLI on its own data root (`drain` its drain) with one run whose second model request is held `holdMs` in the
- *  run's process (`linger`: with a handle left open there). Answers once that request has started. */
-async function heldTurn(t, { drain, holdMs, linger = false }) {
+ *  run's process (`linger`: with a handle left open there), `env` over its environment. Answers once that request has
+ *  started. */
+async function heldTurn(t, { drain, holdMs, linger = false, env = {} }) {
   const dir = await scratch(t);
   const data = join(dir, "agents");
-  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX, "--drain-timeout", drain], { env: { ...process.env, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX, "--drain-timeout", drain], { env: { ...process.env, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal, at: Date.now() })));
   let tree = [];
   t.after(() => { for (const pid of [child.pid, ...tree]) if (alive(pid)) try { process.kill(pid, "SIGKILL"); } catch {} });
@@ -87,7 +89,7 @@ async function heldTurn(t, { drain, holdMs, linger = false }) {
   tree = treeUnder(child.pid);
   assert.ok(tree.includes(runPid), `the run's process (pid ${runPid}) is under the CLI: ${tree.join(" ")}`);
   return {
-    child, exited, runPid, tree, said: () => out,
+    child, exited, runPid, tree, said: () => out, runId: run.body.run_id,
     requests: () => lines(join(dir, "requests.jsonl")),
     aborted: () => lines(join(dir, "aborted.jsonl")),
     /** The run's row and its attempts, read from the store once the CLI has exited. */
@@ -187,3 +189,42 @@ for (const linger of [false, true]) {
     assert.ok(await goneWithin(tree, 2_000), `left running: ${tree.filter(alive).join(" ")}`);
   });
 }
+
+/** An OTLP collector on loopback: each request's path and body. */
+async function collector(t) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      requests.push({ url: req.url, body: Buffer.concat(chunks).toString() });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { requests, port: server.address().port };
+}
+
+test("the line a run's process writes on its stderr is a log record in the run's trace, from the CLI's own runner", { skip: !LINUX && "reads /proc", timeout: 120_000 }, async (t) => {
+  const { traceIdOf } = await import("../dist/otel/tracer.js");
+  const { requests, port } = await collector(t);
+  // No variable of the shell's sends logs anywhere else: the collector's endpoint alone.
+  const off = Object.fromEntries(Object.keys(process.env).filter((name) => name.startsWith("OTEL_") || name.startsWith("SENTRY_") || name === "AGENTRUN_OTLP_LOGS_ENDPOINT").map((name) => [name, ""]));
+  const { child, exited, tree, said, runId } = await heldTurn(t, { drain: "30s", holdMs: 2_500, env: { ...off, OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}` } });
+  for (const pid of [child.pid, ...tree]) try { process.kill(pid, "SIGTERM"); } catch {}
+  const end = await exited;
+  assert.deepEqual([end.code, end.signal], [0, null], said());
+  const [line] = said().match(SAID_TERM) ?? [];
+  assert.ok(line?.includes(`run ${runId} wrote on stderr: `), said());
+  const records = requests.filter(({ url }) => url === "/v1/logs").flatMap(({ body }) => JSON.parse(body).resourceLogs.flatMap((logs) => logs.scopeLogs.flatMap((scope) => scope.logRecords)));
+  const record = records.find((one) => one.body.stringValue === line);
+  assert.ok(record, `its record: ${records.map((one) => one.body.stringValue).join("\n")}`);
+  assert.equal(record.traceId, traceIdOf(runId), "in the run's trace");
+  assert.deepEqual(record.attributes, [{ key: "agentrun.run", value: { stringValue: runId } }]);
+  assert.ok(await goneWithin(tree, 2_000), `left running: ${tree.filter(alive).join(" ")}`);
+});
