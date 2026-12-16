@@ -92,6 +92,14 @@ test("the trusted host alone supplies a closed, versioned scope at launch", asyn
     }
     const started = await answered(start(scope), 202);
     await launch(store, started.body.run_id);
+    // OpenAPI's maxLength counts characters: an astral character is one, though JavaScript's length counts it as two.
+    const wide = { ...scope, id: "\u{1F600}".repeat(255), version: "\u{1F600}".repeat(128) };
+    const fits = await answered(start(wide), 202);
+    assert.deepEqual((await store.runs.launch(fits.body.run_id)).body.host_scope, wide);
+    for (const over of [{ ...wide, id: "\u{1F600}".repeat(256) }, { ...wide, version: "\u{1F600}".repeat(129) }]) {
+      const result = await answered(start(over), 422);
+      assert.ok(result.body.error.fields.some(({ field }) => field.startsWith("host_scope")));
+    }
   }
 });
 
