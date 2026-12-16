@@ -12,7 +12,7 @@
 //   One it has is read at Archil at every claim (one GET), as a launch's is: a disk Archil no longer has, or one in
 //   another region, refuses the run in words naming the disk, the region and the way out, before any call on the disk.
 import { agentDiskOf, agentDiskRow, agentsOnDisk, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storePendingDisk } from "../archil-settings.js";
-import type { Agents, Runs, Settings } from "../store/index.js";
+import type { Agents, Claim, Runs, Settings } from "../store/index.js";
 import type { LaunchDisk } from "../run-launch.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { ArchilDiskError, type ArchilDiskInfo, ArchilDiskLimit, availableDisk, ensureDisk, getDisk } from "./archil-disks.js";
@@ -28,6 +28,8 @@ export interface RunDiskOptions {
   readonly agentId: string;
   /** The run, when the claim is a run's: the agent's disk it first resolves to is kept for it (a reopened run mounts that one). */
   readonly runId?: string;
+  /** Fence the first pin to this lease when panes can also keep a workspace disk. */
+  readonly claim?: Claim;
   /** The disk the run's launch record names, when it names one. */
   readonly launch?: LaunchDisk;
   /** The control plane of the account key's region, with the key. */
@@ -139,7 +141,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   }
   const keep = async (diskId: string): Promise<RunDisk> => {
     if (beforeDiskUse) await beforeDiskUse();
-    if (options.runId !== undefined) await keepRunDisk(options.store, options.runId, diskId, pin.region);
+    if (options.runId !== undefined) await keepRunDisk(options.store, options.claim ?? options.runId, diskId, pin.region);
     return { diskId, kind: "agent", ...pin };
   };
   if (stored?.removing) throw new ArchilClaimRefused(`This agent's Archil disk ${stored.diskId} is being removed: start a new run once that is done, and it gets a new disk.`);

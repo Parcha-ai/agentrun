@@ -7,7 +7,8 @@
 // is in, and says which disk a token is accepted on (`accepts`), as Archil decides it. Nothing leaves this process.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentDiskOf, ARCHIL_SETTINGS_KEY, diskNameOf, forgetAgentDisk, loadArchilSettings, saveArchilSettings, serverIdOf, storeAgentDisk } from "../dist/archil-settings.js";
+import { agentDiskOf, ARCHIL_SETTINGS_KEY, diskNameOf, forgetAgentDisk, keepPaneDisk, loadArchilSettings, runDiskKey, saveArchilSettings, serverIdOf, storeAgentDisk } from "../dist/archil-settings.js";
+import { Fenced } from "../dist/store/index.js";
 import { archilRoute, createArchilRoutes, liveRunsOnDisk } from "../dist/archil-routes.js";
 import { ApiError } from "../dist/errors.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
@@ -16,7 +17,7 @@ import { limitOf } from "../dist/workspace/archil-disks.js";
 import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
-import { storeOn } from "./store-helpers.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 
 const API = "fake-archil-account-key-0001";
@@ -252,6 +253,50 @@ test("with regional keys alone an archived agent keeps its disk after a 412 and 
   assert.deepEqual(home.requests, []);
   assert.equal(east.disks.has(CUSTOMER), false);
 });
+
+test("a slow agent disk claim that lost its lease cannot create a pin before its successor gets there", async t => {
+  const { store, clock } = await storeOn(t);
+  await queued(store);
+  await store.settings.put("archil.agent.agent-1", { diskId: CUSTOMER });
+  const first = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  const fake = archilControlFetch({ region: REGION, strict: true, disks: [{ id: CUSTOMER }] });
+  const resolve = claim => runDiskOf({ store, claim, runId: claim.runId, agentId: "agent-1", placement: true,
+    defaultRegion: REGION, control: { region: REGION, key: () => API, fetch: fake.fetch } });
+  clock.now = first.until + 1;
+  await assert.rejects(resolve(first), Fenced);
+  assert.equal(await store.settings.get(runDiskKey(first.runId)), undefined);
+  const second = await store.claim(first.runId, "runner-b", { leaseMs: 30_000 });
+  await resolve(second);
+  assert.deepEqual(await store.settings.get(runDiskKey(first.runId)), { diskId: CUSTOMER, region: REGION });
+});
+
+for (const placement of [true, false]) {
+  test(`a slow agent disk claim cannot replace the next pane claim's workspace pin with ${placement ? "placement" : "regional keys alone"}`, async t => {
+    const { store, clock } = await storeOn(t);
+    await queued(store);
+    await store.settings.put("archil.agent.agent-1", { diskId: CUSTOMER });
+    const first = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+    const workspace = { diskId: ELSEWHERE, region: "aws-us-west-2", scope: { kind: "workspace", id: null } };
+    const fake = archilControlFetch({ region: REGION, strict: true, disks: [{ id: CUSTOMER }] });
+    const env = { ARCHIL_API_KEY: API, ARCHIL_API_KEY_AWS_US_WEST_2: DEFAULT_KEY,
+      ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-west-2" } : {}) };
+    const fetch = async (url, init) => {
+      const response = await fake.fetch(url, init);
+      // The first claim saw no pin. While it waits for Archil, a new runner takes the pane.
+      clock.now = first.until + 1;
+      const second = await store.claim(first.runId, "runner-b", { leaseMs: 30_000 });
+      await keepPaneDisk(store.settings, second, workspace);
+      return response;
+    };
+    await assert.rejects(archilClaim({
+      settings: SETTINGS, keys: store.sealedKeys, sealKey: undefined, env, control: { fetch },
+      signal: new AbortController().signal, mount: { runId: first.runId, epoch: first.epoch, ttlMs: 60_000 },
+      run: { agentId: "agent-1", store, claim: first }, makeDisk: () => new FakeArchilDisk(),
+    }), Fenced);
+    assert.deepEqual(await store.settings.get(runDiskKey(first.runId)),
+      { diskId: workspace.diskId, region: workspace.region, kind: "workspace" });
+  });
+}
 
 test("two agents get two disks, each made on its agent's first run and named for the server and the agent; no default token stands", async (t) => {
   const env = await setup(t);

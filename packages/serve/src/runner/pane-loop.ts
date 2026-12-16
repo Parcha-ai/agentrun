@@ -442,7 +442,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               : { kind: "launch" as const, diskId: paneDisk.diskId } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
-              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { claim, agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
             if (regional && paneDisk && launch.archilDisk?.kind !== "workspace") await keepPaneDisk(host.store.settings, claim, paneDisk);
             const noExec = noExecRegionOf(archil);

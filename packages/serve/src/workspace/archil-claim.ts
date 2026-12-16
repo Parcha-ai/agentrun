@@ -28,7 +28,6 @@ import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
-import type { LaunchDisk } from "../run-launch.js";
 import { heldOrThrow } from "../runner/held.js";
 import { piecedWorkspace } from "./pieced.js";
 import type { Workspace } from "./workspace.js";
@@ -78,7 +77,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: RunDiskOptions["store"] };
+  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "store" | "claim">;
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
@@ -190,7 +189,9 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   // it alone, the run's mount credential minted, revoked and reclaimed there.
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ ...run, defaultRegion: defaults.region, placement: archilPlacementEnabled(env), ...(options.mount ? { runId: options.mount.runId } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
+    const { claim, ...target } = run;
+    chosen = await runDiskOf({ ...target, defaultRegion: defaults.region, placement: archilPlacementEnabled(env),
+      ...(options.mount ? { runId: options.mount.runId } : {}), ...(regional && claim ? { claim } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;

@@ -65,7 +65,7 @@ const { computeMeter } = await import("../dist/compute-cost.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
-const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { keepPaneDisk, runDiskKey, saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -2249,6 +2249,39 @@ test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP d
   assert.ok(disk.calls.some(call => call.op === "exec"), "the disk runs the checkout");
   assert.match(logged.join("\n"), /repos\/example\/notes\.git not kept: this server has no GitHub App/, "the mirror ran and reported its missing prerequisite");
   assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
+});
+
+test("a slow agent disk claim in the pane loop leaves the next runner's workspace pin intact", { timeout: 60_000 }, async t => {
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const workspace = { diskId: "dsk-00000000000000ab", region: "aws-us-west-2", scope: { kind: "workspace", id: null } };
+  const workspaceKey = "fake-west-account";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: workspaceKey };
+  let now = Date.now(), db, taken;
+  const storeOpen = options => openSqliteStore({ ...options, now: () => now });
+  const setup = async server => {
+    db = server;
+    await server.settings.put("archil.agent.agent-1", { diskId: disk.id });
+  };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (!taken) {
+      // The first claim's GET has not returned. Its lease expires and a new runner
+      // finds the workspace disk ready. Let the first runner finish last.
+      now += 31_000;
+      const second = await db.claim(RUN, "runner-b", { leaseMs: 60_000 });
+      await keepPaneDisk(db.settings, second, workspace);
+      taken = second;
+    }
+    return response;
+  };
+  const { server, runner, sandbox } = await paneRun(t, { setup, storeOpen, hostEnv,
+    hosted: { makeArchilDisk: () => disk, mountControl: { fetch } } });
+  await until(() => taken, "the next pane claim recorded its workspace disk");
+  await runner.close();
+  assert.equal(taken.epoch, 2);
+  assert.deepEqual(await server.settings.get(runDiskKey(RUN)), { diskId: workspace.diskId, region: workspace.region, kind: "workspace" });
+  assert.equal(sandbox.made.count, 0);
 });
 
 test("a pane that switches to a newly ready workspace disk releases its box in the claimed region", { timeout: 60_000 }, async t => {

@@ -411,9 +411,17 @@ export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, ru
   return named ?? { diskId, kind: "agent", ...(nonEmpty(region) ? { region } : {}) };
 }
 
-/** Keeps disk `diskId` as the one run `runId` mounts. */
-export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string, region?: string): Promise<void> {
-  await store.settings.put(runDiskKey(runId), { diskId, ...(region ? { region } : {}) });
+/** Publish the first agent pin. A claim that waited on Archil may have lost its lease
+ *  or a pane may already have published a workspace pin. Never replace that decision. */
+export async function keepRunDisk(store: { settings: Pick<Settings, "put" | "putIfAbsent"> }, run: string | Claim, diskId: string, region?: string): Promise<void> {
+  const pin = { diskId, ...(region ? { region } : {}) };
+  // A single-account run has no competing workspace pin. Keep its original id-only write.
+  if (typeof run === "string" && !region) return store.settings.put(runDiskKey(run), pin);
+  const key = runDiskKey(typeof run === "string" ? run : run.runId);
+  const held = await store.settings.putIfAbsent(key, pin, undefined, typeof run === "string" ? undefined : run) as Partial<LaunchDisk> | null;
+  if (held?.diskId !== diskId || held.kind === "workspace" || held.region !== region) {
+    throw new ApiError("unavailable", "The run's disk changed before its agent disk was ready.");
+  }
 }
 
 /** Record a workspace disk that became ready after admission. Fence the write so an old pane

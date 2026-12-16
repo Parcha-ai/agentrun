@@ -59,7 +59,7 @@ async function mediaWorkspace(host: AdapterSpecDeps, deps: LoopDeps, claim: Clai
     settings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal, env: host.env,
     mount: { runId, epoch, ttlMs: MOUNT_TTL_MS },
     ...(host.mountControl ? { control: host.mountControl } : {}),
-    run: { agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store },
+    run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store },
     ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}),
   });
   if (archil) holds.hold({ archil, keys: archil });
