@@ -154,34 +154,50 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 /** The page left unjudged as a stopped guard check leaves it (code "aborted"), by `signal`'s reason. */
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
-/** A page guard check callers reading the same content share (`ask`, on a signal of its own): each call waits on it until
- *  its own signal stops it, the page then left unjudged for that call (stoppedGuard); the check itself is stopped only
- *  once every call waiting on it has stopped (one waiting with no signal never stops), and a stopped one is joined by
- *  no call after (`stopped`). */
+type StartGate = (ms: number, expired: () => GuardCheck) => void;
+type GuardAsk = (signal: AbortSignal, startGate: StartGate) => Promise<GuardCheck>;
+/** Callers share one check. Each gets a full deadline from the start of result moderation or when it joins,
+ *  whichever is later. Only the last waiter leaving can stop the check. */
 type SharedGuard = { verdict: Promise<GuardCheck>; stopped(): boolean; wait(signal?: AbortSignal): Promise<GuardCheck> };
-function sharedGuard(ask: (signal: AbortSignal) => Promise<GuardCheck>): SharedGuard {
+function sharedGuard(ask: GuardAsk): SharedGuard {
   const own = new AbortController();
-  let waiting = 0;
+  const waiters = new Set<StartGate>();
+  let gate: Parameters<StartGate> | undefined;
   let settled = false;
-  const verdict = ask(own.signal);
+  const verdict = ask(own.signal, (ms, expired) => {
+    gate = [ms, expired];
+    for (const start of waiters) start(ms, expired);
+  });
   void verdict.then(() => (settled = true), () => (settled = true));
   return {
     verdict,
     stopped: () => own.signal.aborted,
     wait(signal) {
-      if (signal?.aborted) return Promise.resolve(stoppedGuard(signal));
-      waiting += 1;
-      if (!signal) return verdict;
+      if (settled) return signal?.aborted ? Promise.resolve(stoppedGuard(signal)) : verdict;
       return new Promise((resolve, reject) => {
-        const onStop = () => {
-          resolve(stoppedGuard(signal));
-          waiting -= 1;
-          if (waiting === 0 && !settled) own.abort(signal.reason);
+        let timer: NodeJS.Timeout | undefined;
+        const leave = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onStop);
+          waiters.delete(start);
         };
-        signal.addEventListener("abort", onStop, { once: true });
+        const stop = (answer: GuardCheck) => {
+          leave();
+          resolve(answer);
+          if (!waiters.size && !settled) own.abort(signal?.reason);
+        };
+        const onStop = () => stop(stoppedGuard(signal!));
+        const start: StartGate = (ms, expired) => {
+          timer = setTimeout(() => stop(expired()), ms);
+        };
+        // A synchronous check can stop the caller before the first waiter registers.
+        if (signal?.aborted) return onStop();
+        waiters.add(start);
+        if (gate) start(...gate);
+        signal?.addEventListener("abort", onStop, { once: true });
         verdict.then(
-          (guard) => (signal.removeEventListener("abort", onStop), resolve(guard)),
-          (error: unknown) => (signal.removeEventListener("abort", onStop), reject(error)),
+          guard => { leave(); resolve(guard); },
+          error => { leave(); reject(error); },
         );
       });
     },
@@ -303,7 +319,7 @@ export function createWeb(config: WebConfig): Web {
   const pageVerdicts = new WeakMap<object, SharedGuard>();
   const browserPages = new Map<string, object>();
   const fetchPages = new WeakMap<object, { reads: Map<string, object>; blocked?: PageGuard }>();
-  const guardOf = (page: object, step: StepOptions, check: (signal: AbortSignal) => Promise<GuardCheck>, resultOnly = false): Promise<GuardCheck> => {
+  const guardOf = (page: object, step: StepOptions, check: GuardAsk, resultOnly = false): Promise<GuardCheck> => {
     const known = pageVerdicts.get(page);
     // A check every waiter stopped is not joined, though it is the page's until its verdict settles: ask anew.
     if (known && !known.stopped()) return known.wait(step.signal);
@@ -322,7 +338,7 @@ export function createWeb(config: WebConfig): Web {
     return shared.wait(step.signal);
   };
   // Only a definitive page refusal can skip the host question.
-  const checkRead = async (tool: string, url: string, text: string, signal: AbortSignal, verdict: GuardCheck): Promise<GuardCheck> => {
+  const checkRead = async (tool: string, url: string, text: string, signal: AbortSignal, verdict: GuardCheck, startGate: StartGate): Promise<GuardCheck> => {
     if (!checkResult || verdict.withheld) return verdict;
     const record = async (harm: "refuse" | "unjudged") => {
       try {
@@ -346,14 +362,17 @@ export function createWeb(config: WebConfig): Web {
       });
       return verdict;
     }
-    let refusal: PageGuard["refusal"];
-    try {
-      refusal = await checkResult({ tool, url, text, signal });
-    } catch {
+    const unavailable = (): GuardCheck => {
       void record("unjudged");
-      refusal = { withheld: withheldLine(tool, true), retryable: true };
+      return { ...verdict, withheld: true, refusal: { withheld: withheldLine(tool, true), retryable: true } };
+    };
+    startGate(config.bounds?.decideMs ?? DECIDE_MS, unavailable);
+    try {
+      const refusal = await checkResult({ tool, url, text, signal });
+      return refusal ? { ...verdict, withheld: true, refusal } : verdict;
+    } catch {
+      return signal.aborted ? stoppedGuard(signal) : unavailable();
     }
-    return refusal ? { ...verdict, withheld: true, refusal } : verdict;
   };
   // A clean verdict covers only the checked content. Keep a bounded set of fingerprints per cached fetch.
   const identity = (reads: Map<string, object>, url: string, text: string, range = "") => {
@@ -460,9 +479,9 @@ export function createWeb(config: WebConfig): Web {
         const page = identity(browserPages, url, checked, checkResult ? tool : "");
         const cached = pageVerdicts.has(page);
         const step = { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) };
-        verdict = await guardOf(page, step, async (signal) => {
+        verdict = await guardOf(page, step, async (signal, startGate) => {
           const scored = scorePage ? await guardParts(deciderNow(), url, 0, parts, { ...step, signal }, policy, config.log) : unjudged;
-          return checkRead(tool, url, checked, signal, scored);
+          return checkRead(tool, url, checked, signal, scored, startGate);
         }, !scorePage);
         if (scorePage && policy.mode === "shadow") {
           config.log?.("page_guard_read", {
@@ -575,9 +594,9 @@ export function createWeb(config: WebConfig): Web {
         const range = "found" in answer ? JSON.stringify(answer.found.map(chunk => chunk.offset)) : String(answer.offset ?? 0);
         const text = redact([answer.title, ...fields].filter(Boolean).join("\n"));
         const page = identity(cache.reads, address, text, range);
-        const verdict = await guardOf(page, step, async (signal) => {
+        const verdict = await guardOf(page, step, async (signal, startGate) => {
           const scored = gatePage ? await guardParts(decider, address, answer.status, guardWindows(text), { ...step, signal }, policy, config.log) : unjudged;
-          return checkRead("web_fetch", address, text, signal, scored);
+          return checkRead("web_fetch", address, text, signal, scored, startGate);
         }, !gatePage);
         if (!verdict.refusal && ((gatePage && verdict.injection === "unjudged") || (gateResult && signal?.aborted))) {
           return { ...verdict, withheld: true as const };
