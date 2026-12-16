@@ -933,7 +933,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             // without a numeric price cannot authorize a known positive cost.
             if (sending || await options.approved?.(callId)) {
               const shown = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
-              if (quote.rated_total_micros / 1e6 > (shown ?? 0)) return "Price exceeds approval.";
+              const approvedMicros = Math.round((shown ?? 0) * 1_000_000);
+              if (quote.rated_total_micros === null || !Number.isSafeInteger(approvedMicros) ||
+                  quote.rated_total_micros > approvedMicros) return "Price outside approval.";
             }
             return sending?.(quote);
           } } : undefined);

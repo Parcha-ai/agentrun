@@ -12,7 +12,7 @@ type Resolution = { server: string; tool: string; args: Row; bindings: Binding[]
 type Result = Pick<Observation, "call_id" | "record_id" | "actual_provider_micros" | "provider_request_id">
   & { outcome: "accepted" | "uncertain" | "not_charged" | "metered" };
 
-export type McpApproval = { item_count: number; rated_total_micros: number };
+export type McpApproval = { item_count: number; rated_total_micros: number | null };
 
 export interface McpTools extends Omit<Admission, "signal" | "beforeClaim"> {
   version: 1;
@@ -91,7 +91,8 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
     const portions = "items" in decision ? decision.items : [decision];
     const refusal = await approve?.({
       item_count: itemsOf(candidate).length,
-      rated_total_micros: portions.reduce((sum, p) => sum + (p.rated_cost_micros ?? 0), 0),
+      rated_total_micros: portions.reduce<number | null>((sum, p) =>
+        sum === null || p.rated_cost_micros === null ? null : sum + p.rated_cost_micros, 0),
     });
     if (refusal !== undefined) throw new Error("MCP call was not approved.");
   };
