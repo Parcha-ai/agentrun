@@ -723,6 +723,9 @@ export interface components {
     sign_ins: boolean;
     vault: boolean;
     query: boolean;
+    tool_admission_v1?: true;
+    live_usage_v1?: true;
+    turn_budget_v1?: true;
     archive?: {
       agents: boolean;
       runs: boolean;
@@ -1419,6 +1422,12 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    host_scope?: {
+      source: string;
+      kind: string;
+      id: string;
+      version: string;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1498,6 +1507,12 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    host_scope?: {
+      source: string;
+      kind: string;
+      id: string;
+      version: string;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1554,6 +1569,12 @@ export interface components {
     };
     model_key: string;
     max_cost_usd: number;
+    host_scope?: {
+      source: string;
+      kind: string;
+      id: string;
+      version: string;
+    };
     labels?: Record<string, string>;
     limits?: {
       time_usd: number;
