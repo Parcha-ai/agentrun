@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { becameAgentic, editToolsUnnamed } from "../agent-edits.js";
 import { type AgentEntry, editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
@@ -55,8 +56,6 @@ interface TemplateCatalogDeps {
   hasMonidKey(): boolean;
   hasPublicUrl(): boolean;
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
-  editToolsUnnamed(body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean;
-  becameAgentic(entry: AgentEntry, definition: Json): boolean;
   agentWorkspace(id: string): Promise<string | null | undefined>;
   saveWarnings(revision: NewRevision, previous: RevisionRow | null, options: { toolsUnnamed: boolean; workspace: string | null; asker: "package" }): Promise<{ warnings: InputIssue[] }>;
   triggerUnavailable(kind: string): Promise<ApiError | undefined>;
@@ -69,7 +68,7 @@ export function templateCatalogRoutes({
   bodyOf, idempotent, applyTemplate, mayHoldSecrets,
   uploadBody, importPackage, deletePackage,
   registry, marketplace, harnesses, shellHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
-  updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
+  updateDefinition, agentWorkspace, saveWarnings, triggerUnavailable,
   twinsOf, linkOrigin, send,
 }: TemplateCatalogDeps) {
   /** Each package's computer list read against this server now, as a listing shows it (`computer_here`): what an apply

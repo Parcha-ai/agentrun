@@ -67,4 +67,4 @@ const hostedAssets = (text: string) => text.replace(/(\s(?:src|href)=["'])\.\/as
 export const sendHostedSharePage = (req: IncomingMessage, res: ServerResponse, dir: string | undefined, status = 200) => file(req, res, "/r/<id>", dir ?? CONSOLE_DIR, "share.html", status, { headers: HOSTED, rewrite: hostedAssets });
 /** A share host's asset at /r/_assets/`rel`: the console's assets/`rel`, the same rules as /assets/. */
 export const sendHostedAsset = (req: IncomingMessage, res: ServerResponse, raw: string, dir: string | undefined, rel: string) =>
-  rel.endsWith(".html") ? missingFile(req, res, raw) : file(req, res, raw, dir ?? CONSOLE_DIR, `assets/${rel}`, 200, { headers: HOSTED });
+  rel.toLowerCase().endsWith(".html") ? missingFile(req, res, raw) : file(req, res, raw, dir ?? CONSOLE_DIR, `assets/${rel}`, 200, { headers: HOSTED });

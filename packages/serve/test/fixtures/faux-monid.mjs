@@ -13,7 +13,7 @@
 // with what it used, $0.001 (a metered endpoint bills what it used before a stop); /unstoppable answers 202 and runs on,
 // its stop refused (409) and every read RUNNING, so nothing says what it charged; /winds-down answers 202 and runs until
 // stopped, its stop taken (202) and the run then read RUNNING for AGENTRUN_TEST_FAUX_MONID_WIND_DOWN_MS after it (12,000
-// unless set: past a harness's 5 s grace after a 3 s cancel, inside monid's 15 s read after a stop), then STOPPED with what
+// unless set: past the 5 s some harnesses gave a call in flight at a stop, inside monid's 15 s read after a stop), then STOPPED with what
 // it used, $0.001. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
 // fails as a fetch to a host that can't be reached does; with AGENTRUN_TEST_FAUX_MONID_STATUS, it answers that status;

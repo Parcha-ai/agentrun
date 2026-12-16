@@ -10,7 +10,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import zlib, { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
@@ -727,6 +727,36 @@ test("a talking head whose voice comes cut, gzip with no content-length, is sent
   await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
 });
 
+test("a talking head whose voice comes zstd with a window over 8 MiB is sent unpriced through the real media read, never refused for it", async (t) => {
+  // The voice's host sends it zstd-encoded, its frame declaring a window of 2^24 bytes: the media read refuses it (the
+  // window is over undici's limit), and that refusal is the voice's alone, never the job's. The voice is unread, so the
+  // job goes on as one whose voice can't be read. A window of exactly 2^23 reads, and the job is held at its voice.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const windowed = (log) => new Promise((resolve, reject) => {
+    const out = [];
+    const encoder = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_windowLog]: log } });
+    encoder.on("data", (bytes) => out.push(bytes)).on("end", () => resolve(Buffer.concat(out))).on("error", reject);
+    encoder.end(SAMPLES.mp3Info.bytes);
+  });
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: zstd\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  const within = await voiceFrom(await windowed(23));
+  await within.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(within.admits[0].holdUsd, 4 * 0.08, "a window of 2^23: the voice read, held at its 3.096 s to the next whole second");
+  await sentUnpriced(await voiceFrom(await windowed(24)), "run_model", head(FABRIC, { resolution: "480p" }), "a window over 8 MiB: the voice unread, the job sent unpriced");
+});
+
 test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {
   const run = await setup(t, { run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: args.requests.map((one) => ({ index: one.index, endpoint_id: one.endpoint_id, status: "submitted", request_id: `r${one.index}`, submission_replayed: false })) }) }] }) });
   const requests = [
@@ -1147,6 +1177,32 @@ test("a later wait prices a closed unknown job once, including on a fresh claim"
     near(next.spent(), kind === "wait" ? 0.01 : 0.2, kind);
     assert.equal((await next.records()).filter((r) => r.kind === "runner.charge").length, 1);
   }
+});
+
+test("a batch keeps each setting rate across claims, even when its results arrive in reverse order", async (t) => {
+  const endpoint_id = "fal-ai/kling-video/v2.6/pro/text-to-video";
+  const store = memorySessionStore();
+  const requests = [true, false].map((generate_audio, index) => ({
+    index, endpoint_id, input: { duration: "abc", generate_audio },
+  }));
+  const open = () => setup(t, {
+    store, runId: "by-setting", capUsd: 5,
+    pricing: () => asText({ prices: [{ endpoint_id, unit: "seconds", unit_price: 0.07, currency: "USD" }] }),
+    run: submittedBatch,
+    ends: () => waitedReply(...[1, 0].map((i) => ({
+      ...completedEntry("batch-" + i, 0, i), endpoint_id, billable_units: 5, result: { seed: 7 },
+    }))),
+  });
+  const first = await open();
+  await first.call("submit_jobs", { requests });
+  await first.settleOpen();
+  assert.deepEqual(await first.turns(), [null, null]);
+  near(first.spent(), 2.1, "the maximum durations");
+  const next = await open();
+  for (let i = 0; i < 2; i++) await next.call("wait_for_jobs", { request_ids: ["batch-1", "batch-0"] });
+  near(next.spent(), 1.05, "the two reported durations");
+  const charges = (await next.records()).filter((r) => r.kind === "runner.charge");
+  assert.deepEqual(charges.map((r) => r.data.usd).sort(), [0.35, 0.7]);
 });
 
 test("a wait settles the original unknown job once, from reported cost or known billable units", async (t) => {

@@ -523,6 +523,10 @@ async function readStated(body: ReadableStream<Uint8Array>, length: number, sign
   return bytes;
 }
 
+/** The code zstd's decoder fails with when a frame declares a window over the most it may set aside: undici's limit,
+ *  2^23 bytes (RFC 9659's, as STRICT_DECODERS' ZSTD_d_windowLogMax). Read from the frame's header, whatever the body's size. */
+const ZSTD_WINDOW_TOO_LARGE = "ZSTD_error_frameParameter_windowTooLarge";
+
 /** Whether a reply's body is chunked: its transfer-encoding's last coding is chunked. */
 const chunkedReply = (headers: Headers): boolean => /(?:^|,)\s*chunked\s*$/i.test(headers.get("transfer-encoding") ?? "");
 
@@ -539,12 +543,15 @@ const chunkedReply = (headers: Headers): boolean => /(?:^|,)\s*chunked\s*$/i.tes
  *   that broke the protocol, not one cut short, and is thrown as it came;
  * - with no stated length, a connection closed or reset: undici fails such a read when its reader is behind the socket
  *   as the connection goes (the body paused, the reply can't complete).
+ * A zstd body whose frame declares a window over undici's limit (ZSTD_WINDOW_TOO_LARGE, by its decoder's code alone) is
+ * refused, never retryable: the same body fails the same way whenever it is read again, and the limit stands.
  * Any other error, an abort (UND_ERR_ABORTED) included, is thrown as it came.
  */
 function readFailure(error: unknown, noun: "page" | "file", headers: Headers, ending: SocketEnding | undefined): unknown {
   const cause = (error as { cause?: unknown } | null)?.cause;
   if (cause instanceof EncodedBodyCut) return unreadError(`the ${noun} ended before its ${cause.coding} stream did`);
   const code = (cause as { code?: unknown } | undefined)?.code;
+  if (code === ZSTD_WINDOW_TOO_LARGE) return refusedError(`refused: the ${noun}'s zstd window is over 8 MiB`);
   const dropped = code === "UND_ERR_SOCKET" || code === "ECONNRESET";
   const said = headers.get("content-length")?.trim();
   if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || (dropped && said)) {
