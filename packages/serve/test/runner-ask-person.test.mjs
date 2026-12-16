@@ -36,6 +36,25 @@ const until = async (done, what, ms = 20_000) => {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 };
+/** How long a runner may answer no poll at all before `untilPolls` calls it stalled. */
+const STALLED_MS = 120_000;
+/** `done` within `n` of the runner's polls the store answered (`polls.answered`, askRun's), counted from the call: the
+ *  runner's own clock. A loaded box, or a writer that holds the store's lock, slows the runner's polls as much as the
+ *  work they wait on, where a bound in ms runs out under them. A runner that answers no poll for STALLED_MS fails as
+ *  stalled, so a hang still ends. */
+const untilPolls = async (done, what, polls, n) => {
+  const from = polls.answered;
+  let seen = from;
+  let movedAt = Date.now();
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (polls.answered - from >= n) throw new Error(`not within ${n} of the runner's polls: ${what}`);
+    if (polls.answered !== seen) [seen, movedAt] = [polls.answered, Date.now()];
+    else if (Date.now() - movedAt > STALLED_MS) throw new Error(`the runner answered no poll for ${STALLED_MS} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
 const modelCalls = (gw) => gw.requests.filter((r) => r.path.endsWith("/messages"));
 
 /** The gateway's answer: on a request offering ask_person with no tool result yet (the first turn), the model calls it;
@@ -60,6 +79,14 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-ask-person-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // Each claim poll the store answered the runner (untilPolls' clock). A runner with room polls while it holds a run too.
+  const polls = { answered: 0 };
+  const claimMany = store.runs.claimMany.bind(store.runs);
+  store.runs.claimMany = async (...args) => {
+    const claims = await claimMany(...args);
+    polls.answered += 1;
+    return claims;
+  };
   const gw = await startFauxGateway({ call: drive, text: "done" });
   let runner;
   t.after(async () => {
@@ -119,7 +146,7 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
     const now = await server.runs.get(RUN);
     return ["parked", "ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
   }, "the run's park or end");
-  return { row, server, store, gw, restart, outcomes };
+  return { row, server, store, gw, restart, outcomes, polls };
 }
 
 test("park: a pi run that calls ask_person parks on its question, input_required with the question pending, claim released, one request and no re-run", async (t) => {
@@ -549,6 +576,10 @@ const TRIGGER_BODY = { text: "A push came in.", answers: false, origin: { kind: 
 const SIGN_IN_ONLY = "this session runs on its owner's sign-in: a trigger's message is not placed in it";
 const JOB = "Pick a region.";
 
+/** How many of runner-b's polls the reopen's claim has to let the run go in: well past the few dozen it takes, loaded
+ *  or not. */
+const REOPEN_POLLS = 1_000;
+
 /** A run stopped before its first input, then reopened (no runner up meanwhile) by the trigger's message, settled once
  *  the reopen's claim let it go (and `done(server, rows)` holds): its row when it stopped, its row now, the model
  *  requests, each text a claim's session was sent or steered (with the claim's number), and the loop's answers to the
@@ -563,7 +594,7 @@ async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) 
     },
   });
   let stopSent = false;
-  const { row: stopped, server, gw, restart } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...options, settled: async (s) => {
+  const { row: stopped, server, gw, restart, polls } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...options, settled: async (s) => {
     const now = await s.runs.get(RUN);
     if (!stopSent && now.runner !== null) {
       stopSent = true;
@@ -576,12 +607,12 @@ async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) 
   await restart(async () => {
     trigger = await server.runs.reopen(RUN, { kind: "steer", body: TRIGGER_BODY });
   });
-  const row = await until(async () => {
+  const row = await untilPolls(async () => {
     const now = await server.runs.get(RUN);
     const rows = await server.commands(RUN, 0);
     const refused = rows.find((one) => one.id === trigger.id)?.refused != null;
     return refused && now.runner === null && ["parked", "ended", "stopped", "failed"].includes(now.state) && now.epoch > stopped.epoch && (await (done ?? (() => true))(server, rows)) && now;
-  }, "the reopen's claim let the run go");
+  }, "the reopen's claim let the run go", polls, REOPEN_POLLS);
   return { stopped, row, server, gw, placed, outcomes, trigger };
 }
 

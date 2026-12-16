@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
+import { attachUpgradeRoutes } from "../dist/routes/attach.js";
 import { computerHttpRoutes } from "../dist/routes/computers.js";
 import { mcpReadRoutes } from "../dist/routes/mcp-reads.js";
+import { runTimelineRoute } from "../dist/routes/run-timeline.js";
 import { serverReadRoutes } from "../dist/routes/server-reads.js";
+import { templateCatalogRoutes } from "../dist/routes/template-catalog.js";
 import { workspaceRoutes } from "../dist/routes/workspace.js";
 
 // Close the two ends independently. On a real connection both can close
@@ -174,4 +177,129 @@ test("fal watches the request for listing and the response for a parsed quote", 
   body.resolve({});
   await assert.rejects(pending, { code: "bad_request" });
   quote.close(quote.res);
+});
+
+test("template imports watch their own response only after the upload succeeds", { timeout: 10_000 }, async () => {
+  const refused = exchange();
+  const invalid = new Error("bad upload");
+  const bad = templateCatalogRoutes({ uploadBody: async () => { throw invalid; } });
+  await assert.rejects(bad.importRoute(refused.req, refused.res), invalid);
+  refused.listening();
+
+  const uploaded = Promise.withResolvers();
+  const importing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const stopped = new Error("import stopped");
+  const signals = new Map();
+  const { importRoute } = templateCatalogRoutes({
+    uploadBody: (req) => uploaded.promise.then(() => ({ id: req.id })),
+    async importPackage(body, signal) {
+      signals.set(body.id, signal);
+      if (signals.size === 2) importing.resolve();
+      await release.promise;
+      throw stopped;
+    },
+  });
+  const a = exchange(), b = exchange();
+  a.req.id = "first";
+  b.req.id = "second";
+  const pending = [a, b].map(({ req, res }) => assert.rejects(importRoute(req, res), stopped));
+  try {
+    a.listening();
+    b.listening();
+    uploaded.resolve();
+    await importing.promise;
+    const first = signals.get("first"), second = signals.get("second");
+    assert.notEqual(first, second);
+    a.close(a.res, first);
+    assert.equal(second.aborted, false);
+    b.close(b.res, second);
+  } finally {
+    uploaded.resolve();
+    release.resolve();
+    await Promise.all(pending);
+  }
+});
+
+test("pane waits watch socket close then end before lookup and also stop at shutdown", { timeout: 10_000 }, async () => {
+  const stopping = new AbortController();
+  const sockets = [new EventEmitter(), new EventEmitter(), new EventEmitter()];
+  const waits = [];
+  const atLookup = [];
+  const { paneUpgrade } = attachUpgradeRoutes({
+    stopping, bearer: () => true, workspaceRequired: () => false,
+    pane(_id, _cli, signal) {
+      atLookup.push(sockets[waits.length].eventNames());
+      waits.push(signal);
+      return Promise.resolve(undefined);
+    },
+  });
+  const path = "/v2/runs/desk/attach/pi";
+  const refused = new EventEmitter();
+  paneUpgrade({ headers: {} }, refused, Buffer.alloc(0), path, [path, "", "pi"], (status) => {
+    assert.equal(status, "404 Not Found");
+  });
+  assert.deepEqual(refused.eventNames(), []);
+  const answers = sockets.map((socket) => {
+    const req = Object.assign(new EventEmitter(), { headers: {} });
+    const denied = Promise.withResolvers();
+    paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "pi"], denied.resolve);
+    req.emit("close");
+    return denied.promise;
+  });
+  assert.deepEqual(atLookup, sockets.map(() => ["close", "end"]));
+  assert.deepEqual(waits.map((s) => s.aborted), [false, false, false]);
+  sockets[0].emit("close");
+  assert.equal(sockets[0].listenerCount("close"), 0);
+  assert.deepEqual(waits.map((s) => s.aborted), [true, false, false]);
+  sockets[1].emit("end");
+  assert.equal(sockets[1].listenerCount("end"), 0);
+  assert.deepEqual(waits.map((s) => s.aborted), [true, true, false]);
+  stopping.abort();
+  assert.equal(waits[2].aborted, true);
+  assert.deepEqual(await Promise.all(answers), sockets.map(() => "404 Not Found"));
+});
+
+test("timeline close during the pending mark ends once without rendering a page", async (t) => {
+  const beat = t.mock.method(globalThis, "setInterval", () => Symbol("heartbeat"));
+  const clear = t.mock.method(globalThis, "clearInterval", () => {});
+  for (const immediate of [false, true]) {
+    const { req, res, listening } = exchange();
+    req.headers = { accept: "text/event-stream" };
+    const mark = Promise.withResolvers();
+    const trace = [];
+    const store = {
+      where: "test-timeline",
+      runs: { timelineActivity() { trace.push("mark"); return mark.promise; } },
+    };
+    const timeline = runTimelineRoute({ store, runView: () => assert.fail("rendered after close") });
+    res.writeHead = (status, headers) => trace.push([status, Object.entries(headers)]);
+    res.write = () => trace.push("row");
+    res.end = () => trace.push("end");
+    if (immediate) {
+      const once = res.once;
+      res.once = function (name, callback) {
+        once.call(this, name, callback);
+        this.emit("close");
+        return this;
+      };
+    }
+    const pending = timeline(req, res, new URL("http://localhost/timeline"), "desk", false);
+    const timer = beat.mock.calls.at(-1).result;
+    try {
+      listening(immediate ? undefined : res);
+      assert.deepEqual(trace, [[200, [
+        ["content-type", "text/event-stream"], ["cache-control", "no-cache, no-transform"],
+        ["connection", "keep-alive"], ["x-content-type-options", "nosniff"],
+      ]], "mark"]);
+      if (!immediate) res.emit("close");
+      listening();
+      assert.equal(trace.at(-1), "mark");
+    } finally {
+      mark.resolve();
+      await pending;
+    }
+    assert.deepEqual(trace.slice(1), ["mark", "end"]);
+    assert.equal(clear.mock.calls.filter((call) => call.arguments[0] === timer).length, 1);
+  }
 });

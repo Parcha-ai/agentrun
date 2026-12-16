@@ -441,7 +441,7 @@ function createMeter() {
   // Paid tool calls whose charges are in the cost (TOOL_COST), each once however many it booked (paidCallOf), and calls
   // with no price, run outside it (TOOL_UNMETERED).
   const paidCalls = new Set<string>();
-  // Of those, the calls with a charge whose cost is unknown: each one charge not priced, however many it booked.
+  // Group unknown charges by call except for independently booked jobs in a batch.
   const unpricedCalls = new Set<string>();
   // The call each browser session was last charged under (BROWSER_CHARGE's `tag`): a charge of it with no call of its
   // own, a release after the run's last call, is that call's.
@@ -569,7 +569,7 @@ function createMeter() {
       }
       case REQUEST_COST: return { kind: "side_cost", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage, data?.failed === true) };
       case TOOL_STARTED: return { kind: "paid_hold", call: str(data?.call) };
-      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd) };
+      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd), perJob: data?.tool === "fal.submit_jobs" };
       case TOOL_UNMETERED: return { kind: "unmetered_tool" };
       case REQUEST_COST_PENDING: return { kind: "pending_price" };
       case REQUEST_COST_LATE: return { kind: "late_price", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage) };
@@ -641,6 +641,7 @@ function createMeter() {
         const call = paidCallOf(event.call, event.tag);
         paidCalls.add(call);
         if (event.usd !== undefined) known += event.usd;
+        else if (event.perJob) unknown += 1;
         else if (!unpricedCalls.has(call)) {
           unpricedCalls.add(call);
           unknown += 1;
@@ -987,7 +988,11 @@ function createProjector(options: TimelineOptions) {
     return row;
   }
 
-  const viewOf = (message: Obj): ToolResultView => ({ text: textOf(message), details: message.details, isError: message.isError === true });
+  // A workflow read's text belongs to the model. Keep it out of previews, full call views and trace spans.
+  const viewOf = (message: Obj): ToolResultView => {
+    const bytes = obj(message.details)?.workflowReadBytes;
+    return { text: typeof bytes === "number" ? `${bytes} bytes` : textOf(message), details: message.details, isError: message.isError === true };
+  };
   /** Text as the host's `redact` makes it (as given without one). */
   const redactText = (text: string): string => (options.redact && text ? options.redact(text) : text);
   /** A value (a call's arguments, a result's details) with each of its strings as the host's `redact` makes it, so a
@@ -1120,10 +1125,11 @@ function createProjector(options: TimelineOptions) {
     const failedSummary = () => refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
     // One the run's end closed has no outcome: interrupted, as a call cut off reads (interrupt), with no status.
     const unended = endedWithRun(view);
+    const bytes = obj(view.details)?.workflowReadBytes;
     return make("tool_result", conv, rowId, {
       summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
-      tool_result_size_bytes: utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
+      tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };

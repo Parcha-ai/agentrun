@@ -8,7 +8,7 @@ import { test } from "node:test";
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
 const { underServerCeilings } = await import("../dist/runner/harness-loops.js");
 
-const channel = { post: () => {}, call: async () => undefined };
+const channel = { post: () => {}, tryPost: () => true, call: async () => undefined };
 const init = { claim: { runId: "run", epoch: 1 }, data: "/nowhere", signal: new AbortController().signal };
 const depsOf = (given) => childDeps(given, {}, {}, {}, channel);
 
@@ -46,7 +46,7 @@ test("a run's process sends every harness's log line to its runner's log, one li
   const { harnessLogTo } = await import("../dist/harness-log-sink.js");
   t.after(() => harnessLogTo(undefined));
   const posted = [];
-  childDeps(init, {}, {}, {}, { post: (to, method, args) => posted.push({ to, method, args }), call: async () => undefined });
+  childDeps(init, {}, {}, {}, { post: () => assert.fail("a log line is sent with tryPost"), tryPost: (to, method, args) => posted.push({ to, method, args }) > 0, call: async () => undefined });
   harnessLog("agy", {})("model proxy (agy-gemini): a stopped request's input, counted by its provider through the gateway", { tokens: 12_500 });
   assert.equal(posted.length, 1);
   assert.equal(posted[0].to, "runner");
