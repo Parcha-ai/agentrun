@@ -1,11 +1,11 @@
 {
   "name": "agentrun-create",
   "version": "2.4.3",
-  "sha256": "c82d3d2ca1976081f1255753176acf8b60fe74e64d6013b1f7d41c5f894b6665",
+  "sha256": "417da8efab303f4e4dfc62a23b1f0d72b193bbeb2d220973cb85a4b01dedfe77",
   "files": {
-    "SKILL.md": "f99267028d5d16c33c71a377c6027e9b18bd3ec58d30a0de77112f270197fba6",
-    "references/build-host.md": "fd0e4fe5ba77b002041f678456daff4e3d51ad359ad1154a843d7ae9e31337f7",
-    "references/coding-agent.md": "21cbbf44b34f4c7fa7d9222a82a16186c5bb15c567658e1150cea7c2f4980b89",
+    "SKILL.md": "eff9ca02526fb1a33fb9063f591342ef0cbfe00c2a061a3c506c527ea481ef50",
+    "references/build-host.md": "cc15d23055fd0dd3d3240850448408af38edae74c12c9f048deefcd10152925d",
+    "references/coding-agent.md": "f3e0bb7d1f114fad4e0c0bfc38bb7eaf9cc38b42cc2117e00c50292a0c61e3b6",
     "references/local-server.md": "f0f959f34b4bf9140864049ae8fab830a8c0ada87a06b77c5c85c4fc7e55100b",
     "use-cases/agentrun-create-coding/SKILL.md": "0885b4eadc2e797d31b429785d5b0a4f5b9c9f5946a25aef1e9671afb34be11b",
     "use-cases/agentrun-create-gtm/SKILL.md": "5c24fe90ac3cb6a858e1211204dc6f029f24b38769365e5d856d123ff3995c8d",
