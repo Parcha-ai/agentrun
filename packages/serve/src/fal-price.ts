@@ -2899,7 +2899,7 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
  *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void): number | null {
   const hold = "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null;
   if (!isObject(item)) return hold;
   if (item.submission_replayed === true) return 0;
@@ -2919,6 +2919,7 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
       const said = typeof stated === "number" ? falFractionSaid(stated) : undefined;
       const judged = fractionalFalCost(quote.job.endpoint, said, quote.holdUsd, quote.listedUsd === undefined || pinnedUnits(quote) === undefined ? undefined : { listedUsd: quote.listedUsd, listedUnit: quote.unit, quotedUnits: quote.units });
       if (judged && "usd" in judged) return judged.usd;
+      if (judged) onKept?.(judged.kept);
     }
     const cost = reportedJobCost(item, quote.unitUsd);
     if (cost !== undefined) return cost;
@@ -3496,7 +3497,10 @@ function errorWordsOf(answer: Record<string, unknown>): string | undefined {
  *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
-export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean } = {}): McpMeter {
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false, run }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean; run?: string } = {}): McpMeter {
+  /** Counts a job whose fractional units its own quote left at its charge. A job's charge is taken from the first answer
+   *  that says it ended (mcp-gateway.ts settleFrom), so each is judged, and counted, once. */
+  const kept = (reason: FalFractionKept) => logFalFractionKept(run, "mcp", reason);
   /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
    *  and a price fal comes to state is used from then on. */
   type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
@@ -3654,11 +3658,11 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
       const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
-        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept) };
         return {
           requestId: item.request_id as string,
           atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null,
-          chargeOf: (entry) => chargeOfJob(quote, entry),
+          chargeOf: (entry) => chargeOfJob(quote, entry, kept),
         };
       };
       return {
@@ -3693,7 +3697,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           if (!items) return unpriced || estimates ? null : holdUsd;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
-            const charge = chargeOfJob(quote, items[at]);
+            const charge = chargeOfJob(quote, items[at], kept);
             if (charge === null) return null;
             total += charge;
           }
@@ -3724,6 +3728,6 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
  *  whose answers and log graders read by the agent's own key) receives them as the agent sent them. */
 export const meterFor = (pinned: { url: string; meter?: string }, { run, ...deps }: Parameters<typeof falMeter>[0] & { run?: string } = {}): McpMeter | undefined => {
   if (!meterNamed(pinned.url, pinned.meter)) return undefined;
-  const meter = falMeter(deps);
+  const meter = falMeter({ ...deps, ...(run ? { run } : {}) });
   return run && (onFalHost(pinned.url) || isGatewayPath(pinned.url)) ? { ...meter, keys: falKeys(run) } : meter;
 };

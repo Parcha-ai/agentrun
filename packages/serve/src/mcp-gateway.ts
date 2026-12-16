@@ -791,6 +791,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const open = new Map<string, { step: OpenStep; at: number }>();
   /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
   const closedHere = new Set<string>();
+  /** Another claim's jobs whose kept fractional units this claim has counted: a repeated answer counts each once. */
+  const countedKept = new Set<string>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
   /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
    *  it is settled. It is marked settled, and its jobs dropped from the open steps, only when the ledger's settle lands.
@@ -825,7 +827,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
           // and the gap is counted.
           const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
-          if (!held && !closedHere.has(openKey(name, requestId)) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) logFalFractionKept(options.run, "mcp", "no_evidence");
+          const key = openKey(name, requestId);
+          if (!held && !closedHere.has(key) && !countedKept.has(key) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) {
+            countedKept.add(key);
+            logFalFractionKept(options.run, "mcp", "no_evidence");
+          }
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
         }
         continue;
