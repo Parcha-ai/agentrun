@@ -251,14 +251,14 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, limits } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
   const origin = "https://gateway.example";
   const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
   const body = launchBody({
-    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd,
+    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits,
     ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code: twice },
@@ -306,17 +306,21 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     return Response.json({ text: "two" });
   });
   let claim;
-  async function start(cancel = false) {
+  async function start(cancel = false, beforeStart, deliver) {
     const command = cancel ? await store.command(id, { kind: "cancel" }) : undefined;
     claim = await store.claim(id, "runner-" + clock.now, { leaseMs: 60_000 });
     assert.ok(claim, "a fresh runner claimed the run");
     controller = new AbortController();
+    const first = Promise.withResolvers();
     const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env,
       ...(admission ? { mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
-      delivered: Promise.resolve(), signal: controller.signal,
+      delivered: first.promise, signal: controller.signal,
     });
+    if (beforeStart) await beforeStart(loop);
     const answer = loop.start(claim);
+    if (deliver) await deliver(loop);
+    first.resolve();
     if (command) await loop.stop({ kind: "command", commandId: command.id, cancel: true });
     return answer;
   }
@@ -367,7 +371,9 @@ test("losing a claim before parked release preserves its wake, receipt and cumul
 test("a new claim cannot spend past the first job's remaining budget", async (t) => {
   const f = await durable(t, 0.15);
   await f.release(await f.start());
-  const result = await f.start();
+  const result = await f.start(false, async loop => {
+    assert.ok("refused" in await loop.command({ kind: "raise", body: { capUsd: 5 } }));
+  });
   assert.equal(result.state, "failed");
   assert.equal(result.error.cause, "limit");
   assert.match(result.error.message, /\$0\.125 hold and has \$0\.025 available/);
@@ -963,21 +969,24 @@ async function followUp(t, f) {
   await f.reopen();
 }
 
-for (const status of ["pending", "empty", "fit", "balance_during_budget", "wrong_turn", "follow_up"]) {
+for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balance_during_budget", "wrong_turn", "follow_up"]) {
   const balanceDuringBudget = status === "balance_during_budget";
+  const raising = status === "raise" || status === "raise_limits";
   const scenario = status === "fit" ? "pause_budget until room returns" : status;
   test("protected media loop keeps the original input through " + scenario, async t => {
-    const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+    const { capOf, runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const inputs = [], sends = [], decisions = [];
     let budgetAvailable = false;
-    const f = await durable(t, 1, { log: value => t.diagnostic(value), admission(store, claim, launch, clock) {
+    const limits = status === "raise_limits" ? { timeUsd: 0, otherUsd: 0.1, allowances: [] } : undefined;
+    const f = await durable(t, raising ? 0.1 : 1, { limits, log: value => t.diagnostic(value), async admission(store, claim, launch, clock) {
+      const cap = capOf(launch.maxCostUsd, await store.commands(claim.runId, 0));
       const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch,
         turn_id: status === "wrong_turn" ? "other" : status === "follow_up" ? "second" : "first" };
       const until = new Date(clock.now + 60_000).toISOString();
       return {
-        key, journal: store.toolAdmissions, runner: runnerLedger(store, claim), now: () => clock.now, roomRevision: () => 1,
+        key, journal: store.toolAdmissions, runner: runnerLedger(store, claim, launch.maxCostUsd), now: () => clock.now, roomRevision: () => 1,
         read: async () => ({ turnId: key.turn_id, stopped: false, complete: true, usageSequence: 1,
-          capRemainingMicros: 1000000, validUntil: until }),
+          capRemainingMicros: Math.round(cap * 1e6), validUntil: until }),
         adapter: {
           async preflight(k, model, input) {
             inputs.push(input);
@@ -994,8 +1003,9 @@ for (const status of ["pending", "empty", "fit", "balance_during_budget", "wrong
         host: {
           async assessTool(c) {
             decisions.push(c);
-            const ok = status === "fit" ? budgetAvailable : decisions.length > 1 || status === "follow_up";
-            return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok || balanceDuringBudget ? "fit" : status,
+            const ok = raising ? c.cap_remaining_micros >= 125000
+              : status === "fit" ? budgetAvailable : decisions.length > 1 || status === "follow_up";
+            return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok || balanceDuringBudget || raising ? "fit" : status,
               rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
               provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
           },
@@ -1014,6 +1024,28 @@ for (const status of ["pending", "empty", "fit", "balance_during_budget", "wrong
     assert.equal(sends.length, 0);
     if (status === "wrong_turn") return assert.equal(inputs.length, 0);
     assert.equal(end.state, "parked");
+    if (raising) {
+      assert.equal((await f.entries()).at(-1).data.reason, "pause_budget");
+      await f.release(end);
+      const body = { capUsd: 5, ...(limits && { limits: { time_usd: 0, other_usd: 5 } }) };
+      const raise = await f.store.command("run-1", { kind: "raise", body });
+      const deliver = async loop => {
+        assert.ok("refused" in await loop.command({ ...raise, kind: "steer" }));
+        assert.ok("refused" in await loop.command({ ...raise, body: { capUsd: 0.05 } }));
+        if (limits) assert.ok("refused" in await loop.command({ ...raise, body: { ...body, capUsd: 6 } }));
+        assert.deepEqual(await loop.command(raise), { taken: true });
+      };
+      const next = limits ? await f.start(false, undefined, deliver) : await f.start(false, deliver);
+      const taken = (await f.store.commands("run-1", 0)).find(row => row.id === raise.id);
+      assert.notEqual(taken.takenAt, null);
+      assert.equal(taken.refused, null);
+      assert.equal((await f.entries()).find(e => e.kind === "agentrun.raise").data.capUsd, 5);
+      assert.deepEqual(decisions.map(c => c.cap_remaining_micros), [100000, 5000000]);
+      assert.equal(decisions[0].call_id, decisions[1].call_id);
+      assert.deepEqual(sends, [decisions[1]]);
+      assert.equal(next.state, "parked");
+      return;
+    }
     if (status === "empty" || balanceDuringBudget) {
       let funding = end;
       if (balanceDuringBudget) {

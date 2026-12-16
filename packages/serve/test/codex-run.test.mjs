@@ -229,7 +229,8 @@ test("a codex run's app-server starts with its session, and the run's first mess
   const run = await api("POST", "/agents/coder/runs", { input: { content: MESSAGE } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
-  const marked = new RegExp(`^at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
+  // Posted by the run's process: written marked as the run's (run-child-host.ts).
+  const marked = new RegExp(`^run ${run.body.run_id} wrote: at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
   assert.ok(marked, `the run's loop.user_message mark is in its log: ${logged.join("\n").slice(-2000)}`);
   const markAt = Date.parse(marked[1]);
   const received = (await readFile(frames, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
