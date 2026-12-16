@@ -286,7 +286,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult, uncheckedResult },
+    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),

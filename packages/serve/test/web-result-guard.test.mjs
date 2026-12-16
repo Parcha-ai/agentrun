@@ -399,6 +399,47 @@ test("web_fetch shadow and warn ask about the same delivered windows as gate and
   }
 });
 
+for (const scenario of ["single timeout", "staggered timeouts", "run stop"]) {
+  test(`a gated browser read logs one result per outcome on ${scenario}`, async t => {
+    const logs = recording(t);
+    const started = Promise.withResolvers(), pending = Promise.withResolvers();
+    const caller = new AbortController();
+    let calls = 0;
+    const env = await claimed("off", () => {
+      calls++;
+      started.resolve();
+      return pending.promise;
+    }, undefined, "gate");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = browserPage(env, {}, caller.signal);
+    await started.promise;
+    const staggered = scenario === "staggered timeouts";
+    t.mock.timers.tick(10_000);
+    const second = staggered && browserPage(env);
+    if (scenario === "run stop") caller.abort();
+    else t.mock.timers.tick(20_000);
+    assert.equal((await Promise.race([first, tick()]))?.page.retryable, true);
+    await tick();
+    assert.equal(logs().length, 1);
+    if (second) {
+      assert.equal(await Promise.race([second, tick()]), undefined);
+      t.mock.timers.tick(10_000);
+      assert.equal((await Promise.race([second, tick()]))?.page.retryable, true);
+    }
+    pending.resolve(allow);
+    await tick();
+    assert.equal(calls, 1);
+    assert.equal(logs().length, staggered ? 2 : 1);
+    for (const line of logs()) {
+      const { attributes } = logRecordOf(line, "info");
+      assert.equal(attributes["agentrun.harm"], "unjudged");
+      assert.equal(attributes["agentrun.action"], "withhold");
+      assert.doesNotMatch(line, /Plain notes|public\.example/);
+    }
+    assert.equal(logRecordOf(logs().at(-1), "info").attributes["agentrun.chars"], String(body.length));
+  });
+}
+
 test("a gated browser read starts all four result windows before any host answer and logs one decision", async t => {
   const logs = recording(t);
   const pending = Promise.withResolvers();
