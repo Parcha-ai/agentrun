@@ -1416,6 +1416,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(from ? { inputOrigin: from } : {}),
     ...(model ? { model } : {}),
     ...(archilDisk ? { archilDisk } : {}),
+    ...(pinWorkspace && checked?.paneDiskRegion && checked.paneDiskRegion !== archilDisk?.region ? { paneDiskRegion: checked.paneDiskRegion } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).
     ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),

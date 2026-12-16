@@ -3427,7 +3427,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder, disk }), shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
-    const kept = leftOut.length ? { leftOut } : undefined;
+    // A pane may have no agent disk yet or a legacy disk with no region. Keep the
+    // region used by the readiness check even if the default changes before claim.
+    const paneCheck = pane && disk && archilRegionsEnabled(process.env) ? { paneDiskRegion: disk.region } : undefined;
+    const kept = leftOut.length ? { ...paneCheck, leftOut } : paneCheck;
     const blockers = found.filter((b) => !b.leftOut);
     if (!blockers.length) return kept;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login

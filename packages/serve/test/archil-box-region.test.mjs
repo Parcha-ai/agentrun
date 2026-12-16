@@ -76,7 +76,9 @@ test("Mode 1 pane admission ignores workspace placement while Archil storage is 
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  assert.equal((await store.runs.launch(started.body.run_id)).body.archil_disk, undefined);
+  const launch = (await store.runs.launch(started.body.run_id)).body;
+  assert.equal(launch.archil_disk, undefined);
+  assert.equal(launch.pane_disk_region, undefined);
 });
 
 test("with regional keys alone pane readiness and the launch use the workspace disk over the default agent disk", async t => {
@@ -95,33 +97,65 @@ test("with regional keys alone pane readiness and the launch use the workspace d
   assert.equal(other.body.error?.code, "agent_not_runnable", "a headless run still needs the GCP agent disk");
 });
 
-for (const pinned of [true, false]) {
-  test(`a pending workspace disk cannot move a pane into an unchecked region after admission on ${pinned ? "a saved agent disk" : "the default account"}`, { timeout: 60_000 }, async t => {
+test("a single-account pane keeps the original launch without a separate disk region", async t => {
+  const eastKey = "fake-east-account";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: eastKey },
+    ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE",
+      ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
+  const { api, store } = await serve(t, { runner: false });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "pi" });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const launch = (await store.runs.launch(start.body.run_id)).body;
+  assert.equal(launch.archil_disk, undefined);
+  assert.equal(launch.pane_disk_region, undefined);
+});
+
+for (const source of ["regional", "legacy", "absent"]) for (const same of [true, false]) {
+  const from = source === "absent" ? "no agent disk" : `a ${source} agent disk`;
+  const result = same ? "can host a pane in the checked region" : "cannot move a pane into an unchecked region";
+  test(`a pending workspace disk ${result} after admission with ${from}`, { timeout: 60_000 }, async t => {
     // Both accounts can run the box. Only the agent's region passed the computer check.
     const east = "aws-us-east-1", west = "aws-us-west-2", eastKey = "fake-east-account", westKey = "fake-west-account";
+    const pinned = source === "regional", region = same ? east : west;
     withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: pinned ? west : east,
       ARCHIL_API_KEY: pinned ? westKey : eastKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey, ARCHIL_API_KEY_AWS_US_WEST_2: westKey },
     ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
     const disk = new FakeArchilDisk();
-    const control = archilControlFetch({ region: west, strict: true, disks: [{ id: disk.id }] });
+    const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
     const { api, data, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch } });
     const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const agentDisk = "dsk-00000000000000ac";
     if (pinned) await store.settings.put("archil.agent.notes", { diskId: agentDisk, region: east, scope: { kind: "agent", id: "notes" } });
-    const workspace = { diskId: disk.id, region: west, scope: { kind: "workspace", id: null } };
+    if (source === "legacy") await store.settings.put("archil.agent.notes", { diskId: agentDisk });
+    const workspace = { diskId: disk.id, region, scope: { kind: "workspace", id: null } };
     await store.settings.put("archil.workspace-disk", { ...workspace, pending: true });
     const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "pi" });
     assert.equal(start.status, 202, JSON.stringify(start.body));
     const run = start.body.run_id;
-    assert.deepEqual((await store.runs.launch(run)).body.archil_disk, pinned ? { disk_id: agentDisk, kind: "agent", region: east } : undefined);
+    const launch = (await store.runs.launch(run)).body;
+    assert.deepEqual(launch.archil_disk, source === "absent" ? undefined
+      : { disk_id: agentDisk, kind: "agent", ...(pinned ? { region: east } : {}) });
     await store.settings.put("archil.workspace-disk", workspace);
     let boxRequested = false;
     const close = await startInProcessRunner(data, {
       faux: FAUX, archil: { makeDisk: () => disk, control: { fetch: control.fetch } },
+      // A legacy disk used the east default at admission. The runner now defaults to west.
+      ...(source === "legacy" ? { envWith: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey } } : {}),
       computerForClaim: async () => { boxRequested = true; throw new Error("The pane requested a box."); },
     });
     try {
+      if (same) {
+        const { last } = await follow(api, run, ["working", "failed"], {
+          done: (_rows, page) => page.status === "failed" || (page.state === "idle" && disk.calls.length > 0),
+        });
+        assert.equal(last.status, "working", (await store.runs.get(run)).summary);
+        assert.deepEqual(await store.settings.get(runDiskKey(run)), { diskId: disk.id, region: east, kind: "workspace" });
+        assert.equal(launch.pane_disk_region, pinned ? undefined : east);
+        return;
+      }
       await follow(api, run, ["failed"]);
       const failed = await api("GET", `/runs/${run}`);
       assert.equal(failed.status, 200);

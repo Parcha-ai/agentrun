@@ -172,14 +172,17 @@ export interface RunLaunch {
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
   readonly pane?: AttachCli;
+  /** The region the pane's computer check used when the launch disk does not record it. */
+  readonly paneDiskRegion?: string;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
 /** What a run's start check answers when it does not refuse the run (server.ts runnable): the tools its definition names
- *  that it starts without, with why (its launch's tools_left_out), and a held run's refusal for its model alone. */
-export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[] };
+ *  that it starts without, with why (its launch's tools_left_out), a held run's refusal for its model alone,
+ *  and the disk region checked for a pane on a server with regional accounts. */
+export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[]; readonly paneDiskRegion?: string };
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {
@@ -336,6 +339,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
 }
 
@@ -437,6 +441,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
 
