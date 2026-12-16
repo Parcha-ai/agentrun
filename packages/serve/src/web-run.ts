@@ -10,7 +10,7 @@ import { createWeb, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, ty
 import { destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { pageGuardFrom, webJevOff } from "./env-switch.js";
+import { pageGuardFrom, webJevOff, webResultGuardFrom } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
@@ -272,10 +272,11 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const robots = robotsOf(env);
   const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
   const pageGuard = pageGuardFrom(env);
+  const resultGuard = webResultGuardFrom(env);
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, checkResult: webResultOf(env, pageGuard.mode, serverLog) },
+    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, resultGuard, checkResult: webResultOf(env, resultGuard, serverLog) },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),

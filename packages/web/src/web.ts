@@ -82,11 +82,12 @@ export type WebConfig = {
  *  each later snippet), or those scored unlikely are left out (`drop`), never both. `find.chunks`: how many chunks a
  *  find shows (FOUND_CHUNKS by default). `pageGuard`: each page a fetch reads is asked once a run whether it is a wall
  *  or holds instructions addressed to an AI reader. Off by default, true selects warn. The host's optional result
- *  check sees the redacted text selected for delivery. Only a gate can withhold the read. */
+ *  check sees the redacted text selected for delivery. Its independent resultGuard defaults to shadow. */
 export type JudgeConfig = {
   decider: WebDecider | (() => WebDecider | undefined);
   find?: { chunks: number };
   pageGuard?: GuardSetting;
+  resultGuard?: "off" | "shadow" | "gate";
   checkResult?: (read: { tool: string; url: string; text: string; signal: AbortSignal }) => Promise<PageGuard["refusal"]>;
 } & Ranking;
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
@@ -285,6 +286,9 @@ export function createWeb(config: WebConfig): Web {
   const now = config.now ?? Date.now;
   const judge = judgeOf(config);
   const policy = guardPolicy(judge?.pageGuard);
+  const resultMode = judge?.resultGuard ?? "shadow";
+  const checkResult = resultMode === "off" ? undefined : judge?.checkResult;
+  const gateResult = resultMode === "gate" && !!checkResult;
   // The decider as this Web asks it now: each one held for the Web's life once it refuses its key or its account.
   const watchedDeciders = new WeakMap<WebDecider, WebDecider>();
   const deciderNow = (): WebDecider | undefined => {
@@ -313,24 +317,24 @@ export function createWeb(config: WebConfig): Web {
     };
     void shared.verdict.then((verdict) => {
       // A shadow fetch scores the page separately. Retrying its page score need not repeat the host question.
-      if (!resultOnly && (verdict.wall.error || verdict.injection === "unjudged" || verdict.refusal?.retryable)) forget();
+      if (verdict.refusal?.retryable || (!resultOnly && (verdict.wall.error || verdict.injection === "unjudged"))) forget();
     }, forget);
     return shared.wait(step.signal);
   };
-  // The host checks one read under one deadline. A gated page must clear every page check first.
+  // Only a definitive page refusal can skip the host question.
   const checkRead = async (tool: string, url: string, text: string, signal: AbortSignal, verdict: GuardCheck): Promise<GuardCheck> => {
-    if (!judge?.checkResult || verdict.withheld || (policy.mode === "gate" && verdict.injection === "unjudged")) return verdict;
+    if (!checkResult || verdict.withheld) return verdict;
     let refusal: PageGuard["refusal"];
     try {
-      refusal = await judge.checkResult({ tool, url, text, signal });
+      refusal = await checkResult({ tool, url, text, signal });
     } catch {
-      const mode = policy.mode;
+      const mode = resultMode;
       try {
         config.log?.("result_guard", { mode, surface: "web", tool, harm: "unjudged", action: mode === "gate" ? "withhold" : "would_withhold" });
       } catch { /* A log failure cannot change delivery. */ }
       refusal = { withheld: withheldLine(tool, true), retryable: true };
     }
-    if (policy.mode === "gate" && refusal) return { ...verdict, withheld: true, refusal };
+    if (gateResult && refusal) return { ...verdict, withheld: true, refusal };
     return verdict;
   };
   // A clean verdict covers only the checked content. Keep a bounded set of fingerprints per cached fetch.
@@ -424,22 +428,25 @@ export function createWeb(config: WebConfig): Web {
       const url = parsed?.protocol === "https:" || parsed?.protocol === "http:" ? askedUrl(address) : parsed?.protocol ?? "";
       let verdict: GuardCheck | undefined;
       let limit: number | undefined;
-      if (form === "run" && (policy.mode === "shadow" || policy.mode === "warn")) {
+      const countOnly = form === "run" && (policy.mode === "shadow" || policy.mode === "warn");
+      const scorePage = policy.mode !== "off" && !countOnly;
+      if (countOnly) {
         config.log?.("page_guard_read", { form, delivered_chars: String(text.length), count: "1" });
-      } else if (policy.mode !== "off") {
+      }
+      if (scorePage || checkResult) {
         // A live browser can show different content at the same URL. Keep only a fingerprint of each read.
         const started = performance.now();
         const parts = guardWindows(text, BROWSER_WINDOWS);
         const checked = parts.join("");
         const tool = form === "snapshot" || form === "run" ? form : "browser_read";
-        const page = identity(browserPages, url, checked, judge?.checkResult ? tool : "");
+        const page = identity(browserPages, url, checked, checkResult ? tool : "");
         const cached = pageVerdicts.has(page);
         const step = { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) };
         verdict = await guardOf(page, step, async (signal) => {
-          const scored = await guardParts(deciderNow(), url, 0, parts, { ...step, signal }, policy, config.log);
+          const scored = scorePage ? await guardParts(deciderNow(), url, 0, parts, { ...step, signal }, policy, config.log) : unjudged;
           return checkRead(tool, url, checked, signal, scored);
-        });
-        if (policy.mode === "shadow") {
+        }, !scorePage);
+        if (scorePage && policy.mode === "shadow") {
           config.log?.("page_guard_read", {
             mode: policy.mode, form: form && ["html", "markdown", "text", "title", "url", "snapshot"].includes(form) ? form : "other",
             windows: String(verdict.coverage?.windows ?? 0), judged_chars: String(verdict.coverage?.judged ?? 0),
@@ -447,11 +454,12 @@ export function createWeb(config: WebConfig): Web {
             error: verdict.coverage?.error ?? "aborted", latency_ms: String(Math.round(performance.now() - started)),
           });
         }
-        if (policy.mode === "gate" && verdict.injection === "unjudged") {
+        if (verdict.refusal) return verdict.refusal;
+        if ((policy.mode === "gate" && verdict.injection === "unjudged") || (gateResult && signal?.aborted)) {
           return { withheld: withheldLine(url, true), retryable: true };
         }
-        if (policy.mode === "gate" && checked.length < text.length) limit = checked.length;
-        if (verdict.withheld) return verdict.refusal ?? { withheld: withheldLine(url) };
+        if ((policy.mode === "gate" || gateResult) && checked.length < text.length) limit = checked.length;
+        if (verdict.withheld) return { withheld: withheldLine(url) };
       }
       const warning = verdict?.warning;
       return { ...(limit === undefined ? {} : { limit }), show(body) {
@@ -538,7 +546,8 @@ export function createWeb(config: WebConfig): Web {
       const guard = (policy.mode === "shadow" || policy.mode === "warn") && whole.ok && shared.ok ? (step: StepOptions) =>
         guardOf(shared, step, signal => guardPage(decider, redact(asked), { status: whole.status, text: redact(whole.text) }, { ...step, signal }, policy, config.log)) : undefined;
       // Ranking selects the answer before result moderation. Shadow and warn keep the whole page's separate score.
-      const checkFetch = whole.ok && shared.ok ? async (answer: FetchAnswer, step: StepOptions, observed?: PageGuard) => {
+      const gatePage = policy.mode === "gate";
+      const gate = (gatePage || checkResult) && whole.ok && shared.ok ? async (answer: FetchAnswer, step: StepOptions) => {
         let cache = fetchPages.get(shared);
         if (!cache) fetchPages.set(shared, (cache = { reads: new Map() }));
         if (cache.blocked) return cache.blocked;
@@ -548,25 +557,24 @@ export function createWeb(config: WebConfig): Web {
         const text = redact([answer.title, ...fields].filter(Boolean).join("\n"));
         const page = identity(cache.reads, address, text, range);
         const verdict = await guardOf(page, step, async (signal) => {
-          const scored = observed ?? await guardParts(decider, address, answer.status, guardWindows(text), { ...step, signal }, policy, config.log);
+          const scored = gatePage ? await guardParts(decider, address, answer.status, guardWindows(text), { ...step, signal }, policy, config.log) : unjudged;
           return checkRead("web_fetch", address, text, signal, scored);
-        }, observed !== undefined);
-        if (observed) return observed;
-        if (verdict.injection === "unjudged") return { ...verdict, withheld: true as const };
+        }, !gatePage);
+        if (!verdict.refusal && ((gatePage && verdict.injection === "unjudged") || (gateResult && signal?.aborted))) {
+          return { ...verdict, withheld: true as const };
+        }
         if (verdict.withheld && !verdict.refusal?.retryable) cache.blocked = verdict;
         return cache.blocked ?? verdict;
       } : undefined;
-      const gate = policy.mode === "gate" ? checkFetch : undefined;
       // Found chunks are the whole page's: the sift line names the part's bounds a find left aside.
       const ignored = find ? [...(offset ? ["offset"] : []), ...(maxChars === undefined ? [] : ["max_chars"])] : [];
       const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay, fees, guard, gate });
-      if (guard && judge?.checkResult) await checkFetch?.(decided.answer, { signal }, decided.guard ?? unjudged);
       // What the objective found names each provider asked ahead that gave no page, as the part does.
       const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       const { classifier, guard: verdicts } = decided;
       // As they stand: a read this call stopped waiting for goes on, and its later turns and fees are not on this receipt.
       const spent = fees.lines();
-      const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...(verdicts?.withheld || (gate && "found" in answer) ? {} : unsifted(() => webFetchText(part))) };
+      const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...(verdicts?.withheld || ((gatePage || gateResult) && "found" in answer) ? {} : unsifted(() => webFetchText(part))) };
       return { answer, receipt };
     },
   };

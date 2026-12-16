@@ -21,7 +21,7 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode | "warn"; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
   decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {

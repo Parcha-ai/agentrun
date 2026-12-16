@@ -3171,22 +3171,25 @@ The question omits the URL query and fragment. All windows of one read go to the
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
 decision per checked read, including the mode, verdict and reason class, without the page text or location.
 
-Web result checks follow `AGENTRUN_PAGE_GUARD`. In `gate`, the page guard takes precedence. If it clears
-the read, a host refusal replaces the result with the host's line. An unavailable host check withholds
-the result and allows a retry. In `shadow` and `warn`, the read continues while the host answers and a
-late refusal logs `would_withhold`. In all three modes, `web_fetch` checks the selected range or the
-chunks found for the objective and shares the result check across identical reads. With `off` or no
-launch hook, the runner skips web result moderation.
+Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
+the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
+replaces the read with the host's line. A failed host check withholds the read and allows a retry.
+With `off` or no launch hook, the runner skips web result moderation. Fetches check the selected range
+or ranked chunks and share the result check across identical reads.
 
-For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
-In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,
-`delivered_chars` and `count=1`. The full result stays inside the untrusted content fence. Numbers,
-booleans, null, empty strings, absent results and structured actions skip both the check and the record.
-The check happens after the script runs. Check its effects before repeating any action.
+`AGENTRUN_PAGE_GUARD` controls page checks independently. A page refusal in gate skips the host check.
+A missing page score still allows the host to answer. A definitive host refusal takes precedence over
+a retryable page failure.
 
-In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
-truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
-available. In shadow, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
+For `run` with `code`, only the page guard's `gate` mode scores the redacted string or serialized JSON.
+In `shadow` and `warn`, the page guard logs only `form=run`, `delivered_chars` and `count=1`.
+Web result moderation also covers these results whenever enabled. Numbers, booleans, null, empty
+strings, absent results and structured actions skip both checks. The checks happen after the script
+runs. Check its effects before repeating any action.
+
+With either gate active, an allowed browser read longer than the checked prefix files and shows only
+that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
+body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
 and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
@@ -3197,7 +3200,7 @@ key and web Jev enabled, otherwise `unavailable`. This reports configuration wit
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A gateway-only server logs each unavailable decision.
 
-In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count

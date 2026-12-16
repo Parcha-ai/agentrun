@@ -1,9 +1,8 @@
 // The trusted claim supplies the identity and result check. Like the fetch budget's run id, the symbol
 // follows a tool environment through object spreads and stays out of JSON and child process variables.
 import type { JudgeConfig } from "@parcha/agentrun-web";
-import type { pageGuardFrom } from "./env-switch.js";
 import { fetchRunOf } from "./fetch-budget.js";
-import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
+import { guardResult, type ResultGuardAsk, type ResultGuardDeps, type ResultGuardMode } from "./result-guard.js";
 
 export type WebResult = Pick<ResultGuardAsk, "agentId" | "labels"> & { check: NonNullable<ResultGuardDeps["check"]> };
 const WEB_RESULT = Symbol.for("agentrun.web.result");
@@ -22,7 +21,7 @@ function locationOf(url: string) {
   return room > 0 ? { host, path: target.pathname.slice(0, room) } : {};
 }
 
-export function webResultOf(env: NodeJS.ProcessEnv, mode: ReturnType<typeof pageGuardFrom>["mode"], log: (line: string) => void): JudgeConfig["checkResult"] {
+export function webResultOf(env: NodeJS.ProcessEnv, mode: ResultGuardMode, log: (line: string) => void): JudgeConfig["checkResult"] {
   const runId = fetchRunOf(env);
   const host = (env as { [WEB_RESULT]?: WebResult })[WEB_RESULT];
   if (!runId || !host || mode === "off") return undefined;

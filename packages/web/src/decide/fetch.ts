@@ -96,10 +96,11 @@ export async function decideFetch(decider: WebDecider | undefined, url: string, 
     classifier = found.classifier;
   } else if (decider) classifier = skipped(decider, "fetch", part.ok && part.text ? "no task" : "no page", part.ok && part.text ? passagesOf(part.text).length : 0);
   else if (need && whole.ok && whole.text) answer = notApplied("no classifier in this run");
-  const guard = await (options.gate ? options.gate(answer, check) : guarding);
+  const [observed, checked] = await Promise.all([guarding, options.gate?.(answer, check)]);
+  const guard = checked?.withheld ? checked : observed ?? checked;
   options.fees.add(guardFees.lines());
   if (guard?.withheld) {
-    const retryable = guard.injection === "unjudged" || guard.refusal?.retryable;
+    const retryable = guard.refusal ? guard.refusal.retryable : guard.injection === "unjudged";
     answer = { ok: false, withheld: true, ...(retryable ? { retryable: true } : {}), url: part.url, status: part.status, title: "", text: "", links: [], refused: guard.refusal?.withheld ?? withheldLine(part.url, retryable) };
   } else if (guard?.warning) answer = { ...answer, warning: guard.warning };
   return { answer, classifier, ...(guard ? { guard } : {}) };
