@@ -10,14 +10,14 @@ export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 /** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
 
-function resultModeFrom(env: NodeJS.ProcessEnv, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
-  const mode = env[name]?.trim() || "shadow";
+function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
+  const mode = value?.trim() || "shadow";
   if (mode !== "off" && mode !== "shadow" && mode !== "gate") throw new TypeError(`${name} must be off, shadow or gate (${MEANS[name]})`);
   return mode;
 }
 
-export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env, "AGENTRUN_RESULT_GUARD");
-export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env, "AGENTRUN_WEB_RESULT_GUARD");
+export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
+export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
 
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
