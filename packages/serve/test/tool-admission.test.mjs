@@ -373,6 +373,12 @@ test("a trusted hook signs the canonical candidate and never follows a redirect"
   assert.equal(attempts, 1);
   const large = toolHost(hook, async () => new Response("a".repeat(2 ** 20 + 1)));
   await assert.rejects(large.assessTool(candidate, signal), /too large/);
+  const retired = ids => toolHost(hook, async () => Response.json({ decision_id: candidate.decision_id, retired: true, replayed: true, ...ids }));
+  const batch = { ...request("batch"), decision_id: candidate.decision_id };
+  const call_ids = batch.items.map(i => i.call_id);
+  assert.equal((await retired({ call_id: candidate.call_id }).assessTool(candidate, signal)).coverage_status, "retired");
+  assert.equal((await retired({ call_ids }).assessTool(batch, signal)).coverage_status, "retired");
+  await assert.rejects(retired({ call_ids: call_ids.reverse() }).assessTool(batch, signal), /invalid/);
 });
 
 test("stale evidence is acknowledged before re-quote under the same call and new decision", async (t) => {
