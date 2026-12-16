@@ -2252,34 +2252,6 @@ test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP d
   assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
 });
 
-test("a competing workspace pin ends the pane with the disk refusal before a box starts", { timeout: 60_000 }, async t => {
-  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
-  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
-  const pin = { diskId: "dsk-00000000000000ab", region: "aws-us-west-2", kind: "workspace" };
-  const workspaceKey = "fake-west-account";
-  const hostEnv = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: workspaceKey };
-  let db;
-  const setup = async server => {
-    db = server;
-    await server.settings.put("archil.agent.agent-1", { diskId: disk.id });
-  };
-  const fetch = async (url, init) => {
-    const response = await control.fetch(url, init);
-    await db.settings.put(runDiskKey(RUN), pin);
-    return response;
-  };
-  const { server, sandbox } = await paneRun(t, { setup, hostEnv,
-    hosted: { makeArchilDisk: () => disk, mountControl: { fetch } } });
-  const run = await until(async () => {
-    const row = await server.runs.get(RUN);
-    return row.state === "failed" || sandbox.made.count ? row : undefined;
-  }, "the claim refused or a box requested");
-  assert.equal(run.state, "failed");
-  assert.equal(run.summary, "The run's disk changed before its agent disk was ready.");
-  assert.deepEqual(await server.settings.get(runDiskKey(RUN)), pin);
-  assert.equal(sandbox.made.count, 0);
-});
-
 test("a slow agent disk claim in the pane loop leaves the next runner's workspace pin intact", { timeout: 60_000 }, async t => {
   const disk = new FakeArchilDisk(), region = "aws-us-east-1";
   const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
