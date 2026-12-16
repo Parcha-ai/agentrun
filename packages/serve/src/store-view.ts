@@ -898,14 +898,16 @@ function costOfView(run: StoreRun): Record<string, unknown> {
  *  paid-tools session booked (a monid endpoint's, a priced MCP tool's, Parallel's behind the web tools, the browser's
  *  time) and the decisions Parallel charged on its own API (store-reads/decisions.ts chargedByParallel), joined and rounded by the one rule its `usd` is (costWordsOf), less those in its end-of-run turn, which are
  *  learning's as that turn's model requests are (runCostOf). A part of `usd`, never added to it; 0 with none. Null when
- *  one's charge is unknown (charged an unknown amount, cut, or still out) or counted at its hold; while the run is at work
+ *  a charge left in it is unknown or counted at its hold; while the run is at work
  *  (not ended, stopped or failed), as its `usd` is the view's snapshot and a paid call booked after it would be read here
  *  and not there (an ended run's record no longer moves); and for an imported, native or SDK run, whose `usd` is its import's or its
  *  harness's own figure, with no booking of its paid tool calls (a native or SDK run never opens the paid-tools session),
  *  and for an unknown run. A browser a create race left running that the run never held is in none of it: its time is
  *  absorbed (run-usage.ts withoutAbsorbed), booked in `usd` and never billed. Nor is a charge sent on the run's own model
  *  key (a fal job through the model gateway, run-usage.ts withoutModelKeyed): the gateway bills that key for it beside the
- *  run's model requests, so it is in `usd` with them. */
+ *  run's model requests, so it is in `usd` with them. Nor is a paid call the run ended with no figure for (cut or still
+ *  out, or settled with none: run-usage.ts unpricedPaidCalls): it is absorbed (`cut_unpriced`), its cost unknown in `usd`
+ *  and never billed, so `tools_usd` is what the calls with a figure cost. */
 export async function toolsUsdOverStore(store: Store, runId: string): Promise<number | null> {
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
@@ -927,12 +929,12 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await absorbedOfRecords(store, runId, records);
+  const absorbed_usd = await absorbedOfRecords(store, runId, records, ended);
   if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
-  const words = costWordsOf([bookedSpend(withoutModelKeyed(withoutAbsorbed(entries)), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
+  const words = costWordsOf([bookedSpend(withoutModelKeyed(withoutAbsorbed(entries, true)), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
 }
 
@@ -946,10 +948,10 @@ function jobEntriesOf(records: Awaited<ReturnType<typeof journalRecords>>): Entr
 /** What run `runId`'s absorbed usage lines cost (run-usage.ts absorbedUsdOf) over its journal `records`' job entries,
  *  with its claims' attempts, which name each absorbed line as /usage does (a store that keeps none, a test's, reads as
  *  none): 0 with none, null while one's cost is unknown. */
-async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>): Promise<number | null> {
+async function absorbedOfRecords(store: Store, runId: string, records: Awaited<ReturnType<typeof journalRecords>>, ended = false): Promise<number | null> {
   const entries = jobEntriesOf(records);
-  const attempts = holdsAbsorbed(entries) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
-  return absorbedUsdOf(entries, attempts);
+  const attempts = holdsAbsorbed(entries, ended) && store.runAttempts ? await store.runAttempts.forRun(runId) : [];
+  return absorbedUsdOf(entries, attempts, ended);
 }
 
 /** The run read's `cost.billable_usd`: its `usd` less `absorbed` (paidPartsOverStore's `absorbed_usd`), what a caller

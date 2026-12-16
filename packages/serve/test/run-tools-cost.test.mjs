@@ -76,14 +76,17 @@ test("a run with a priced MCP call and a monid call: tools_usd is their sum, ins
   assert.equal(view.cost.tools_usd, 0.053, "tools_usd: $0.05 and $0.003");
 });
 
-test("a run whose paid call charged an unknown amount: tools_usd is null, as usd is, never $0", { timeout: 120_000 }, async (t) => {
+test("a run whose paid call charged an unknown amount: usd is null, the call absorbed (`cut_unpriced`) and out of tools_usd, never billed at a figure", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
   // monid's /late is a 408 (TIMED_OUT): it may have charged, and says no cost.
   const view = await ran(api, "late", [LATE], 'Call monid__faux__late with {"body":{"name":"Ada"}}');
   assert.equal(view.cost.usd, null, "usd: unknown");
   assert.ok(view.cost.so_far_usd >= 0, "usd's known part is said beside it");
-  assert.equal(view.cost.tools_usd, null, "tools_usd: unknown too");
+  assert.equal(view.cost.tools_usd, 0, "tools_usd: the calls with a figure, here none; the unknown one is absorbed");
   assert.equal(view.cost.billable_usd, null, "billable_usd: null with usd, never a figure");
+  const usage = (await api("GET", `/runs/${view.run_id ?? view.id}/usage`)).body;
+  const tools = usage.lines.filter((line) => line.meter === "tools");
+  assert.deepEqual(tools.map((line) => [line.charged_by, line.absorbed, line.billable, line.usd]), [["monid", "cut_unpriced", false, null]], "its own absorbed line, not billable, no figure");
 });
 
 test("a learning run a follow-up opened again: the follow-up's paid call is the job's, in tools_usd, usd and the usage lines; a run with no follow-up keeps its whole charge (#3234 review)", { timeout: 240_000 }, async (t) => {

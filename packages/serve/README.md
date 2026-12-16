@@ -7216,11 +7216,14 @@ and says how its figure was reached.
   rounded as `usd` is. It is inside `usd`, never added to it: `usd` less `tools_usd` is what its model requests and its
   other decisions cost (Jev's, an OpenRouter model's, Parallel's model reached through OpenRouter). A paid call in a learning run's end-of-run turn is learning's (in `learning_usd`), never in
   `tools_usd`. A learning run a follow-up opened again counts its job and every follow-up turn, each round's end-of-run
-  turn left out, as its `usd` does: a follow-up's turns are the job's, not learning's. 0 when it made no paid call. Null while a paid call's charge is unknown (as `usd` is then); while the run
+  turn left out, as its `usd` does: a follow-up's turns are the job's, not learning's. 0 when it made no paid call. Null while a paid call's charge is counted at its hold; while the run
   is at work (until it ended, stopped or failed); and for an imported, native or SDK run, whose `usd` is its import's or its harness's own figure
   and whose tool calls the server never books. Each call's own charge is its span's `usd` on `GET /runs/{id}/trace`.
   Since `toolsusd/4`, the time of a browser a create race left running that the run never held is not in `tools_usd`:
   it is absorbed (`absorbed: "create_race"` on its usage line), booked in `usd` and never billed.
+  Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
+  claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
+  ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
 - `billable_usd` (on `GET /runs/{id}` alone, `billable/1`): `usd` less what its absorbed usage lines cost, the figure a
   caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time so the run's cost record is
   whole; `billable_usd` alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run
@@ -7343,6 +7346,12 @@ already answered and calls already finished are reused, not sent again. What it 
 the cut claim sent and never finished, cut in flight or cut off by a crash. Those requests are the infrastructure's
 cost, not the task's.
 
+A deploy that rolls the runners stops the old ones one at a time. A run one of them hands back as it drains goes to a
+runner of another build when one is live and claiming. A runner of the drained claim's own build, which may be the next
+one stopped, leaves the run for up to two minutes. So a run in flight is handed back once per roll, not once per old
+runner. With one build only (a restart, a scale-down), or once the two minutes pass, any runner takes it at once, and a
+run with a stop or cancel waiting is never held.
+
 The read says which is which (`runusage/5`). It does not change what anything costs: `total` and `cost.usd` still hold
 every line.
 
@@ -7363,6 +7372,19 @@ which leave it out:
 ```json
 { "meter": "browser_time", "model": null, "provider": "browserbase", "charged_by": "browserbase", "quantity": 60,
   "unit": "second", "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "create_race", "usd": 0.002 }
+```
+
+A paid tool call the run ended with no figure for is the infrastructure's too (`runusage/12`): one cut while it was out
+(by a stop, or by a claim lost mid-call), or settled with no cost (a monid run that said none). Its provider may have
+billed it, and nothing says what, so no one is billed for it, and never at its hold. It is on a `tools` line of its own
+with `absorbed: "cut_unpriced"`, `billable: false` and `usd: null`, with `held_usd` beside it: what the run's cap held
+for its calls, summed (null for a run with no cap). A hold is the most the cap let the calls spend, never their cost. A
+provider charge read back later (a fal job's receipt) books on the call's own line as before, and the call is no longer
+absorbed. While the run is at work a call still out stays on its provider's line.
+
+```json
+{ "meter": "tools", "model": null, "provider": "monid", "charged_by": "monid", "quantity": 1, "unit": "call",
+  "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "cut_unpriced", "held_usd": 0.003, "usd": null }
 ```
 
 The attempts live in the store's `run_attempts` table: one row per claim, written in the claim's own transaction. Each

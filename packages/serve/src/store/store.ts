@@ -1577,7 +1577,9 @@ export interface Runs {
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
    *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that
-   *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. */
+   *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. So is a run
+   *  handed back for its runner's drain, to a claimer of that claim's build, while a runner of another build is there
+   *  (DRAIN_HAND_BACK_HELD_MS). */
   claimable(options?: { limit?: number; runner?: string }): Promise<string[]>;
   /** The epoch a runner's claim holds run `runId` at now, judged by the store's own clock (the one claims are stamped
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
@@ -2178,6 +2180,14 @@ export const RUNNER_ROWS_KEPT_MS = 24 * 60 * 60_000;
  *  (runner/presence.ts PRESENCE_RENEW_MS). Every reader of who is there uses it, the claim rule's kept computer pin
  *  included. */
 export const RUNNER_STALE_MS = 30_000;
+
+/** How long a run its runner handed back for its drain (run_attempts.cut 'drain') waits for a runner of another build,
+ *  on the store's clock from the hand-back. In a roll the runners of the build being replaced drain one at a time, and one
+ *  not yet told to drain would take the run and be drained in turn: while a runner of another build is there (its row
+ *  live, claiming), a runner of the drained claim's own build (run_attempts.version) leaves the run to it, until this
+ *  passes. With no runner of another build there (one build, a scale-down, a restart), or once this passes, any runner
+ *  takes it as before; a run with an untaken stop or cancel is never held. */
+export const DRAIN_HAND_BACK_HELD_MS = 120_000;
 
 /** The settings key prefix of the computers kept at a run's park, one row per run (workspace/computer-kept.ts). A row
  *  whose computer is pinned to the runner that kept it (its `runner` and `incarnation`) holds the run for that runner in
