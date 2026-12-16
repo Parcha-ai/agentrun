@@ -44,14 +44,15 @@ test("only a server token acting in a workspace may launch a media run", async (
   assert.deepEqual((await answered(api("GET", "/agents", undefined, first), 200)).body.agents, []);
 });
 
-async function ready(t) {
+async function ready(t, withModel = true) {
   const launcher = join(await scratch(t), "launch");
   await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
   withEnv(t, {
-    AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL: "demo", AGENT_MODEL_PRICE: "1,2,1",
+    AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
+    ...(withModel ? { AGENT_MODEL: "demo", AGENT_MODEL_PRICE: "1,2,1" } : {}),
     AGENT_FAL_PRICES: JSON.stringify({ "demo/edit": 0.125 }),
     [SCRIPT_JAIL_PATH_ENV]: process.env[SCRIPT_JAIL_PATH_ENV] || launcher, [SCRIPT_JAIL_ENV]: "required",
-  });
+  }, ["AGENT_MODEL", "AGENT_MODEL_PRICE"]);
   t.after(() => keepWarmChild(false));
   const { api, store } = await serve(t, { ...options, faux: undefined });
   const inFirst = (method, path, body, headers) => api(method, path, body, { ...first, ...headers });
@@ -63,6 +64,16 @@ async function ready(t) {
   assert.equal((await inFirst("GET", "/capabilities")).body.features.inline_media_program, true);
   return { api, store, inFirst };
 }
+
+test("a server media program can complete without a configured text model", async (t) => {
+  const { inFirst } = await ready(t, false);
+  const body = make();
+  await answered(inFirst("POST", path, body, key), 202);
+  await follow(inFirst, body.run_id, ["completed", "failed"]);
+  const result = await answered(inFirst("GET", "/runs/" + body.run_id), 200);
+  assert.equal(result.body.status, "completed", JSON.stringify(result.body.error));
+  assert.deepEqual(result.body.result.output, { frames: 72 });
+});
 
 test("a media run has the caller's workspace and cap, replays by key, and leaves no workspace agent", async (t) => {
   const { api, store, inFirst } = await ready(t);
@@ -99,9 +110,12 @@ test("a media run has the caller's workspace and cap, replays by key, and leaves
   assert.equal(result.body.cost.usd, 0);
 });
 
-test("one paid call has the same cap, gateway usage and refusal on a saved agent and a server media start", async (t) => {
-  const { inFirst } = await ready(t);
-  await answered(inFirst("POST", "/agents", agent("frames", { tools: ["fal"] })), 201);
+test("one paid call has the same cap, gateway usage and refusal on a saved agent and a server media start", (t) => paidRun(t, true));
+test("the gateway still meters a server media program without a text model", (t) => paidRun(t, false));
+
+async function paidRun(t, withModel) {
+  const { inFirst } = await ready(t, withModel);
+  if (withModel) await answered(inFirst("POST", "/agents", agent("frames", { tools: ["fal"] })), 201);
   const steps = [];
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
@@ -134,10 +148,11 @@ test("one paid call has the same cap, gateway usage and refusal on a saved agent
     return { status: result.status, usd: result.cost.usd, code: result.error?.code, lines: lines.map((line) =>
       [line.charged_by, line.quantity, line.usd, line.on_model_key]) };
   }
-  for (const route of [path, "/agents/frames/runs"]) {
+  const routes = withModel ? [path, "/agents/frames/runs"] : [path];
+  for (const route of routes) {
     assert.deepEqual(await run(route, 1), { status: "completed", usd: 0.1, code: undefined, lines: [["fal", 1, 0.1, true]] });
     assert.deepEqual(await run(route, 0.05), { status: "failed", usd: 0, code: "media_failed", lines: [] });
   }
-  assert.equal(steps.length, 2);
-  assert.equal(new Set(steps).size, 2);
-});
+  assert.equal(steps.length, routes.length);
+  assert.equal(new Set(steps).size, routes.length);
+}
