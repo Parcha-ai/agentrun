@@ -996,6 +996,16 @@ export async function servedRunUsage(deps: { serverSecrets: () => string[]; sign
   };
 }
 
+/** Round the cumulative line once, half up. The seventh decimal digit decides the tie
+ * before binary multiplication can move it. String uses fixed notation in this range. */
+function actualMicros(usd: number): number | null {
+  if (!Number.isFinite(usd) || usd < 0 || usd > Number.MAX_SAFE_INTEGER / 1e6) return null;
+  if (usd < 1e-6) return usd < 5e-7 ? 0 : 1;
+  const [whole, fraction = ""] = String(usd).split(".");
+  const micros = Number(whole + fraction.padEnd(6, "0").slice(0, 6)) + (Number(fraction[6]) >= 5 ? 1 : 0);
+  return Number.isSafeInteger(micros) ? micros : null;
+}
+
 /** Full journal replacement. Time comes only from the two interval producers. An upper
  * bound is unresolved evidence, never measured cost. A later amendment keeps its original turn. */
 export async function usageJournalSample(store: Store, runId: string, now = Date.now()): Promise<UsageSourceSample | undefined> {
@@ -1014,7 +1024,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       const attributed = (line as RunUsageLine & { turnId?: string }).turnId;
       if (!attributed && boundaries.length > 1) complete = false;
       const turnId = attributed ?? head.initialTurnId;
-      const providerMicros = line.upper_bound || line.usd === null ? null : Math.round(line.usd * 1e6);
+      const providerMicros = line.upper_bound || line.usd === null ? null : actualMicros(line.usd);
       if (billable && providerMicros === null) complete = false;
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
       const sourceLineId = createHash("sha256").update(JSON.stringify(group)).digest("hex");
