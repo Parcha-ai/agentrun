@@ -196,15 +196,22 @@ test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwrit
   }
 });
 
-/** A collector on loopback that keeps the body of each log record it is sent over OTLP. */
+/** A collector on loopback that keeps the body of each log record it is sent over OTLP. A request cut short (its
+ *  sender exited while it was sent) is kept as nothing: it is no test's failure, and a record it held is missing. */
 async function collector(t) {
   const bodies = [];
   const server = createServer((req, res) => {
     const chunks = [];
+    req.on("error", () => {});
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
-      const sent = JSON.parse(Buffer.concat(chunks).toString());
-      for (const resourceLog of sent.resourceLogs ?? []) for (const scope of resourceLog.scopeLogs) for (const record of scope.logRecords) bodies.push({ body: record.body?.stringValue, severity: record.severityText });
+      let sent = {};
+      try {
+        sent = JSON.parse(Buffer.concat(chunks).toString());
+      } catch {
+        // Cut short: see above.
+      }
+      for (const resourceLog of sent.resourceLogs ?? []) for (const scope of resourceLog.scopeLogs ?? []) for (const record of scope.logRecords ?? []) bodies.push({ body: record.body?.stringValue, severity: record.severityText });
       res.writeHead(200, { "content-type": "application/json" });
       res.end("{}");
     });
