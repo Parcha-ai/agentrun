@@ -122,7 +122,15 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   if (job.tools && job.tools.key.run_id !== runId) throw new Error("Invalid media run binding.");
   if (job.tools && prior?.decision_id) {
     const saved = await job.tools.journal.lookup({ ...job.tools.key, call_id: "media-" + step });
-    if (!saved || saved.candidate.decision_id !== prior.decision_id) throw new Error("Media decision binding changed.");
+    if (!saved) throw new Error("Media decision binding changed.");
+    if (saved.candidate.decision_id !== prior.decision_id) {
+      if ("request_id" in prior || !await job.tools.journal.unusedReplacement(
+        saved.candidate, prior.decision_id, job.tools.key.claim_epoch)) throw new Error("Media decision binding changed.");
+      // A crash after begin left history one generation behind. Save that
+      // exact successor before retiring it or starting another generation.
+      intent.decision_id = saved.candidate.decision_id;
+      await job.persist({ ...intent });
+    }
   }
   if (prior && "request_id" in prior) {
     const refresh = async () => {

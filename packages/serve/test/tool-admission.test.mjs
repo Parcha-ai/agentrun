@@ -650,3 +650,39 @@ test("a delivery failure blocks only later sequences for that call", async () =>
   await deliverToolOutcomes(journal, host, call, signal, ["b"]);
   assert.deepEqual(attempts, [events[0], events[2], events[2]]);
 });
+
+for (const interrupted of ["booked", "retired", "dispatched"]) {
+  test("a reclaimed runner gives back only unsent batch holds after " + interrupted, async t => {
+    const { bookToolDecision } = await import("../dist/paid-calls.js");
+    const { options, input, store, restart, reclaim, send, sent, cut } = await setup(t, "batch");
+    const { candidate } = await options.journal.begin(input, read);
+    const decision = { ...response("batch"), decision_id: candidate.decision_id };
+    await options.journal.decide(candidate, decision);
+    await bookToolDecision(options.runner, options.paid, candidate, decision);
+    if (interrupted === "retired") await options.journal.retire(candidate, 3, "interrupted");
+    if (interrupted === "dispatched") assert.equal((await options.journal.claim(candidate, read, options.roomRevision)).won, true);
+    const epoch = await reclaim();
+    const runner = () => runnerLedger(store, { runId: call.run_id, runner: "runner", epoch }, 0.04);
+    const journal = await restart();
+    const fresh = { ...options, journal, runner: runner() };
+    assert.equal(await fresh.runner.spentUsd(), 0.04);
+    const current = { ...input, claim_epoch: epoch };
+    await admitTool(fresh, current, send);
+    assert.equal(sent.length, 0);
+    if (interrupted === "dispatched") {
+      assert.equal(await runner().spentUsd(), 0.04);
+      return;
+    }
+    assert.equal(await runner().spentUsd(), 0);
+    const proofs = await journal.pending(input);
+    assert.deepEqual(proofs.map(p => p.outcome), ["unsent", "unsent"]);
+    for (const proof of proofs) await journal.ack(proof);
+    const valid_until = "2026-01-01T00:05:00Z";
+    cut.validUntil = valid_until;
+    fresh.host.assessTool = async c => ({ ...assessment("batch", c), valid_until });
+    const items = input.items.map(i => ({ ...i, quote_id: "new-" + i.quote_id, valid_until }));
+    await admitTool(fresh, { ...current, items }, send, candidate.decision_id);
+    assert.equal(sent.length, 1);
+    assert.equal(await fresh.runner.spentUsd(), 0.04);
+  });
+}
