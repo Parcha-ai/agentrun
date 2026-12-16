@@ -46,6 +46,7 @@ export function storeOf(entries, state = "ended") {
   const conversations = [...new Set(entries.map((one) => one.conversationId))].map((one) => ({ id: one }));
   const page = (items) => ({ items });
   const inside = {
+    settings: { get: async () => undefined }, // No runner acknowledgement mismatch for these receipts.
     runs: { get: async () => run, launch: async () => ({ body: { place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } }) },
     learning: { proposal: async () => undefined },
     readJournal: () => ({
