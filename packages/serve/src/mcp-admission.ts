@@ -1,9 +1,10 @@
 // Only the trusted resolver can quote a resolved operation or certify its receipt.
 // No price, route, hold or outcome comes from the model's arguments.
 import { createHash, randomUUID } from "node:crypto";
+import { readUsageHead } from "./store/usage-snapshots.js";
 import { canonical } from "./store/agent-body.js";
-import { itemsOf, type Candidate, type Observation, type ToolItem, type ToolKey } from "./store/tool-admission.js";
-import { admitTool, deliverToolOutcomes, type Admission } from "./tool-admission.js";
+import { itemsOf, type Candidate, type Observation, type ToolItem, type ToolKey, type ToolDecision } from "./store/tool-admission.js";
+import { admitTool, deliverToolOutcomes, flushToolOutcomes, type Admission } from "./tool-admission.js";
 
 type Row = Record<string, unknown>;
 type Binding = Pick<ToolItem, "call_id" | "input_digest">;
@@ -11,9 +12,13 @@ type Resolution = { server: string; tool: string; args: Row; bindings: Binding[]
 type Result = Pick<Observation, "call_id" | "record_id" | "actual_provider_micros" | "provider_request_id">
   & { outcome: "accepted" | "uncertain" | "not_charged" | "metered" };
 
+export type McpApproval = { item_count: number; rated_total_micros: number };
+
 export interface McpTools extends Omit<Admission, "signal" | "beforeClaim"> {
   version: 1;
-  log?(line: string): void;
+  /** Classify the operation locally, before resolving prices. Return all
+   * ordered members, or undefined for a singleton. */
+  group(input: { server: string; name: string; tool: string; args: Row }): readonly Row[] | undefined;
   key: ToolKey & { claim_epoch: number };
   /** Read-only. Validate the pinned destination, resolve aliases and sign each
    * ordered input. Unsupported operations must fail here, before authorization. */
@@ -25,11 +30,22 @@ const hash = (value: unknown) => createHash("sha256").update(canonical(value)).d
 const invalid = () => new Error("Invalid MCP admission binding.");
 const unknown = () => new Error("MCP outcome unknown. Do not repeat the call.");
 
-function bindingsOf(server: string, tool: string, args: Row, call: string) {
-  const batch = Array.isArray(args.requests) ? args.requests : undefined;
-  if ((!batch && tool === "submit_jobs") || (batch && (!batch.length || batch.some(v =>
-    !v || typeof v !== "object" || Array.isArray(v))))) throw invalid();
-  const digest = hash([server, tool, args]);
+function bindingsOf(tools: McpTools, server: string, name: string, tool: string, args: Row, call: string) {
+  const limit = (size: number) => {
+    if (size > 64) throw new Error("MCP batch exceeds 64 items. Nothing was sent.");
+  };
+  if (name === "submit_jobs") {
+    if (!Array.isArray(args.requests)) throw invalid();
+    limit(args.requests.length);
+  }
+  const batch = tools.group(structuredClone({ server, name, tool, args }));
+  if (batch !== undefined) {
+    if (!Array.isArray(batch) || !batch.length) throw invalid();
+    limit(batch.length);
+    if (batch.some(v => !v || typeof v !== "object" || Array.isArray(v))) throw invalid();
+  }
+  if (name === "submit_jobs" && (!batch || canonical(batch) !== canonical(args.requests))) throw invalid();
+  const digest = hash([server, name, tool, args]);
   // Ordinals distinguish even two equal inputs. Keep the same first slot if a
   // replay changes the envelope from a batch to a singleton or vice versa.
   const bindings = (batch ?? [args]).map((input, index) => ({
@@ -38,13 +54,12 @@ function bindingsOf(server: string, tool: string, args: Row, call: string) {
   return { bindings, ...(batch ? { batch_id: "batch-" + hash(call) } : {}) };
 }
 
-export async function dispatchMcp(tools: McpTools, server: string, tool: string, args: Row, call: string,
-  signal: AbortSignal, approve: (() => Promise<string | undefined>) | undefined, invoke: (meta: Row) => Promise<Row>) {
+export async function dispatchMcp(tools: McpTools, server: string, name: string, tool: string, args: Row, call: string,
+  signal: AbortSignal, approve: ((quote: McpApproval) => Promise<string | undefined>) | undefined, invoke: (meta: Row) => Promise<Row>) {
   const { journal, key, host } = tools;
-  const group = bindingsOf(server, tool, args, call);
+  const group = bindingsOf(tools, server, name, tool, args, call);
   const { bindings, batch_id } = group;
-  const deliver = () => deliverToolOutcomes(journal, host, key, signal);
-  await deliver();
+  await flushToolOutcomes(journal, host, key, signal, tools.log);
   const saved = await journal.lookup({ ...key, ...(batch_id ? { batch_id } : { call_id: bindings[0]!.call_id }) });
   let replace: string | undefined;
   if (saved) {
@@ -54,12 +69,13 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
     // claim can retire an unused generation, never one that might have left.
     if (saved.candidate.claim_epoch >= key.claim_epoch) {
       if (saved.decision && saved.decision.decision !== "allow") throw new Error(saved.decision.decision);
+      if (saved.state === "unsent") throw new Error("MCP call was not sent.");
       throw unknown();
     }
     if (!saved.decision && !saved.retired) await journal.cancelAssessment(saved.candidate);
     else if (saved.state === "ready") await journal.retire(saved.candidate, key.claim_epoch, "stale_claim");
     else if (saved.state !== "unsent") throw unknown();
-    await deliver();
+    await deliverToolOutcomes(journal, host, key, signal, bindings.map(i => i.call_id));
     replace = saved.candidate.decision_id;
     if (saved.decision?.decision === "allow") {
       for (const i of bindings.keys()) await tools.runner.releaseUnusedTool?.(replace + ":" + i);
@@ -71,13 +87,21 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
     item.call_id !== bindings[i]!.call_id || item.input_digest !== bindings[i]!.input_digest ||
     item.carrier !== "mcp" || item.estimated !== false || "items" in item || "batch_id" in item)) throw invalid();
   const request = batch_id ? { ...key, batch_id, items } : { ...items[0]!, ...key };
-  const beforeClaim = async () => {
-    const refusal = await approve?.();
+  const beforeClaim = async (candidate: Candidate, decision: ToolDecision) => {
+    const portions = "items" in decision ? decision.items : [decision];
+    const refusal = await approve?.({
+      item_count: itemsOf(candidate).length,
+      rated_total_micros: portions.reduce((sum, p) => sum + (p.rated_cost_micros ?? 0), 0),
+    });
     if (refusal !== undefined) throw new Error("MCP call was not approved.");
+  };
+  const read: Admission["read"] = async (tx, id) => {
+    if ((await readUsageHead(tx, id))?.turnId !== key.turn_id) throw new Error("MCP turn binding changed.");
+    return tools.read(tx, id);
   };
   let sent = false, received: Row | undefined;
   try {
-    const answer = await admitTool({ ...tools, signal, beforeClaim }, request, async (c, booking, d) => {
+    const answer = await admitTool({ ...tools, signal, read, beforeClaim }, request, async (c, booking, d) => {
       const portions = "items" in d ? d.items : [d];
       const terms = itemsOf(c).map(({ call_id, input_digest, quote_id }, i) => ({
         call_id, input_digest, quote_id, provider_ceiling_micros: portions[i]!.provider_ceiling_micros,
@@ -123,11 +147,5 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
     if (!received) throw unknown();
     const content = Array.isArray(received.content) ? received.content : [];
     return { ...received, content: [...content, { type: "text", text: "MCP call sent. Outcome uncertain. Do not repeat the call." }] };
-  } finally {
-    // Delivery is independent of the RPC. Never replace a reply or mask the
-    // original refusal. The same receipts are retried on the next call.
-    try { await deliver(); } catch {
-      try { (tools.log ?? console.warn)("MCP outcome delivery failed. Receipts remain pending."); } catch {}
-    }
   }
 }

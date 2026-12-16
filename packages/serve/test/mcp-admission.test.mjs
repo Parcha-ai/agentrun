@@ -7,7 +7,7 @@ import { mcpGateway } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
+import { call, cases, read, request, response, scenario } from "./tool-admission-support.mjs";
 
 const key = { host_scope: call.host_scope, run_id: call.run_id, turn_id: call.turn_id, claim_epoch: 3 };
 const signal = new AbortController().signal;
@@ -34,17 +34,18 @@ async function setup(t, name = "batch") {
         assessed.push(c);
         return { ...reply, decision_id: c.decision_id,
           coverage_status: name === "batch_short" ? "positive_shortfall" : name === "unknown" ? "exempt" : "fit",
-          ...(c.items ? { items: reply.items.map((p, index) => ({ ...p, call_id: c.items[index].call_id })) } : {}) };
+          ...(c.items ? { items: c.items.map(({ call_id }, i) => ({ ...reply.items[i % 2], call_id })) } : {}) };
       },
       async toolOutcome(event) {
         receipts.push(event);
         return { call_id: event.call_id, sequence: event.sequence };
       },
     },
+    group: ({ name, args }) => name === "submit_jobs" ? args.requests : undefined,
     async resolve(input) {
       resolved.push(input);
       return input.bindings.map(({ call_id, input_digest }, i) => ({
-        ...(request(name).items?.[i] ?? request(name)), carrier: "mcp", route: "mcp", call_id, input_digest,
+        ...(request(name).items?.[i % 2] ?? request(name)), carrier: "mcp", route: "mcp", call_id, input_digest,
       }));
     },
     async observe(c) {
@@ -53,17 +54,18 @@ async function setup(t, name = "batch") {
       }));
     },
   };
-  function open(mcpTools) {
+  function open(mcpTools, price = 0.04, outside = {}) {
     const tools = ["submit_jobs", "add"].map(name => ({ name, inputSchema: { type: "object" } }));
     const gateway = mcpGateway({ run: key.run_id, mcpTools, redact: keepText,
-      pin: { fake: { url: fake.url, tools } },
+      pin: { fake: { url: fake.url, tools, ...(mcpTools && { prices: { submit_jobs: price } }) } },
       credentials: { fake: { url: fake.url, headers: { authorization: "Bearer fixture" } } },
+      ...outside,
       fetch(input, init) {
         if (typeof init?.body === "string" && init.body.includes('"tools/call"')) sent.push(JSON.parse(init.body).params);
         return fetch(input, init);
       },
     });
-    return (args = batch, options = {}) => gateway.call("fake", args.requests ? "submit_jobs" : "add", args,
+    return (args = batch, options = {}) => gateway.call("fake", args.requests && !args.singleton ? "submit_jobs" : "add", args,
       { signal, callId: "model-call", ...options });
   }
   return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
@@ -75,6 +77,11 @@ test("one assessment and one RPC bind the entire ordered group, including identi
   assert.equal(result.isError, undefined, JSON.stringify(result));
   assert.deepEqual([assessed.length, sent.length, resolved.length], [1, 1, 1]);
   const [c] = assessed;
+  const { decision } = await bridge.journal.lookup({ ...key, batch_id: c.batch_id });
+  const expected = response("batch");
+  assert.deepEqual(decision, { ...expected, decision_id: c.decision_id, batch_id: c.batch_id,
+    items: expected.items.map((p, i) => ({ ...p, call_id: c.items[i].call_id })) });
+  assert.equal(decision.items.reduce((sum, p) => sum + p.rated_cost_micros, 0), cases.batch.expect.rated_total_micros);
   assert.ok(c.batch_id);
   assert.equal(c.items.length, 2);
   assert.notEqual(c.items[0].call_id, c.items[1].call_id);
@@ -107,7 +114,7 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
-for (const change of ["subset", "reordered", "digest", "estimate"]) {
+for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {
   test("a bad resolution fails before assessment and transport: " + change, async t => {
     const { invoke, assessed, sent, bridge } = await setup(t);
     const resolve = bridge.resolve;
@@ -116,6 +123,9 @@ for (const change of ["subset", "reordered", "digest", "estimate"]) {
       if (change === "subset") items.pop();
       if (change === "reordered") items.reverse();
       if (change === "digest") items[1].input_digest = "a".repeat(64);
+      if (change === "carrier") items[1].carrier = "other";
+      if (change === "items") items[1].items = [];
+      if (change === "batch_id") items[1].batch_id = "nested";
       if (change === "estimate") items[1].estimated = true;
       return items;
     };
@@ -168,11 +178,12 @@ test("the pinned launch owns routing across drain and checks the factory's claim
   const deps = { env: { AGENTRUN_TOOL_ADMISSION_V1: "0" }, mcpTools: async () => bridge };
   const claim = { runId: key.run_id, epoch: key.claim_epoch };
   const resolve = claimMetering(deps, undefined, launch).protectedMcp;
-  assert.equal(await resolve(claim), bridge);
-  assert.equal(await resolve({ ...claim, epoch: 4 }), null);
-  assert.equal(await resolve({ ...claim, runId: "other" }), null);
-  assert.equal(await claimMetering({ env: {} }, undefined, launch).protectedMcp(claim), null);
-  assert.equal(await claimMetering(deps, undefined, { ...launch, hostScope: {} }).protectedMcp(claim), null);
+  assert.equal(await resolve(claim, key.turn_id), bridge);
+  assert.equal(await resolve(claim, "next-turn"), null);
+  assert.equal(await resolve({ ...claim, epoch: 4 }, key.turn_id), null);
+  assert.equal(await resolve({ ...claim, runId: "other" }, key.turn_id), null);
+  assert.equal(await claimMetering({ env: {} }, undefined, launch).protectedMcp(claim, key.turn_id), null);
+  assert.equal(await claimMetering(deps, undefined, { ...launch, hostScope: {} }).protectedMcp(claim, key.turn_id), null);
   assert.equal(claimMetering(deps, undefined, {}).protectedMcp, undefined);
 });
 
@@ -202,7 +213,7 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
   assert.throws(() => requiredCarriers({ ...pinned, native: {} }, { tools: [] }), /unsupported/i);
 });
 
-test("a lost assessment needs an acknowledged retirement of every member before replacement", async t => {
+for (const ready of [true, false]) test("replacement waits for all acknowledgments, ready = " + ready, async t => {
   const { bridge, open, invoke, sent, assessed, receipts, resolved, store, restart, reclaim } = await setup(t);
   const assess = bridge.host.assessTool;
   const resolve = bridge.resolve;
@@ -210,6 +221,15 @@ test("a lost assessment needs an acknowledged retirement of every member before 
   bridge.host.assessTool = async c => { await assess(c); throw new Error("reply lost"); };
   assert.equal((await invoke()).isError, true);
   assert.equal(sent.length, 0);
+  if (ready) {
+    const { bookToolDecision } = await import("../dist/paid-calls.js");
+    const [c] = assessed;
+    const decision = { ...response("batch"), decision_id: c.decision_id, batch_id: c.batch_id,
+      items: response("batch").items.map((p, i) => ({ ...p, call_id: c.items[i].call_id })) };
+    await bridge.journal.decide(c, decision);
+    await bookToolDecision(bridge.runner, bridge.paid, c, decision);
+    assert.equal(await bridge.runner.spentUsd(), 0.04);
+  }
   const epoch = await reclaim();
   const valid_until = "2026-01-01T00:05:00Z";
   const recovered = { ...bridge, key: { ...key, claim_epoch: epoch }, journal: await restart(),
@@ -229,6 +249,7 @@ test("a lost assessment needs an acknowledged retirement of every member before 
   assert.equal((await retry()).isError, undefined);
   assert.deepEqual(receipts.map(r => r.outcome), ["unsent", "unsent", "metered", "metered"]);
   assert.deepEqual([assessed.length, sent.length], [2, 1]);
+  assert.equal(await recovered.runner.spentUsd(), 0.04);
   assert.equal(assessed[0].batch_id, assessed[1].batch_id);
   assert.notEqual(assessed[0].decision_id, assessed[1].decision_id);
 });
@@ -255,9 +276,11 @@ test("the claim and held runner use one final gateway even with the switch drain
   await store.agents.pinOnce("revision", { fake: { url: fake.url, tools: [{ name: "add", inputSchema: { type: "object" } }] } });
   const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
   const claim = { runId: key.run_id, epoch: 3, runner: "runner" };
+  const turns = [];
   const mcp = await mcpForClaim({ claim, store, sealKey, loopback: true, grants: ["mcp:fake/add"],
     harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected"),
-    ...claimMetering({ env: {}, mcpTools: async () => bridge }, undefined, launch) });
+    ...claimMetering({ env: {}, mcpTools: async (_, turn) => { turns.push(turn);
+      return { ...bridge, key: { ...key, turn_id: turn }, read: async () => ({ ...await read(), turnId: turn }) }; } }, undefined, launch) });
   assert.ok(mcp);
   t.after(() => mcp.release());
   const child = claimMcpOfHeld(heldMcpOf(mcp, keepText));
@@ -266,6 +289,10 @@ test("the claim and held runner use one final gateway even with the switch drain
   const context = { signal, callId: "held" };
   assert.equal((await child.tools[0].call(args, context)).text, "3");
   assert.equal((await mcp.tools[0].call(args, context)).isError, true);
+  // A stale outside read and matching injected limits cannot overrule the locked head.
+  store.usageSnapshots.head = async () => ({ turnId: "stale-turn" });
+  assert.equal((await mcp.tools[0].call(args, { signal, callId: "different" })).isError, true);
+  assert.deepEqual(turns, [key.turn_id, key.turn_id, "stale-turn"]);
   assert.deepEqual([assessed.length, receipts.length, fake.log.filter(e => e.method === "tools/call").length], [1, 1, 1]);
 });
 
@@ -354,7 +381,7 @@ test("a local ledger failure after receipt does not downgrade or erase any meter
 
 test("the last permission check receives the assessed candidate before the locked claim", async t => {
   const { admitTool } = await import("../dist/tool-admission.js");
-  const { bridge, assessed, sent } = await setup(t, "unknown");
+  const { bridge, assessed, sent, receipts } = await setup(t, "unknown");
   const beforeClaim = async candidate => {
     assert.deepEqual(candidate, assessed[0]);
     throw new Error("permission refused");
@@ -362,7 +389,8 @@ test("the last permission check receives the assessed candidate before the locke
   await assert.rejects(admitTool({ ...bridge, signal, beforeClaim }, request("unknown"), async c => sent.push(c)),
     /permission refused/);
   assert.deepEqual([assessed.length, sent.length], [1, 0]);
-  assert.equal((await bridge.journal.pending(key))[0].outcome, "unsent");
+  assert.deepEqual(receipts.map(e => e.outcome), ["unsent"]);
+  assert.deepEqual(await bridge.journal.pending(key), []);
 });
 
 test("an isolated child can reach its runner's direct tools while an unbound process fails closed", async () => {
@@ -421,9 +449,71 @@ test("a 503 after metering preserves the reply and the next call drains both ori
 
 test("a final delivery failure cannot mask a refusal before send", async t => {
   const { bridge, invoke, sent } = await setup(t);
-  let attempts = 0;
-  bridge.host.toolOutcome = async () => { attempts++; throw new Error("offline"); };
+  const attempts = [];
+  bridge.host.toolOutcome = async e => { attempts.push(e.call_id); throw new Error("offline"); };
   const answer = await invoke(batch, { sending: async () => "declined" });
   assert.match(answer.content[0].text, /not approved/);
-  assert.deepEqual([attempts, sent.length], [1, 0]);
+  assert.deepEqual([attempts.length, new Set(attempts).size, sent.length], [2, 2, 0]);
 });
+
+test("the 64-member boundary is atomic and 65 is refused before resolution", async t => {
+  const { invoke, assessed, sent, resolved } = await setup(t);
+  const requests = Array.from({ length: 65 }, (_, index) => ({ index }));
+  const refusal = await invoke({ requests });
+  assert.match(refusal.content[0].text, /64/);
+  assert.deepEqual([resolved.length, assessed.length, sent.length], [0, 0, 0]);
+  assert.equal((await invoke({ requests: requests.slice(1) })).isError, undefined);
+  assert.deepEqual([assessed.length, sent.length, sent[0].arguments.requests.length], [1, 1, 64]);
+});
+
+test("the approval sees the rated total and item count, and a smaller card is never spent", async t => {
+  const { bridge, open, sent, receipts } = await setup(t);
+  const quotes = [];
+  const sending = async quote => { quotes.push(quote); };
+  assert.equal((await open(bridge, 0.039999)(batch, { sending })).isError, true);
+  assert.deepEqual([sent.length, quotes.length, receipts.length], [0, 0, 2]);
+  assert.equal((await open(bridge)(batch, { sending, callId: "fresh" })).isError, undefined);
+  assert.deepEqual(quotes, [{ item_count: 2, rated_total_micros: 40000 }]);
+  assert.equal(sent.length, 1);
+});
+
+test("an in-process approved call also respects its pinned price", async t => {
+  const { bridge, open, sent } = await setup(t);
+  const invoke = open(bridge, 0.01, { approved: async id => id === "model-call" });
+  assert.equal((await invoke()).isError, true);
+  assert.equal(sent.length, 0);
+});
+
+test("a resolver may classify requests as a singleton field on another tool", async t => {
+  const { invoke, assessed } = await setup(t, "unknown");
+  await invoke({ a: 1, b: 2, singleton: true, requests: [{ value: 1 }] });
+  assert.equal(assessed.length, 1);
+  assert.equal("items" in assessed[0], false);
+});
+
+test("a prefixed submit_jobs cannot omit a valid group", async t => {
+  const { bridge, open, fake, sent, resolved } = await setup(t);
+  bridge.group = () => undefined;
+  const invoke = open(bridge, 0.04, { credentials: { fake: { url: fake.url, at: fake.url, gateway: true,
+    tool_prefix: "edge_", headers: { authorization: "Bearer fixture" } } } });
+  assert.equal((await invoke({ requests: {} })).isError, true);
+  assert.deepEqual([resolved.length, sent.length], [0, 0]);
+});
+
+for (const change of ["duplicate", "foreign", "record", "handle"]) {
+  test("a bad receipt cannot attribute a charge: " + change, async t => {
+    const { bridge, invoke, receipts, sent } = await setup(t);
+    const observe = bridge.observe;
+    bridge.observe = async c => {
+      const [a, b] = await observe(c);
+      if (change === "duplicate") return [a, b, b];
+      if (change === "foreign") return [a, b, { ...a, call_id: "foreign" }];
+      if (change === "record") b.record_id = "";
+      if (change === "handle") return [a, { call_id: b.call_id, record_id: b.record_id, outcome: "accepted" }];
+      return [a, b];
+    };
+    assertSent(await invoke());
+    assert.deepEqual(receipts.map(e => e.outcome), ["uncertain", "uncertain"]);
+    assert.equal(sent.length, 1);
+  });
+}
