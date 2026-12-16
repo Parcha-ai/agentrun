@@ -261,8 +261,13 @@ def finishCore (h : Header) (root : Node) (r : VOut) : VOut :=
       | some last => if last.isTerminal then [] else ["root: the terminal node must be the LAST step of the root chain"]
       | none => ["root: the terminal node must be the LAST step of the root chain"]
     else []
+  -- `avail` is known only when the walk met no map, parallel, loop, route or code node, so `A` is the input keys and every
+  -- key a node wrote, and a head outside it is written by no node anywhere: the rule TypeScript keeps for a workflow that may
+  -- escalate too. Such a workflow whose nodes write no key (`declaredWrites` is empty) ends only by escalating: it stands down.
   let outputErrors := match r.avail, h.outputPath with
-    | some A, some p => if r.mayEscalate || A.contains (headOf p) then [] else ["output: path has no input or upstream producer"]
+    | some A, some p =>
+      if A.contains (headOf p) || (r.mayEscalate && (declaredWrites root).isEmpty) then []
+      else ["output: path has no input or upstream producer"]
     | _, _ => []
   { r with errors := headerErrors ++ r.errors ++ terminalErrors ++ outputErrors }
 
