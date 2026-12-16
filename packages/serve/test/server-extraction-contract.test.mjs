@@ -95,8 +95,8 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 267);
-  assert.equal(digest(JSON.stringify(routes)), "a2085ba882e94074b6f301b80d7f5114fa40a8a25817a694f7268d9741d54ad0");
+  assert.equal(routes.length, 268);
+  assert.equal(digest(JSON.stringify(routes)), "4ebbc0018551ddddad55ebf157597c8d86540a8fd01f928fa843616cb86b8f24");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -264,8 +264,8 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_045_131);
-  assert.equal(digest(document), "524662dbd6a4e25e358328798a018c87ed51a6e1e81641bca37410586bde1b16");
+  assert.equal(document.length, 2_056_800);
+  assert.equal(digest(document), "aa7086528300c5c961dc5b2471d78df556c381fc16252945c626f31bff55b593");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);

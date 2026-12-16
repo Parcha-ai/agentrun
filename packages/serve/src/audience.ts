@@ -69,6 +69,7 @@ const MACHINE = [
 ];
 
 const OPERATOR = [
+  "getLiveRunUsage",
   // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
   "quoteFalJob", "createMediaRun",
   // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.

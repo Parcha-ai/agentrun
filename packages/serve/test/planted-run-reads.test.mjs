@@ -43,6 +43,7 @@ const RUN_READS = {
   // A pane run's session-file pieces (rollouts.ts), cut by the run's one cut; a run that is no pane answers 404.
   listRunRollouts: (run) => [`/runs/${run.id}/rollouts`],
   getRunUsage: (run) => [`/runs/${run.id}/usage`],
+  getLiveRunUsage: (run) => [`/runs/${run.id}/usage/live`],
   // The share bundle (run-export.ts): every string cut by the scrubber, a file's content among them. A run not ended is 409.
   getRunExport: (run) => [`/runs/${run.id}/export`],
   getRunBrowser: (run) => [`/runs/${run.id}/browser`],

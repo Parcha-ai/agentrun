@@ -38,6 +38,8 @@ import {
   type TaskQuery,
   type TaskRecord,
 } from "@earendil-works/pi-durable";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
@@ -562,6 +564,10 @@ export class RunStorage implements Journal {
     // A command taken, or a run gone final (its leftover rows refused): the readers of those answers in this process wake.
     if (this.#where !== undefined && (taking.length > 0 || (patching && isFinalRunState(staged?.run?.state)))) {
       wakeCommands(this.#where, { runId: this.#runId, what: "answered" });
+    }
+    if (this.#where && watchesUsage(this.#where) && batches.some((batch, index) => index < seqs.length &&
+        batch.some(w => w.type === "entry" && (w.value.kind === RUNNER_RECORDS.turn || w.value.kind === RUNNER_RECORDS.request)))) {
+      usageWritten(this.#where, this.#runId, true);
     }
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
     for (const [index, seq] of seqs.entries()) receive(index, seq);

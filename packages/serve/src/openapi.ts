@@ -2993,6 +2993,39 @@ const SHARE_BUNDLE = closed({
   restored: { type: "array", items: SHARE_RESTORED },
 });
 
+const HOST_SCOPE = {
+  ...closed({
+    source: { type: "string", pattern: EXTERNAL_NAME.source },
+    kind: { type: "string", pattern: EXTERNAL_NAME.source },
+    id: { type: "string", minLength: 1, maxLength: 255 },
+    version: { type: "string", minLength: 1, maxLength: 128 },
+  }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
+  "x-agentrun-serve": "hostscope/1",
+};
+const LIVE_IDS = { type: "array", items: { type: "string" }, uniqueItems: true };
+const LIVE_REVISION = { type: "integer", minimum: 0 };
+const LIVE_DECIMAL = { type: ["string", "null"] };
+const liveLine = RUN_USAGE_LINE.properties;
+const LIVE_USAGE = closedWith({
+  run_id: { type: "string" }, host_scope: HOST_SCOPE, turn_id: { type: "string" },
+  sequence: LIVE_REVISION, baseline_sequence: LIVE_REVISION,
+  observed_through: { type: ["string", "null"], format: "date-time" },
+  state: { enum: ["running", "paused", "ended", "released"] },
+  complete: { type: "boolean" }, final: { type: "boolean" }, missing_sources: LIVE_IDS,
+  covered_call_ids: LIVE_IDS, covered_gateway_request_ids: LIVE_IDS, pending_call_ids: LIVE_IDS,
+  coverage: { type: "array", items: closed({ source: { type: "string" }, revision: LIVE_REVISION, observed_through: DATE_TIME }) },
+  lines: { type: "array", items: closedWith({
+    source_line_id: { type: "string" }, turn_id: { type: "string" }, meter: liveLine.meter, ...ATTEMPT_FIELDS,
+    provider: liveLine.provider, charged_by: liveLine.charged_by, unit: liveLine.unit, quantity: LIVE_DECIMAL,
+    basis: liveLine.basis, provider_micros: { type: ["integer", "null"], minimum: 0 },
+  }, {
+    model: liveLine.model, tokens: liveLine.tokens, charged_by_fallback: liveLine.charged_by_fallback,
+    resource: liveLine.resource, gpu_type: liveLine.gpu_type, unheld_quantity: LIVE_DECIMAL,
+    on_model_key: liveLine.on_model_key, absorbed: liveLine.absorbed, not_metered_calls: liveLine.not_metered_calls,
+    open_computers: liveLine.open_computers, measured_to: liveLine.measured_to,
+  }) },
+}, { claim_epoch: LIVE_REVISION, purged_at: DATE_TIME });
+
 const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}": {
     delete: {
@@ -3296,6 +3329,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         }), "The run's pieces after the cursor."),
         ...errors(401, 403, 404, 422, 429, 500),
       },
+    },
+  },
+  "/runs/{run_id}/usage/live": {
+    get: {
+      operationId: "getLiveRunUsage", tags: ["runs"], summary: "Read cumulative usage for a negotiated run",
+      description: "Requires a server token without AgentRun-Caller and a run launched with live_usage_v1. A newer complete sequence replaces earlier amounts. Incomplete observations cannot release pending exposure. A retained cut remains readable after deletion.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(LIVE_USAGE, "Measured amounts in provider USD micros and exact covered IDs."), ...errors(401, 403, 404, 429, 500) },
+      "x-agentrun-serve": "liveusage/1",
     },
   },
   "/runs/{run_id}/usage": {
@@ -5414,15 +5456,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
-    host_scope: {
-      ...closed({
-        source: { type: "string", pattern: EXTERNAL_NAME.source },
-        kind: { type: "string", pattern: EXTERNAL_NAME.source },
-        id: { type: "string", minLength: 1, maxLength: 255 },
-        version: { type: "string", minLength: 1, maxLength: 128 },
-      }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
-      "x-agentrun-serve": "hostscope/1",
-    },
+    host_scope: HOST_SCOPE,
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,

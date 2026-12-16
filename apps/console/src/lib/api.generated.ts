@@ -3889,6 +3889,65 @@ export interface operations {
       };
     };
   };
+  getLiveRunUsage: {
+    body: never;
+    answer: {
+      run_id: string;
+      host_scope: {
+        source: string;
+        kind: string;
+        id: string;
+        version: string;
+      };
+      turn_id: string;
+      sequence: number;
+      baseline_sequence: number;
+      observed_through: string | null;
+      state: "running" | "paused" | "ended" | "released";
+      complete: boolean;
+      final: boolean;
+      missing_sources: string[];
+      covered_call_ids: string[];
+      covered_gateway_request_ids: string[];
+      pending_call_ids: string[];
+      coverage: {
+        source: string;
+        revision: number;
+        observed_through: string;
+      }[];
+      lines: {
+        source_line_id: string;
+        turn_id: string;
+        meter: "tokens" | "tools" | "browser_time" | "compute_time";
+        attempt: number | null;
+        billable: boolean;
+        provider: string | null;
+        charged_by: string | null;
+        unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
+        quantity: string | null;
+        basis: "reported" | "estimate" | "unpriced";
+        provider_micros: number | null;
+        model?: string | null;
+        tokens?: {
+          input: number;
+          output: number;
+          cache_read: number;
+          cache_write: number;
+        };
+        charged_by_fallback?: true;
+        resource?: "vcpu" | "memory" | "gpu" | "disk";
+        gpu_type?: string | null;
+        unheld_quantity?: string | null;
+        on_model_key?: true;
+        absorbed?: "create_race" | "cut_unpriced";
+        not_metered_calls?: number;
+        open_computers?: number;
+        measured_to?: string;
+      }[];
+      claim_epoch?: number;
+      purged_at?: string;
+    };
+  };
   getLocalModel: {
     body: never;
     answer: {

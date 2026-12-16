@@ -169,7 +169,8 @@ import { startRefusedSweep } from "./jobs/refused-sweep.js";
 import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
-import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
+import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
+import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
@@ -369,6 +370,8 @@ const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void
   }
 };
 export type ServeOptions = {
+  /** Trusted coverage adapters for previously negotiated live usage, also during a switch rollback. */
+  usageAdapters?: UsageAdapters;
   /** The data directory: the agent store (`store.sqlite`) and its runs (`runs/<id>/`). */
   data: string;
   /** On Postgres: told when this server's owner lock is lost for good (another server took the schema, or the lock could
@@ -4225,6 +4228,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/agents\\/([^/]+)") && (await agentOutOfScope(id))) throw new ApiError("not_found", `no agent ${id}`);
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
+    // The live read uses the retained cut even after purge. Never share a cached answer.
+    if (found.name === "getLiveRunUsage") {
+      if (!byHost(req)) throw new ApiError("forbidden", "Live usage requires a server token without AgentRun-Caller.");
+      const usage = ID.test(id) && await servedLiveUsage({ serverSecrets, signIns, sealKey }, store, id);
+      if (!usage) throw new ApiError("not_found", `no run ${id}`);
+      res.setHeader("cache-control", "no-store");
+      return send(res, 200, usage);
+    }
     // A purged run or agent (DELETE /runs/{id}, /agents/{id}): every route of it but its DELETE answers 410 purged, with
     // its tombstone in the details. A purged run's usage is the one read kept: the answer its purge kept, with `purged`
     // and when (run-usage.ts purgedRunUsage); 410 too when it kept none (a withheld run, a tombstone from before it).
@@ -5018,7 +5029,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     endComputer: (run) => computerEnd(heldComputers, run),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
+  const usageFeed = options.usageAdapters && !options.shareHost
+    ? startUsageCoverage(store, options.usageAdapters, stopping.signal,
+      () => log?.(logLine("usage", { condition: "coverage_retry", level: "error" })))
+    : undefined;
   const feed = createRunChangeFeed({
+    usageChanged: usageFeed?.changed,
     store, webhooks, slack, notices, watchStartedProcesses, closing: () => closing, log,
   });
   // Nor does a share host follow the runs' changes: it tells no one of a run's end or wait.
@@ -5068,6 +5084,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await localSync.current;
     // The ends' follower stops before the webhooks it feeds and the store it reads.
     await feed.stop();
+    await usageFeed?.stop();
     await webhooks.close();
     await slack.close();
     // An upgraded socket is no connection closeAllConnections ends, and server.close waits for it.

@@ -1040,20 +1040,24 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
 }
 
 /** Only for trusted reads after authorization. The retained cut survives removal of run_launch. */
-export async function liveUsageOverStore(store: Store, runId: string, now = Date.now()) {
+export async function liveUsageOverStore(store: Store, runId: string, now = Date.now(), negotiatedOnly = false) {
   return store.snapshot(async snapshot => {
     const run = await snapshot.runs.get(runId);
     if (!run || !await snapshot.usageSnapshots.head(runId)) return undefined;
-    const { cut, missing, coverage, completedTurn } = await snapshot.usageSnapshots.latest(runId, now);
+    const { cut, missing, coverage, completedTurn, live, calls, gateway } = await snapshot.usageSnapshots.latest(runId, now);
+    if (negotiatedOnly && !live) return undefined;
     const ended = run.endedAt !== null;
     const final = ended && completedTurn === run.epoch + "." + run.endedAt && cut.complete &&
       Date.parse(cut.observedThrough) >= run.endedAt! && !cut.unmatched.length &&
       !cut.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null));
+    const complete = final || (cut.complete && !missing.length);
     return {
+      ...(run.epoch > 0 ? { claim_epoch: run.epoch } : {}),
       run_id: runId, host_scope: cut.hostScope, turn_id: cut.turnId, sequence: cut.sequence,
-      baseline_sequence: cut.baselineSequence, observed_through: cut.complete ? cut.observedThrough : null,
+      baseline_sequence: cut.baselineSequence, observed_through: complete ? cut.observedThrough : null,
       state: final ? "released" : ended ? "ended" : run.state === "parked" ? "paused" : "running",
-      complete: final || (cut.complete && !missing.length), missing_sources: final ? [] : missing, final, coverage,
+      covered_call_ids: complete ? calls : [], covered_gateway_request_ids: complete ? gateway : [],
+      complete, missing_sources: final ? [] : missing, final, coverage,
       pending_call_ids: cut.unmatched.map(item => item.callId),
       lines: cut.lines.map(({ sourceLineId, turnId, providerMicros, unheldQuantity, ...line }) => ({
         ...line, source_line_id: sourceLineId, turn_id: turnId, provider_micros: providerMicros,
@@ -1062,4 +1066,27 @@ export async function liveUsageOverStore(store: Store, runId: string, now = Date
       ...(run.purgedAt !== null ? { purged_at: new Date(run.purgedAt).toISOString() } : {}),
     };
   });
+}
+
+/** Apply the same withholding and name redaction as the public usage read. After purge
+ * only names already present in the scrubbed tombstone can still be returned. */
+export async function servedLiveUsage(deps: Parameters<typeof servedRunUsage>[0], store: Store, runId: string) {
+  const usage = await liveUsageOverStore(store, runId, Date.now(), true);
+  if (!usage) return undefined;
+  let said: (value: string | null) => string | null;
+  if (usage.purged_at) {
+    const row = await store.runs.get(runId);
+    const retained = row && purgedRunUsage(row);
+    if (!retained) return undefined;
+    const names = new Set(retained.lines?.flatMap(l => [l.model, l.provider, l.charged_by, l.gpu_type]));
+    said = value => names.has(value) ? value : null;
+  } else {
+    const cut = await runCutValues(deps, store, runId);
+    if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+    said = value => value === null ? null : redacted(value, cut.values);
+  }
+  return { ...usage, lines: usage.lines.map(line => ({
+    ...line, model: said(line.model), provider: said(line.provider), charged_by: said(line.charged_by),
+    ...(line.gpu_type === undefined ? {} : { gpu_type: said(line.gpu_type) }),
+  })) };
 }

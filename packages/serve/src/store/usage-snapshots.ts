@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { usageWritten } from "./usage-wake.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
 import type { RunUsageLine } from "../run-usage.js";
@@ -121,9 +122,24 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
 };
+export type CoverageOwner = "tools" | "gateway";
+type Correction = Pick<UsageCutLine, "turnId" | "sourceLineId"> & {
+  readonly coveredId: string;
+  /** Authoritative replacement total for the archived group, never an increment. */
+  readonly providerMicros: number;
+};
+/** A cumulative checkpoint from one authenticated adapter. Its revision is local to that
+ * adapter. It cannot choose a run sequence, publish time or set the other adapter's IDs. */
+export type CoverageReport = Omit<UsageSourceSample, "source" | "lines"> & {
+  readonly hostScope: HostScope;
+  readonly coveredIds: readonly string[];
+  readonly corrections?: readonly Correction[];
+};
+type Proof = { revision: number; digest: string; ids: readonly string[]; corrections: Correction[] };
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  proof?: Proof;
   revision: number;
   digest: string;
   observedThrough: string;
@@ -133,6 +149,8 @@ type Evidence = {
   unmatched: readonly UsageExposure[];
 };
 type Saved = {
+  live?: boolean;
+  closed?: boolean;
   head: UsageHead;
   hostScope: HostScope;
   turns: UsageTurnBoundary[];
@@ -156,6 +174,7 @@ export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: st
   const turnBudgetV1 = !!features && typeof features === "object" && "turn_budget_v1" in features && features.turn_budget_v1 === true;
   await save(tx, {
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
+    live: !!features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true,
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
   });
   return { ...body, turn_id: turnId };
@@ -190,14 +209,18 @@ export async function readUsageHead(tx: Tx, runId: string): Promise<UsageHead | 
 // A source gap cannot erase the last usable evidence. The public live reader checks expiry again at read time.
 function pinned(value: Saved): PinnedUsageCut {
   const parts = Object.values(value.evidence);
+  const corrections = new Map(parts.flatMap(p => p.proof?.corrections ?? []).map(c => [identity(c), c.providerMicros]));
   const through = parts.map(p => Date.parse(p.observedThrough));
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
-  const complete = sources.every(source => value.evidence[source]?.complete) && Math.max(...through) < until;
+  const complete = sources.every(source => value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
   return {
     ...value.head, hostScope: value.hostScope, complete,
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),
     validUntil: new Date(complete ? until : 0).toISOString(),
-    lines: parts.flatMap(p => p.lines),
+    lines: parts.flatMap(p => p.lines).map(line => {
+      const corrected = corrections.get(identity(line));
+      return corrected === undefined ? line : { ...line, providerMicros: corrected };
+    }),
     unmatched: parts.flatMap(p => p.unmatched),
   };
 }
@@ -230,7 +253,11 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
 
 /** A revision is proposed against the head read before observation. Commit under the run lock.
  * A sample lost to another producer must be observed again, never rebased onto a later sequence. */
-export async function recordUsageSample(tx: Tx, sample: Sample): Promise<Result> {
+export function recordUsageSample(tx: Tx, sample: Sample): Promise<Result> {
+  return recordSample(tx, sample);
+}
+
+async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Result> {
   const { runId, source, revision } = sample;
   if (!sources.includes(source) || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid usage source or revision.");
   const run = await tx.get<{ epoch: number; purged_at: number | null; ended_at: number | null }>(
@@ -241,6 +268,7 @@ export async function recordUsageSample(tx: Tx, sample: Sample): Promise<Result>
   const value = await requireSaved(tx, runId);
   if (value.head.turnId !== sample.turnId) return "stale";
   const previous = value.evidence[source];
+  if (previous?.proof && !proof) throw new Error("A certified source needs an adapter checkpoint.");
   const digest = createHash("sha256").update(canonical(sample)).digest("hex");
   if (previous?.revision === revision) {
     if (previous.digest !== digest) throw new Error("Usage source revision conflict.");
@@ -248,7 +276,10 @@ export async function recordUsageSample(tx: Tx, sample: Sample): Promise<Result>
   }
   if (revision !== value.head.sequence + 1 ||
       (previous && Date.parse(sample.observedThrough) < Date.parse(previous.observedThrough))) return "stale";
-  value.evidence[source] = evidenceOf(sample, digest, previous);
+  const evidence = evidenceOf(sample, digest, previous);
+  if (proof) evidence.proof = proof;
+  value.evidence[source] = evidence;
+  if (run.ended_at === null || value.completedTurn !== run.epoch + "." + run.ended_at) delete value.closed;
   value.head = { ...value.head, sequence: revision };
   const cut = pinned(value);
   const known = new Set(value.turns.map(t => t.turnId));
@@ -258,6 +289,10 @@ export async function recordUsageSample(tx: Tx, sample: Sample): Promise<Result>
     throw new Error("Usage evidence has duplicate or unknown attribution.");
   }
   value.completedTurn = run.ended_at === null ? undefined : run.epoch + "." + run.ended_at;
+  // A closed interval remains authoritative for later receipt corrections. Never renew the
+  // individual deadlines or carry this exception into a new turn.
+  value.closed = run.ended_at !== null && cut.complete && Date.parse(cut.observedThrough) >= run.ended_at &&
+    !cut.unmatched.length && !cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null));
   await save(tx, value);
   return "stored";
 }
@@ -295,8 +330,62 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
   value.turns.push({ turnId: nextTurnId, afterEpoch });
   value.head = { ...value.head, turnId: nextTurnId, sequence, baselineSequence };
   delete value.completedTurn;
+  delete value.closed;
   await save(tx, value);
   return { cut: { ...cut, complete: true, completedTurn }, turnId: nextTurnId, sequence, baselineSequence };
+}
+
+/** Called under the run lock. Reject missing proofs, conflicting replays and disappearing
+ * bounds. Only the adapter that issued a bound can retire it by exact identity. */
+async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageReport): Promise<Result> {
+  const { runId, turnId, claimEpoch, observedThrough, validUntil, complete, revision, coveredIds, unmatched } = report;
+  if ((owner !== "tools" && owner !== "gateway") || "source" in report || !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof observedThrough !== "string" || (validUntil !== undefined && !(Date.parse(validUntil) > Date.parse(observedThrough))) ||
+      !Array.isArray(coveredIds) || !Array.isArray(unmatched) || coveredIds.some(id => typeof id !== "string" || !id) ||
+      new Set(coveredIds).size !== coveredIds.length) throw new Error("Invalid coverage checkpoint.");
+  const value = await requireSaved(tx, runId);
+  if (canonical(value.hostScope) !== canonical(report.hostScope)) throw new UsageCutUnavailable(runId);
+  const prior = value.evidence[owner];
+  const digest = createHash("sha256").update(canonical(report)).digest("hex");
+  if (prior?.proof) {
+    if (revision < prior.proof.revision) return "stale";
+    if (revision === prior.proof.revision) {
+      if (digest !== prior.proof.digest) throw new Error("Coverage revision conflict.");
+      return "duplicate";
+    }
+  }
+  const covered = new Set(coveredIds);
+  const pending = new Map(unmatched.map(item => [item.callId, item]));
+  if (pending.size !== unmatched.length || unmatched.some(item => typeof item.callId !== "string" || covered.has(item.callId)) ||
+      (complete && (prior?.proof?.ids.some(id => !covered.has(id)) ||
+        prior?.unmatched.some(item => !covered.has(item.callId) && canonical(pending.get(item.callId)) !== canonical(item))))) {
+    throw new Error("Coverage does not reconcile the source's operations.");
+  }
+  // Measurements belong to the journal and time producers. An ID attests replacement
+  // at the host and contributes no second amount. A gap cannot advance the covered set.
+  const ids = complete ? coveredIds : prior?.proof?.ids ?? [];
+  const corrections = new Map(prior?.proof?.corrections.map(c => [identity(c), c]));
+  if (report.corrections?.length) {
+    // Live corrections enter through the original journal. Once it is erased, only
+    // authenticated receipts for an exact archived group can replace its figure.
+    const row = await tx.get<{ purged_at: number | null }>("SELECT purged_at FROM runs WHERE id = ?", runId);
+    if (!complete || row?.purged_at == null) throw new UsageCutUnavailable(runId);
+    const lines = new Map(value.evidence.journal?.lines.map(line => [identity(line), line]));
+    const changed = new Set<string>();
+    for (const correction of report.corrections) {
+      const key = identity(correction);
+      const line = lines.get(key);
+      if (changed.has(key) || !line?.billable || line.meter !== (owner === "tools" ? "tools" : "tokens") ||
+          !covered.has(correction.coveredId) || !prior?.proof?.ids.includes(correction.coveredId) ||
+          correction.providerMicros == null || !amount(correction.providerMicros)) {
+        throw new Error("Invalid archived usage correction.");
+      }
+      changed.add(key);
+      corrections.set(key, correction);
+    }
+  }
+  return recordSample(tx, { runId, turnId, claimEpoch, source: owner, revision: value.head.sequence + 1,
+    observedThrough, validUntil, complete, unmatched, lines: prior?.lines ?? [] }, { revision, digest, ids, corrections: [...corrections.values()] });
 }
 
 export function usageSnapshots(db: StoreConnection) {
@@ -305,6 +394,14 @@ export function usageSnapshots(db: StoreConnection) {
     return recordUsageSample(tx, sample);
   }, { full: true });
   return {
+    reportCoverage: (owner: CoverageOwner, report: CoverageReport) => db.transaction(async tx => {
+      await tx.dialect.lockRow(tx, "runs", "id", report.runId, "update");
+      return reportCoverage(tx, owner, report);
+    }, { full: true }),
+    page: (after: string) => db.all<{ run_id: string; sequence: number; ended_at: number | null }>(
+      `SELECT c.run_id, r.ended_at, (SELECT MAX(u.sequence) FROM usage_cuts u WHERE u.run_id = c.run_id) AS sequence
+       FROM usage_cuts c JOIN runs r ON r.id = c.run_id
+       WHERE c.sequence = 0 AND c.run_id > ? ORDER BY c.run_id LIMIT 100`, after),
     latest: (runId: string, now: number) => db.transaction(async tx => {
       const value = await requireSaved(tx, runId);
       const cut = pinned(value);
@@ -314,15 +411,20 @@ export function usageSnapshots(db: StoreConnection) {
       });
       const coverage = sources.flatMap(source => {
         const part = value.evidence[source];
-        return part ? [{ source, revision: part.revision, observed_through: part.observedThrough }] : [];
+        return part?.complete ? [{ source, revision: part.proof?.revision ?? part.revision, observed_through: part.observedThrough }] : [];
       });
-      return { cut, missing, coverage, completedTurn: value.completedTurn };
+      return { cut, missing, coverage, completedTurn: value.completedTurn, live: value.live === true,
+        calls: value.evidence.tools?.proof?.ids ?? [], gateway: value.evidence.gateway?.proof?.ids ?? [] };
     }, { read: true }),
     head: (runId: string) => db.transaction(tx => readUsageHead(tx, runId), { read: true }),
     cut: (runId: string, sequence: UsageSequence) => db.transaction(tx => readUsageCut(tx, runId, sequence), { read: true }),
     turns: (runId: string): Promise<readonly UsageTurnBoundary[]> =>
       db.transaction(async tx => (await requireSaved(tx, runId)).turns, { read: true }),
-    recordTimeSample: (sample: UsageTimeSample) => publish(sample),
+    recordTimeSample: async (sample: UsageTimeSample) => {
+      const result = await publish(sample);
+      if (result === "stored") usageWritten(db.where, sample.runId, false);
+      return result;
+    },
     recordSource: (sample: UsageSourceSample) => publish(sample),
   };
 }
