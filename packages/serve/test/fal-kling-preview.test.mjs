@@ -1,19 +1,54 @@
 // Model page and OpenAPI for kling/v4.5-preview/image-to-video. No network reads.
 import assert from "node:assert/strict";
+import dns from "node:dns";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import { after, test } from "node:test";
 
 import { falMeter, falQuote, FAL_OMITTED_PRICES } from "../dist/fal-price.js";
 import { quoteFalJob } from "../dist/fal-quote.js";
 
-// Discovery can convert a failed fetch into an unpriceable answer. Count even
-// those attempts so an assertion on an unpriceable result cannot hide a read.
-const originalFetch = globalThis.fetch;
-let attempts = 0;
-globalThis.fetch = async () => {
-  attempts++;
-  throw new Error("offline test");
+// Discovery can convert a failed network read into an unpriceable answer. Count
+// every attempt, refused, so an assertion on an unpriceable result cannot hide a
+// read: fetch, any DNS query (callback, promise or Resolver), and any socket
+// connect, which net, tls, http and https all go through.
+const attempts = [];
+const offline = (what) => {
+  attempts.push(what);
+  return Object.assign(new Error(`offline test: ${what}`), { code: "EOFFLINE" });
 };
-after(() => { globalThis.fetch = originalFetch; });
+const restores = [];
+const replace = (owner, name, by) => {
+  const original = owner[name];
+  owner[name] = by;
+  restores.push(() => { owner[name] = original; });
+};
+replace(globalThis, "fetch", async () => { throw offline("fetch"); });
+replace(net.Socket.prototype, "connect", function () {
+  const error = offline("socket connect");
+  process.nextTick(() => this.destroy(error));
+  return this;
+});
+for (const owner of [dns, dns.Resolver.prototype]) {
+  for (const name of Object.keys(owner).filter((key) => /^(lookup|resolve|reverse)/.test(key) && typeof owner[key] === "function")) {
+    replace(owner, name, (...args) => {
+      const error = offline(`dns ${name}`);
+      const callback = args.findLast((arg) => typeof arg === "function");
+      if (!callback) throw error;
+      process.nextTick(callback, error);
+    });
+  }
+}
+for (const owner of [dns.promises, dns.promises.Resolver.prototype]) {
+  for (const name of Object.keys(owner).filter((key) => /^(lookup|resolve|reverse)/.test(key) && typeof owner[key] === "function")) {
+    replace(owner, name, async () => { throw offline(`dns.promises ${name}`); });
+  }
+}
+syncBuiltinESMExports();
+after(() => {
+  for (const restore of restores) restore();
+  syncBuiltinESMExports();
+});
 
 const endpoint = "kling/v4.5-preview/image-to-video";
 const price = { unit: "seconds", unitPrice: 0.197 };
@@ -105,6 +140,32 @@ test("a prompt-selected duration is never an exact charge with estimation enable
   assert.equal(quote.usd, 8.865);
 });
 
+test("a meter keeps no model-page price: once fal states one, the next job is held at it", async () => {
+  const meter = falMeter({ lengths: noSchema });
+  const job = { endpoint_id: endpoint, input: { ...input, duration: 10, resolution: "1080p" } };
+  const signal = new AbortController().signal;
+  let stated = [];
+  let asked = 0;
+  const pricing = async (tool, args) => {
+    assert.equal(tool, "get_pricing");
+    asked++;
+    return { structuredContent: { prices: stated.map((one) => ({ endpoint_id: args.endpoint_id, currency: "USD", ...one })) } };
+  };
+
+  const first = await meter.quote("run_model", job, pricing, signal);
+  assert.equal(first.holdUsd, 1.97);
+  assert.match(first.basis, /names no price/);
+
+  stated = [{ unit: "seconds", unit_price: 0.21 }];
+  const second = await meter.quote("run_model", job, pricing, signal);
+  assert.equal(second.holdUsd, 2.1);
+  assert.equal(asked, 2);
+
+  const third = await meter.quote("run_model", job, pricing, signal);
+  assert.equal(third.holdUsd, 2.1);
+  assert.equal(asked, 2, "a price fal states is kept");
+});
+
 test("no Kling quote or meter attempted network discovery", () => {
-  assert.equal(attempts, 0);
+  assert.deepEqual(attempts, []);
 });
