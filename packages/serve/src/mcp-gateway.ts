@@ -690,6 +690,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const replacement = async (text: string, isError: boolean, extra?: string, fal = false): Promise<McpCallResult | undefined> => {
       if (!moderation || moderation.mode === "off") return;
       let suffix = "";
+      let projected: string | undefined;
       if (fal && !isError) {
         const parts = receiptEndpoints(server, tool.name, args, {
           text, extra, gate: moderation.mode === "gate", localRejections: project?.localRejections,
@@ -698,9 +699,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const pending = [...new Set([parts?.primary?.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
         if (pending && parts?.primary) {
           const { primary, secondary } = parts;
+          // A stripped receipt cannot fall through to delivery or filing of the original reply.
+          projected = primary.projected ?? (secondary?.projected ? text : undefined);
           text = primary.text;
           extra = secondary?.text;
-          if (!text && !extra) return;
+          if (!text && !extra) return projected === undefined ? undefined : said(projected);
           suffix = "\n" + pending;
         }
       }
@@ -715,6 +718,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const note = checked.text.slice(checked.sentChars);
         return said(text.slice(0, checked.sentChars) + note + suffix, isError);
       }
+      if (projected !== undefined) return said(projected);
     };
     hold(server, queryOf(server));
     // What this call's own request was answered with (answeredBy): read by its error, never another call's.
