@@ -34,6 +34,8 @@ async function setup(t, priced) {
   await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "fal fal-ai/flux/schnell", basis: "quote", holdUsd: 2, chargedBy: "fal" });
   await both.settle(C, 2, priced ? { awaitingCharge: { key: C, unitUsd: 2 / 764, ceilingUsd: 2 } } : { awaitingCharge: { key: C } });
+  // A settle's write lands after it returns: wait for it, so the claim's release and the snapshots follow it.
+  await ledger.spentUsd();
   // A child that acknowledges A's report on C and answers 1.5.
   const misdirect = () => ledger.over({ ...paid, amend: async (_, price) => { await price(undefined, C); return 1.5; } }).amend(A, () => 1.5);
   return { store, claim, logs, ledger, misdirect };
