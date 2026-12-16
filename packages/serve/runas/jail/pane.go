@@ -57,9 +57,8 @@
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 //
-// With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no file rule and no
-// signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
-// gate refuses where it can't hold that.
+// With --network-only (pane_network.go): no signal tier or read limit. Only the code-mode profile
+// keeps its --write paths, so /dev/zero stays read-only. TCP to its --connect ports on loopback alone.
 package main
 
 import (
@@ -90,7 +89,7 @@ type panePolicy struct {
 	files   uint64
 	threads uint64
 	fsize   uint64
-	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
+	// networkOnly: no signal tier or read limit (--network-only).
 	networkOnly bool
 	// listens: how many listening sockets the jail makes for a network-only pane's CLI (--listen N, pane_listen.go).
 	listens int
@@ -232,8 +231,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if (p.memory > paneMemory || p.data != 0) && (p.memory != paneCodeMemory || p.data != paneCodeData) {
 		return refuse("a larger address space requires --memory %d and --data %d together", paneCodeMemory, paneCodeData)
 	}
-	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
+	if p.networkOnly && p.data == 0 && len(p.reads)+len(p.writes) > 0 {
 		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
+	}
+	if p.networkOnly && len(p.reads) > 0 {
+		return refuse("--network-only does not confine reads: omit --read")
 	}
 	if p.listens > 0 && !p.networkOnly {
 		return refuse("--listen needs --network-only: a pane at a tier takes no listening socket")
@@ -286,7 +288,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, listening, stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, listening, p.data != 0, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
@@ -416,6 +418,10 @@ func callerReachable(pidfd int) bool {
 // signal), as the jail starts it. A filter already on is the host's (Docker's default stays on across every exec):
 // the pane's stacks on it, and the stricter answer of the two wins.
 func cmdPaneChild(args []string, stderr io.Writer) int {
+	guardData := len(args) > 0 && args[0] == "--guard-data"
+	if guardData {
+		args = args[1:]
+	}
 	handover, net, program, ok := childHandover(args)
 	if !ok || len(program) == 0 || !filepath.IsAbs(program[0]) {
 		return usage(stderr)
@@ -436,7 +442,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	}
 	listener := -1
 	if err == nil {
-		listener, err = paneSeccomp(net)
+		listener, err = paneSeccomp(net, guardData)
 	}
 	if err == nil && handover >= 0 {
 		err = sendListener(handover, listener)
@@ -451,7 +457,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 }
 
 // childRefused is why pane-child won't go on: only past the jail's own layers. A filter may be on (the host's), never
-// strict mode (seccomp 1), where no filter loads. A network-only pane's Landlock handles no file (`networkOnly`).
+// strict mode (seccomp 1), where no filter loads. A network-only pane can read / (`networkOnly`).
 func childRefused(s rowsState, networkOnly bool) error {
 	switch {
 	case s.seccomp == 1:
@@ -719,7 +725,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done 
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 		{"landlock", func() (string, error) {
-			said, owned, err := paneLandlock(abi, reads, p.writes, p.connect, ownUID)
+			said, owned, err := paneLandlock(abi, reads, p, ownUID)
 			for _, path := range owned {
 				warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))
 			}
@@ -843,7 +849,8 @@ const (
 // in it not the pane's is another uid's, and its 0620 mode keeps the pane out); else only the terminal its stdio is,
 // and no terminal it makes opens its other end (by path or TIOCGPTPEER).
 // It answers the --read paths the pane's uid owns.
-func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) (string, []string, error) {
+func paneLandlock(abi int, reads []string, p panePolicy, ownUID bool) (string, []string, error) {
+	writes, ports := p.writes, p.connect
 	fs := uint64(llFsABI1) | llRefer | llTruncate
 	if abi >= 5 {
 		fs |= llIoctlDev
@@ -907,6 +914,10 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 			continue
 		}
 		rights := uint64(llReadFile | llWriteFile)
+		if p.data != 0 && d.path == "/dev/zero" {
+			// A writable shared mapping of this device gets memory outside DATA and FSIZE.
+			rights = llReadFile
+		}
 		if d.ioctl {
 			rights = terminal
 		}
@@ -945,7 +956,7 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 
 // paneNet is how a pane's network is held: its TCP sockets the jail's, held to loopback, and Landlock's port rule
 // (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); held as in netHeld
-// in a network-only pane, whose Landlock handles the network alone (netOnly, pane_network.go); or that, with listening
+// in a network-only pane (netOnly, pane_network.go); or that, with listening
 // sockets the jail made for its CLI, which no peer can connect to (netListening, pane_listen.go).
 type paneNet int
 
@@ -956,19 +967,13 @@ const (
 	netListening
 )
 
-// networkOnly says whether `n` is a network-only pane's: no file rule and no signal tier.
+// networkOnly says whether `n` is a network-only pane's: no read limit or signal tier.
 func (n paneNet) networkOnly() bool { return n == netOnly || n == netListening }
 
 // paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
 // the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
-func paneSeccomp(net paneNet) (int, error) {
-	// The reaper set both limits before starting this child. Use the inherited hard limit to select
-	// the script jail's mapping rules, independently of the program's name and environment.
-	var as syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_AS, &as); err != nil {
-		return -1, fmt.Errorf("RLIMIT_AS: %w", err)
-	}
-	ins, err := paneFilter(native, uint32(os.Getpid()), net, as.Max == paneCodeMemory)
+func paneSeccomp(net paneNet, guardData bool) (int, error) {
+	ins, err := paneFilter(native, uint32(os.Getpid()), net, guardData)
 	if err != nil {
 		return -1, err
 	}
@@ -1073,7 +1078,20 @@ func paneFilter(a *arch, self uint32, net paneNet, guardData bool) ([]insn, erro
 	p.emit(bpfRet, retAllow, "", "")
 
 	if guardData {
-		p.checkDataMappings()
+		p.checkDataMappings("file mmap")
+		// The pane writes files. Permit a writable shared mmap only in the shape SQLite uses
+		// for each WAL index region. This limits one mapping, not total shared memory.
+		p.label("file mmap")
+		p.emit(bpfJset, syscall.MAP_SHARED, "", "allow") // includes MAP_SHARED_VALIDATE
+		p.emit(bpfLdAbs, offArg0+16, "", "")             // protection
+		p.emit(bpfJset, syscall.PROT_WRITE, "", "allow")
+		p.emit(bpfJeq, syscall.PROT_READ|syscall.PROT_WRITE, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+24, "", "")
+		p.emit(bpfJeq, syscall.MAP_SHARED, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+12, "", "") // length, high word
+		p.emit(bpfJeq, 0, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+8, "", "") // length, low word
+		p.emit(bpfJeq, 32<<10, "allow", "eperm")
 	}
 	if listening {
 		// setsockopt: never a TCP-MD5 or TCP-AO key (taking its listener's key off would let any peer connect), nor

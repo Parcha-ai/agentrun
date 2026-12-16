@@ -225,13 +225,13 @@ func paneTtyHelper(args []string) int {
 		_, err = noNewPrivs()
 	}
 	if err == nil {
-		_, _, err = paneLandlock(abi, []string{jail}, nil, nil, false)
+		_, _, err = paneLandlock(abi, []string{jail}, panePolicy{}, false)
 	}
 	if err != nil {
 		os.Stderr.WriteString("panetty: " + err.Error() + "; nothing ran\n")
 		return exitRefused
 	}
-	pid, _, err := startPaneChild(jail, []string{jail, "pane-tty"}, []string{}, childFiles(keep), netHeld, nil, os.Stderr)
+	pid, _, err := startPaneChild(jail, []string{jail, "pane-tty"}, []string{}, childFiles(keep), netHeld, nil, false, os.Stderr)
 	if err != nil {
 		os.Stderr.WriteString("panetty: " + err.Error() + "\n")
 		return 3

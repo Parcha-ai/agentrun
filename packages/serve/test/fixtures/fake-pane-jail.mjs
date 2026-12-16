@@ -5,7 +5,7 @@
 // does (exit 126, "nothing ran"), a --parent that isn't its parent, a --read or --write path that is missing, a
 // program outside its read set, a --connect below 1024, and an environment value on its command line; it starts the
 // program with the --keep-env names alone; and it writes what it was given to `jail-args.json` in its working folder.
-// With --network-only, the network-only jail: no read or write set, and its gate line says so; --listen N, the listening
+// With --network-only, no read set and a write set only for the code-mode host; --listen N, the listening
 // sockets it makes for the CLI, only there. (refusing-pane-jail.sh
 // refuses every pane, the network-only one too, as the real one does on a host with neither tier and no listener.)
 import { spawn } from "node:child_process";
@@ -45,8 +45,7 @@ if (!program) refuse("no program");
 // Every --read and --write path is opened for its rule, as the real one opens it: one missing refuses the pane.
 for (const path of [...given.read, ...given.write]) if (!existsSync(path)) refuse(`${path}: no such file or directory`);
 const inside = (path, roots) => roots.some((root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep));
-// The network-only jail confines no file: it refuses a read or write set, and has none to hold the program to.
-if (given.networkOnly && given.read.length + given.write.length > 0) refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give");
+if (given.networkOnly && (given.read.length || (!given.data && given.write.length))) refuse("unexpected network-only file rule");
 // Its listening sockets are the network-only jail's alone (pane_listen.go).
 if (given.listens && !given.networkOnly) refuse("--listen needs --network-only: a pane at a tier takes no listening socket");
 if (given.listens && !(given.listens >= 1 && given.listens <= 8)) refuse(`--listen ${given.listens}: a pane listens on 1 to 8 sockets`);

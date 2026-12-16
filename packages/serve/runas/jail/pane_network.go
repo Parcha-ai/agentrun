@@ -6,8 +6,8 @@
 // would have the runner's whole network. This holds its network alone, as a held pane's is:
 //   - TCP sockets: the jail's, held to the loopback device (pane_sockets.go); every other socket kind, bind, listen,
 //     accept, TCP Fast Open and io_uring refused by the pane's filter, as in any pane.
-//   - connects: Landlock's TCP rule, to the --connect ports alone (ABI 4, Linux 6.7), handled with no file right, so the
-//     CLI reads and writes what its uid may. Together with the hold: its own ports on loopback, and nothing else (the
+//   - connects: Landlock's TCP rule, to the --connect ports alone (ABI 4, Linux 6.7).
+//     Together with the hold: its own ports on loopback, and nothing else (the
 //     cloud's metadata service, another host, the runner's other addresses, another runner port on loopback). The
 //     kernel checks each connect: the jail reads nothing of the CLI, so a CLI no process of its uid may read (one the
 //     kernel started non-dumpable, an exec-only program) is held the same.
@@ -19,8 +19,8 @@
 //   - every other pane layer: the kept environment and descriptors, no capabilities, no_new_privs, limits, the session,
 //     the subreaper, and the pane's filter.
 //
-// What it doesn't hold, and the jail does: files. The CLI reads and writes what the runner's uid may, the runner's own
-// files among them (its keys there, and code an unconfined process of that uid runs later). Below ABI 6 it may also
+// Files: the CLI reads and writes what the runner's uid may, including the runner's own files. With the larger
+// address space it keeps the pane's write rules but can still read the runner's files. Below ABI 6 it may also
 // signal the runner's processes. It stops a CLI told to fetch something, not one working to escape: a uid of its own
 // (tier A) closes the rest.
 //
@@ -58,7 +58,7 @@ func runPaneSteps(steps []paneStep) ([]layer, error) {
 	return done, nil
 }
 
-// confineNetworkOnly is confinePane for a network-only pane: every layer but the file rules and the signal tier, and a
+// confineNetworkOnly is confinePane for a network-only pane: no read limit or signal tier, and a
 // gate that asks only what holding its network needs. It never runs one without the hold.
 func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []int, done []layer, err error) {
 	callerFd, net = -1, netOnly
@@ -99,8 +99,12 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 				}
 				listens = fmt.Sprintf("; listening: %d %s the jail made, on loopback, which no peer can connect to", p.listens, sockets)
 			}
-			return fmt.Sprintf("network only: no file rule and no signal tier, its caller's uid; Landlock ABI %d; kernel %s; no_new_privs at start %d; network: TCP held to loopback, connect to ports %v alone%s",
-				abi, kernelRelease(), nnp, p.connect, listens), nil
+			files := "no file rule"
+			if p.data != 0 {
+				files = "pane write rules, unrestricted reads"
+			}
+			return fmt.Sprintf("network only: %s and no signal tier, its caller's uid; Landlock ABI %d; kernel %s; no_new_privs at start %d; network: TCP held to loopback, connect to ports %v alone%s",
+				files, abi, kernelRelease(), nnp, p.connect, listens), nil
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads, false) }},
@@ -124,7 +128,14 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 			return said, err
 		}})
 	}
-	steps = append(steps, paneStep{"landlock", func() (string, error) { return networkLandlock(abi, p.connect) }})
+	steps = append(steps, paneStep{"landlock", func() (string, error) {
+		if p.data != 0 {
+			// Landlock grants writes by path. Keep the pane's grants to leave /dev/zero read-only.
+			said, _, err := paneLandlock(abi, []string{"/"}, p, false)
+			return said, err
+		}
+		return networkLandlock(abi, p.connect)
+	}})
 	done, err = runPaneSteps(steps)
 	if err != nil {
 		for _, fd := range listening {

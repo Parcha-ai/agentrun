@@ -202,12 +202,13 @@ func (a *asm) label(name string) {
 	a.labels[name] = len(a.ins)
 }
 
-// Apply the same mapping rules wherever RLIMIT_DATA bounds private writable memory.
-func (p *asm) checkDataMappings() {
+// Apply the same anonymous and stack rules wherever RLIMIT_DATA bounds private writable memory.
+// For a file, jump to the caller's rule with the flags still loaded.
+func (p *asm) checkDataMappings(file string) {
 	p.label("check mmap")
 	p.emit(bpfLdAbs, offArg0+24, "", "") // flags, args[3]
 	p.emit(bpfJset, mapGrowsDown, "eperm", "")
-	p.emit(bpfJset, mapAnonymous, "", "allow")
+	p.emit(bpfJset, mapAnonymous, "", file)
 	p.emit(bpfAndK, mapType, "", "")
 	p.emit(bpfJeq, mapPrivate, "allow", "eperm")
 }
@@ -343,7 +344,7 @@ func programWith(a *arch, self uint32, o filterOpts) ([]insn, error) {
 	p.label("check prctl")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJeq, prSetPdeathsig, "eperm", "allow")
-	p.checkDataMappings()
+	p.checkDataMappings("allow")
 	p.label("check clone")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneThread, "allow", "eperm")

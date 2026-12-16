@@ -155,9 +155,14 @@ func ioctlValue(fd int, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 // and nothing runs, and `died` closes if the listener fails while the pane runs (the pane must end then: reapPane). By
 // the port rule (netPortRule), the child's filter allows TCP sockets, and `died` never closes. The child dies with this
 // thread (SIGKILL).
-func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, listening []int, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, listening []int, guardData bool, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+	// Carry the reaper's choice across exec independently of the numeric address-space limit.
+	prefix := []string{jail, "pane-child"}
+	if guardData {
+		prefix = append(prefix, "--guard-data")
+	}
 	if net == netPortRule {
-		child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--port-rule", "--"}, program...), &syscall.ProcAttr{
+		child, err = syscall.ForkExec(jail, append(append(prefix, "--port-rule", "--"), program...), &syscall.ProcAttr{
 			Env:   env,
 			Files: files,
 			Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
@@ -181,7 +186,7 @@ func startPaneChild(jail string, program, env []string, files []uintptr, net pan
 	if net == netListening {
 		mode = append(mode, "--listening")
 	}
-	child, err = syscall.ForkExec(jail, append(append(append([]string{jail, "pane-child"}, mode...), "--"), program...), &syscall.ProcAttr{
+	child, err = syscall.ForkExec(jail, append(append(append(prefix, mode...), "--"), program...), &syscall.ProcAttr{
 		Env:   env,
 		Files: files,
 		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
@@ -358,7 +363,7 @@ func errnoOf(err error) syscall.Errno {
 }
 
 // childHandover parses pane-child's `--sockets FD --` prefix (held: the descriptor it hands its listener over on), its
-// `--network-only FD --` (the same, for a network-only pane, whose Landlock handles no file), that with `--listening`
+// `--network-only FD --` (the same for a network-only pane), that with `--listening`
 // before the `--` (a network-only pane whose bind() the jail answers with its listeners, pane_listen.go), or its
 // `--port-rule --` (no listener: -1).
 func childHandover(args []string) (int, paneNet, []string, bool) {

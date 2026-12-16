@@ -22,7 +22,8 @@
 // A CLI that runs without the jail, whatever the reason (the host, or a CLI the jail can't hold: one that reads its own
 // /proc under tier B alone), runs in the network-only jail where that holds (holdNetwork, `agentrun-jail pane
 // --network-only`): its TCP to its own ports on loopback alone, so never the cloud's metadata service, another host or
-// another service on the runner's loopback. Its files and signals stay open then. The log says which, after the why:
+// another service on the runner's loopback. File reads and signals stay open. Only the code-mode profile keeps
+// its write paths so /dev/zero stays read-only. The log says which, after the why:
 // `network: TCP to its own ports on loopback alone`, or `network: open: <why>`. A CLI that won't start without
 // listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the network-only jail
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
@@ -97,13 +98,13 @@ export function portOf(url: string): number {
 
 /** The jail's arguments for `cli`, under `parent` (the process that starts it: the jail ends with it). Every environment
  *  name is kept by name alone: its value is in the jail's environment, never on its command line. `networkOnly`: the
- *  network-only jail, which confines no file, so no read or write, and makes the CLI's listening sockets (`listens`). */
+ *  network-only jail, which keeps write paths only for code mode and makes the CLI's listening sockets (`listens`). */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
   if (cli.codeModeHost) args.push("--memory", String(2 ** 41), "--data", String(4 * 2 ** 30));
   if (networkOnly && cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
-  for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
+  for (const path of networkOnly && !cli.codeModeHost ? [] : new Set(cli.write)) args.push("--write", path);
   for (const port of new Set(cli.connect)) {
     if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new Error(`A pane's CLI connects only to ports 1024 and above (the jail refuses the rest), and this one needs ${port}.`);
     args.push("--connect", String(port));

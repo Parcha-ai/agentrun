@@ -38,6 +38,12 @@ func TestTheNetworkOnlyFilterIsTheHeldOne(t *testing.T) {
 // (Landlock ABI 4 and a listener). That is all it needs of the kernel: no signal scope, no uid of its own.
 func networkOnlyScene(t *testing.T) paneScene {
 	t.Helper()
+	requireNetworkOnly(t)
+	return newPaneScene(t)
+}
+
+func requireNetworkOnly(t *testing.T) {
+	t.Helper()
 	notAsRoot(t)
 	if abi := abiHere(t); abi < 4 {
 		t.Skipf("Landlock ABI %d: a network-only pane needs 4", abi)
@@ -45,7 +51,6 @@ func networkOnlyScene(t *testing.T) paneScene {
 	if err := listenerGate(); err != nil {
 		t.Skipf("no listener here: %v", err)
 	}
-	return newPaneScene(t)
 }
 
 // A network-only pane, as on a host that can't give the jail (Landlock below ABI 6, the pane's CLI under its caller's
