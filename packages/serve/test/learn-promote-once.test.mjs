@@ -112,7 +112,7 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
   const gw = await startFauxGateway({
     call: ({ body }) => (offers(body, "submit") && !hasResult(body) ? { name: "submit", input: { value: submit ? submit(JSON.stringify(body)) : { answer: 42, sure: true } } } : undefined),
     text: ({ body }) => (offers(body, "submit") ? "submitted" : revision && compileAskOf(body).startsWith("One more turn: revise") ? draftOf("answer", revision) : compileAskOf(body) ? brokenDraft(draftName) : AGENT_SAYS),
-    refuse: ({ body }) => (landsRevision && compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands this revision itself" } : undefined),
+    refuse: ({ body }) => ((typeof landsRevision === "function" ? landsRevision() : landsRevision) && compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands this revision itself" } : undefined),
   });
   let runner, relay;
   t.after(async () => {
@@ -617,6 +617,24 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   assert.equal(corrected.ok, true, JSON.stringify(corrected));
   await w2.start("c-run-2", "Question 21");
   assert.ok(revises2("c-run-2").length > 0, "correction after real failed-draft stop restarts revise, never deadlocked on revise_asked");
+
+  // Case 3: a follow-up round (round 2) on the stopped run itself receives the restart revise after a correction and the
+  // model refuses it (keeping a round-2 proposal without writing another failed-draft record); round 2 must still count
+  // as asked so the next run does not ask a second revise.
+  let refuseRevise = false;
+  const w3 = await world(t, { learning: { compile_after: 5 }, prior: 5, landsRevision: () => refuseRevise });
+  await recordPromotion(w3.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date(Date.now() - 2000).toISOString(), decided: "hold", reason: "held", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, alone: 5, agreed: 0 } }, () => true);
+  const revises3 = (id) => w3.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+
+  await w3.start("f-run-1", "Question 30");
+  assert.ok(revises3("f-run-1").length > 0, "f-run-1 round 1 stops on failed draft");
+  const corrected3 = await learningCommit(learningOf(w3.server, "agent-1"), { runId: "owner-fix-3", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
+  assert.equal(corrected3.ok, true, JSON.stringify(corrected3));
+  refuseRevise = true;
+  await w3.followUp("f-run-1", "Follow up after correction.");
+  assert.equal(revises3("f-run-1+").length, 1, "reopened round 2 on f-run-1 receives the restart revise");
+  await w3.start("f-run-2", "Question 31");
+  assert.deepEqual(w3.asks.get("f-run-2"), [], "round 2 on the stopped run already spent the restart revise: next run asks none");
 });
 
 // Review on #3032 r4 (PRRT_kwDOUmdVMs64MQC-): the compile ask counts the agent's own completed runs before anything limits

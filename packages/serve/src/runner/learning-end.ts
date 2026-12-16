@@ -180,7 +180,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
       compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string; skipped?: (why: CompileSkip) => void }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
-      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
+      compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, { ...input, round }),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
       compileStarts: ({ runId, until }: { runId: string; until: number }) => noteLearningDeadline(deps.store.settings, runId, until),
@@ -607,8 +607,10 @@ const workflowText = (doc: unknown): string => {
   return Buffer.byteLength(text) <= CAPS.file ? text : `${JSON.stringify(doc)}\n`;
 };
 
-/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per run. */
-export const draftFailedDigest = (runId: string): string => createHash("sha256").update(`draft-failed\n${runId}`).digest("hex").slice(0, 16);
+/** The digest of the failed-draft record run `runId`'s compile keeps (recordDraftFailed): one per `(runId, round)`
+ *  (round 1 keeps the unrounded digest for existing records; a reopened run's later round namespaces by round so it
+ *  neither collides with round 1's record nor is ignored as round 1's stop proposal in reviseAskedOf). */
+export const draftFailedDigest = (runId: string, round = 1): string => createHash("sha256").update(round > 1 ? `draft-failed\n${runId}\n${round}` : `draft-failed\n${runId}`).digest("hex").slice(0, 16);
 
 /** Compile once: run `runId`'s compile turn whose drafts all failed their checks is the compile's attempt, kept as a
  *  promotion record of the shape a check's stop has (runner/promotion.ts stopUnchecked): a hold with nothing checked,
@@ -616,15 +618,15 @@ export const draftFailedDigest = (runId: string): string => createHash("sha256")
  *  does (the agent's next due run compiles once more: learn/compile.ts newCompileAttempt); a recompile's (a revision of
  *  a held workflow, or a new one after a first compile's failed drafts) stops (compileStoppedOf, heldNamesOf): nothing
  *  compiles it again. A revision of a connected agent's hold on give-backs is no recompile (runner/promotion.ts
- *  reviseAttemptOf). One record per run (its digest is the run's, and the record is the run's: its purge takes it, and
- *  one written after that purge writes nothing), written once: a claim that ends the run again writes none. */
-export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }): Promise<void> {
+ *  reviseAttemptOf). One record per `(runId, round)` (its digest is the round's, and the record is the run's: its purge
+ *  takes it, and one written after that purge writes nothing), written once: a claim that ends the round again writes none. */
+export async function recordDraftFailed(deps: Pick<LearningEndDeps, "store" | "log">, input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[]; round?: number }): Promise<void> {
   try {
     const records = await promotionsOf(deps.store.learning, input.agentId);
     const attempt = input.compile.mode === "revise" ? reviseAttemptOf(records, input.compile.held) : newCompileAttempt(records);
     const { compile_after, agree_min, alone_min } = await loopOfRun(deps.store, input.runId);
     const workflow = input.compile.mode === "revise" ? input.compile.workflow : input.workflow;
-    const digest = draftFailedDigest(input.runId);
+    const digest = draftFailedDigest(input.runId, input.round ?? 1);
     const failed = input.errors.join("; ").slice(0, CHECK_TEXT_MAX) || "no draft passed";
     const reason = `${DRAFT_FAILED}: ${failed}. ${attempt === 2 ? `It was the recompile, so it stops: ${STOP_RESTARTS}` : "It is not promoted; the next due run compiles it once more"}`;
     const check = { compile_after, agree_min, alone_min, attempt, n: 0, agreed: 0, alone: 0, agent_agreed: 0, of: [], ...(attempt === 2 ? { stopped: true as const } : {}) };
@@ -703,7 +705,7 @@ async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, re
     ...(failed ? [failed.digest] : []),
     ...(stopped ? [stopped.digest] : []),
   ]);
-  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignore.has(draftFailedDigest(one.runId)));
+  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignore.has(draftFailedDigest(one.runId, one.round)));
 }
 
 /** The revision of main a revise is asked of for a run of this job (compileAskOf): of `active` (main's active workflows
