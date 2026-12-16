@@ -2473,12 +2473,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      const regional = archilRegionsEnabled(process.env);
+      // Startup removes account keys from process.env: read the regional accounts the runner sees.
+      const archilEnv = withSecrets(process.env, "own");
+      const regional = archilRegionsEnabled(archilEnv);
       const row = await agentDiskRow(store, agentId, settings.region, regional);
       if (!row) return undefined;
       const { disk } = row;
       if (disk.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${disk.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
-      const pin = archilPlacementEnabled(process.env) || (regional && row.regional);
+      const pin = archilPlacementEnabled(archilEnv) || (regional && row.regional);
       return { diskId: disk.diskId, kind: "agent", ...(pin ? { region: disk.region } : {}) };
     },
     workflowTitle,
