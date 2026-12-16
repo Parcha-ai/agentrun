@@ -528,6 +528,19 @@ export function offeredToolNames(body: unknown): string[] {
  *  goes at the default tier its price is for). */
 const CLIENT_DROPPED = ["service_tier"];
 
+/** Codex can offer deferred MCP discovery beside its classic tools. The pane does not forward
+ *  discovery. Only this nameless, client-executed descriptor can be omitted. Leave other kinds,
+ *  named tools and malformed definitions to the shared policy, including everything in a namespace. */
+function clientToolSearch(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const tool = value as Record<string, unknown>;
+  if (tool.type !== "tool_search" || tool.execution !== "client" || "name" in tool) return false;
+  const schema = tool.parameters as { type?: unknown; properties?: unknown; required?: unknown } | undefined;
+  return Object.keys(tool).length === 4 && typeof tool.description === "string" && tool.description.trim().length > 0
+    && schema?.type === "object" && !!schema.properties && typeof schema.properties === "object" && "query" in schema.properties
+    && Array.isArray(schema.required) && schema.required.includes("query");
+}
+
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
 export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
@@ -541,7 +554,12 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
         throw error;
       };
       try {
-        const sent = body !== null && typeof body === "object" && !Array.isArray(body) ? Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key))) : body;
+        let sent = body;
+        if (body !== null && typeof body === "object" && !Array.isArray(body)) {
+          const kept = Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key)));
+          if (Array.isArray(kept.tools)) kept.tools = kept.tools.filter((tool) => !clientToolSearch(tool));
+          sent = kept;
+        }
         const out = make(offeredToolNames(sent)).apply(sent, route, context);
         return out instanceof Promise ? out.catch(told) : out;
       } catch (error) {

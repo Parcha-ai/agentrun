@@ -10,6 +10,7 @@ import { createServer as createTcp, connect } from "node:net";
 import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { codexPolicy } from "@parcha/agentrun-harness-codex";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
@@ -256,6 +257,32 @@ test("the session's policy admits the tools each request offers, a namespace's a
   const strict = attachPolicy(() => ({ id: "codex", routes: [], keyOf: () => "", authHeaders: () => ({}), usageOf: () => undefined, apply: () => { throw new Error("no"); } }), (fields) => told.push(fields));
   assert.throws(() => strict.apply({ model: "m", secret_field: "VALUE" }, {}), /no/);
   assert.deepEqual(told, [["model", "secret_field"]], "a refusal names the body's fields, never their values");
+});
+
+test("the pane drops only the top-level nameless client tool search, keeping custom apply_patch and the headless policy", () => {
+  const patch = { type: "custom", name: "apply_patch" };
+  const search = {
+    type: "tool_search", execution: "client", description: "Find a tool",
+    parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"], additionalProperties: false },
+  };
+  const route = { method: "POST", path: "/v1/responses" };
+  const make = (tools) => codexPolicy({ model: "openai/gpt-5.5", tools });
+  const body = { tools: [patch, search], model: "gpt-5.5", input: [] };
+  const pane = attachPolicy(make);
+  const refused = (error) => error.status === 403 && /unknown kind of tool/.test(error.message);
+  assert.throws(() => make(["apply_patch"]).apply(body, route), refused);
+  for (const bad of [
+    { ...search, execution: "server" }, { ...search, execution: null }, { ...search, type: "other" },
+    { ...search, name: "search" }, { ...search, name: "" }, { ...search, name: null },
+    { ...search, extra: true }, { ...search, parameters: [] }, { ...search, description: null },
+    { ...search, parameters: { type: "object" } }, { ...search, description: "" },
+    { type: "tool_search", execution: "client" }, { type: "namespace", name: "group", tools: [search] },
+  ]) assert.throws(() => pane.apply({ ...body, tools: [search, bad] }, route), refused);
+  assert.throws(() => pane.apply({ tools: [null] }, route), { status: 400 });
+  const sent = pane.apply(body, route);
+  assert.deepEqual(sent.tools, [patch]);
+  assert.equal(sent.model, "openai/gpt-5.5");
+  assert.deepEqual(body.tools, [patch, search], "the client's original offer is unchanged");
 });
 
 test("the attach Codex (runner and box) is the pinned release, checked against its integrity before it is unpacked, on each platform it ships for", () => {

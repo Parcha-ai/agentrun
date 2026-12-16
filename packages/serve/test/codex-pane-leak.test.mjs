@@ -27,6 +27,7 @@ import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp } from "../dist/runner/pane-mcp.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
@@ -596,8 +597,12 @@ function testBox(box, mountWorkspace = false) {
 
 // A successful turn can hide a failed tool. Run the first script under the actual pane limits in CI and
 // check both ends of the call, from the command in the box to the tool output in the next model request.
-test("the Terra pane's first code-mode script runs its nested command only in the box", { timeout: 360_000, skip: process.platform !== "linux" }, async (t) => {
-  const model = "gpt-6.1-terra";
+const toolOptions = { timeout: 360_000, skip: process.platform !== "linux" };
+test("the Terra pane's first code-mode script runs its nested command only in the box", toolOptions, (t) => paneTool(t, "gpt-6.1-terra"));
+test("the 5.5 pane with MCP offers the classic shell and runs it only in the box", toolOptions, (t) => paneTool(t, "gpt-5.5"));
+
+async function paneTool(t, model) {
+  const codeMode = model === "gpt-6.1-terra";
   const root = mkdtempSync(join(tmpdir(), "codex-tool-"));
   const box = join(root, "box");
   const dir = join(root, "dir");
@@ -608,7 +613,10 @@ test("the Terra pane's first code-mode script runs its nested command only in th
   const jail = process.env.AGENTRUN_PANE_JAIL || standIn;
   const requests = [];
   const args = { cmd: "printf BOX_RESULT > tool-result && cat tool-result", yield_time_ms: 5000 };
-  const call = { type: "custom_tool_call", id: "c1", call_id: "first", name: "exec", input: `text((await tools.exec_command(${JSON.stringify(args)})).output)`, status: "completed" };
+  const first = { id: "c1", call_id: "first", status: "completed" };
+  const call = codeMode
+    ? { ...first, type: "custom_tool_call", name: "exec", input: `text((await tools.exec_command(${JSON.stringify(args)})).output)` }
+    : { ...first, type: "function_call", name: "exec_command", arguments: JSON.stringify(args) };
   const fetch = async (_url, init) => {
     requests.push(JSON.parse(init.body));
     const id = `r${requests.length}`;
@@ -622,6 +630,8 @@ test("the Terra pane's first code-mode script runs its nested command only in th
   };
 
   const { makeBox, boxStarts } = testBox(box, true);
+  const inert = async () => ({ ok: true, text: "fixture" });
+  const mcp = await startPaneMcp({ web: { web_fetch: inert, web_search: inert }, desk: inert, gate: async () => "fixture", journal: async () => {}, redact: () => "[fixture]" });
   let handed, session, ws, isolation;
   try {
     session = await startCodexAttach({
@@ -630,6 +640,7 @@ test("the Terra pane's first code-mode script runs its nested command only in th
       makeBox,
       home: join(root, "home"), dir,
       model: { model, origin: "https://model.example", credential: async () => "fixture", fetch },
+      mcp: { name: PANE_MCP_NAME, url: mcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: mcp.token },
       hand: { put: async (h) => ((handed = h), true), drop: async () => {} },
       hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
       binary, boxBinary: binary, jail,
@@ -660,17 +671,32 @@ test("the Terra pane's first code-mode script runs its nested command only in th
     ws.send(JSON.stringify({ method: "initialized" }));
     const list = await ask("model/list", { includeHidden: true });
     assert.deepEqual(list.data.map((row) => row.model), [model]);
-    assert.ok(list.data[0].supportedReasoningEfforts.length > 1, "Terra keeps its catalog efforts");
+    assert.ok(list.data[0].supportedReasoningEfforts.length > 1, "the model keeps its catalog efforts");
     assert.deepEqual([list.data[0].isDefault, list.data[0].upgrade, list.nextCursor], [true, null, null]);
     const started = await ask("thread/start", { model, modelProvider: "agentrun", cwd: "/workspace", approvalPolicy: "never", sandbox: "danger-full-access" });
     assert.equal(started.model, model);
+    const inventory = await ask("mcpServerStatus/list", { threadId: started.thread.id, serverName: PANE_MCP_NAME });
+    const tools = inventory.data.find((server) => server.name === PANE_MCP_NAME)?.tools;
+    assert.deepEqual(Object.keys(tools ?? {}).sort(), ["desk_write", "web_fetch", "web_search"]);
     await ask("turn/start", { threadId: started.thread.id, input: [{ type: "text", text: "Run the command.", text_elements: [] }] });
     const done = await wait((m) => m.method === "turn/completed", "turn/completed");
     assert.equal(done.params.turn.status, "completed");
     assert.equal(requests[0].model, model);
     const offered = requests[0].input.find((item) => item.type === "additional_tools");
-    assert.ok(offered?.tools.some((ns) => ns.name === "functions" && ns.tools.some((tool) => tool.name === "exec")));
-    const result = requests[1]?.input.find((item) => item.type === "custom_tool_call_output" && item.call_id === "first");
+    if (codeMode) {
+      assert.ok(offered?.tools.some((ns) => ns.name === "functions" && ns.tools.some((tool) => tool.name === "exec")));
+    } else {
+      assert.equal(offered, undefined);
+      const direct = requests[0].tools;
+      assert.ok(direct.some((tool) => tool.name === "exec_command" && tool.type === "function"));
+      assert.ok(direct.some((tool) => tool.name === "apply_patch" && tool.type === "custom"));
+      assert.ok(!direct.some((tool) => tool.type === "tool_search"));
+      // Registered with Codex but deferred by 5.5. None is offered directly, even inside a namespace.
+      const names = (entries) => entries.flatMap((tool) => [tool.name, ...names(tool.tools ?? [])]);
+      assert.deepEqual(names(direct).filter((name) => name?.startsWith("mcp__agentrun") || Object.hasOwn(tools, name)), []);
+    }
+    const type = codeMode ? "custom_tool_call_output" : "function_call_output";
+    const result = requests[1]?.input.find((item) => item.type === type && item.call_id === "first");
     assert.match(JSON.stringify(result?.output ?? ""), /BOX_RESULT/);
     assert.ok(boxStarts.some((p) => p.method === "process/start" && p.argv?.includes(args.cmd)));
     assert.equal(readFileSync(join(box, "tool-result"), "utf8"), "BOX_RESULT");
@@ -678,6 +704,7 @@ test("the Terra pane's first code-mode script runs its nested command only in th
   } finally {
     ws?.terminate();
     await session?.stop();
+    await mcp.close();
     rmSync(root, { recursive: true, force: true });
   }
-});
+}
