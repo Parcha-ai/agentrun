@@ -251,8 +251,8 @@ export class PaidRefused extends Error {
  *  what it cost, `cost`, that figure and the receipt's words for it; for an answer its provider does not bill, `why`,
  *  the receipt's words for that (keyed.ts: the status it answered); or `unbilled`, never billed, and why: it never left
  *  this process (keyed.ts unsentWhy, or a hold that buys none of it), or its decision provider refused it unbilled. A
- *  send that failed after its request may have left throws. */
-export type Sent = { billed: boolean; cost?: { usd: number; basis: string; pastHold?: true }; why?: string } | { unbilled: string };
+ *  send that failed after its request may have left throws. providerUsd is the billed figure before local pricing. */
+export type Sent = { billed: boolean; providerUsd?: number; cost?: { usd: number; basis: string; pastHold?: true }; why?: string } | { unbilled: string };
 
 /** What the cap did with a paid request it sent: `unsent`, settled at $0, never billed, and why (Sent's `unbilled`);
  *  `billed`, settled at `usd`, what it may have charged ($0 for an answer its provider bills nothing), with `basis`, the

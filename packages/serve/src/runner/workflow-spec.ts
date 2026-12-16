@@ -10,8 +10,8 @@
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
-import { bindDirectWeb } from "../web-run.js";
-import { directFor, type DirectDeps } from "../direct-tools.js";
+import { bindDirectWeb, hasDirectWeb } from "../web-run.js";
+import { flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -553,8 +553,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
             paid: () => paidTools,
-            holdOf: (tool, input) => direct !== undefined && (tool === "web_search" || tool === "web_fetch")
-              ? NO_HOLD(tool) : callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
+            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
             flush: () => deps.store.flush(),
             ...(claimed.raises ? { raises: claimed.raises } : {}),
@@ -617,6 +616,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended or paused; each counts at its hold and bound`);
       },
       release: async () => {
+        await flushDirect(direct);
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
         await holds.release();
       },
@@ -902,7 +902,7 @@ const NO_HOLD = (tool: string): CallHold => ({ usd: 0, name: tool, basis: "nothi
 
 export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined, operatorSystem?: string): CallHold {
   if (tool === "web_search" || tool === "web_fetch") {
-    if (planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
+    if (hasDirectWeb(env) || planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
     const fee = tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1);
     // Who charges for it (main's charge row's charged_by), as paidRequest names it: the hold is the record its request books under.
     return { usd: fee.usd, name: fee.name, basis: fee.basis, chargedBy: fee.by };

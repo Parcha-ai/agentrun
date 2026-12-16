@@ -58,7 +58,10 @@ export async function readMonidReceipts(env: NodeJS.ProcessEnv, sealKey: Buffer 
   const { replay } = receipts(direct, paid, await claimedClient(env, fake), signal);
   for (const c of pending) {
     if (signal.aborted) break;
-    if ("call_id" in c && c.carrier === "monid" && c.provider === "monid" && c.route === "direct") await replay(c);
+    if ("call_id" in c && c.carrier === "monid" && c.provider === "monid" && c.route === "direct") {
+      try { await replay(c); }
+      catch { (direct.log ?? console.warn)("Monid receipt reconciliation deferred."); }
+    }
   }
 }
 

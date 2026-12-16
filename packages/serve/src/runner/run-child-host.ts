@@ -26,7 +26,7 @@ import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
-import { directFor } from "../direct-tools.js";
+import { flushDirect, directFor } from "../direct-tools.js";
 import { readMonidReceipts, monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
@@ -956,6 +956,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
+  const direct = directFor(deps, launch, claim, ledger);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1107,7 +1108,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     });
     if ("refused" in checked || await checked.spend?.()) throw refusedSpend();
     if (!paidWeb) {
-      const tools = directFor(deps, launch, claim, ledger);
+      const tools = direct;
       if (!tools) throw refusedSpend();
       paidWeb = withFetchRun(copyEnv(claimed), claim.runId);
       paidWeb[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
@@ -1258,7 +1259,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return cutDeep(await web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
         ...(options?.signal instanceof AbortSignal ? { signal: options.signal } : {}) }), cut);
     },
-    monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, directFor(deps, launch, claim, ledger),
+    monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
       undefined, deps.evalFakes?.(run.agentId)?.monid),
     monidCall: async (name, input, context) => {
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
@@ -1266,7 +1267,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid, directFor(deps, launch, claim, ledger)))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid, direct))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an
@@ -1572,6 +1573,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
       await projectSettled();
+      await flushDirect(direct);
       let failed = false;
       for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
       if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();

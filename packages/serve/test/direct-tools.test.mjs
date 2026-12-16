@@ -17,7 +17,7 @@ const valid_until = "2026-01-01T00:00:30Z";
 const claim = { runId: call.run_id, epoch: 3, runner: "runner" };
 const sent = () => calls.filter(c => c.path === "/v1/run").map(c => c.body.maxCost);
 async function fixture(t) {
-  const { store, journal, clock, file } = await scenario(t);
+  const { store, journal, clock, file, reclaim } = await scenario(t);
   const restart = async () => (await storeOn(t, { file, clock, role: "runner" })).store.toolAdmissions;
   const assessed = [], events = [], booked = [], stops = [];
   const paid = {
@@ -44,7 +44,7 @@ async function fixture(t) {
   const run = (limit = 2, name = operation) => bookedIn({ call: "slot", paid }, () =>
     tool(name, { body: { limit, name: "sample" } }, { callId: "slot" }));
   calls.length = 0;
-  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart };
+  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim };
 }
 
 test("an executing probe consumes the slot, including concurrent copies and replay", async t => {
@@ -120,7 +120,8 @@ test("a held CLI call reads back the original Monid receipt after a missing look
     revision: { kind: "agentic", body: { tools: [fixed], toolSettings: { [fixed]: { permission: "allow" } } } },
     claimed: { ...env, PARALLEL_API_KEY: CANARY,
       AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname, [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid-receipt.mjs", import.meta.url).pathname } };
-  const side = heldFor({ store, sealKey: Buffer.alloc(32), env: {}, directTools: (_, runner) => ({ ...direct, runner }) },
+  let heldTools;
+  const side = heldFor({ store, sealKey: Buffer.alloc(32), env: {}, directTools: (_, runner) => (heldTools = { ...direct, runner }) },
     reads, heldRedactor(text => text), () => {});
   const [left, right] = duplexPair();
   const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
@@ -135,7 +136,10 @@ test("a held CLI call reads back the original Monid receipt after a missing look
   assert.deepEqual(attempts, ["/v1/run", "/v1/runs/example-run"]);
   assert.deepEqual(events.map(e => e.outcome), ["accepted"]);
   const { readMonidReceipts } = await import("../dist/runner/monid-run.js");
+  heldTools.key = { ...key, turn_id: "next" };
   await readMonidReceipts({}, undefined, false, paid);
+  heldTools.key = key;
+  assert.equal(events.at(-1).turn_id, key.turn_id);
   assert.equal(events.at(-1).actual_provider_micros, 2000);
   await run();
   assert.deepEqual(attempts, ["/v1/run", "/v1/runs/example-run", "/v1/runs/example-run"]);
@@ -144,6 +148,7 @@ test("a held CLI call reads back the original Monid receipt after a missing look
   const rows = await paid.records();
   assert.equal(paidBookings(rows).filter(b => b.heldUsd !== undefined).length, 1);
   assert.ok(rows.some(r => r.data?.usd === 0.002));
+  assert.equal(await side.ledger.spentUsd(), 0.003);
   const childEnv = { [TOOL_PLANE_ENV]: JSON.stringify(plane), [FAUX_ENV]: "1" };
   bindDirectWeb(childEnv, false);
   const search = () => bookedIn({ call: "search", paid }, () => webOf(childEnv).search({ objective: "sample search" }, { n: 3 }));
@@ -216,7 +221,7 @@ test("outcome denial keeps the original evidence, blocks its successors and leav
     delivered.push(e.call_id);
     return e;
   };
-  await assert.rejects(run(2, fixed), /denied/);
+  assert.ok((await run(2, fixed)).runId);
   const id = { ...key, call_id: "slot" };
   const [event] = await direct.journal.history(id);
   assert.equal(event.outcome, "metered");
@@ -281,4 +286,130 @@ test("native search cannot be advertised as a protected direct web sender", asyn
     assert.throws(() => requiredCarriers(launch, { workflow, tools: ["web_search"] }), /unsupported/i);
   }
   assert.deepEqual(requiredCarriers(launch, { tools: ["web_fetch"] }), ["web"]);
+});
+
+test("the last call posts the proof when either approval refuses", async t => {
+  const { direct, run, events } = await fixture(t);
+  direct.beforeClaim = async () => { throw new Error("refused by factory"); };
+  await assert.rejects(run(2, fixed), /refused by factory/);
+  assert.deepEqual(sent(), []);
+  assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
+});
+
+test("a paid result survives a failed delivery and release retries the receipt", async t => {
+  const { run, direct, events } = await fixture(t);
+  const post = direct.host.toolOutcome;
+  direct.host.toolOutcome = async () => { throw new Error("offline"); };
+  assert.ok((await run(2, fixed)).runId);
+  assert.equal((await direct.journal.pending(key)).length, 1);
+  direct.host.toolOutcome = post;
+  const { flushDirect } = await import("../dist/direct-tools.js");
+  await flushDirect(direct);
+  assert.deepEqual(events.map(e => e.outcome), ["metered"]);
+});
+
+for (const status of [409, 422]) test(`a ${status} is parked without starving the next call`, async t => {
+  const { run, direct, pin, paid } = await fixture(t);
+  const posts = [];
+  direct.host.toolOutcome = async e => {
+    posts.push(e.call_id);
+    if (e.call_id === "slot") throw Object.assign(new Error("conflict"), { status, hook: "toolOutcome", retryable: false });
+    return e;
+  };
+  assert.ok((await run(2, fixed)).runId);
+  const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
+  await bookedIn({ call: "z", paid }, () => tool(fixed, {}, { callId: "z" }));
+  const { flushDirect } = await import("../dist/direct-tools.js");
+  await flushDirect(direct);
+  assert.deepEqual(posts, ["slot", "z"]);
+});
+
+test("web uses provider costs before the local multiple and hold clamp", async t => {
+  const { direct, paid, booked, events } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000, refuseOn: [],
+    feeOf: path => path === "/known" ? { name: "priced", by: "example", usd: 0.05, basis: "catalog" } : undefined,
+    billedOf: path => path === "/known" ? 0.07 : 0.1, chargeOf: () => ({ usd: 0.05, basis: "hold" }) },
+    async () => Response.json({}), webPay(web, false));
+  for (const path of ["/unknown", "/known"]) await bookedIn({ call: path, paid }, () => client.post(path, {}));
+  assert.deepEqual(events.map(e => e.actual_provider_micros), [100000, 70000]);
+  assert.deepEqual(booked.filter(b => b.amount !== undefined).map(b => b.amount), [0.2, 0.05]);
+});
+
+for (const consumed of [false, true]) test(`restart with a ${consumed ? "consumed" : "ready"} decision reconciles the hold`, async t => {
+  const { direct, paid, events, store, reclaim, restart } = await fixture(t);
+  const { dispatchTool } = await import("../dist/direct-tools.js");
+  const { bookToolDecision } = await import("../dist/paid-calls.js");
+  const { request, response, cases } = await import("./tool-admission-support.mjs");
+  const action = { ...request("equality"), route: "direct" };
+  const { candidate } = await direct.journal.begin(action, read);
+  const allow = { ...response("equality"), decision_id: candidate.decision_id };
+  await direct.journal.decide(candidate, allow);
+  await bookToolDecision(direct.runner, paid, candidate, allow);
+  if (consumed) assert.ok((await direct.journal.claim(candidate, read, () => allow.room_revision)).won);
+  const epoch = await reclaim();
+  direct.key = { ...key, claim_epoch: epoch };
+  direct.journal = await restart();
+  direct.runner = runnerLedger(store, { ...claim, epoch }, undefined);
+  const before = await direct.runner.spentUsd();
+  assert.ok(before > 0);
+  let posts = 0;
+  const replay = () => dispatchTool(direct, paid, new AbortController().signal, action, assert.fail, async () => posts++, async () => "saved");
+  if (consumed) {
+    await replay();
+    await replay();
+    assert.deepEqual({ new_posts: posts, retain_exposure: await direct.runner.spentUsd() === before, may_resend: posts > 0 }, cases.uncertain.expect);
+    assert.deepEqual(events, [{ ...request("uncertain"), decision_id: candidate.decision_id, record_id: events[0]?.record_id }]);
+  } else {
+    await assert.rejects(replay(), /retry/);
+    assert.equal(await direct.runner.spentUsd(), 0);
+    assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
+  }
+});
+
+test("unverified relays cannot send and changed web prices invalidate the claim", async t => {
+  const { direct, paid, assessed, events } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  let sends = 0;
+  const run = by => bookedIn({ call: by, paid }, () => webPay(web, by === "firecrawl")(
+    { by, usd: 0.05, name: by, basis: "catalog" }, async () => { sends++; return { billed: true }; }, { path: "/search", body: {} }));
+  for (const name of ["firecrawl", "jev"]) await assert.rejects(run(name), /unavailable/);
+  assert.equal(assessed.length, 0);
+  const claim = direct.journal.claim;
+  direct.journal.claim = async (c, ...args) => {
+    const result = await claim(c, ...args);
+    c.provider_micros++;
+    return result;
+  };
+  assert.equal((await run("parallel")).kind, "unsent");
+  assert.deepEqual(events.map(e => e.reason), ["request_changed"]);
+  assert.equal(sends, 0);
+});
+
+test("a changed inspection below the pin releases the booking and posts the last proof", async t => {
+  const { direct, paid, events, booked } = await fixture(t);
+  const { directMonid } = await import("../dist/runner/monid-direct.js");
+  let inspected = 0, sends = 0;
+  const client = { run: async () => { sends++; return {}; } };
+  await directMonid(direct, paid, new AbortController().signal, fixed, "price", { provider: "faux", endpoint: "/price", input: {} },
+    client, 0.003, async () => ({ usd: ++inspected * 0.001 }), async () => undefined);
+  assert.deepEqual([inspected, sends], [2, 0]);
+  assert.equal(booked.at(-1).givenBack, true);
+  assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
+});
+
+test("workflow hold calculation leaves protected web pricing to the direct sender", async () => {
+  const { callHoldOf } = await import("../dist/runner/workflow-spec.js");
+  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+  const { bindDirectWeb } = await import("../dist/web-run.js");
+  const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }) };
+  const holds = () => ["web_search", "web_fetch"].map(tool => callHoldOf(tool, {}, web, () => undefined).usd);
+  assert.ok(holds().every(x => x > 0));
+  bindDirectWeb(web, false);
+  assert.deepEqual(holds(), [0, 0]);
 });

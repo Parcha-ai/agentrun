@@ -117,6 +117,7 @@ type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToo
 // Only a live original can still consume an allow. This hint prevents a
 // concurrent duplicate from retiring it. The database alone grants dispatch.
 const owners = new Set<string>();
+export const ownsDispatch = (id: string) => owners.has(id);
 
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;
@@ -220,9 +221,10 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHos
       if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
       await journal.ack(event);
     } catch (error) {
-      if (error instanceof Error && "status" in error) {
-        if (error.status === 403 && "hook" in error && error.hook === "toolOutcome") await journal.denyOutcome(event);
+      if (error instanceof Error && "status" in error && typeof error.status === "number"
+        && error.status >= 400 && error.status < 500) {
         if (event.outcome === "unsent" && error.status === 409) await journal.rejectRetirement(event);
+        await journal.parkOutcome(event, error.status);
       }
       if (!blocked.size || (error instanceof Error && "status" in error && error.status === 403)) failure = error;
       blocked.add(event.call_id);

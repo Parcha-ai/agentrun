@@ -582,16 +582,14 @@ test("expired shortfalls retry and a host fit above the current cap is invalid",
   assert.equal(sent.length, 0);
 });
 
-test("a rejected proof surfaces a terminal error while preserving the outbox", async t => {
+for (const status of [400, 401, 409, 422, 403]) test(`a rejected proof parks on ${status} while preserving evidence`, async t => {
   const { options } = await setup(t);
   const { candidate } = await options.journal.begin(call, read);
   await cancelTool(options.journal, candidate);
-  for (const status of [400, 401, 409, 422, 403]) {
-    const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
-      async () => new Response(null, { status }));
-    await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
-    assert.equal((await options.journal.pending(call)).length, status === 403 ? 0 : 1);
-  }
+  const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
+    async () => new Response(null, { status }));
+  await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
+  assert.deepEqual(await options.journal.pending(call), []);
   const history = await options.journal.history(call);
   assert.equal(history.length, 1);
   assert.equal(history[0].outcome, "unsent");

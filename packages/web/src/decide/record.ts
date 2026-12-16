@@ -93,8 +93,10 @@ export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>
       failed = { error };
       return { unbilled: codeOf(error) };
     }
-    const line = chargedLine(fee, costOf?.(done.value));
-    return line === fee ? { billed: true } : { billed: true, cost: { usd: line.usd, basis: line.basis } };
+    const cost = costOf?.(done.value);
+    const line = chargedLine(fee, cost);
+    return { billed: true, ...(cost?.basis === "reported" && cost.usd !== null ? { providerUsd: cost.usd } : {}),
+      ...(line === fee ? {} : { cost: { usd: line.usd, basis: line.basis } }) };
   }, "decision");
   if (done) return done.value;
   throw failed ? failed.error : new PaidRefused(`${fee.name} was not sent`);

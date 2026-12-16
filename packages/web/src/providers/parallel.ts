@@ -1,6 +1,6 @@
 // Parallel on the run's key: Extract for web_fetch, Search for web_search. Every request is paid through the injected
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
-import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
+import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelExtractBilled, parallelExtractFee, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
 import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
@@ -64,7 +64,11 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
   // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here sent at $0, then charged as unpricedCost says), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
-  return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
+  return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf,
+    billedOf(path, json) {
+      const count = path === "/v1/extract" ? parallelExtractBilled(json) : undefined;
+      return count === undefined ? undefined : parallelExtractFee(count).usd;
+    }, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
 }
 
 /** Parallel's extract and search over its keyed `client` (parallelExtract). */

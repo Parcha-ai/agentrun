@@ -17,7 +17,7 @@ import { paidRequest, webSlot } from "./paid-calls.js";
 import { PaidRefused, type Pay } from "@parcha/agentrun-web";
 import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
 import { held } from "./runner/held.js";
-import { digest, dispatchTool, observation, type Direct } from "./direct-tools.js";
+import { digest, DirectRefusal, dispatchTool, observation, type Direct } from "./direct-tools.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
@@ -231,11 +231,12 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
 const directWeb = new WeakMap<NodeJS.ProcessEnv, Exclude<Direct, undefined>>();
+export const hasDirectWeb = (env: NodeJS.ProcessEnv) => directWeb.has(env);
 export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
   if (tools !== undefined) directWeb.set(env, tools);
 }
 
-function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
+export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
     if (tools === undefined) return paidRequest(fee, send);
@@ -260,8 +261,9 @@ function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           }
           const sent = await send(fee.usd);
           const billed = "billed" in sent && sent.billed;
-          const actual = Math.round(settledUsd(sent, fee.usd) * 1e6);
-          if (billed) await booking.settle(call_id, actual);
+          const stated = billed ? sent.providerUsd ?? (fee.unpriced ? undefined : sent.cost?.usd ?? fee.usd) : 0;
+          const actual = stated !== undefined && Number.isFinite(stated) && stated >= 0 ? Math.round(stated * 1e6) : null;
+          if (billed) await booking.settle(call_id, Math.round(settledUsd(sent, fee.usd) * 1e6));
           else await booking.release();
           await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),
             actual_provider_micros: actual, billable: billed });
@@ -269,6 +271,7 @@ function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
         }, async () => { throw new PaidRefused("Web call already dispatched."); });
     } catch (error) {
       if (error instanceof PaidRefused) throw error;
+      if (error instanceof DirectRefusal) throw new PaidRefused(error.message);
       throw new PaidRefused("Web call could not be confirmed. Do not retry this request.");
     }
   };

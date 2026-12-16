@@ -258,7 +258,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
       return locked(r, async tx => {
         if ("call_id" in r && await tx.get(`SELECT 1 FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= -2`, ...key(r), r.call_id)) {
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged IN (-2, -3)`, ...key(r), r.call_id)) {
           throw Object.assign(new Error("tool host denied outcome"), { status: 403, retryable: false, hook: "toolOutcome" });
         }
         const id = "batch_id" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
@@ -327,7 +327,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     accepted(r: ToolKey) {
       return locked(r, async tx => {
         const rows = await tx.all<Row>(`SELECT * FROM tool_decisions
-          WHERE run_id = ? AND turn_id = ? AND state = 'accepted'`, ...key(r));
+          WHERE run_id = ? AND state = 'accepted'`, r.run_id);
         return rows.map(row => decode(row).candidate);
       }, true);
     },
@@ -423,7 +423,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const rows = await tx.all<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
         requireThat(event.sequence === undefined || event.sequence === rows.length + 1, "idempotency_mismatch");
-        requireThat(!rows.some(r => r.acknowledged === -1 || r.acknowledged === -3), "retirement pending");
+        requireThat(!rows.some(r => [-1, -3, -5].includes(r.acknowledged)), "retirement pending");
         const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
         if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
           e.provider_request_id === event.provider_request_id), "tool receipt conflict");
@@ -468,7 +468,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     history(r: ToolKey & { call_id: string }) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND (acknowledged >= 0 OR acknowledged = -2) ORDER BY sequence`, ...key(r), r.call_id);
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND (acknowledged >= 0 OR acknowledged IN (-2, -4)) ORDER BY sequence`, ...key(r), r.call_id);
         return rows.map((row): Receipt => JSON.parse(row.event));
       }, true);
     },
@@ -476,11 +476,12 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     // A terminal refusal is neither an acknowledgement nor permission to
     // replace the decision. Preserve denied evidence (-2) but keep a denied
     // provisional retirement (-1 becomes -3) out of authoritative history.
-    denyOutcome(event: Receipt) {
+    // Other terminal responses park the same pair as -4 and -5.
+    parkOutcome(event: Receipt, status: number) {
       return locked(event, async tx => {
-        await tx.run(`UPDATE tool_outcomes SET acknowledged = CASE WHEN acknowledged = -1 THEN -3 ELSE -2 END WHERE run_id = ? AND turn_id = ?
+        await tx.run(`UPDATE tool_outcomes SET acknowledged = acknowledged - ? WHERE run_id = ? AND turn_id = ?
           AND call_id = ? AND sequence = ? AND record_id = ? AND acknowledged IN (0, -1)`,
-          ...key(event), event.call_id, event.sequence, event.record_id);
+          status === 403 ? 2 : 4, ...key(event), event.call_id, event.sequence, event.record_id);
       }, true);
     },
 

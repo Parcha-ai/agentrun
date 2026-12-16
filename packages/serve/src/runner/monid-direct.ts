@@ -1,8 +1,7 @@
 import { decisionLedger, type PaidBooking } from "../paid-calls.js";
 import { chargeOf, estimateOf, type MonidAnswer, type monidClient, uncharged } from "../monid.js";
-import { digest, DirectRefusal, dispatchTool, observation, type DirectTools, type Singleton } from "../direct-tools.js";
+import { digest, DirectRefusal, dispatchTool, flushDirect, observation, type DirectTools, type Singleton } from "../direct-tools.js";
 import type { Json } from "../validate.js";
-import { deliverToolOutcomes } from "../tool-admission.js";
 
 export function receipts(tools: DirectTools, paid: PaidBooking, client: ReturnType<typeof monidClient>, signal: AbortSignal) {
   const receipt = (id: string) => ({ key: "monid:run:" + id });
@@ -10,8 +9,8 @@ export function receipts(tools: DirectTools, paid: PaidBooking, client: ReturnTy
   const metered = async (c: Singleton, runId: string | undefined, amount: number | undefined) =>
     tools.journal.record({ ...observation(c, amount === undefined ? "not_charged" : "metered", runId),
       actual_provider_micros: micros(amount ?? 0), billable: amount !== undefined });
-  const replay = async (c: Singleton): Promise<MonidAnswer> => {
-    const events = await tools.journal.history({ ...tools.key, call_id: c.call_id });
+  const replay = async (c: Singleton, original?: MonidAnswer): Promise<MonidAnswer> => {
+    const events = await tools.journal.history(c);
     const last = events.findLast(e => e.decision_id === c.decision_id && e.provider_request_id);
     if (last?.outcome === "accepted") {
       const id = last.provider_request_id!;
@@ -21,12 +20,12 @@ export function receipts(tools: DirectTools, paid: PaidBooking, client: ReturnTy
         if (amount !== null) {
           await decisionLedger(tools.runner, paid).amend?.(receipt(id).key, async () => amount ?? 0);
           await metered(c, id, amount);
-          await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal);
+          await flushDirect({ ...tools, key: c });
           return found;
         }
       }
     }
-    return { error: "This call already has a dispatch. It was not sent again.", ...(last && { runId: last.provider_request_id }) };
+    return original ?? { error: "This call already has a dispatch. It was not sent again.", ...(last && { runId: last.provider_request_id }) };
   };
   return { replay, metered, receipt, micros };
 }
@@ -45,7 +44,9 @@ export async function directMonid(tools: DirectTools, paid: PaidBooking, signal:
   let estimate: number | undefined;
   let probe: string | undefined;
   let refundable = false;
-  const beforeClaim: DirectTools["beforeClaim"] = async c => {
+  const beforeClaim: NonNullable<DirectTools["beforeClaim"]> = async (...args) => {
+    await tools.beforeClaim?.(...args);
+    const [c] = args;
     if (!("call_id" in c) || c.call_id !== call_id || c.input_digest !== action.input_digest) throw new DirectRefusal("call_conflict");
     if (pin !== null) {
       const fresh = await inspect();
@@ -109,7 +110,7 @@ export async function directMonid(tools: DirectTools, paid: PaidBooking, signal:
         }
         return result;
       }, replay, replace);
-      if (pending && !signal.aborted) return replay(pending);
+      if (pending && !signal.aborted) return replay(pending, answer);
       if (!replace && probe) continue;
       return answer;
     }
