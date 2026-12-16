@@ -169,8 +169,9 @@ export type ClaimBrowser = {
   close(id: string): Promise<void>;
   /** Where the agent's setting asks for it (computer.record), records session `id`'s screen through `watch` (its live
    *  view's, computer-record.ts browserWatch) until the caller stops it at the session's release, or the claim's release
-   *  stops it. Absent: nothing is recorded. */
-  readonly record?: (id: string, watch: RecordWatch) => Recording;
+   *  stops it. Absent: nothing is recorded. Only its stop is the caller's: a run's process gets it across the channel,
+   *  where record answers a promise (run-child-deps.ts recordHere makes a stop of it), and the claim keeps the rest. */
+  readonly record?: (id: string, watch: RecordWatch) => Pick<Recording, "stop">;
   /** The run's sessions of a lower claim epoch that this claim's sweep released as it opened (the janitor's releaseOlder:
    *  releaseOlderBrowsers, or a browser computer's releaseOlderClaims), by id, each with when that sweep answered (an ISO
    *  time): such a session ran until then at the latest. Absent where the sweep released none. */
@@ -529,8 +530,13 @@ export const APART_SHELL_NOTES: Readonly<Record<Exclude<ShellPlace, "computer">,
 });
 
 /** The host tools a run with its shell at `shell` gets, by name: the kernel registry's own list (hostToolDefs), never a
- *  second one: the file tools always, bash with a shell, the five background tools on a computer. */
-export const hostToolsOf = (shell: ShellPlace): string[] => hostToolDefs({ maxExecS: 600, shell }).map((def) => def.name);
+ *  second one: the file tools always, grep where the folder is on Archil in a region with its serverless calls
+ *  (`grep`, grepOn), bash with a shell, the five background tools on a computer. */
+export const hostToolsOf = (shell: ShellPlace, grep = false): string[] => hostToolDefs({ maxExecS: 600, shell, grep }).map((def) => def.name);
+
+/** Whether a run gets grep: its folder is on Archil (Mode 2) in a region that runs Archil's serverless calls (no
+ *  `noExec`: grep runs where exec does), and it is an agent's run, not a computer held with no agent. */
+export const grepOn = (mode: 1 | 2, noExec: string | undefined, agentless = false): boolean => mode === 2 && noExec === undefined && !agentless;
 
 /** The choice of no computer on a Mode 2 server whose Archil region has no serverless exec (shellPlaceOf's `noExec`):
  *  no shell, why, and the fix, in place of SHELL_NOTES.none, in its owner's words, not the infrastructure's. */
@@ -541,7 +547,7 @@ export const NO_EXEC_SHELL_NOTE = `No computer: the agent gets the file tools on
 export function shellChoiceOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">, noExec: string | undefined): { shell: ShellPlace; host_tools: string[]; shell_note?: string } {
   const shell = runShellOf(setting, mode, registry, noExec);
   const note = (): string => (setting.kind !== "none" ? APART_SHELL_NOTES[shell as Exclude<ShellPlace, "computer">] : shell === "none" && mode === 2 && noExec !== undefined ? NO_EXEC_SHELL_NOTE : SHELL_NOTES[shell as Exclude<ShellPlace, "computer">]);
-  return { shell, host_tools: hostToolsOf(shell), ...(shell === "computer" ? {} : { shell_note: note() }) };
+  return { shell, host_tools: hostToolsOf(shell, grepOn(mode, noExec)), ...(shell === "computer" ? {} : { shell_note: note() }) };
 }
 
 /** The server's default where an agent has no computer setting: in Mode 1 a sandbox on the first provider that binds a

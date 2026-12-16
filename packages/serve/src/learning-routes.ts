@@ -20,7 +20,8 @@ import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
 import { type ItemStatus, detailShown, filesView, type Learning, type LearningCompile, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
-import { isObject, unknownFields } from "./validate.js";
+import { unknownFields } from "./validate.js";
+import { bytesOf, jsonObjectOf } from "./http-body.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf } from "./run-launch.js";
@@ -291,26 +292,13 @@ export async function textBody(req: IncomingMessage, max: number): Promise<strin
   const type = String(req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
   const json = type === "application/json";
   if (!json && type !== "text/markdown" && type !== "text/plain") throw new ApiError("unsupported_media_type", "the body is the file's whole text: text/markdown or text/plain, or application/json {text}");
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size <= max) chunks.push(chunk as Buffer);
-  }
-  if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit: "max_body_bytes" } });
-  const raw = Buffer.concat(chunks);
+  const raw = await bytesOf(req, max);
   if (!json) {
     const text = raw.toString("utf8");
     if (!Buffer.from(text, "utf8").equals(raw)) throw invalid([{ field: "text", reason: "wrong_type", message: "the body is not UTF-8 text" }]);
     return text;
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(raw.toString("utf8") || "null");
-  } catch {
-    throw new ApiError("bad_request", "the body is not JSON");
-  }
-  if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
+  const value = jsonObjectOf(raw);
   const issues = unknownFields(value, BODY_FIELDS.putLearningCorrections);
   // A lone surrogate is no text: UTF-8 would carry it as U+FFFD, a text other than the one sent.
   if (typeof value.text !== "string" || /\p{Cs}/u.test(value.text)) issues.push({ field: "text", reason: value.text === undefined ? "missing" : "wrong_type", message: "text is the file's whole text" });

@@ -56,6 +56,17 @@ test("a model request that does not fit beside an open pending step is refused n
   assert.ok(after && !("refuse" in after), `fits once it settled: ${JSON.stringify(after)}`);
 });
 
+test("a lost claim before an estimated job's receipt keeps its hold without inventing a charge", async () => {
+  const store = memorySessionStore();
+  const open = async () => capOf(store, 5).tools(await store.open(cap.TOOL_SESSION));
+  await (await open()).admit({ ...job, pendingEstimate: true, holdUsd: 3 });
+  const next = await open();
+  assert.equal(next.spentUsd(), 3);
+  assert.equal(await next.amend("unrelated", () => 1), undefined);
+  assert.deepEqual((await turnsOf(store)).map(({ usd, awaitingCharge }) => [usd, awaitingCharge]), [[null, undefined]]);
+  assert.deepEqual(sessionSpendOf(await store.read(cap.TOOL_SESSION)).cost, { usd: null, soFarUsd: 0, unpriced: 1 });
+});
+
 test("a pending step a lost claim left open is booked at its hold by the next claim, under its own rule, a known cost, once", async () => {
   const store = memorySessionStore();
   const tools = await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION));

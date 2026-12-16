@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { becameAgentic, editToolsUnnamed } from "../agent-edits.js";
 import { type AgentEntry, editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import { attachment, typeOf } from "../file-types.js";
+import { abortOnClose } from "../http-reply.js";
 import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
@@ -54,8 +56,6 @@ interface TemplateCatalogDeps {
   hasMonidKey(): boolean;
   hasPublicUrl(): boolean;
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
-  editToolsUnnamed(body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean;
-  becameAgentic(entry: AgentEntry, definition: Json): boolean;
   agentWorkspace(id: string): Promise<string | null | undefined>;
   saveWarnings(revision: NewRevision, previous: RevisionRow | null, options: { toolsUnnamed: boolean; workspace: string | null; asker: "package" }): Promise<{ warnings: InputIssue[] }>;
   triggerUnavailable(kind: string): Promise<ApiError | undefined>;
@@ -68,7 +68,7 @@ export function templateCatalogRoutes({
   bodyOf, idempotent, applyTemplate, mayHoldSecrets,
   uploadBody, importPackage, deletePackage,
   registry, marketplace, harnesses, shellHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
-  updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
+  updateDefinition, agentWorkspace, saveWarnings, triggerUnavailable,
   twinsOf, linkOrigin, send,
 }: TemplateCatalogDeps) {
   /** Each package's computer list read against this server now, as a listing shows it (`computer_here`): what an apply
@@ -207,8 +207,7 @@ export function templateCatalogRoutes({
     // before they apply it. An upload's body carries the package's bytes (base64 among them), up to the import's own
     // limit (TEMPLATE_UPLOAD_BODY).
     const body = await uploadBody(req);
-    const done = new AbortController();
-    res.once("close", () => done.abort());
+    const done = abortOnClose(res);
     const imported = await importPackage(body, done.signal);
     const uploaded = imported.pkg.id.startsWith(UPLOAD_PREFIX);
     return send(res, imported.status, { ...packageDetail(imported.pkg, await computerHere([imported.pkg]), await tiersHere([imported.pkg])), publisher_trusted: imported.trusted, stored: imported.status === 201, replaced: imported.replaced, console_url: imported.status === 201 ? templateLink(linkOrigin(req), imported.pkg.id) : uploaded ? templatesLink(linkOrigin(req)) : templateInstallLink(linkOrigin(req), imported.pkg.origin?.source ?? imported.pkg.id) });

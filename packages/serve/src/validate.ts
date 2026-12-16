@@ -220,6 +220,15 @@ export function definitionBodyIssues(body: Json, { creating = true, harnesses }:
   return out;
 }
 
+/** Inline runs get their id and version from the external reference. */
+export function inlineDefinitionIssues(body: Json, harnesses: readonly string[]): InputIssue[] {
+  const { definition } = body;
+  return [
+    ...definitionBodyIssues(body, { harnesses }),
+    ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+  ];
+}
+
 /**
  * `{definition, skills?, note?}`, as `POST /agents` and `PUT .../definition` take it. `skills` are the revision's skill
  * files (absent on an edit: the current revision's); `note` says what the revision changes. Throws `422 input_invalid`

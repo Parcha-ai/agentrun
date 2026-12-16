@@ -20,7 +20,7 @@ import { permissionFrom } from "../tool-gate.js";
 import type { ToolSettingsOverStore } from "../tool-settings-store.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { checkDefinitionBody, definitionBodyIssues, isObject, type Json } from "../validate.js";
+import { checkDefinitionBody, inlineDefinitionIssues, isObject, type Json } from "../validate.js";
 import { externalIssues } from "./run-input.js";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -195,9 +195,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
       // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
       ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
-      ...definitionBodyIssues(given, { harnesses }),
-      // The agent's id is this server's, one per external reference, and its version is the reference's.
-      ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+      ...inlineDefinitionIssues(given, harnesses),
     ];
     if (issues.length) throw invalid(issues);
     const checked = checkDefinitionBody(given, { harnesses });

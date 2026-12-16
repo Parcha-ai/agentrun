@@ -521,8 +521,9 @@ export function createWeb(config: WebConfig): Web {
       // As they stand: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
       const spent = fees.lines();
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
-      // answers an error (searchInTurn), and its receipt still names the provider asked.
-      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult ? {} : unsifted(() => searchText(fitSearch(found)))) };
+      // answers an error (searchInTurn), and its receipt still names the provider its words name: the first the search's
+      // after emptied, else the first that found none.
+      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? (((tries.find(({ outcome, dropped }) => outcome === "empty" && dropped) ?? tries.find(({ outcome }) => outcome === "empty"))?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult ? {} : unsifted(() => searchText(fitSearch(found)))) };
       return { answer, receipt };
     },
     // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the
