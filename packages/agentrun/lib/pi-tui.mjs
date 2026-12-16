@@ -15,6 +15,8 @@ import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 /** Parses a tool call's arguments as they stream, so a call being written is drawn with what it has so far. */
 import { ToolCallArgumentsStream } from "@earendil-works/pi-ai";
+/** The words of a run's pause a person ends (the workspace out of credits, the run's spend cap), as the CLI says them. */
+import { capPause, dollars, fundsLine, fundsPaused, fundsPauseLines } from "./follow.mjs";
 
 /** The status key AgentRun's pane extension of pi says a session switch on (the server's runner/pi-pane-extension.ts
  *  SESSION_STATUS; pi.test.mjs holds the two equal): the TUI draws the session anew at it. */
@@ -47,6 +49,7 @@ const HELP = [
   "Enter sends; while a turn runs it steers it, Alt+Enter queues for after it. Esc stops the turn.",
   "!command runs a command in the agent's sandbox (!!command: kept out of the model's context).",
   "/model [id]  /thinking [level]  /compact [instructions]  /new  /resume  /tree  /name NAME  /quit",
+  "/raise-cap [USD] raises the run's spend cap (asks for it when not given): only when you ask, never by itself.",
   "Ctrl+O shows tools' whole output; Shift+Tab changes the thinking level; Ctrl+D leaves (the session goes on).",
 ].join("\n");
 
@@ -124,6 +127,7 @@ export function commandFor(text, { streaming = false, followUp = false } = {}) {
       case "model":
       case "thinking":
       case "help":
+      case "raise-cap":
         return { local: name, arg };
       case "quit":
       case "exit":
@@ -299,7 +303,7 @@ let themed = false;
  *  line, the editor or a dialog in its place, the footer), fed by `line` with each line of pi's RPC stream. `send`
  *  sends a command and resolves with its answer; `raw` sends a line that has none (a dialog's answer); `quit` leaves. */
 export class PiScreen {
-  constructor({ terminal, send, raw, quit, runId }) {
+  constructor({ terminal, send, raw, quit, runId, raiseCap }) {
     if (!themed) {
       P.initTheme(undefined, false);
       themed = true;
@@ -307,6 +311,13 @@ export class PiScreen {
     this.send = send;
     this.raw = raw;
     this.quit = quit;
+    this.runId = runId;
+    /** The raise of the run's cap the person asks for with /raise-cap: `(usd)` to `{ answer }` or `{ refused }`. */
+    this.raiseCap = raiseCap;
+    /** The pause a person ends that the run is in, as last read (runRead): "balance", "budget" or undefined; and for
+     *  "budget" its pending (the cap, what was spent, the suggested cap). */
+    this.paused = undefined;
+    this.cap = undefined;
     this.keys = new T.KeybindingsManager({ ...T.TUI_KEYBINDINGS, ...APP_KEYS });
     T.setKeybindings(this.keys);
     this.ui = new T.TuiMainScreen(terminal);
@@ -416,8 +427,52 @@ export class PiScreen {
   }
 
   drawStatus() {
-    this.status.setText(this.working ? DIM("Working. Esc stops the turn; Enter steers it.") : "");
+    this.status.setText(
+      this.paused === "balance" ? YELLOW("Paused: the workspace is out of credits. The run resumes by itself once it is funded.")
+        : this.paused === "budget" ? YELLOW(`Paused at the run's spend cap: /raise-cap ${capPause(this.runId, this.cap).suggested ?? "USD"} raises it.`)
+          : this.working ? DIM("Working. Esc stops the turn; Enter steers it.") : "",
+    );
     this.ui.requestRender();
+  }
+
+  /** A read of the run (pi.mjs reads it while the TUI is attached): a pause a person ends said once as it starts, in
+   *  the chat and on the status line, and the run's resume said once it goes on. Paused for funds (hosted's pending kind
+   *  balance), where to add them, and the TUI stays attached: the run resumes by itself once the workspace is funded.
+   *  At its spend cap (budget), what it spent of which cap and how to raise it: /raise-cap here, or the CLI's
+   *  raise-cap. Nothing here raises a cap or asks for one. */
+  runRead(run) {
+    const waiting = run?.status === "input_required";
+    const paused = fundsPaused(run) ? "balance" : waiting && run.pending?.kind === "budget" ? "budget" : undefined;
+    if (paused === this.paused) return;
+    const was = this.paused;
+    this.paused = paused;
+    this.cap = paused === "budget" ? run.pending : undefined;
+    if (paused === "balance") this.say(fundsPauseLines(this.runId, run.pending).map((line) => line.trim()).join("\n"), "warning");
+    else if (paused === "budget") {
+      const { spent, suggested, command, console } = capPause(this.runId, run.pending);
+      this.say(`Run ${this.runId} is paused at its spend cap${spent ? `: ${spent}` : ""}. Raise it with /raise-cap ${suggested ?? "USD"}${suggested === undefined ? "" : " (the suggested cap)"}, or \`${command}\`${console ? `, or in the console at ${console}` : ""}; it goes on from where it stopped.`, "warning");
+    } else if (was && !waiting && run?.status !== "paused") this.say(`Run ${this.runId} resumed.`);
+    this.drawStatus();
+  }
+
+  /** /raise-cap: the run's new cap, the person's own ask. With no cap given, a dialog asks for it, the suggested one (the
+   *  budget pause's) filled in. A cap that is not dollars above 0 is never sent. */
+  raise(arg) {
+    const command = `agentrun runs raise-cap ${this.runId} --max-cost-usd USD`;
+    if (!this.raiseCap) return this.say(`The cap is raised with \`${command}\`.`, "warning");
+    if (arg === undefined) {
+      const suggested = capPause(this.runId, this.cap).suggested;
+      const component = new P.ExtensionInputComponent("The run's new spend cap, in dollars", undefined, (value) => (this.closeDialog(component), value.trim() && this.raise(value.trim())), () => this.closeDialog(component), { tui: this.ui, ...(suggested === undefined ? {} : { initialValue: String(suggested) }) });
+      return this.dialog(component);
+    }
+    const usd = Number(arg);
+    if (!/^\d+(\.\d+)?$/.test(arg) || !(usd > 0)) return this.say(`/raise-cap ${arg}: dollars above 0.`, "error");
+    this.raiseCap(usd).then((raised) => {
+      const refused = raised?.refused;
+      if (refused) return this.say(fundsLine(refused, undefined, "then raise the cap again") ?? `The cap was not raised: ${refused.code}: ${refused.message}`, "error");
+      if (!raised?.answer) return this.say("The cap was not raised: the server did not answer.", "error");
+      this.say(`Cap raised to ${dollars(usd)}; the run goes on.`);
+    }, (error) => this.say(`The cap was not raised: ${error.message}`, "error"));
   }
 
   refreshStats() {
@@ -462,7 +517,8 @@ export class PiScreen {
   submit(text, followUp) {
     const asked = commandFor(text, { streaming: this.working, followUp });
     if (!asked) return;
-    if (this.link !== "attached" && asked.local !== "quit" && asked.local !== "help") {
+    // A raise of the cap goes to the server's API, not the session: it needs no attach.
+    if (this.link !== "attached" && asked.local !== "quit" && asked.local !== "help" && asked.local !== "raise-cap") {
       this.editor.setText(text);
       this.say("Not attached: the text stays in the editor until the session is back.", "warning");
       return;
@@ -472,6 +528,7 @@ export class PiScreen {
     if (asked.local === "help") return this.say(HELP);
     if (asked.local === "model") return this.pickModel(asked.arg);
     if (asked.local === "thinking") return this.pickThinking(asked.arg);
+    if (asked.local === "raise-cap") return this.raise(asked.arg);
     if (asked.bash) return this.runBash(asked.bash, asked.excludeFromContext);
     this.ask(asked.rpc, () => {
       if (asked.resync) this.attached();
@@ -797,9 +854,10 @@ export class PiScreen {
 /** The TUI on a pane's session at `url` (ws or wss, the attach route) with `token`, until the person leaves or `ended`
  *  resolves (the run's end). At the first attach alone, `open` "new" starts a new session before the screen is drawn,
  *  and "resume" opens pi's pick of an earlier one after; none draws the session as it is. `waitUp(say, signal)` waits until the session answers again (it wakes a parked pane), and
- *  throws when it never will; `say` hands it what to say meanwhile, and `signal` calls it off when the TUI ends. Resolves
- *  `{ left }`, `{ ended }`, or `{ failed }`. */
-export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerminal(), waitUp, ended, open: first }) {
+ *  throws when it never will; `say` hands it what to say meanwhile, and `signal` calls it off when the TUI ends.
+ *  `watchRun(watcher)` hands `watcher` each read of the run (PiScreen.runRead: a pause for funds or at the cap), and
+ *  `raiseCap(usd)` is /raise-cap's raise. Resolves `{ left }`, `{ ended }`, or `{ failed }`. */
+export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerminal(), waitUp, ended, open: first, watchRun, raiseCap }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -811,7 +869,8 @@ export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerm
     socket.send(JSON.stringify({ ...command, id }));
   });
   const raw = (command) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify(command));
-  const screen = new PiScreen({ terminal, send, raw, runId, quit: (why) => finished({ left: why }) });
+  const screen = new PiScreen({ terminal, send, raw, runId, raiseCap, quit: (why) => finished({ left: why }) });
+  watchRun?.((run) => screen.runRead(run));
   let leaving = false;
   const off = new AbortController();
   /** The WebSocket still opening, if any: a leave closes it, so none opens after with nobody to close it. */
