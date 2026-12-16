@@ -34,7 +34,9 @@ async function setup(t, name = "equality") {
   const options = {
     journal, runner, paid, read: async () => ({ ...cut }), now: () => clock.now, signal: new AbortController().signal,
     roomRevision: () => response(name).room_revision,
-    host: { async assessTool(c) { assessed.push(c); return assessment(name, c); } },
+    log() {},
+    host: { async assessTool(c) { assessed.push(c); return assessment(name, c); },
+      async toolOutcome() { throw new Error("receipt sink offline"); } },
   };
   const send = async (c) => { sent.push(c); return "submitted"; };
   return { store, file, options, sent, send, assessed, clock, cut, input, restart, reclaim };
