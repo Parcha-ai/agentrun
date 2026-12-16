@@ -30,6 +30,7 @@ async function deliver(tools: MediaTools, signal: AbortSignal) {
     await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal);
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof Error && "status" in error && error.status === 403) throw error;
     throw new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
   }
 }

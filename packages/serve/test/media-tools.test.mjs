@@ -392,3 +392,12 @@ test("a timeout and its proxy observation share a single uncertainty sequence", 
   await assert.rejects(f.run(), /unknown/);
   assert.equal(f.delivered.length, 1);
 });
+
+test("a terminal outcome denial fails closed with the original receipt intact", async t => {
+  const f = await fixture(t);
+  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status: 403, retryable: false });
+  f.tools.host.toolOutcome = async () => { throw denied; };
+  await assert.rejects(f.run(), error => error === denied);
+  assert.equal(f.sends.length, 1);
+  assert.equal((await f.tools.journal.pending(f.tools.key))[0].provider_request_id, "provider-01");
+});
