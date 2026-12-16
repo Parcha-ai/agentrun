@@ -1821,6 +1821,7 @@ const acrossClaims = async (t, { end = "crash", job = NANO_JOB, submitted = () =
   if (end === "release") await first.settleOpen();
   return reclaim(t, first, () => waitedReply(answer));
 };
+const reportedTurnsOf = async (records) => (await import("@parcha/agentrun-kernel")).reportedTurns(records).filter((row) => row.kind === "runner.turn" && !row.data.givenBack).map((row) => row.data);
 const recoveredKept = (t) => {
   const lines = [];
   t.mock.method(console, "error", (line) => { if (/fal_mcp_receipt_kept|fal_fractional_units_kept/.test(String(line))) lines.push(String(line).replace(/^at=\S+ /, "")); });
@@ -1864,6 +1865,27 @@ test("MCP, a claim change: a turbo-v2.5 job billed 1.2 of its 1 quoted unit stay
   await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
   near(next.spent(), 0.05, "its hold");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=units"]);
+});
+
+test("MCP, a claim change: a mixed batch's priced item is lowered by its receipt and its unpriced item is priced by its answer, each once", async (t) => {
+  const submitted = () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: NANO, request_id: "job-1", status: "submitted" }, { index: 1, endpoint_id: unknownJob.endpoint_id, request_id: "job-2", status: "submitted" }] });
+  const first = await setup(t, { runId: "jobs", capUsd: 8, run: submitted });
+  await first.call("submit_jobs", { requests: [{ ...NANO_JOB, index: 0 }, { ...unknownJob, index: 1 }] });
+  const next = await reclaim(t, first, () => waitedReply({ ...completedEntry("job-1", 1), billable_units: 1 }, { ...completedEntry("job-2", 0, 1), endpoint_id: unknownJob.endpoint_id, result: { usage: { cost: 0.9 } } }));
+  await next.call("wait_for_jobs", { request_ids: ["job-1", "job-2"] });
+  await next.call("wait_for_jobs", { request_ids: ["job-1", "job-2"] });
+  const turns = await reportedTurnsOf(await next.records());
+  assert.deepEqual(turns.map((turn) => turn.usd), [0.15, 0.9], "the priced item at 1 of its 2 images; the unpriced one at the cost fal reported");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 2, "one report each");
+});
+
+test("MCP, a claim change: the same fal request id answered in another run does not lower a priced job", async (t) => {
+  const first = await setup(t, { runId: "other", capUsd: 8, run: () => submittedReply("job-1") });
+  await first.call("submit_job", NANO_JOB);
+  const next = await reclaim(t, first, () => waitedReply({ ...completedEntry("job-1", 1), billable_units: 1 }));
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.3, "its hold");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
 });
 
 test("MCP: a job settled by its own answer at exactly its hold keeps no receipt, so a later claim's other answer changes nothing", async (t) => {

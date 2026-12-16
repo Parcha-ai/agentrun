@@ -199,3 +199,56 @@ test("an open step's remembered receipt carries its evidence to the next claim's
   const kept = row.awaiting.receipt;
   assert.deepEqual([kept.listedUsd, kept.listedUnit, kept.quotedUnits], [0.05, "1000 characters", 2]);
 });
+
+/** The receipt the MCP gateway keeps for a priced fal job a later claim may answer (custodyOf). */
+const CUSTODY = { key: "receipt", source: "fal-mcp", endpoint: "fal-ai/nano-banana-pro", ceilingUsd: 0.3, listedUsd: 0.15, listedUnit: "images", quotedUnits: 2 };
+/** A priced pending fal MCP job admitted at $0.30 and its receipt remembered, its claim then lost (no settle): the next claim. */
+async function leftOpen(receipt) {
+  const sessions = memorySessionStore();
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value), replaceIf: async (_, old, value) => row === old && Boolean(row = value) };
+  const claim = async (epoch) => {
+    const own = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, 10);
+    const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    return { own, paid, booking: own.over(paid) };
+  };
+  const first = await claim(1);
+  await first.booking.admit({ id: "job", name: "mcp:fal/submit_job", holdUsd: 0.3, basis: "quote", chargedBy: "fal", pending: true });
+  await first.booking.rememberCharge("job", receipt);
+  const written = JSON.stringify(row.open.job.receipt);
+  const next = await claim(2);
+  await next.own.spentUsd();
+  return { ...next, sessions, written, row: () => row };
+}
+
+test("a priced fal MCP job a lost claim left open: both ledgers keep its receipt as written beside its hold, and its report lowers both once", async () => {
+  const { booking, own, paid, sessions, written, row } = await leftOpen(CUSTODY);
+  assert.equal(written, JSON.stringify(CUSTODY), "the open step keeps the receipt byte for byte");
+  const kept = row().awaiting.receipt;
+  assert.deepEqual({ usd: kept.usd, ceilingUsd: kept.ceilingUsd, endpoint: kept.endpoint, listedUsd: kept.listedUsd, listedUnit: kept.listedUnit, quotedUnits: kept.quotedUnits }, { usd: 300_000, ceilingUsd: 0.3, endpoint: "fal-ai/nano-banana-pro", listedUsd: 0.15, listedUnit: "images", quotedUnits: 2 }, "the runner's ledger: its hold, its ceiling and its evidence");
+  const turn = (await sessions.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn").data;
+  assert.equal(JSON.stringify(turn.awaitingCharge), JSON.stringify(CUSTODY), "the run's ledger: the same receipt, byte for byte");
+  near(await own.spentUsd(), 0.3, "the runner's tally at its hold");
+  const asked = [];
+  near(await booking.amend("receipt", (...args) => (asked.push(args), 0.15)), 0.15, "lowered");
+  assert.deepEqual(asked.map(([, , ceiling, evidence]) => [ceiling, evidence?.endpoint, evidence?.quotedUnits]), [[0.3, "fal-ai/nano-banana-pro", 2]]);
+  near(await own.spentUsd(), 0.15, "the runner's tally");
+  near(paid.spentUsd(), 0.15, "the run's spend");
+  assert.equal(await booking.amend("receipt", () => assert.fail("asked again")), undefined, "a replay takes no second report");
+  near(await own.spentUsd(), 0.15, "still lowered once");
+  near(paid.spentUsd(), 0.15, "the run's spend, once");
+  assert.equal((await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 1, "one report");
+});
+
+for (const [why, receipt] of [
+  ["no source", (({ source: _s, ...rest }) => rest)(CUSTODY)],
+  ["another source", { ...CUSTODY, source: "browser" }],
+  ["no endpoint", (({ endpoint: _e, ...rest }) => rest)(CUSTODY)],
+  ["a ceiling other than its hold", { ...CUSTODY, ceilingUsd: 0.25 }],
+]) test(`a remembered receipt with a ceiling but ${why} is not kept by either ledger: the step stays at its hold and takes no report`, async () => {
+  const { booking, own, paid, row } = await leftOpen(receipt);
+  assert.equal(row().awaiting?.receipt, undefined, "the runner's ledger keeps no awaiting entry");
+  assert.equal(await booking.amend("receipt", () => assert.fail("asked")), undefined);
+  near(await own.spentUsd(), 0.3, "the runner's tally at its hold");
+  near(paid.spentUsd(), 0.3, "the run's spend at its hold");
+});
