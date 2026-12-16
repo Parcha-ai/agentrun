@@ -45,7 +45,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
@@ -951,6 +951,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     backend: "local",
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
+    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "unavailable" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -1715,7 +1716,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   /** `made` saying whether this server has its launch hook (features.launch_hook) and where its mail is (features.email,
    *  with the tools no mailbox here serves unavailable: emailHookTools), both of which its start fixes. */
-  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
+  const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
+  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
+    result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : made.page_guard.route },
+    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -5043,6 +5047,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await probe("bound");
   }
   attachLog("page_guard_config", caps.page_guard);
+  attachLog("result_guard_config", {
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    hook: options.launchHook ? "configured" : "absent",
+  });
+  if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {
+    attachLog("result_guard_no_judges", { mode: "gate", hook: "absent", level: "warn" });
+  }
   // The tool keys the server is started with, each checked once against its provider, in the background, once it
   // listens: a start that fails sends no check, and the start never waits on one. Capabilities are made again as each
   // answers (a refused one leaves its tools unavailable); close() aborts one still waiting. It never rejects.

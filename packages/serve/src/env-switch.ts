@@ -9,6 +9,13 @@ export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 /** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
+/** Operator mode for result moderation. */
+export function resultGuardFrom(env: NodeJS.ProcessEnv): "off" | "shadow" | "gate" {
+  const mode = env.AGENTRUN_RESULT_GUARD?.trim() || "shadow";
+  if (mode !== "off" && mode !== "shadow" && mode !== "gate") throw new TypeError("AGENTRUN_RESULT_GUARD must be off, shadow or gate");
+  return mode;
+}
+
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
   const mode = env.AGENTRUN_PAGE_GUARD?.trim() || "shadow";

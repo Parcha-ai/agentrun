@@ -151,6 +151,10 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    result_guard: {
+      mode: "off" | "shadow" | "gate";
+      injection: "off" | "direct" | "unavailable";
+    };
     page_guard: {
       mode: "off" | "warn" | "shadow" | "gate";
       route: "direct" | "unavailable";
