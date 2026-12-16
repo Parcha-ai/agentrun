@@ -635,6 +635,28 @@ test("(j) a real failed-draft recompile stop restarts after compile_after runs a
   assert.equal(revises3("f-run-1+").length, 1, "reopened round 2 on f-run-1 receives the restart revise");
   await w3.start("f-run-2", "Question 31");
   assert.deepEqual(w3.asks.get("f-run-2"), [], "round 2 on the stopped run already spent the restart revise: next run asks none");
+
+  // Case 4: legacy pre-upgrade failed-draft stop recorded under unrounded draftFailedDigest(runId) on round 2: must
+  // still exclude round 2's stop proposal so restart is not blocked, while counting any round-3 follow-up separately.
+  const { draftFailedDigest } = await import("../dist/runner/learning-end.js");
+  const { DRAFT_FAILED } = await import("../dist/learn/compile.js");
+  let refuseLegacy = false;
+  const w4 = await world(t, { learning: { compile_after: 5 }, prior: 5, landsRevision: () => refuseLegacy });
+  const revises4 = (id) => w4.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+  await w4.start("l-run-1", "Question 40");
+  const heldAt = new Date(Date.now() - 1000).toISOString();
+  await recordPromotion(w4.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: heldAt, decided: "hold", reason: "held", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, alone: 5, agreed: 0 } }, () => true);
+  // Simulate a legacy pre-upgrade round-2 stop: followUp writes round 2's proposal after a legacy unrounded stop record.
+  refuseLegacy = true;
+  await recordPromotion(w4.server.learning, "agent-1", { workflow: "answer", digest: draftFailedDigest("l-run-1"), at: new Date().toISOString(), decided: "hold", reason: `${DRAFT_FAILED}: no draft passed. It was the recompile, so it stops`, check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 2, n: 0, alone: 0, agreed: 0, agent_agreed: 0, of: [], stopped: true } }, () => true, { anyDigest: true });
+  const corrected4 = await learningCommit(learningOf(w4.server, "agent-1"), { runId: "owner-fix-4", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
+  assert.equal(corrected4.ok, true, JSON.stringify(corrected4));
+  // Round 2 writes the stop proposal on l-run-1 (matching legacy unrounded digest); a subsequent run must restart.
+  await w4.followUp("l-run-1", "Round 2 follow up.");
+  assert.equal(revises4("l-run-1+").length, 1, "round 2 proposal written after legacy stop record");
+  refuseLegacy = false;
+  await w4.start("l-run-2", "Question 41");
+  assert.ok(revises4("l-run-2").length > 0, "legacy round-2 unrounded stop proposal excluded so restart proceeds");
 });
 
 // Review on #3032 r4 (PRRT_kwDOUmdVMs64MQC-): the compile ask counts the agent's own completed runs before anything limits
