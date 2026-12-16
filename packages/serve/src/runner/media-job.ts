@@ -5,6 +5,7 @@ import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from
 import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
+import { lookupMedia, submitMedia, type MediaTools } from "../media-tools.js";
 import { MediaProblem } from "./media-failure.js";
 
 // `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
@@ -26,6 +27,7 @@ export interface MediaJob {
   input(): Promise<Record<string, unknown>>;
   gateway: Omit<FalJobDeps, "submitOnly" | "deadlineMs">;
   paid: PaidBooking;
+  tools?: MediaTools;
   capUsd?: number;
   signal: AbortSignal;
   prior?: MediaJobState;
@@ -46,8 +48,9 @@ function receiptOf(intent: Intent, value: unknown): MediaReceipt {
 
 // Receipt reads have no model or input to submit. A missing receipt, including on an older
 // gateway without the lookup route, can never prove the job was not made.
-async function reconcile(job: Pick<MediaJob, "gateway" | "signal">, intent: Intent): Promise<MediaReceipt> {
+async function reconcile(job: Pick<MediaJob, "gateway" | "signal" | "tools">, intent: Intent): Promise<MediaReceipt> {
   const { gateway, signal } = job;
+  if (job.tools) return receiptOf(intent, { ...intent, ...await lookupMedia(job.tools, intent.model, intent.step, signal) });
   try {
     const key = gateway.key?.();
     if (!key) throw new Error(UNKNOWN);
@@ -80,7 +83,7 @@ const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.m
 
 /** Before opening the cap (which books cut requests), finish an interrupted submit on
  *  its original tool turn. An already answered turn can never be settled a second time. */
-export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal">, state: MediaJobState): Promise<MediaReceipt | undefined> {
+export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal" | "tools">, state: MediaJobState): Promise<MediaReceipt | undefined> {
   const records = await writer.read();
   const { answered } = sessionSpendOf(records);
   const request = records.find((row) => row.kind === RUNNER_RECORDS.request &&
@@ -89,8 +92,8 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   if (typeof turn !== "number" || answered.has(turn)) return;
   const receipt = "request_id" in state ? receiptOf(state, state) : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
-  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd,
-    ...(receipt.usd === null ? awaiting(receipt) : {}),
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: job.tools ? 0 : receipt.usd,
+    ...(!job.tools && receipt.usd === null ? awaiting(receipt) : {}),
   }, { turn });
   await writer.sync();
   return receipt;
@@ -112,14 +115,19 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     await job.persist({ ...receipt, wakeAt, polls });
     return { state: "parked", wakeAt };
   };
+  if (job.tools && job.tools.key.run_id !== runId) throw new Error("Invalid media run binding.");
   if (prior && "request_id" in prior) {
-    const receipt = receiptOf(intent, prior);
+    const receipt = job.tools ? await reconcile(job, intent) : receiptOf(intent, prior);
+    if (receipt.request_id !== prior.request_id) throw new Error("Media receipt changed.");
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
       falJob({ model, request_id: receipt.request_id }, {
         ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
       }));
     signal.throwIfAborted();
+    // The result read can itself publish metering. Reconcile that evidence
+    // before moving past the step, using the original handle and decision.
+    if (job.tools && (answer.ok || !("pending" in answer))) await reconcile(job, intent);
     if (answer.ok) return { state: "complete", receipt, answer };
     // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
     if ("pending" in answer) return park({ ...receipt, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
@@ -131,6 +139,11 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     // by its kind alone, as its body can quote that input.
     if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: "model_input" });
     throw new Error("Media collection failed. The submitted job has a receipt and was not sent again.");
+  }
+  if (job.tools) {
+    if (!prior) await job.persist(intent);
+    const handle = await submitMedia(job.tools, model, step, job.input, job.paid, signal);
+    return park(receiptOf(intent, { ...intent, ...handle }), 0);
   }
   if (prior) return park(await reconcile(job, intent), 0);
 

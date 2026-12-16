@@ -146,7 +146,7 @@ test("receipt redelivery after a crash retains one credit and never pays for ano
   assert.deepEqual([f.preflights.length, f.sends.length], [1, 1]);
 });
 
-test("a stale source or a mismatched preflight cannot reach the submit callback", async t => {
+test("a mismatched preflight cannot reach the submit callback", async t => {
   const f = await fixture(t);
   const { preflight } = f.adapter;
   f.adapter.preflight = async (...args) => ({ ...await preflight(...args), call_id: "other" });
@@ -154,10 +154,69 @@ test("a stale source or a mismatched preflight cannot reach the submit callback"
   assert.deepEqual([f.assessments.length, f.sends.length], [0, 0]);
 });
 
-test("expiry after assessment retires the original decision without calling the proxy", async t => {
+test("a room revision change after assessment retires the original decision without calling the proxy", async t => {
   const f = await fixture(t);
   f.tools.roomRevision = () => 45;
   await assert.rejects(f.run(), /revision_changed/);
   assert.deepEqual([f.assessments.length, f.sends.length], [1, 0]);
   assert.equal(f.delivered[0].outcome, "unsent");
+});
+
+test("a durable accepted handle survives a failed lookup without a second submit", async t => {
+  const f = await fixture(t);
+  await f.run();
+  f.adapter.lookup = async () => { throw new Error("lost lookup"); };
+  assert.equal((await f.run()).state, "parked");
+  assert.equal(f.prior().request_id, "provider-01");
+  assert.equal(f.sends.length, 1);
+});
+
+test("a stale keyed submit can replace its terms once, only after a durable acknowledgment", async t => {
+  const f = await fixture(t);
+  const { dispatchTool } = f.adapter;
+  f.adapter.dispatchTool = async (c, d, signal) => {
+    const accepted = await dispatchTool(c, d, signal);
+    if (f.sends.length === 1) return [f.event(c, "stale_unsent")];
+    assert.deepEqual(f.delivered.map(r => r.outcome), ["unsent"]);
+    return accepted;
+  };
+  assert.equal((await f.run()).state, "parked");
+  assert.equal(f.sends.length, 2);
+  assert.notEqual(f.sends[0].quote_id, f.sends[1].quote_id);
+  assert.notEqual(f.sends[0].decision_id, f.sends[1].decision_id);
+  assert.equal(f.sends[0].call_id, f.sends[1].call_id);
+});
+
+test("a timeout publishes uncertainty before leaving the claim", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async () => { throw new Error("timeout"); };
+  await assert.rejects(f.run(), /timeout|unknown/);
+  assert.deepEqual(f.delivered.map(r => r.outcome), ["uncertain"]);
+  assert.equal(f.settlements.length, 0);
+});
+
+test("a different provider handle cannot replace an accepted media job on lookup", async t => {
+  const f = await fixture(t);
+  await f.run();
+  f.adapter.lookup = async c => [{ ...f.event(c, "accepted"), provider_request_id: "provider-02", record_id: "different" }];
+  await assert.rejects(f.run(), /receipt/);
+  assert.equal((await f.tools.journal.history(f.sends[0])).length, 1);
+});
+
+test("a stale quote cannot be reused after the first unsent proof", async t => {
+  const f = await fixture(t);
+  const { preflight } = f.adapter;
+  let item;
+  f.adapter.preflight = async (...args) => (item ??= await preflight(...args));
+  f.adapter.dispatchTool = async c => { f.sends.push(c); return [f.event(c, "stale_unsent")]; };
+  await assert.rejects(f.run(), /stale_quote/);
+  assert.equal(f.sends.length, 1);
+});
+
+test("an estimate cannot enter a keyed route that requires an exact price", async t => {
+  const f = await fixture(t);
+  const { preflight } = f.adapter;
+  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), estimated: true });
+  await assert.rejects(f.run(), /binding/);
+  assert.equal(f.sends.length, 0);
 });

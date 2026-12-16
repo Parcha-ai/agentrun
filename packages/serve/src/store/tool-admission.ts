@@ -205,6 +205,16 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
   }
 
   return {
+    // Resolve an existing intent before asking a pricer or touching live inputs.
+    lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
+      return locked(r, async tx => {
+        const id = "batch_id" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
+        const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+          ORDER BY generation DESC LIMIT 1`, ...key(r), id);
+        return row && decode(row);
+      }, true);
+    },
+
     begin(r: ToolRequest, read: ReadTurnLimits, replace?: string) {
       return locked(r, async (tx) => {
         const items = itemsOf(r);
@@ -330,7 +340,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions
           WHERE run_id = ? AND turn_id = ? AND decision_id = ?`, ...key(event), event.decision_id);
         requireThat(row);
-        const { candidate: c, state } = decode(row);
+        const { candidate: c, state, retired } = decode(row);
         const item = itemsOf(c).find((i) => i.call_id === event.call_id);
         requireThat(item && item.input_digest === event.input_digest && item.quote_id === event.quote_id
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
@@ -339,9 +349,20 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
         if (prior) return append(tx, event);
+        requireThat(!retired, "decision retired");
+        if (event.provider_request_id) {
+          const existing = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
+            WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
+          for (const row of existing) {
+            const old: Receipt = JSON.parse(row.event);
+            if (old.decision_id === event.decision_id && old.provider_request_id) {
+              requireThat(old.provider_request_id === event.provider_request_id, "tool receipt conflict");
+            }
+          }
+        }
         // Only the trusted final sender may attest non-execution after consuming a claim.
         if (event.outcome === "unsent") {
-          requireThat(!("items" in c) && (state === "ready" || state === "dispatching") && event.reason
+          requireThat(!("items" in c) && (state === "ready" || state === "dispatching" || state === "uncertain") && event.reason
             && event.billable === false, "unsent proof required");
           await setState(tx, c, "unsent");
         } else {

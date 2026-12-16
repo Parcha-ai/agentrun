@@ -22,7 +22,7 @@ export interface ToolHost {
   toolOutcome(event: Receipt, signal: AbortSignal): Promise<{ call_id: string; sequence: number }>;
 }
 
-interface Admission {
+export interface Admission {
   journal: ToolAdmissions;
   read: ReadTurnLimits;
   runner: RunnerLedger;
@@ -109,7 +109,7 @@ function retry(reason: string, proof: Receipt) {
   return { decision: "retry", reason, dispatch_state: "unsent", record_id: proof.record_id } as const;
 }
 
-type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>) => Promise<T>;
+type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>, decision: ToolDecision) => Promise<T>;
 
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;
@@ -157,7 +157,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     return { decision: { ...decision, dispatch_state: claim.state, replayed: true } };
   }
   try {
-    return { decision, result: await send(c, booking) };
+    return { decision, result: await send(c, booking, decision) };
   } catch (error) {
     const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
     for (const { call_id, input_digest, quote_id } of itemsOf(c)) {

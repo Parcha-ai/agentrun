@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 // A media run owns a normal claim and tool session. It never starts a model session.
 // Pending jobs return the claim to the runner's ordinary wake_at queue.
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -102,8 +103,14 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
     // Only a model matched by the host's authenticated exact lookup can be submitted.
     ...(settings?.only_listed ? {} : { find: async () => ({ found: true as const }) }),
   };
+  let tools: MediaHost["tools"];
+  if (launch.features?.tool_admission_v1) {
+    tools = await host.mediaTools?.(claim, launch, gateway);
+    if (!tools || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
+        !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
+  }
   const writer = await sessions.open(TOOL_SESSION);
-  const recovered = pending && await recoverMediaTurn(writer, { gateway, signal }, pending);
+  const recovered = pending && await recoverMediaTurn(writer, { gateway, signal, ...(tools ? { tools } : {}) }, pending);
   // Both normal and recovered settlements go through the same rated cap check. This
   // loop owns only the tool session. Even after an overrun, collect its accepted job.
   async function overrun() {
@@ -115,7 +122,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   }
   const paid = await cap.tools(writer, { flush: () => deps.flush() });
   return {
-    runId, signal, paid, gateway, cancelled, overrun, ...(recovered ? { recovered } : {}),
+    runId, signal, paid, gateway, cancelled, overrun, ...(tools ? { tools } : {}), ...(recovered ? { recovered } : {}),
     ...(launch.maxCostUsd !== undefined ? { capUsd: launch.maxCostUsd } : {}),
     async allow(call) {
       const current = await storeSettings(host.store);
