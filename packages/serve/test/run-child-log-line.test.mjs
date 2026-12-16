@@ -20,7 +20,7 @@ const CHANNEL = pathToFileURL(join(import.meta.dirname, "../dist/runner/run-chan
 /** A run's process that, at its loop's start, posts `posts` to its runner's log (each a string; {big: n}, a line of n
  *  characters of words; {object: file}, an object whose toString would write `file`; {array: true}, an array), or writes
  *  them to its own stderr or stdout ({stderr: text, times: n, then: text}, `text` n times and `then` after it;
- *  {stdout: text}), then ends once its runner has read them. */
+ *  {stdout: text}), with a pause of `ms` where a post is {sleep: ms}, then ends once its runner has read them. */
 const CHILD = `
 const net = require("node:net");
 (async () => {
@@ -33,6 +33,7 @@ const net = require("node:net");
     for (const post of posts) {
       if (post && post.stderr !== undefined) { process.stderr.write(post.stderr.repeat(post.times ?? 1) + (post.then ?? "")); continue; }
       if (post && post.stdout !== undefined) { process.stdout.write(post.stdout); continue; }
+      if (post && post.sleep !== undefined) { await new Promise((resolve) => setTimeout(resolve, post.sleep)); continue; }
       const line = typeof post === "string" ? post : post.big !== undefined ? "a long line ".repeat(Math.ceil(post.big / 12)).slice(0, post.big) : post.array ? [1, 2] : { toString: () => (require("node:fs").writeFileSync(post.object, "read"), "read") };
       channel.post("runner", "log", [line]);
     }
@@ -195,4 +196,14 @@ test("a run's long line on its stderr is written as its shown head and a note of
   assert.ok(long.endsWith(note), long.slice(-80));
   assert.equal(long.length, SHOWN_HEAD_CHARS + note.length);
   assert.deepEqual(await awaitLines(lines, ERR + "after"), [ERR + "after"]);
+});
+
+test("a run's output still waiting for room on the runner's log when the run has ended is let go, never written once there is room", { timeout: 60_000 }, async (t) => {
+  let open;
+  const shut = new Promise((resolve) => (open = resolve));
+  const { lines } = await logged(t, [{ stderr: "before the wait\n" }, { sleep: 500 }, { stderr: "after the wait\n" }], undefined, { logRoom: () => shut });
+  // The run has ended: its process's tree reaped. Room comes only now.
+  open();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(holding(lines, ERR), [ERR + "before the wait"], JSON.stringify(lines.slice(-5)));
 });

@@ -217,19 +217,28 @@ export function errLine(line: string, level: LineLevel | null = "info", run?: st
   if (level) ship(line, level, run);
 }
 
+/** Each stream's wait for room (errRoom): one at a time, however many writers wait on it. */
+const roomWaits = new WeakMap<NodeJS.WritableStream, Promise<void>>();
+
 /** Undefined when stderr can take more lines now; else a promise that resolves once it can: stderr is a pipe or a
  *  terminal (Node's stream, no file's queue) with LINE_QUEUE_BYTES or more of its lines unwritten, and it resolves when
- *  the stream drains or ends. A file's lines never wait: its queue drops and counts what does not fit (lineWriter). */
+ *  the stream drains or ends. Every writer that asks while it waits gets the same promise, so the stream holds one
+ *  wait's listeners alone. A file's lines never wait: its queue drops and counts what does not fit (lineWriter). */
 export function errRoom(stream: NodeJS.WriteStream = process.stderr): Promise<void> | undefined {
   if (stream === process.stderr && writerFor(2)) return undefined;
   if (stream.writableLength < LINE_QUEUE_BYTES || stream.destroyed) return undefined;
-  return new Promise((resolve) => {
+  const waiting = roomWaits.get(stream);
+  if (waiting) return waiting;
+  const wait = new Promise<void>((resolve) => {
     const done = () => {
       for (const event of ["drain", "close", "error"]) stream.off(event, done);
+      roomWaits.delete(stream);
       resolve();
     };
     for (const event of ["drain", "close", "error"]) stream.once(event, done);
   });
+  roomWaits.set(stream, wait);
+  return wait;
 }
 
 /** A line of the runner's log (`agentrun-serve runner: <line>`) on stderr, a log record at info, as errLine writes it

@@ -7,9 +7,10 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Writable } from "node:stream";
 import { test } from "node:test";
 
-const { lineWriter, runnerLine } = await import("../dist/line-out.js");
+const { errRoom, LINE_QUEUE_BYTES, lineWriter, runnerLine } = await import("../dist/line-out.js");
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
@@ -192,4 +193,19 @@ test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwrit
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("writers that wait on one stream share one wait, and its listeners are the one wait's", async () => {
+  const pending = [];
+  const stream = new Writable({ highWaterMark: 1, write: (chunk, encoding, done) => void pending.push(done) });
+  stream.write(Buffer.alloc(LINE_QUEUE_BYTES));
+  stream.write(Buffer.alloc(1));
+  const first = errRoom(stream);
+  assert.ok(first, "no room while the bound is unwritten");
+  for (let n = 0; n < 20; n++) assert.equal(errRoom(stream), first, "the same wait for every writer");
+  assert.equal(stream.listenerCount("drain"), 1);
+  while (pending.length) pending.shift()();
+  await first;
+  assert.equal(errRoom(stream), undefined, "room once it drains");
+  assert.equal(stream.listenerCount("drain"), 0, "its listeners gone with it");
 });

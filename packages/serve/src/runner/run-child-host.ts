@@ -1910,6 +1910,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   };
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
+  // Told once the run's process's tree is reaped: its output still waiting for the runner's log is let go then.
+  let outputEnded: AbortController | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
   /** The process's exit once it came (exited's), else undefined. */
   let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
@@ -2320,8 +2322,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           child = spawn(program!, rest, { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
           // What it writes to its stdout and stderr is the run's: each line on the runner's log as a line it posted is,
           // never written to the runner's own streams as it came.
+          outputEnded = new AbortController();
           for (const [stream, how] of [[child.stdout, " on stdout"], [child.stderr, " on stderr"]] as const) {
-            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()));
+            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()), outputEnded.signal);
           }
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
@@ -2541,6 +2544,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
               return false;
             });
+            outputEnded?.abort();
             await heldSide.release();
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
