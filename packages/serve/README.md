@@ -6021,8 +6021,13 @@ command's environment. Nothing persists past the command, and every token is rev
 
 **Limits.**
 
-- A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry
-  loses GitHub access. Start it again to give it a fresh token.
+- A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
+  past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
+  give it a fresh token.
+- A background process and a computer's shell op are given their entries counted from the call's own environment, not
+  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
+  revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
 - Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,

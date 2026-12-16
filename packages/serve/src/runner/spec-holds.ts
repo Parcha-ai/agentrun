@@ -141,10 +141,11 @@ export class SpecHolds {
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
     const { computer, archil, ws, scratch, keys, github } = this.#held;
-    // Nothing more asked of the operator, and every token it gave revoked, best effort, not waited on: a token lapses
-    // within the hour either way, and GitHub's answer never holds the release up.
-    void github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
     const log = this.#log;
+    // Nothing more asked of the operator, and every token it gave revoked, best effort: started first, beside the rest of
+    // the release, and waited on at its end (each revoke is bounded, operator-github.ts REVOKE_MS), so a runner that
+    // exits once its claims are let go has sent every revoke first.
+    const revoked = github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked).catch((error: unknown) => {
@@ -176,6 +177,7 @@ export class SpecHolds {
     await ws?.end().catch((error: unknown) => log(`the run's workspace end failed: ${words(error)}`));
     await scratch?.sweep().catch((error: unknown) => log(`the run's scratch folder could not be swept: ${words(error)}`));
     keys?.release();
+    await revoked;
     return failed ?? { kind: parkedHere ? "kept" : left ? "left" : computer ? "released" : "none" };
   }
 

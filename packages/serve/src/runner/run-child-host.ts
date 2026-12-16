@@ -1024,7 +1024,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // The run's operator tokens (launch.github, operator-github.ts): asked here for the run's process, each held in the
   // runner's redactor and carried for the run's journal, and each revoked at the claim's release.
   let operatorTokens: OperatorGithubTokens | undefined;
-  releases.push(() => operatorTokens?.release());
+  let operatorReleased = false;
+  releases.push(() => {
+    operatorReleased = true;
+    return operatorTokens?.release();
+  });
   /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
   let mountedFolder: Workspace | undefined;
   /** A folderless hold reads settings for placement, without claiming a disk. */
@@ -1262,7 +1266,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       };
     },
     githubToken: async () => {
-      if (launch.github !== GITHUB_OPERATOR) return undefined;
+      // None once the claim is let go: a process its runner could not reap asks for nothing more.
+      if (launch.github !== GITHUB_OPERATOR || operatorReleased) return undefined;
       operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
       return operatorTokens.current();
     },
