@@ -27,6 +27,9 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const MEANS = {
+  AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
+  AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
+  AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],

@@ -3524,7 +3524,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           "application/json": {
             schema: closedWith({ kind: HELD_KIND }, {
               provider: { type: "string", minLength: 1, description: "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks." },
-              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: HELD_IMAGE, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB, volumes: { ...VOLUMES, description: `${VOLUMES.description} A sandbox's alone. A start that names a volume a computer here mounted before starts on that volume's provider (a named \`provider\` that is another one, or volumes of two providers, is 422); one that names only new volumes takes the router's first pick alone, with no fallback, as its volumes are made there.` } }, description: "What the computer needs. Absent: any." },
+              needs: { type: "object", additionalProperties: false, properties: { gpu: { oneOf: [HELD_GPU, { type: "array", minItems: 1, items: HELD_GPU }], description: "One GPU request or an ordered list of alternatives. The first choice with an available provider wins." }, image: HELD_IMAGE, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB, volumes: { ...VOLUMES, description: `${VOLUMES.description} A sandbox's alone. A start that names a volume a computer here mounted before starts on that volume's provider (a named \`provider\` that is another one, or volumes of two providers, is 422); one that names only new volumes takes the router's first pick alone, with no fallback, as its volumes are made there.` } }, description: "What the computer needs. Absent: any." },
               prefer: { enum: [...PREFERS], default: "fast", description: "How the picks are ranked (GET /computers/providers)." },
               region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
               hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
@@ -5416,6 +5416,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    host_scope: {
+      ...closed({
+        source: { type: "string", pattern: EXTERNAL_NAME.source },
+        kind: { type: "string", pattern: EXTERNAL_NAME.source },
+        id: { type: "string", minLength: 1, maxLength: 255 },
+        version: { type: "string", minLength: 1, maxLength: 128 },
+      }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
+      "x-agentrun-serve": "hostscope/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -6173,6 +6182,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     priced: { type: ["boolean", "null"], description: "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.", "x-agentrun-serve": "pricing/1" },
   },
   Features: {
+    tool_admission_v1: { type: "boolean", enum: [true], description: "The server supports pre-dispatch tool admission.", "x-agentrun-serve": "tooladmission/1" },
+    live_usage_v1: { type: "boolean", enum: [true], description: "The server supports live run usage.", "x-agentrun-serve": "liveusage/1" },
+    turn_budget_v1: { type: "boolean", enum: [true], description: "The server supports per-turn budgets.", "x-agentrun-serve": "turnbudget/1" },
     archive: {
       type: "object", additionalProperties: false, required: ["agents", "runs", "list_param", "routes"],
       properties: { agents: { type: "boolean" }, runs: { type: "boolean" }, list_param: { type: "string" }, routes: { type: "array", items: { type: "string" } } },

@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
@@ -30,7 +30,7 @@ const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 export const MEDIA_REQUIRED = ["run_id", "input", "media_program", "model_key", "max_cost_usd"] as const;
 
 export const BODY_FIELDS = {
-  createMediaRun: [...MEDIA_REQUIRED, "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
+  createMediaRun: [...MEDIA_REQUIRED, "host_scope", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.

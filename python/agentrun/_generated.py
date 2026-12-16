@@ -1225,8 +1225,10 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
@@ -1461,6 +1463,7 @@ __all__ = [
     "StartHeldComputerBodyLimits",
     "StartHeldComputerBodyNeeds",
     "StartHeldComputerBodyNeedsGpu",
+    "StartHeldComputerBodyNeedsGpuItem",
     "StartHeldComputerBodyNeedsImage",
     "StartHeldComputerResponse",
     "StartHeldComputerResponseObject1",
@@ -5218,7 +5221,7 @@ class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
 
 
 class StartHeldComputerBodyNeeds(TypedDict, total=False):
-    gpu: StartHeldComputerBodyNeedsGpu
+    gpu: StartHeldComputerBodyNeedsGpu | list[StartHeldComputerBodyNeedsGpuItem]
     image: str | StartHeldComputerBodyNeedsImage
     isolation: Literal["container", "gvisor", "microvm", "vm", "machine"]
     size: str
@@ -5228,6 +5231,11 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
 
 
 class StartHeldComputerBodyNeedsGpu(TypedDict):
+    type: str
+    count: int
+
+
+class StartHeldComputerBodyNeedsGpuItem(TypedDict):
     type: str
     count: int
 
@@ -9627,6 +9635,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    host_scope: RunCreateInlineHostScope
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -9654,6 +9663,13 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
+
+
+class RunCreateInlineHostScope(TypedDict):
+    source: str
+    kind: str
+    id: str
+    version: str
 
 
 class RunCreateInlineMediaProgram(TypedDict):
@@ -10282,6 +10298,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    host_scope: RunCreateHostScope
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -10304,6 +10321,13 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
+
+
+class RunCreateHostScope(TypedDict):
+    source: str
+    kind: str
+    id: str
+    version: str
 
 
 class RunCreateMediaProgram(TypedDict):
@@ -10985,6 +11009,9 @@ class _FeaturesRequired(TypedDict):
 
 
 class Features(_FeaturesRequired, total=False):
+    tool_admission_v1: Literal[True]
+    live_usage_v1: Literal[True]
+    turn_budget_v1: Literal[True]
     archive: FeaturesArchive
     thinking: list[str]
     learning: Literal["on", "off"]
