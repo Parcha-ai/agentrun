@@ -69,7 +69,11 @@ test("a $0 give-back that landed and then answered refused, retried: the runner'
   const { at: _second, ...extra } = turns[1];
   assert.deepEqual(extra, landed, "the extra record is the same but for when it was written: same turn, $0, given back");
   assert.deepEqual([turns[0].usd, turns[0].givenBack], [0, true]);
-  assert.equal(sessionSpendOf(records).spentUsd, 0, "the session's readers count the turn once, at $0");
+  const spend = sessionSpendOf(records);
+  assert.equal(spend.spentUsd, 0, "the session's readers count the turn once, at $0");
+  // A $0 turn counted twice leaves the sum at $0, so the count is pinned on its own.
+  assert.deepEqual(spend.figures.map((figure) => figure.usd), [0], "one figure for the turn, not one per record");
+  assert.equal(spend.answered.size, 1, "the turn is answered once");
 
   // And the booking admits again.
   await booking.admit(NEXT);
