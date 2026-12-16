@@ -619,6 +619,8 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
   }
   const interrupted = await state();
   assert.equal(interrupted.indisvalid, false);
+  const priorBuild = indexed.slice(0, -1);
+  assert.equal((await planMigrations(conn, schema, priorBuild)).rollback, undefined);
   await holder.query("BEGIN; LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE");
   try {
     const short = migrationLimits({ [lockEnv]: "150" });
@@ -640,6 +642,7 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
   await run();
   const built = await state();
   assert.equal(built.indisvalid, true);
+  assert.equal((await planMigrations(conn, schema, priorBuild)).rollback.compatible, true);
   assert.equal((await writer.query("SELECT schema_version FROM store_meta")).rows[0].schema_version, bySlot.version);
   await run();
   assert.deepEqual(told, [[bySlot], []]);
@@ -657,6 +660,7 @@ test("a valid build without its ledger entry is verified on retry, with the orig
   const before = await snapshot(conn, schema);
   const plan = await planMigrations(conn, schema, indexed);
   assert.equal(plan.version, jobs.version);
+  assert.equal((await planMigrations(conn, schema, indexed.slice(0, -1))).rollback, undefined);
   assert.deepEqual(plan.sql, [{ file: String(bySlot.version).padStart(4, "0") + "_by_slot.sql", sql: indexSql, sha256: bySlot.sha256 }]);
   for (const change of ["jobs (id, slot)", "runs (id)"]) {
     const other = migration(bySlot.version, "other", indexSql.replace("jobs (slot, id)", change));
@@ -672,6 +676,10 @@ test("a valid build without its ledger entry is verified on retry, with the orig
   assert.equal(after.ledgerSha256, plan.buildSha256);
   assert.deepEqual(after.pending, []);
   assert.equal(after.runnerFloor, plan.runnerFloor);
+  const previous = await planMigrations(conn, schema, indexed.slice(0, -1));
+  assert.deepEqual(previous.rollback, {
+    formatVersion: 1, compatible: true, prefixSha256: plan.ledgerSha256, verifiedLedgerSha256: plan.buildSha256,
+  });
 });
 
 test("lint and preflight precede a concurrent build, and a failed ordinary suffix rolls back as a batch", pgOnly, async (t) => {
@@ -781,6 +789,30 @@ test("failed index and cleanup retain every cause and require discarding the con
     assert.equal(uncertain.cause.errors[1], restore);
     return true;
   });
+});
+
+test("an interrupted prefix retries validation before the index even when only the index remains", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  await migrate(conn, schema, at, shipped.slice(0, 45));
+  await validateChecks(conn, schema);
+  const files = [...shipped.slice(0, 46), byEpoch];
+  const first = await connect();
+  const interrupted = track(first, async (sql, params) => {
+    const result = await first.query(sql, params);
+    if (sql === "COMMIT") await first.end();
+    return result;
+  });
+  await assert.rejects(migrate(interrupted, schema, at, files), { name: "SetupTransactionUncertain" });
+  const plan = await planMigrations(conn, schema, files);
+  assert.deepEqual(plan.pending, ["0047_runs_by_epoch.sql"]);
+  assert.deepEqual(plan.validationPending, [{ table: "runners", name: "runners_relay_pair" }]);
+  const retry = track(conn);
+  await migrate(retry, schema, at, files);
+  const validation = retry.queries.findIndex(q => q.includes('VALIDATE CONSTRAINT "runners_relay_pair"'));
+  assert.ok(validation >= 0 && validation < retry.queries.findIndex(q => q.startsWith("CREATE INDEX CONCURRENTLY")));
+  const after = await planMigrations(conn, schema, files);
+  assert.deepEqual(after.validationPending, []);
+  assert.equal(after.ledgerSha256, plan.buildSha256);
 });
 
 test("a validation failure stops the next index even on a retry with no preceding files", pgOnly, async (t) => {

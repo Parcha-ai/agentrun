@@ -19,6 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor } from "../store.js";
 import { buildIndex, concurrentIndex, indexState } from "./concurrent-index.js";
 import { answered, ROLLBACK_ANSWER_MS, SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
+import { rollbackEvidence } from "./migration-rollback.js";
 import { findings } from "./migration-policy.js";
 import { cleanupFailure, exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
@@ -269,9 +270,10 @@ export async function ledgerOf(client: Pick<pg.ClientBase, "query">, schema: str
   };
 }
 
-/** Check for a pre-floor ledger before reading its marks. A missing-column error aborts a plan's transaction. */
-export async function hasRunnerMarks(client: pg.ClientBase, schema: string): Promise<boolean> {
-  return (await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'runners_breaking'", [schema])).rowCount !== 0;
+/** Check the ledger before reading optional columns. A missing-column error aborts a plan's transaction. */
+export async function ledgerColumns(client: pg.ClientBase, schema: string): Promise<Set<string>> {
+  const { rows } = await client.query("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'schema_migrations'", [schema]);
+  return new Set(rows.map(row => row.column_name));
 }
 
 /** Pending files in words: each named, or the first and the last and how many when there are more than PENDING_NAMED. */
@@ -362,8 +364,9 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
     await client.query(`SET LOCAL search_path TO ${schema}`);
     if (!ledger) await client.query("CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)");
     // Only take the ledger's ALTER lock if the column is missing. Runners read their floor from this ledger.
-    const marked = ledger && await hasRunnerMarks(client, schema);
-    if (!marked) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
+    const columns = ledger ? await ledgerColumns(client, schema) : undefined;
+    if (!columns?.has("runners_breaking")) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
+    if (pending.length && !columns?.has("rollback_evidence")) await client.query("ALTER TABLE schema_migrations ADD COLUMN rollback_evidence TEXT");
     if (warn && top !== null && pending.length > 0) {
       const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
       if (breaking.length > 0) {
@@ -379,8 +382,9 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
   }
 
   const record = (m: Migration) => client.query(
-    `INSERT INTO ${schema}.schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)`,
-    [m.version, m.name, m.sha256, at, m.breaking ?? marksBreaking(m.sql)]);
+    `INSERT INTO ${schema}.schema_migrations (version, name, sha256, applied_at, runners_breaking, rollback_evidence) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [m.version, m.name, m.sha256, at, m.breaking ?? marksBreaking(m.sql),
+      m.version > LAST_BEFORE_COMPATIBLE ? rollbackEvidence(m, migrations, VALIDATED_AT_OPEN) : null]);
 
   // Keep ordinary files together. Before committing the first prefix, take the same lock at
   // session scope too. Even a migrator using only the old transaction lock must wait throughout.

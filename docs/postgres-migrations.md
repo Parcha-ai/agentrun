@@ -79,6 +79,34 @@ The runner reuses a matching valid index and drops a matching invalid index conc
 A different definition under the same name stops the migration. Resolve the conflict before retrying.
 Keep other schema changes under the migration lock so they cannot replace an index during repair.
 
+## Check an application rollback
+
+Run the target build's `migrate --plan --json` against the newer store. A successful exit alone says nothing
+about rollback compatibility. On a proven path the version 1 plan keeps the later version numbers in `unknown`
+and adds `rollback` with `formatVersion: 1`, `compatible: true` and two [ordered digests](../deploy/README.md).
+Require `prefixSha256` to equal `buildSha256` and `verifiedLedgerSha256` to equal `ledgerSha256`. Treat a missing
+or unrecognized proof as unknown. Planning reads one snapshot and leaves the database in place.
+
+The applying build records its file digest through each eligible version and its registered validation targets
+in the same ledger insert. No older row is backfilled. The planner checks the exact prefix, every intervening
+record against the live ledger, the runner floor and the presence and validation of all required constraints,
+including ones the target build has never seen. The checksum detects accidental changes. As with migration
+hashes, this assumes a trusted ledger writer.
+
+Plain table and column additions need no declaration. The exact `store_meta` version update can accompany
+them. A [concurrent non-unique index](#build-an-index) without a preflight also qualifies after the runner
+verifies it and records the file. A companion preflight leaves rollback unproven for an index file because
+the index header must come first.
+
+A registered `CHECK` or foreign key added `NOT VALID` with the replay guard from 0046 needs explicit
+review, as does a companion preflight. Only a literal refusal like `SELECT 'missing id' AS refusal FROM runs
+WHERE id IS NULL LIMIT 1` or the paired NULL comparison in 0046 qualifies. Other queries, including function
+calls, leave rollback unproven. Put `-- rollback: compatible` on the first nonblank line of the migration
+only after reviewing the preflight and every older writer allowed by the runner floor.
+Leave it out when that guarantee is unavailable. No declaration can authorize a contract, data rewrite,
+arbitrary procedural code or other unrecognized statement. Such a file interrupts the proof even if later changes
+are additive. The usual forward migration policy still applies.
+
 ## Review each file
 
 1. Name the file `NNNN_name.sql`. Add it to [the migration directory](../packages/serve/src/store/postgres/migrations/).

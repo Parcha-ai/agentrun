@@ -21,16 +21,16 @@
 // upgrades it at its start: store/open.ts). With --json, exit 3 if final validation remains, even on a retry with no
 // pending files. Unvalidated checks before a concurrent index stop that migration (exit 1).
 // The server with AGENTRUN_MIGRATE=off never retries validation.
-import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import type pg from "pg";
 import { concurrentIndex, indexState } from "./postgres/concurrent-index.js";
 import { SCHEMA_NAME, STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
 import {
-  type AppliedRow, fileOf, hasRunnerMarks, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings,
-  migrationsIn, newerSchemaWords, pendingValidations, pendingWords, placeOf, runnerFloorOf, validateChecks,
+  fileOf, LAST_BEFORE_COMPATIBLE, ledgerColumns, ledgerOf, migrate, type Migration, migrationFindings,
+  migrationsIn, newerSchemaWords, pendingValidations, pendingWords, placeOf, runnerFloorOf, VALIDATED_AT_OPEN, validateChecks,
 } from "./postgres/migrate.js";
 import { migrationLimits, type MigrationLimits } from "./postgres/migration-limits.js";
+import { digest, verifyRollback, type Rollback } from "./postgres/migration-rollback.js";
 import { storeTarget } from "./open.js";
 
 /** What `migrate --plan` found: the schema's version beside this build's, what is pending, and what would refuse it. */
@@ -42,6 +42,7 @@ export interface MigrationPlan {
   readonly runnerFloor: number | null;
   readonly ledgerSha256: string;
   readonly buildSha256: string;
+  readonly rollback?: Rollback;
   readonly validationPending: readonly { readonly table: string; readonly name: string }[];
   /** SQL for a passing plan only, in application order. */
   readonly sql: readonly { readonly file: string; readonly sha256: string; readonly sql: string }[];
@@ -60,12 +61,6 @@ export interface MigrationPlan {
   readonly beforeCompatible: readonly string[];
 }
 
-// The same bytes for a build and its fully applied ledger. pg reads BIGINT as a string by default.
-function digest(files: readonly AppliedRow[]): string {
-  const tuples = files.map(({ version, name, sha256 }) => [Number(version), name, sha256]);
-  return createHash("sha256").update(JSON.stringify(tuples)).digest("hex");
-}
-
 /** The plan for `schema` on `client`, in one READ ONLY transaction rolled back at its end: nothing is written, whatever a
  *  check's text says. Postgres refuses a write in it (25006); each check goes as one statement on the extended protocol,
  *  so a COMMIT and a write after it in one check are refused together (42601), and a check that is a COMMIT alone ends
@@ -78,8 +73,11 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
   try {
     await client.query("SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)", [String(limits.lock), String(limits.statement)]);
     const { top, pending, unknown, applied } = await ledgerOf(client, schema, migrations);
-    const runnerFloor = top !== null && await hasRunnerMarks(client, schema) ? (await runnerFloorOf(client, schema)).runnerFloor : top;
+    const columns = top === null ? undefined : await ledgerColumns(client, schema);
+    const runnerFloor = columns?.has("runners_breaking") ? (await runnerFloorOf(client, schema)).runnerFloor : top;
     const validationPending = await pendingValidations(client, schema);
+    const rollback = unknown.length && columns?.has("rollback_evidence") && runnerFloor !== null && runnerFloor <= build && !validationPending.length
+      ? await verifyRollback(client, schema, applied, migrations, VALIDATED_AT_OPEN) : undefined;
     const refusals: { file: string; refusal: string }[] = [];
     const unchecked: { file: string; why: string }[] = [];
     // The migration policy migrate applies before any pending SQL (migrationFindings): each finding a refusal of its file.
@@ -119,6 +117,7 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
     return {
       version: top, build, runnerFloor, ledgerSha256: digest(applied), buildSha256: digest(migrations),
       pending: pending.map(fileOf), sql, unknown, refusals, unchecked, skipped, beforeCompatible, validationPending,
+      ...(rollback && { rollback }),
     };
   } finally {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -134,6 +133,7 @@ function jsonPlan(plan: MigrationPlan) {
     unknown: plan.unknown.map((_, i) => plan.build + i + 1), beforeCompatible: plan.beforeCompatible,
     refusals: plan.refusals.map(({ file }) => file), unchecked: plan.unchecked.map(({ file }) => file),
     skipped: plan.skipped, validationPending: plan.validationPending,
+    ...(plan.rollback && { rollback: plan.rollback }),
   };
 }
 
