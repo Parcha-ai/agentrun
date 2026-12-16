@@ -84,7 +84,7 @@ func TestParsePaneListen(t *testing.T) {
 		args []string
 		said string
 	}{
-		{[]string{"--parent", "1", "--listen", "1", "--", "/bin/true"}, "--listen needs --network-only"},
+		{[]string{"--parent", "1", "--listen", "0", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 		{[]string{"--network-only", "--parent", "1", "--listen", "0", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 		{[]string{"--network-only", "--parent", "1", "--listen", "9", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 	} {
@@ -92,6 +92,10 @@ func TestParsePaneListen(t *testing.T) {
 		if _, _, code := parsePane(c.args, &stderr); code != exitRefused || !strings.Contains(stderr.String(), c.said) {
 			t.Errorf("%q: %d %q; want %q", c.args, code, stderr.String(), c.said)
 		}
+	}
+	full, _, status := parsePane([]string{"--parent", "7", "--listen", "2", "--read", "/bin", "--write", "/work", "--", "/bin/cli"}, io.Discard)
+	if status != 0 || full.networkOnly || full.listens != 2 || fmt.Sprint(full.reads) != "[/bin]" || fmt.Sprint(full.writes) != "[/work]" {
+		t.Errorf("tiered --listen 2: %+v %d", full, status)
 	}
 	p, program, code := parsePane([]string{"--network-only", "--parent", "7", "--listen", "2", "--", "/bin/cli"}, io.Discard)
 	if code != 0 || !p.networkOnly || p.listens != 2 || fmt.Sprint(program) != "[/bin/cli]" {
@@ -108,8 +112,10 @@ func TestChildHandoverListening(t *testing.T) {
 		{[]string{"--network-only", "3", "--listening", "--", "/bin/cli"}, netListening, true},
 		{[]string{"--network-only", "3", "--", "/bin/cli"}, netOnly, true},
 		{[]string{"--sockets", "3", "--", "/bin/cli"}, netHeld, true},
-		{[]string{"--sockets", "3", "--listening", "--", "/bin/cli"}, 0, false},
+		{[]string{"--sockets", "3", "--listening", "--", "/bin/cli"}, netHeldListening, true},
 		{[]string{"--network-only", "3", "--listening", "/bin/cli"}, 0, false},
+		{[]string{"--sockets", "3", "--listening", "/bin/cli"}, 0, false},
+		{[]string{"--port-rule", "--listening", "--", "/bin/cli"}, 0, false},
 	} {
 		fd, net, program, ok := childHandover(c.args)
 		if ok != c.ok || (ok && (fd != 3 || net != c.net || fmt.Sprint(program) != "[/bin/cli]")) {

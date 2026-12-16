@@ -30,6 +30,7 @@ import { voiceSeconds } from "./media-duration.js";
 import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
+import { FIT_TOLERANCE } from "./cap.js";
 import { RATE_TABLES } from "./fal-rate-tables.js";
 import { isGatewayPath } from "./mcp-probe.js";
 import { errLine } from "./line-out.js";
@@ -2851,7 +2852,7 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
  *  for the cap alone, never a charge: it is booked at the cost fal reports ($0 included), else, for "auto", at the length
  *  its output states (book), else at the units fal billed priced within `limits` (estimatedUnitsUsd), else unknown, absorbed
  *  at the run's end (estimatedJobCharge). */
-type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
+type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; listedUsd?: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
 /** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
@@ -2909,6 +2910,56 @@ export function deliveredFalCost(units: unknown, unitUsd: number | undefined, ce
   return Number.isFinite(usd) ? Math.min(usd, ceilingUsd) : undefined;
 }
 
+/** fal's ElevenLabs Turbo v2.5 text to speech: billed per 1000 characters at $0.05, and the one model whose units fal
+ *  states as a fraction of its unit (34 characters: 0.034) that a known charge is lowered to (fractionalFalCost). */
+export const FAL_FRACTION_ENDPOINT = "fal-ai/elevenlabs/tts/turbo-v2.5";
+const FAL_FRACTION_UNIT = "1000 characters";
+const FAL_FRACTION_RATE_MICROS = 50_000;
+/** Units as fal states a fraction of them: digits, a point and digits, nothing else (no sign, exponent or comma). */
+const FRACTION_UNITS = /^[0-9]{1,20}\.[0-9]{1,20}$/;
+/** Why a job's fractional units left its charge as it was (fractionalFalCost), the reason its counted line names. */
+export type FalFractionKept = "no_evidence" | "unit" | "pin_mismatch" | "units";
+
+/** `usd` in whole micro-dollars, where it is one to within float noise (FIT_TOLERANCE); none otherwise. $0.0500001 is
+ *  50000.1 micro-dollars and is none, before any rounding could make it $0.05. */
+const exactMicros = (usd: unknown): number | undefined => {
+  if (!positive(usd)) return;
+  const x = usd * 1e6;
+  const whole = Math.round(x);
+  return Number.isSafeInteger(whole) && Math.abs(x - whole) <= FIT_TOLERANCE * 1e6 ? whole : undefined;
+};
+
+/** The fractional units fal stated for a job (`said`: its billable-units header, or an MCP reply's number written as
+ *  JavaScript writes it) when they read as FRACTION_UNITS; none for any other figure. */
+export function falFractionSaid(said: unknown): string | undefined {
+  const text = typeof said === "number" && Number.isFinite(said) ? String(said) : typeof said === "string" ? said.trim() : undefined;
+  return text !== undefined && FRACTION_UNITS.test(text) ? text : undefined;
+}
+
+/** What a FAL_FRACTION_ENDPOINT job charged `ceilingUsd` costs at the fractional units fal billed it (`said`,
+ *  falFractionSaid's), judged by the evidence its receipt kept from the quote it was charged at (ChargeEvidence, read at
+ *  its submit; a price read later is never evidence). Lowered only where all hold: that endpoint, fal's listed rate in
+ *  FAL_FRACTION_UNIT at exactly FAL_FRACTION_RATE_MICROS, whole quoted units, a charge of exactly those units at that
+ *  rate, and 0 < units billed < units quoted; then `{ usd }`, the charge × billed / quoted to the micro-dollar, always
+ *  below the charge. `{ kept }` with the first that fails; none for another model, or units that are no fraction. */
+export function fractionalFalCost(model: string | undefined, said: string | undefined, ceilingUsd: number, evidence?: { listedUsd: number; listedUnit: string; quotedUnits: number }): { usd: number } | { kept: FalFractionKept } | undefined {
+  if (model !== FAL_FRACTION_ENDPOINT || said === undefined || !FRACTION_UNITS.test(said)) return;
+  if (!evidence) return { kept: "no_evidence" };
+  if (evidence.listedUnit !== FAL_FRACTION_UNIT) return { kept: "unit" };
+  const quoted = evidence.quotedUnits;
+  const charged = exactMicros(ceilingUsd);
+  if (exactMicros(evidence.listedUsd) !== FAL_FRACTION_RATE_MICROS || !Number.isSafeInteger(quoted) || quoted < 1 || charged !== quoted * FAL_FRACTION_RATE_MICROS) return { kept: "pin_mismatch" };
+  const billed = Number(said);
+  if (!(billed > 0 && billed < quoted)) return { kept: "units" };
+  return { usd: Math.round((charged * billed) / quoted) / 1e6 };
+}
+
+/** One counted line for a FAL_FRACTION_ENDPOINT job whose fractional units left its charge as it was, and why. Never
+ *  its input, its figures or anything fal said. */
+export function logFalFractionKept(run: string | undefined, route: "gateway" | "direct" | "mcp", reason: FalFractionKept): void {
+  errLine(logLine("fal_fractional_units_kept", { run: run ?? "unknown", route, endpoint: FAL_FRACTION_ENDPOINT, reason }), "info", run);
+}
+
 export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
   if (item.status !== "completed") return;
   const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
@@ -2922,8 +2973,9 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
  *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. One held at an estimated length
- *  (Priced.estimated) is booked by estimatedJobCharge. `unpriced`: told why an estimated job's units priced nothing. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown, unpriced?: (why: EstimatedUnitsUnpriced) => void): number | null {
+ *  (Priced.estimated) is booked by estimatedJobCharge, before any fractional-units judgment. `onKept`: told why a job's
+ *  fractional units left it at its charge. `unpriced`: told why an estimated job's units priced nothing. */
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimatedUnitsUnpriced) => void): number | null {
   if ("holdUsd" in quote && quote.estimated) return estimatedJobCharge(quote, item, unpriced);
   const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
@@ -2937,6 +2989,15 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, unpriced?: (why: E
   if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (item.status === "completed") {
+    // Fractional units on FAL_FRACTION_ENDPOINT, judged by this job's own quote (its submit's read, held here since).
+    if ("holdUsd" in quote && !quote.admissionOnly) {
+      // A reply states its units as a JSON number: only a number is read (the text "0.034" is not one).
+      const stated = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
+      const said = typeof stated === "number" ? falFractionSaid(stated) : undefined;
+      const judged = fractionalFalCost(quote.job.endpoint, said, quote.holdUsd, quote.listedUsd === undefined || pinnedUnits(quote) === undefined ? undefined : { listedUsd: quote.listedUsd, listedUnit: quote.unit, quotedUnits: quote.units });
+      if (judged && "usd" in judged) return judged.usd;
+      if (judged) onKept?.(judged.kept);
+    }
     const cost = reportedJobCost(item, quote.unitUsd);
     if (cost !== undefined) return cost;
   }
@@ -3380,7 +3441,9 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
   const { rated, drift } = ratedOf(endpoint, price, rate);
   const words = [`fal's price for ${endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
-  return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
+  // fal's listed rate as read (`listedUsd`), apart from the rate the job is held at: a receipt's evidence is the price
+  // read, never one worked out from it.
+  return { job, holdUsd: micro(rated * units.units), unitPrice: rated, listedUsd: price.unitPrice, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
 
 /** The image URLs `input` names in each of `fields` (a URL, or a list of them; none where it leaves one out), or why
@@ -3540,6 +3603,9 @@ function errorWordsOf(answer: Record<string, unknown>): string | undefined {
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
 export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false, verifiedUnits = FAL_VERIFIED_UNITS, run }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean; verifiedUnits?: ReadonlySet<string>; run?: string } = {}): McpMeter {
+  /** Counts a job whose fractional units its own quote left at its charge. A job's charge is taken from the first answer
+   *  that says it ended (mcp-gateway.ts settleFrom), so each is judged, and counted, once. */
+  const kept = (reason: FalFractionKept) => logFalFractionKept(run, "mcp", reason);
   // An estimated job's units that priced nothing on the MCP route: counted.
   const unpricedUnits = (why: EstimatedUnitsUnpriced) => logEstimatedUnitsUnpriced(run, "mcp", why);
   /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
@@ -3703,11 +3769,11 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
       const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
-        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, unpricedUnits) };
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept, unpricedUnits) };
         return {
           requestId: item.request_id as string,
           atHoldUsd: atHoldOf(quote),
-          chargeOf: (entry) => chargeOfJob(quote, entry, unpricedUnits),
+          chargeOf: (entry) => chargeOfJob(quote, entry, kept, unpricedUnits),
         };
       };
       return {
@@ -3733,6 +3799,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(quotes.length === 1 && "limits" in quotes[0]! && quotes[0].limits ? { limits: quotes[0].limits } : {}),
         ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
+        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined && (quotes[0] as Priced).listedUsd !== undefined ? { listedUsd: (quotes[0] as Priced).listedUsd!, listedUnit: (quotes[0] as Priced).unit } : {}),
         ...(estimates ? { estimates } : {}),
         ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
@@ -3745,7 +3812,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           if (!items) return unpriced || estimates || estimatedLengths ? null : atHold;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
-            const charge = chargeOfJob(quote, items[at], unpricedUnits);
+            const charge = chargeOfJob(quote, items[at], kept, unpricedUnits);
             if (charge === null) return null;
             total += charge;
           }

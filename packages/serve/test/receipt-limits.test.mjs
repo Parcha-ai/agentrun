@@ -39,8 +39,8 @@ async function run({ receipt = RECEIPT, usd = null, hold = HOLD } = {}) {
 /** A price that records what it was handed and prices the units by the one step an estimated job's are priced by. */
 const pricer = (units) => {
   const seen = [];
-  const price = (unitUsd, _receipt, ceilingUsd, limits) => {
-    seen.push({ unitUsd, ceilingUsd, limits });
+  const price = (unitUsd, _receipt, ceilingUsd, evidence, limits) => {
+    seen.push({ unitUsd, ceilingUsd, evidence, limits });
     if (!limits) return undefined;
     const priced = estimatedUnitsUsd(units, { ...limits, unitUsd });
     return "usd" in priced ? priced.usd : undefined;
@@ -59,7 +59,7 @@ test("an unknown step's limits are kept by both ledgers and handed to its report
   const at = pricer(100);
   const amount = await booking.amend("receipt", at.price);
   assert.equal(amount, Math.round(100 * RATE * 1e6) / 1e6);
-  assert.deepEqual(at.seen[0], { unitUsd: RATE, ceilingUsd: undefined, limits: { limitUsd: HOLD, unitLimit: UNITS } });
+  assert.deepEqual(at.seen[0], { unitUsd: RATE, ceilingUsd: undefined, evidence: undefined, limits: { limitUsd: HOLD, unitLimit: UNITS } });
   assert.equal(await booking.amend("receipt", pricer(200).price), undefined, "one correction: no second report");
   assert.equal((await records()).filter((r) => r.kind === "runner.charge").length, 1);
 });
@@ -97,7 +97,7 @@ test("a known charge's priced receipt is handed its ceiling alone, never limits"
   const { booking } = await run({ usd: 2, receipt: { key: "receipt", unitUsd: RATE, ceilingUsd: 2 } });
   const at = pricer(10);
   await booking.amend("receipt", at.price);
-  assert.deepEqual(at.seen[0], { unitUsd: RATE, ceilingUsd: 2, limits: undefined });
+  assert.deepEqual(at.seen[0], { unitUsd: RATE, ceilingUsd: 2, evidence: undefined, limits: undefined });
 });
 
 test("the one pricing step: verified units at most the bound, at the matching rate, at most the reserved dollars", () => {
@@ -115,3 +115,34 @@ test("an estimated job's receipt carries its verified rate alone, never another 
   assert.deepEqual(receiptRates(undefined, 0.5), { unitUsd: 0.5 });
   assert.deepEqual(receiptRates(undefined, undefined), {});
 });
+
+// One claim's ledger holds an estimated job's unknown receipt (its limits) beside a priced fractional-units job's receipt
+// (its ceiling and its quote's evidence, ChargeEvidence: fal's turbo-v2.5 text to speech, 0.034 of 1000 characters at
+// $0.05). Each report's price is handed its own receipt's fields alone, and each books once by its own branch.
+const TTS = { key: "tts", unitUsd: 0.05, ceilingUsd: 0.05, listedUsd: 0.05, listedUnit: "1000 characters", quotedUnits: 1 };
+for (const later of [false, true]) {
+  test(`an estimated receipt and a priced receipt with evidence in one ledger: each booked once by its own branch${later ? ", on a later claim" : ""}`, async () => {
+    const { booking, claim, records, row } = await run();
+    await booking.admit({ id: "speech", name: "fal fal-ai/elevenlabs/tts/turbo-v2.5", holdUsd: 0.05, basis: "1 × 1000 characters", chargedBy: "fal" });
+    await booking.settle("speech", 0.05, { awaitingCharge: TTS });
+    assert.deepEqual({ limitUsd: row().awaiting.tts.limitUsd, unitLimit: row().awaiting.tts.unitLimit }, { limitUsd: undefined, unitLimit: undefined }, "the priced receipt names no limits");
+    assert.equal(row().awaiting.receipt.listedUsd, undefined, "the unknown receipt names no evidence");
+    const seen = [];
+    const price = (unitUsd, _receipt, ceilingUsd, evidence, limits) => {
+      seen.push({ ceilingUsd, evidence, limits });
+      if (limits) { const priced = estimatedUnitsUsd(100, { ...limits, unitUsd }); return "usd" in priced ? priced.usd : undefined; }
+      if (evidence) return Math.round(0.034 * evidence.listedUsd * 1e6) / 1e6;
+      return undefined;
+    };
+    const at = later ? (await claim(2)).booking : booking;
+    assert.equal(await at.amend("receipt", price), Math.round(100 * RATE * 1e6) / 1e6, "the estimated job: its units within its limits");
+    assert.equal(await at.amend("tts", price), 0.0017, "the priced job: lowered once to its fraction by its evidence");
+    assert.deepEqual(seen, [
+      { ceilingUsd: undefined, evidence: undefined, limits: { limitUsd: HOLD, unitLimit: UNITS } },
+      { ceilingUsd: 0.05, evidence: { listedUsd: 0.05, listedUnit: "1000 characters", quotedUnits: 1 }, limits: undefined },
+    ]);
+    assert.equal(await at.amend("receipt", price), undefined, "no second report of the estimated job");
+    assert.equal(await at.amend("tts", price), undefined, "no second report of the priced job");
+    assert.deepEqual((await records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.key).sort(), ["receipt", "tts"], "one charge each");
+  });
+}

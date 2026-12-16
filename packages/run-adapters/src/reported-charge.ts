@@ -3,12 +3,23 @@
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
  *  report can lower it once, never raise it (delivered below what was charged). A step settled at an unknown figure may
  *  name the limits its report is priced within (ReceiptLimits), never a ceiling: its report books once into the unknown. */
-export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number } & ReceiptLimits;
+export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits;
+/** What a priced receipt keeps of the quote it was charged at, read once at its submit beside that quote: the provider's
+ *  listed rate (`listedUsd`, per `listedUnit`) and the whole units the quote pinned (`quotedUnits`). Handed to its report
+ *  as written, never worked out again from the charge. */
+export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: string; readonly quotedUnits: number };
 /** On an unknown receipt alone: `limitUsd`, the provider dollars the step was reserved at, which its report is never
  *  priced above; `unitLimit`, the most units of its provider's own its report may count (units past it are no report).
  *  Each is kept apart from the other: a smaller reservation is not a smaller unit bound. */
 export type ReceiptLimits = { limitUsd?: number; unitLimit?: number };
-export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+/** `evidence` goes with a priced receipt's ceiling alone; `limits` with an unknown receipt alone. */
+export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+
+/** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
+export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined): ChargeEvidence | undefined =>
+  typeof receipt?.listedUsd === "number" && typeof receipt.listedUnit === "string" && typeof receipt.quotedUnits === "number"
+    ? { listedUsd: receipt.listedUsd, listedUnit: receipt.listedUnit, quotedUnits: receipt.quotedUnits }
+    : undefined;
 /** The limits `receipt` names (ReceiptLimits), or undefined for one that names none. */
 export const limitsOf = (receipt: ReceiptLimits | undefined): ReceiptLimits | undefined =>
   receipt?.limitUsd === undefined && receipt?.unitLimit === undefined ? undefined

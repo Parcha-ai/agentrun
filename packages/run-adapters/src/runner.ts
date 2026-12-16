@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { limitsOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -1152,8 +1152,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;
         const previous = held.get(turn);
         // The rate calculation may be a callback across the runner channel.
-        // An unknown receipt names the limits its report is priced within (ReceiptLimits); a priced one, its ceiling alone.
-        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? undefined : limitsOf(data.awaitingCharge));
+        // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
+        // an unknown receipt names the limits its report is priced within (ReceiptLimits) instead.
+        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, priced ? undefined : limitsOf(data.awaitingCharge));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
