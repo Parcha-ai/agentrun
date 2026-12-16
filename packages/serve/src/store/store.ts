@@ -1344,6 +1344,8 @@ export interface Triggers {
 }
 
 export interface Runs {
+  /** Runs without a claim whose open resources are still accruing time. */
+  timeSources(): Promise<readonly Pick<Claim, "runId" | "epoch">[]>;
   turnBudget(claim: Pick<Claim, "runId" | "epoch">): ReturnType<typeof import("./turn-limits.js").readClaimBudget>;
   /** A queued run of `revisionId`, its row's only writer until a runner claims it. With `origin`, the origin row is written
    *  in the same transaction, so a retry under the same key finds this run (runOfOrigin); a key already used is refused

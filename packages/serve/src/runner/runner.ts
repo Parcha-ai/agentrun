@@ -30,6 +30,7 @@ import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
+import { startTimeSampler, watchReleasedTime } from "../usage-sampler.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
@@ -1183,6 +1184,8 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
+  const stopTimeWatch = watchReleasedTime(store, clock, process.env,
+    error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
    *  run's end waits for it (finish), so a refusal of a command the loop had when it ended is written before the release;
@@ -1910,6 +1913,10 @@ export function startRunner(options: RunnerOptions): Runner {
     const settled = after?.then(() => undefined, () => undefined);
     held.done = (async () => {
       if (settled) await settled;
+      const samplingFailed = (error: unknown) => emit({ type: "error", runId: claim.runId, step: "usage time", message: message(error) });
+      const sampler = store.usageSnapshots
+        ? await startTimeSampler(store, claim, clock, process.env, samplingFailed).catch(samplingFailed)
+        : undefined;
       let end: LoopEnd;
       let threw = false;
       try {
@@ -1977,6 +1984,9 @@ export function startRunner(options: RunnerOptions): Runner {
         if (!threw && !shutdown.killed && "endRepair" in end && end.endRepair) repairs.start({ runId: claim.runId, epoch: claim.epoch + 1 }, end.endRepair);
       } finally {
         handing.delete(claim.runId);
+        // Finish may have committed an end, parked, or released the claim.
+        // All three need a new read under the epoch left by the transition.
+        if (sampler) await sampler.finish();
       }
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row
@@ -2492,6 +2502,7 @@ export function startRunner(options: RunnerOptions): Runner {
     clearTimeout(commandTimer);
     unwatchCommands?.();
     clearInterval(renewTimer);
+    stopTimeWatch();
     for (const held of runs.values()) clock.clearTimeout(held.deadline);
   };
 

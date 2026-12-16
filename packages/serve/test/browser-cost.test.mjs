@@ -1022,6 +1022,7 @@ test("a call that opens a session and then throws rejects with its own error, on
   const returned = inner.heldUsd();
   assert.equal(opened.length, 1, JSON.stringify(opened));
   assert.equal(opened[0].kind, BROWSER_SESSION_OPEN);
+  assert.equal(opened[0].data.opened_at, T0, "a new claim can measure an open session before its first charge");
   assert.ok(Math.abs(opened[0].data.held_usd - 0.018) < 1e-9, `the session opened under the call's two stretches: ${JSON.stringify(opened[0])}`);
   const { givenBack, asked } = giveBackThenReserve(events);
   assert.ok(givenBack >= 0 && givenBack < asked, `the reserve is asked once the call's hold is given back: ${JSON.stringify(events)}`);

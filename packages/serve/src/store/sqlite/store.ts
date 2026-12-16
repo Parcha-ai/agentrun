@@ -1060,6 +1060,7 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
+  await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
@@ -1854,6 +1855,13 @@ class SqliteStore implements Store, LeaseStore {
 
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
+      timeSources: async () => (await db.all<{ id: string; epoch: string | number }>(
+        `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
+          WHERE r.runner IS NULL AND r.purged_at IS NULL AND r.id IN (
+            SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
+            UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%'
+          ) AND ${d.jsonText("l.body", ["features", "live_usage_v1"])} IS NOT NULL`
+      )).map(r => ({ runId: r.id, epoch: Number(r.epoch) })),
       turnBudget: async (claim) => {
         // Rating loads the model catalog, which itself uses the store.
         const { readClaimBudget } = await import("../turn-limits.js");
@@ -3181,7 +3189,9 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
       },
       ended: async (provider, providerId, at) => {
-        await db.write([{ sql: "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL", params: [at, provider, providerId] }]);
+        const [result] = await db.write([{ sql: "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id", params: [at, provider, providerId] }]);
+        const ended = result!.rows[0] as { run_id: string } | undefined;
+        if (ended) await this.#sampleReleased(ended.run_id);
       },
       booked: async (provider, providerId, ms) => {
         if (!Number.isSafeInteger(ms) || ms <= 0) return;
@@ -3865,6 +3875,18 @@ class SqliteStore implements Store, LeaseStore {
     if (this.#released.size > RELEASED_KEPT) this.#released.delete(this.#released.keys().next().value!);
   }
 
+  // The underlying commit has succeeded. A missed observation must not
+  // make the caller retry a release that already happened.
+  async #sampleReleased(runId: string): Promise<void> {
+    try {
+      if (!await this.usageSnapshots.head(runId)) return;
+      const { sampleReleased } = await import("../../usage-sampler.js");
+      await sampleReleased(this, runId, this.#now, process.env);
+    } catch {
+      console.warn("A release time observation could not be saved.");
+    }
+  }
+
   /** The claim's one journal (pi assumes one Storage per owner): asked again for the same claim while it is open, the same
    *  journal, so two callers never mint the same ids. The store keeps it only while it is open and its claim held: its
    *  close, or its claim's release, drops it, so a long-lived runner keeps no journal of a finished claim. */
@@ -3881,7 +3903,7 @@ class SqliteStore implements Store, LeaseStore {
     const journal: RunStorage = new RunStorage(this.#db, claim, this.#now, () => {
       if (this.#journals.get(key) === journal) this.#journals.delete(key);
       this.#keepLanding(key);
-    }, this.where, landing);
+    }, this.where, landing, { browserEnded: () => this.#sampleReleased(claim.runId) });
     this.#journals.set(key, journal);
     return journal;
   }

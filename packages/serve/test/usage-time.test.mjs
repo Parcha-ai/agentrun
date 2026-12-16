@@ -1,0 +1,339 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browserTime, computeTime } from "../dist/usage-time.js";
+import { BROWSER_CHARGED, BROWSER_SESSION_OPEN, unheldTag } from "../dist/browser-cost.js";
+import { BROWSER_SESSION_ENDED } from "../dist/browser-sessions.js";
+
+const env = {
+  AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0001",
+  AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_SAMPLE: "0.00002",
+  AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384",
+  AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36",
+};
+const history = {
+  through: 5000, env, turns: [{ turnId: "a", afterEpoch: 0 }],
+  attempts: [{ epoch: 1, attempt: 1, claimedAt: 0, journalFrom: 1, from: "queued" }],
+};
+const open = {
+  runId: "example", provider: "sample", providerId: "test", startedAt: 0, endedAt: null,
+  cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null, bookedMs: 5000,
+};
+const resources = (lines) => lines.map(line =>
+  [line.resource, line.unit, line.quantity, line.providerMicros, line.unheldQuantity, line.openComputers]);
+
+test("the first sample prices open CPU, memory and GPU through five seconds, before settlement", () => {
+  const sample = computeTime(history, [open]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(resources(sample.lines), [
+    ["vcpu", "vcpu_second", "10", 1000, "0", 1],
+    ["memory", "gib_second", "7.5", 150, "0", 1],
+    ["gpu", "gpu_second", "5", 11920, "0", 1],
+  ]);
+  const next = computeTime({ ...history, through: 7500 }, [open]);
+  assert.deepEqual(resources(next.lines)[0], ["vcpu", "vcpu_second", "15", 1500, "5", 1]);
+  assert.equal(sample.lines[0].sourceLineId, next.lines[0].sourceLineId);
+  const closed = computeTime({ ...history, through: 22000 }, [{ ...open, endedAt: 7500 }]);
+  assert.deepEqual(resources(closed.lines)[0], ["vcpu", "vcpu_second", "15", 1500, "5", 0]);
+});
+
+test("claims and logical turns have independent identities across restart", () => {
+  const turns = [...history.turns, { turnId: "b", afterEpoch: 3 }];
+  const attempts = [...history.attempts,
+    { epoch: 3, attempt: 2, claimedAt: 2000, journalFrom: 5 },
+    { epoch: 5, attempt: 1, claimedAt: 4000, journalFrom: 9 },
+  ];
+  const sample = computeTime({ ...history, attempts, turns }, [open]);
+  const cpu = sample.lines.filter(one => one.resource === "vcpu");
+  assert.deepEqual(cpu.map(one => [one.turnId, one.attempt, one.quantity, one.openComputers]), [
+    ["a", 1, "4", 0], ["a", 2, "4", 0], ["b", 1, "2", 1],
+  ]);
+  assert.equal(new Set(cpu.map(one => one.sourceLineId)).size, 3);
+});
+
+test("zero work is complete, a missing figure stays unknown, and fractions round only at the group", () => {
+  assert.deepEqual(computeTime(history, []), { complete: true, lines: [] });
+  const gap = computeTime(history, [{ ...open, cpus: null }]);
+  assert.equal(gap.complete, false);
+  assert.equal(gap.lines[0].providerMicros, null);
+  assert.equal(gap.lines[0].quantity, null);
+  const rows = [1, 2, 3].map(n => ({ ...open, providerId: String(n), cpus: 1, startedAt: 4998 }));
+  assert.equal(computeTime(history, rows).lines[0].providerMicros, 1);
+});
+
+const browser = { id: 1, kind: BROWSER_SESSION_OPEN, data: { tag: "session", provider: "sample", opened_at: 1000 } };
+const charge = { id: 2, kind: BROWSER_CHARGED, data: {
+  tag: "session", tool: "browser", charged_by: "sample", seconds: 3, usd: 0.0003,
+} };
+
+test("the live browser estimate covers only the uncharged tail and closes at release", () => {
+  const active = browserTime(history, [browser, charge]);
+  assert.equal(active.complete, true);
+  assert.equal(active.lines[0].quantity, "4");
+  assert.equal(active.lines[0].providerMicros, 400);
+  const end = { id: 3, kind: BROWSER_SESSION_ENDED, data: {
+    tag: "session", provider: "sample", started_at: new Date(1000).toISOString(), ended_at: new Date(4000).toISOString(),
+  } };
+  const closed = browserTime({ ...history, through: 12000 }, [browser, charge, end]);
+  assert.equal(closed.lines[0].quantity, "3");
+  assert.equal(closed.lines[0].providerMicros, 300);
+  assert.equal(active.lines[0].sourceLineId, closed.lines[0].sourceLineId);
+  assert.equal(browserTime(history, [{ ...browser, data: { tag: "session", provider: "sample" } }]).complete, false);
+  const race = browserTime(history, [{ ...charge, data: { ...charge.data, tag: unheldTag("other") } }]);
+  assert.equal(race.lines[0].absorbed, "create_race");
+  assert.equal(race.lines[0].billable, false);
+});
+
+import { sampleTime, startTimeSampler } from "../dist/usage-sampler.js";
+
+function driver() {
+  const samples = [];
+  const events = new Map();
+  let epoch = 1, sequence = 0, now = 0, race = false;
+  const clock = {
+    now: () => now,
+    setTimeout(fn, ms) { events.set(now + ms, fn); return now + ms; },
+    clearTimeout(handle) { events.delete(handle); },
+    async advance(to) {
+      while (events.size && Math.min(...events.keys()) <= to) {
+        now = Math.min(...events.keys());
+        const fn = events.get(now);
+        events.delete(now);
+        await fn();
+      }
+      now = to;
+    },
+  };
+  const store = {
+    runs: {
+      get: async () => ({ epoch }),
+      launch: async () => ({ body: { features: { live_usage_v1: true } } }),
+    },
+    runAttempts: { forRun: async () => history.attempts },
+    computerIntervals: { forRun: async () => [{ ...open, endedAt: epoch === 1 ? null : now }] },
+    readJournal: () => ({ conversation: async () => ({ id: 1 }), scanEntries: async () => ({ items: [browser] }), close: async () => {} }),
+    snapshot: fn => fn(store),
+    usageSnapshots: {
+      head: async () => ({ turnId: "a", sequence }),
+      turns: async () => history.turns,
+      async recordTimeSample(sample) {
+        if (race) { sequence++; race = false; now++; return "stale"; }
+        assert.equal(sample.revision, sequence + 1);
+        assert.equal(sample.claimEpoch, epoch);
+        sequence++;
+        samples.push(sample);
+        return "stored";
+      },
+    },
+  };
+  return { clock, samples, store, release() { epoch++; }, race() { race = true; } };
+}
+
+test("a claim samples both sources immediately, every five seconds, and under the new epoch at release", async () => {
+  const d = driver();
+  await d.clock.advance(1000);
+  const sampler = await startTimeSampler(d.store, { runId: "example", epoch: 1 }, d.clock, env, assert.fail);
+  assert.equal(d.samples.length, 2);
+  await d.clock.advance(5999);
+  assert.equal(d.samples.length, 2);
+  await d.clock.advance(11000);
+  assert.deepEqual(d.samples.map(s => s.revision), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(d.samples.slice(-2).map(s => s.source), ["compute_time", "browser_time"]);
+  assert.equal(d.samples[4].lines[0].quantity, "22");
+  assert.equal(d.samples[5].lines[0].quantity, "10");
+  d.release();
+  await sampler.finish();
+  assert.equal(d.samples[6].claimEpoch, 2);
+  assert.equal(d.samples[6].lines[0].openComputers, 0);
+  await d.clock.advance(40000);
+  assert.equal(d.samples.length, 8);
+});
+
+test("a superseded predecessor forces a new observation, a lost producer publishes nothing", async () => {
+  const d = driver();
+  await d.clock.advance(5000);
+  d.race();
+  await sampleTime(d.store, "example", d.clock.now, env, 1);
+  assert.equal(d.samples[0].revision, 2);
+  assert.equal(d.samples[0].observedThrough, new Date(5001).toISOString());
+  assert.equal(d.samples[0].lines[0].quantity, "10.002");
+  d.release();
+  await sampleTime(d.store, "example", d.clock.now, env, 1);
+  assert.equal(d.samples.length, 2);
+});
+
+test("a scope without pinned live usage never starts a sampler", async () => {
+  const d = driver();
+  d.store.runs.launch = async () => ({ body: { host_scope: {} } });
+  const sampler = await startTimeSampler(d.store, { runId: "example", epoch: 1 }, d.clock, env, assert.fail);
+  await d.clock.advance(60000);
+  await sampler?.finish();
+  assert.equal(d.samples.length, 0);
+});
+
+test("a source read taking 15 seconds cannot publish a fresh complete sample", async () => {
+  const d = driver();
+  await d.clock.advance(5000);
+  d.store.computerIntervals.forRun = async () => {
+    await d.clock.advance(20000);
+    return [open];
+  };
+  await sampleTime(d.store, "example", d.clock.now, env, 1);
+  assert.equal(d.samples[0].complete, false);
+  assert.equal(d.samples[0].observedThrough, new Date(5000).toISOString());
+  assert.equal(d.samples[1].observedThrough, new Date(20000).toISOString());
+});
+
+test("a new runner keeps sampling parked resources without claiming the run", async () => {
+  const d = driver();
+  d.store.runs.timeSources = async () => [{ runId: "example", epoch: 1 }];
+  const { watchReleasedTime } = await import("../dist/usage-sampler.js");
+  const stop = watchReleasedTime(d.store, d.clock, env, assert.fail);
+  await d.clock.advance(10000);
+  assert.deepEqual(d.samples.filter(s => s.source === "compute_time").map(s => s.lines[0].quantity), ["10", "20"]);
+  d.release();
+  await d.clock.advance(15000);
+  assert.equal(d.samples.length, 4);
+  stop();
+  await d.clock.advance(30000);
+  assert.equal(d.samples.length, 4);
+});
+
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
+
+test("a parked browser and computer stay discoverable through restart, until each closes", async t => {
+  const { store, file, clock } = await storeOn(t);
+  const runId = "example";
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
+    features: { live_usage_v1: true },
+  } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  const journal = store.journal(claim);
+  const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    await entry(BROWSER_SESSION_OPEN, { ...browser.data, opened_at: clock.now }),
+  ], BACKGROUND_CONTEXT);
+  assert.deepEqual(await store.runs.timeSources(), []);
+  await store.release(claim, { state: "parked" });
+  await store.close();
+  const other = (await storeOn(t, { clock, file })).store;
+  const epoch = (await other.runs.get(runId)).epoch;
+  assert.deepEqual(await other.runs.timeSources(), [{ runId, epoch }]);
+  await other.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
+  await other.command(runId, { kind: "steer", body: { content: "Continue." } });
+  const continued = await other.claim(runId, "next", { leaseMs: 30000 });
+  const next = other.journal(continued);
+  await commitWrites(next, [{ type: "entry", value: { id: await next.mintId(), conversationId: 1,
+    kind: BROWSER_SESSION_ENDED, data: { tag: "session", provider: "sample", ended_at: new Date(clock.now).toISOString() } } }], BACKGROUND_CONTEXT);
+  assert.equal((await other.usageSnapshots.head(runId)).sequence, 2);
+  await other.release(continued, { state: "parked" });
+  assert.equal((await other.runs.timeSources()).length, 1);
+  await other.computerIntervals.ended("sample", "test", clock.now);
+  assert.equal((await other.usageSnapshots.head(runId)).sequence, 4);
+  assert.deepEqual(await other.runs.timeSources(), []);
+});
+
+test("cumulative readings replace open time in the real store and fence the old runner", async t => {
+  const { store, file, clock } = await storeOn(t);
+  const runId = "example";
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
+    features: { live_usage_v1: true },
+  } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
+  const now = () => clock.now;
+  const usage = store.usageSnapshots;
+  clock.now += 5000;
+  await sampleTime(store, runId, now, env, claim.epoch);
+  const { cut, missing } = await usage.latest(runId, clock.now);
+  assert.equal(cut.sequence, 2);
+  assert.deepEqual(missing.sort(), ["gateway", "journal", "tools"]);
+  assert.equal(cut.lines.find(l => l.resource === "vcpu").quantity, "10");
+  assert.equal(cut.lines.find(l => l.resource === "gpu").providerMicros, 11920);
+  await store.release(claim, { state: "parked" });
+  clock.now += 5000;
+  await sampleTime(store, runId, now, env, claim.epoch);
+  assert.equal((await usage.head(runId)).sequence, 2);
+  const next = (await storeOn(t, { clock, file, role: "runner" })).store;
+  await sampleTime(next, runId, now, env);
+  const parked = await usage.cut(runId, 4);
+  assert.equal(parked.lines.length, cut.lines.length);
+  assert.equal(parked.lines.find(l => l.resource === "vcpu").quantity, "20");
+  assert.equal(parked.lines.find(l => l.resource === "gpu").providerMicros, 23840);
+  assert.equal(parked.lines[0].turnId, cut.turnId);
+  await next.computerIntervals.ended("sample", "test", clock.now);
+  assert.equal((await usage.head(runId)).sequence, 6);
+  clock.now += 5000;
+  await sampleTime(next, runId, now, env);
+  const released = await usage.cut(runId, 8);
+  assert.equal(released.lines.find(l => l.resource === "vcpu").quantity, "20");
+  assert.equal(released.lines.find(l => l.resource === "vcpu").open_computers, 0);
+  assert.deepEqual(await usage.cut(runId, 2), cut);
+});
+
+test("two producers proposing one source revision reread after a competing commit", async () => {
+  const d = driver();
+  await d.clock.advance(5000);
+  const usage = d.store.usageSnapshots;
+  const save = usage.recordTimeSample;
+  let race = true;
+  usage.recordTimeSample = async sample => {
+    if (race) {
+      race = false;
+      await save({ ...sample, lines: [] });
+      await d.clock.advance(6000);
+      throw new Error("Usage source revision conflict.");
+    }
+    return save(sample);
+  };
+  await sampleTime(d.store, "example", d.clock.now, env, 1);
+  assert.equal(d.samples[1].revision, 2);
+  assert.equal(d.samples[1].lines[0].quantity, "12");
+  assert.equal(d.samples[2].source, "browser_time");
+  usage.recordTimeSample = async () => { throw new Error("write failed"); };
+  await assert.rejects(sampleTime(d.store, "example", d.clock.now, env, 1), /write failed/);
+});
+
+import { fakeClock, fauxLoops, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { startRunner } from "../dist/runner/runner.js";
+
+for (const state of ["parked", "ended"]) {
+  test("the runner publishes both sources again after the transition to " + state, async t => {
+    const clock = fakeClock(1_800_000_000_000);
+    const { server, runners: [store] } = await stores({ time: clock.now });
+    const runId = "time-run";
+    await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+      title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+      host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
+      features: { live_usage_v1: true },
+    } });
+    const samples = [];
+    const finished = Promise.withResolvers();
+    const save = store.usageSnapshots.recordTimeSample;
+    store.usageSnapshots.recordTimeSample = async sample => {
+      const result = await save(sample);
+      if (result === "stored") samples.push(sample);
+      if (samples.length === 4) finished.resolve();
+      return result;
+    };
+    const { createLoop, loops } = fauxLoops({ turns: 0, park: state === "parked" });
+    const runner = startRunner({ store, createLoop, clock, ...STEADY_LEASE, name: "sampler" });
+    t.after(() => runner.close());
+    await finished.promise;
+    const final = await server.runs.get(runId);
+    assert.equal(final.state, state);
+    assert.notEqual(final.epoch, loops[0].claim.epoch);
+    assert.deepEqual(samples.map(s => [s.source, s.claimEpoch]), [
+      ["compute_time", loops[0].claim.epoch], ["browser_time", loops[0].claim.epoch],
+      ["compute_time", final.epoch], ["browser_time", final.epoch],
+    ]);
+  });
+}

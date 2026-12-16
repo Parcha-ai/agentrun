@@ -456,7 +456,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  record. A write or a flush that fails throws, and pi-browser creates nothing. */
   const opening: BeforeCreate = async (open) => {
     const hold = [...calls.values()].find((c) => c.cid === open.conversationId)?.hold;
-    const data = { tag: open.tag, conversation: open.conversationId, provider, held_usd: hold ? hold.usd : null };
+    const data = { tag: open.tag, opened_at: Date.now(), conversation: open.conversationId, provider, held_usd: hold ? hold.usd : null };
     await open.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: BROWSER_SESSION_OPEN, data })));
     await ledger.flush?.();
   };

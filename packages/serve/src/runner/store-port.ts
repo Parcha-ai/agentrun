@@ -2,10 +2,10 @@
 // file reaches runner/. A's SqliteStore is one.
 import { Fenced, type Store } from "../store/store.js";
 
-export type RunnerStore = Pick<Store, "leaseClock" | "claim" | "renew" | "renewMany" | "release" | "journal" | "flush" | "commands" | "commandsOf" | "take" | "retry" | "watchCommands"> & {
+export type RunnerStore = Partial<Pick<Store, "usageSnapshots" | "snapshot">> & Pick<Store, "leaseClock" | "claim" | "renew" | "renewMany" | "release" | "journal" | "flush" | "commands" | "commandsOf" | "take" | "retry" | "watchCommands"> & {
   /** `repairEnd`: what an end wrote unknown for want of an answer, written after it (end-repair.ts). A store without it (a
    *  test's) repairs none. */
-  readonly runs: Pick<Store["runs"], "claimMany" | "claimable" | "claimsOf" | "update"> & Partial<Pick<Store["runs"], "launch" | "get" | "learningDeadlines" | "recensus" | "repairEnd" | "workspace">>;
+  readonly runs: Pick<Store["runs"], "claimMany" | "claimable" | "claimsOf" | "update"> & Partial<Pick<Store["runs"], "launch" | "get" | "learningDeadlines" | "recensus" | "repairEnd" | "workspace" | "timeSources">>;
   /** The revision's kind, read for a run's start line (runner.ts). A store without it (a test's) says no start or end line. */
   readonly agents?: Pick<Store["agents"], "revision"> & Partial<Pick<Store["agents"], "get">>;
   /** Writes a command row: the cancel of a learning child at its deadline (runner.ts cancelOverdue). A store without

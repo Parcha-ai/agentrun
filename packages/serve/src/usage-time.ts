@@ -1,0 +1,139 @@
+// Full source replacements. A reading covers the run from launch, including
+// earlier turns, so it survives a claim handoff without a process-local offset.
+import { createHash } from "node:crypto";
+import { browserPrice, BROWSER_CHARGED, BROWSER_SESSION_OPEN } from "./browser-cost.js";
+import { browserSessionsOf } from "./browser-sessions.js";
+import { attemptTags, type AttemptTag } from "./run-usage.js";
+import { unheldBrowserTag } from "./cap.js";
+import { COMPUTE_UNITS, computeRate, resourcesOf, SECONDS_PER_MONTH, unmetered } from "./compute-cost.js";
+import type { ComputerIntervalRow, RunAttemptRow } from "./store/store.js";
+import type { UsageTimeLine, UsageTimeSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
+import type { EntryLike } from "./timeline/index.js";
+
+interface History {
+  readonly through: number;
+  readonly env: NodeJS.ProcessEnv;
+  readonly turns: readonly UsageTurnBoundary[];
+  readonly attempts: readonly RunAttemptRow[];
+}
+
+type Evidence = Pick<UsageTimeSample, "complete" | "lines">;
+type Group = Pick<UsageTimeLine, "provider" | "unit" | "resource" | "gpuType" | "attempt" | "turnId" | "billable" | "absorbed">;
+
+function origin(history: History, tag: AttemptTag) {
+  const turnId = tag.attempt === null ? history.turns[0]?.turnId : tag.turnId;
+  if (!turnId) throw new Error("No usage turn covers the observation.");
+  return { ...tag, turnId };
+}
+
+// Fixed point with 18 decimal places. Keep the price and quantity separate
+// until a group's full provider cost can be rounded once, half up.
+const scale = 10n ** 18n;
+const round = (n: bigint, d: bigint) => (n + d / 2n) / d;
+function decimal(n: number) {
+  if (!Number.isFinite(n) || n < 0) throw new Error("Invalid time measurement.");
+  const [mantissa, exponent = "0"] = String(n).split("e");
+  const [integer, fraction = ""] = mantissa!.split(".");
+  const power = Number(exponent) + 18 - fraction.length;
+  return round(BigInt(integer + fraction) * 10n ** BigInt(Math.max(power, 0)), 10n ** BigInt(Math.max(-power, 0)));
+}
+function text(n: bigint | null) {
+  if (n === null) return null;
+  const fraction = String(n % scale).padStart(18, "0").replace(/0+$/, "");
+  return String(n / scale) + (fraction ? "." + fraction : "");
+}
+
+function groups() {
+  type Sum = { group: Group; quantity: bigint | null; unheld: bigint | null; cost: bigint | null; open: number };
+  const sums = new Map<string, Sum>();
+  let complete = true;
+  return {
+    gap() { complete = false; },
+    add(group: Group, quantity: bigint | null, cost: bigint | null, unheld: bigint | null = 0n, open = false) {
+      const id = createHash("sha256").update(JSON.stringify([group.turnId, group.attempt, group.provider,
+        group.unit, group.resource, group.gpuType, group.absorbed])).digest("hex");
+      const sum: Sum = sums.get(id) ?? { group, quantity: 0n, unheld: 0n, cost: 0n, open: 0 };
+      if (quantity === null || cost === null) complete = false;
+      sum.quantity = sum.quantity === null || quantity === null ? null : sum.quantity + quantity;
+      sum.unheld = sum.unheld === null || unheld === null ? null : sum.unheld + unheld;
+      sum.cost = sum.cost === null || cost === null ? null : sum.cost + cost;
+      if (open) sum.open++;
+      sums.set(id, sum);
+    },
+    result(): Evidence {
+      const lines: UsageTimeLine[] = [];
+      for (const [sourceLineId, { group, quantity, unheld, cost, open }] of sums) {
+        const providerMicros = cost === null ? null : Number(round(cost * 1_000_000n, scale * scale));
+        if (providerMicros !== null && !Number.isSafeInteger(providerMicros)) throw new Error("Time charge exceeds range.");
+        lines.push({ ...group, sourceLineId, quantity: text(quantity), providerMicros,
+          basis: providerMicros === null ? "unpriced" : "estimate",
+          ...(group.resource ? { unheldQuantity: text(unheld), openComputers: open } : {}) });
+      }
+      return { complete, lines };
+    },
+  };
+}
+
+export function computeTime(history: History, rows: readonly ComputerIntervalRow[]): Evidence {
+  const sums = groups();
+  const tags = attemptTags(history.attempts, history.turns);
+  for (const row of rows) {
+    const end = row.endedAt ?? history.through;
+    const lifetime = end - row.startedAt;
+    if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
+    const unheld = unmetered(row.provider) ? 0 : Math.max(0, lifetime - row.bookedMs);
+    const windows = tags.spans(row.startedAt, end);
+    for (const window of windows) {
+      const { ms } = window;
+      const at = origin(history, window.at);
+      for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
+        const rate = computeRate(row.provider, resource, gpuType, history.env);
+        const quantity = perSecond === null ? null : resource === "disk"
+          ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
+          : round(decimal(perSecond) * BigInt(ms), 1000n);
+        const unused = quantity === null ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
+        sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
+          quantity, quantity === null || rate === null ? null : quantity * decimal(rate), unused,
+          row.endedAt === null && window === windows.at(-1));
+      }
+    }
+  }
+  return sums.result();
+}
+
+export function browserTime(history: History, entries: readonly EntryLike[]): Evidence {
+  const sums = groups();
+  const tags = attemptTags(history.attempts, history.turns);
+  const starts = new Map<string, number>();
+  for (const entry of entries) {
+    const d = entry.data as Record<string, unknown> | undefined;
+    if (entry.kind === BROWSER_SESSION_OPEN && typeof d?.tag === "string" && Number.isSafeInteger(d.opened_at)) {
+      starts.set(d.tag, Number(d.opened_at));
+    }
+    if (entry.kind !== BROWSER_CHARGED || d?.tool !== "browser") continue;
+    if (typeof d.charged_by !== "string" || typeof d.seconds !== "number") { sums.gap(); continue; }
+    sums.add({ ...origin(history, tags.atEntry(entry.id)), provider: d.charged_by, unit: "second",
+      ...(unheldBrowserTag(d.tag) ? { billable: false, absorbed: "create_race" } : {}) },
+      decimal(d.seconds), typeof d.usd === "number" ? decimal(d.usd) * scale : null);
+  }
+  // Charges already include any minimum paid at release. Estimate only the
+  // uncovered part of a session, including a provider minimum while open.
+  for (const session of browserSessionsOf(entries)) {
+    if (unheldBrowserTag(session.tag) || session.provider_record_status === "no_session") continue;
+    const from = session.started_at ? Date.parse(session.started_at) : starts.get(session.tag);
+    const end = session.ended_at ? Date.parse(session.ended_at) : history.through;
+    const { provider } = session;
+    if (!provider || from === undefined || !Number.isFinite(from) || !Number.isFinite(end) || end < from || end > history.through) {
+      sums.gap();
+      continue;
+    }
+    const { usdPerHour, minimumS } = browserPrice(provider, history.env);
+    const charged = decimal(session.charged_seconds ?? 0);
+    const duration = decimal(Math.max((end - from) / 1000, minimumS));
+    if (charged >= duration) continue;
+    const quantity = duration - charged;
+    sums.add({ ...origin(history, tags.atTime(from)), provider, unit: "second" },
+      quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+  }
+  return sums.result();
+}
