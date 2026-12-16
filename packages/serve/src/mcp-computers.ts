@@ -149,7 +149,7 @@ export function providersCall(args: Json): Call {
 /** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its max_seconds
  *  as `limits.max_seconds`, its idempotency_key as the Idempotency-Key. It waits until the computer is up. */
 export function startCall(args: Json): Call {
-  const gpu = gpuOf(args);
+  const gpu = Array.isArray(args.gpu) ? args.gpu.map((one) => gpuOf({ gpu: one })) : gpuOf(args);
   const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS, "volumes"]) };
   const headers = keyHeader(args, MAX_KEY);
   return {
@@ -678,6 +678,7 @@ function routeTools(download: Download): Tool[] {
           kind: KIND,
           provider: { type: "string", description: "auto (default): the best provider here for what is needed; or a provider's id from computers_providers." },
           ...NEEDS,
+          gpu: { oneOf: [GPU, { type: "array", minItems: 1, items: GPU }], description: "One GPU request or a nonempty list of {type, count} choices, in preference order. Tries providers for each choice before moving to the next." },
           image: START_IMAGE,
           volumes: VOLUMES,
           prefer: PREFER,
