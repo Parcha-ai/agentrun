@@ -1,16 +1,13 @@
 // The default Archil account uses ARCHIL_API_KEY, then the sealed "archil.api_key" row.
 // Each additional account uses its own environment variable and the region's published endpoints.
-import { ARCHIL_API_KEY_ROW, type ArchilSettings, regionS3Url } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ENV, ARCHIL_API_KEY_ROW, archilKeyEnv, type ArchilSettings, regionS3Url } from "../archil-settings.js";
 import { envValue, type KeyEnv } from "../key-meta.js";
 import { sealedAt, unsealColumn } from "../store/seal.js";
 import type { SealedKeys } from "../store/store.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { type ArchilControlOptions, archilHasExec } from "./archil-mount-credential.js";
 
-/** The environment variable that sets the account key. */
-export const ARCHIL_API_KEY_ENV = "ARCHIL_API_KEY";
-
-export const archilKeyEnv = (region: string): string => `${ARCHIL_API_KEY_ENV}_${region.toUpperCase().replaceAll("-", "_")}`;
+export { ARCHIL_API_KEY_ENV, archilKeyEnv };
 
 export interface ArchilKeyOptions {
   /** The server's environment. */

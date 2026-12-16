@@ -70,10 +70,11 @@ export function workspaceRoutes({
     // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
     const under = url.searchParams.get("under");
     const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
+    const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
     const files: { path: string }[] = [];
     let deep = false;
     for (const root of roots) {
-      const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
+      const walked = await listFiles(folder(root), FILE_LIST_CAP);
       files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
       deep ||= walked.deep;
     }
@@ -88,16 +89,17 @@ export function workspaceRoutes({
     const rel = diskFilePath(first, false);
     const cut = rel.indexOf("/");
     if (cut < 0) throw new ApiError("not_found", "no such file");
-    return sendWorkspaceFile(req, res, url, await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
+    const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 
   async function writeFile(req: IncomingMessage, res: ServerResponse, first: string) {
     // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
     // last one wins.
     // A workspace with no disk is 404 before the path's rules are said, as a read's is.
-    await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
+    const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
     const { rel, cut } = writablePath(first, "written");
-    const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
+    const disk = folder(rel.slice(0, cut));
     // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
     let bytes: Buffer;
     if (jsonBody(req)) {
@@ -120,9 +122,9 @@ export function workspaceRoutes({
   async function deleteFile(res: ServerResponse, first: string) {
     // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
     // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
-    await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
+    const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
     const { rel, cut } = writablePath(first, "removed");
-    const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
+    const disk = folder(rel.slice(0, cut));
     // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
     const entry = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
       throw new ApiError("upstream_failed", `The workspace's disk could not be read at ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
