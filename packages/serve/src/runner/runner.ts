@@ -486,6 +486,8 @@ export interface Runner {
 
 /** The journal and runner share one reference to the current snapshot. */
 interface Fence {
+  /** A final journal patch changes epoch. Let the opening samples land first. */
+  initialSample?: Promise<unknown>;
   state: ClaimState;
 }
 
@@ -914,6 +916,7 @@ export function startRunner(options: RunnerOptions): Runner {
           const carrying = at >= 0 ? finalStaged : undefined;
           const applied = (before?.catch(() => undefined) ?? Promise.resolve()).then(async () => {
             if (carrying) {
+              if (fence.initialSample) await fence.initialSample;
               const { census: made } = await carrying.census;
               // Staged again only while it is still the final patch staged, with its census beside it.
               if (made && finalStaged === carrying) (Reflect.get(target, "stage", target) as (staged: unknown) => void).call(target, { ...carrying.staged, run: { ...carrying.staged.run, census: made } });
@@ -1184,7 +1187,8 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
-  const stopTimeWatch = watchReleasedTime(store, clock, process.env,
+  const usageClock = { now, ...REAL_TIMER };
+  const stopTimeWatch = watchReleasedTime(store, usageClock, undefined,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
@@ -1806,7 +1810,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  message reopened the run, or its claim was lost), whose process may still be cleaning up the run's folders and its
    *  slot: this claim is held and renewed meanwhile, and its loop starts, and its rows are delivered, only once that
    *  hold has settled. */
-  const hold = (claim: Claim, sentAt: number, mib = 0, learningDeadline?: number, after?: Promise<void>) => {
+  const hold = (claim: Claim, sentAt: number, mib = 0, learningDeadline?: number, after?: Promise<void>, liveUsage = false) => {
     const fence: Fence = { state: initialClaim(claim) };
     const abort = new AbortController();
     const pastDeadline = learningDeadline === undefined ? undefined : new AbortController();
@@ -1918,9 +1922,12 @@ export function startRunner(options: RunnerOptions): Runner {
     held.done = (async () => {
       if (settled) await settled;
       const samplingFailed = (error: unknown) => emit({ type: "error", runId: claim.runId, step: "usage time", message: message(error) });
-      const sampler = store.usageSnapshots
-        ? await startTimeSampler(store, claim, clock, process.env, samplingFailed).catch(samplingFailed)
+      // Start the loop without yielding to the sampler. A memory stop can
+      // reach it as soon as the claim is announced.
+      const sampling = liveUsage && store.usageSnapshots
+        ? startTimeSampler(store, claim, usageClock, undefined, samplingFailed).catch(samplingFailed)
         : undefined;
+      if (sampling) fence.initialSample = sampling;
       let end: LoopEnd;
       let threw = false;
       try {
@@ -1978,6 +1985,8 @@ export function startRunner(options: RunnerOptions): Runner {
       ({ end, threw } = storeFaulted(held, end, threw));
       ({ end, threw } = computerRefusedBack(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
+      // Finish the first observation under this claim before giving it back.
+      const sampler = sampling && await sampling;
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);
       try {
@@ -2134,7 +2143,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // starts on one: a batch whose read failed is given back whole, for a later claim to read again; a child at or past
       // its deadline on the learning clock only ends, cancelled as a person's cancel ends an unstarted run, so nothing of it
       // spends past the bound its run's caller was promised (learning_work.deadline_at).
-      const deadlines = await learningDeadlinesOf(claims);
+      const liveUsage = new Set<string>();
+      const deadlines = await learningDeadlinesOf(claims, liveUsage);
       const lostRunners = await lostRunnersOf(claims);
       for (const claimed of claims) {
         // Taken up here: from now on its hold, its ending or its release renews it, or nothing does. A renew while the
@@ -2236,7 +2246,7 @@ export function startRunner(options: RunnerOptions): Runner {
             replaced.add(before);
             void before.done.finally(() => replaced.delete(before));
           }
-          hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done);
+          hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done, liveUsage.has(claim.runId));
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
@@ -2352,10 +2362,10 @@ export function startRunner(options: RunnerOptions): Runner {
    *  before any loop starts on one: a run that is no learning child is absent, and a store without that read or without
    *  commands (a test's) has none. `{ unread }` when the read failed: the batch is given back for a later claim to read
    *  again. */
-  const learningDeadlinesOf = async (claims: readonly Claim[]): Promise<Map<string, number> | { unread: string }> => {
+  const learningDeadlinesOf = async (claims: readonly Claim[], liveUsage: Set<string>): Promise<Map<string, number> | { unread: string }> => {
     if (claims.length === 0 || !store.runs.learningDeadlines || !store.command) return new Map();
     try {
-      return await store.runs.learningDeadlines(claims.map((claim) => claim.runId));
+      return await store.runs.learningDeadlines(claims.map((claim) => claim.runId), liveUsage);
     } catch (error) {
       return { unread: message(error) };
     }

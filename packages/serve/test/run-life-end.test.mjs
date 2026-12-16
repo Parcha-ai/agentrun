@@ -96,10 +96,10 @@ async function record(d) {
 }
 
 // Digests of the original calls, including SQL whitespace, ordered binds,
-// both turn guards alone and together, a receipt, a lost claim race and transaction boundaries.
+// both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
 for (const [dialect, expected] of [
-  [SQLITE, "d282886a4b027fc7cf0487665ea34c3fb2f50d44e0f6394eeb449043e45142b1"],
-  [postgresDialect("ends"), "ad0e3ed2ef79efcb3d1d0cfacb47f1a3b08a653b3f08bcde115d61234db7387c"],
+  [SQLITE, "9108bbfc4df48dd9828e871c7de4d500854591a90768c4bfb3ac2664f4ac54f4"],
+  [postgresDialect("ends"), "e9181198eb61c73c05f431cbdfcd0db2861816de463511daaed422e57291267f"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
@@ -121,8 +121,14 @@ for (const [dialect, expected] of [
     const ledger = writes.findIndex(([, sql]) => sql.startsWith("INSERT INTO learning_ledger"));
     const refusal = writes.findIndex(([, sql]) => sql.startsWith("UPDATE commands"));
     assert.ok(ledger >= 0 && ledger < refusal, "record the ledger before refusing commands");
+    // Every reopen locks the run and reads its usage head before the update, so a run with turn budgets on
+    // can't reopen without naming its turn. Five reopens, five reads.
+    const heads = calls.flatMap(([op, sql], i) => op === "get" && sql.startsWith("SELECT sequence, body FROM usage_cuts") ? [i] : []);
+    assert.equal(heads.length, 5);
+    for (const i of heads) assert.deepEqual(calls[i - (dialect.name === "postgres" ? 2 : 1)].slice(0, 2), ["lock", "runs"]);
     for (const id of [runId, "claimed"]) {
-      const lock = calls.findIndex(([op, table, , key]) => op === "lock" && table === "runs" && key === id);
+      // The failure path runs last, after the reopens took their own run locks.
+      const lock = calls.findLastIndex(([op, table, , key]) => op === "lock" && table === "runs" && key === id);
       assert.ok(lock >= 0);
       const i = lock + (dialect.name === "postgres" ? 2 : 1);
       assert.deepEqual(calls[i], ["clock"]);
