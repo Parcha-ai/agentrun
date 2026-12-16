@@ -1622,9 +1622,10 @@ for (const tool of ["submit_job", "submit_jobs"]) test("fal excess receipt rows 
   assert.equal(questions.length, 2);
 });
 
-for (const kind of ["duplicate index", "extra index", "unsent index", "conflicting structured ID"]) test("fal malformed submits install no partial record on " + kind, async t => {
+for (const kind of ["duplicate index", "identical row", "extra index", "unsent index", "conflicting structured ID"]) test("fal malformed submits install no partial record on " + kind, async t => {
   const questions = [], id = receiptId(1);
   const results = [runningEntry(id), runningEntry(receiptId(2), kind === "duplicate index" ? 0 : kind === "unsent index" ? 2 : 1)];
+  if (kind === "identical row") results[1] = results[0];
   const single = kind === "conflicting structured ID";
   const reply = single ? { ...submittedReply(id), structuredContent: runningEntry(receiptId(2)) } : asText({ results });
   const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => reply, ends: () => submittedReply(id, KLING) });
