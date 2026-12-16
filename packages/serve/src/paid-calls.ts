@@ -236,7 +236,7 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  the agent's own refused for room pauses nothing, answers in unraisedRefusal's words, and is told to `refused` (the
  *  caller's, else the call's ledger's, Ledger.refused); an owed one pauses as ever. A
  *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T, charge: number | null) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
@@ -272,7 +272,11 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   // Left open by its call: its caller settles it (a pending step's, PaidBooking.settle with this id). A run that threw
   // answers no caller who could: settled here, at its hold.
   if (charge === LEFT_OPEN && fee.pending && !("thrown" in outcome)) return { ...outcome, open: id };
-  const awaitingCharge = charge === null && "result" in outcome ? fee.awaitingCharge?.(outcome.result) : undefined;
+  // A receipt beside an unknown figure (its report sets it), or beside a known charge it names as its ceiling (its report
+  // may only lower it, once): any other receipt beside a known charge is dropped, as that charge is final.
+  const receipt = "result" in outcome && (charge === null || typeof charge === "number") ? fee.awaitingCharge?.(outcome.result, charge) : undefined;
+  const awaitingCharge = charge === null ? (receipt?.ceilingUsd === undefined ? receipt : undefined)
+    : typeof charge === "number" && charge > 0 && receipt?.ceilingUsd === charge ? receipt : undefined;
   const landed = await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge === LEFT_OPEN ? null : charge, awaitingCharge ? { awaitingCharge } : undefined)).then(() => true, () => false);
   if ("thrown" in outcome) throw outcome.thrown;
   return landed ? outcome : { ...outcome, unsettled: true as const };
