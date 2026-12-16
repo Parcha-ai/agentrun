@@ -20,6 +20,7 @@ import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fakeClock, until } from "./trigger-support.mjs";
 
@@ -36,7 +37,7 @@ const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
-const { agentHomeFolder } = await import("../dist/workspace/index.js");
+const { agentHomeFolder, runKey } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
 const { saveSignIn } = await import("../dist/sign-ins-store.js");
@@ -1351,11 +1352,11 @@ test("a launch disk is the first workspace's that names it: another workspace's 
 });
 
 /** A server in Archil mode over a fake control plane holding `disks`, with an agent in W1 and one in W2. */
-async function launchDiskServer(t, disks) {
+async function launchDiskServer(t, disks, makeDisk) {
   const REGION = "aws-us-east-1";
   withEnv(t, { ARCHIL_API_KEY: "fake-test-key" });
   const control = archilControlFetch({ region: REGION, strict: true, disks: disks.map((id, index) => ({ id, name: `customer-${index}` })) });
-  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
+  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
   const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
@@ -1370,13 +1371,30 @@ const inline = (id, version = "1") => ({
   input: { content: "Hello." },
 });
 
-test("a scoped inline run names its workspace's launch disk and the claim finds it there", async (t) => {
+test("the computers source is reserved for unscoped inline requests", async (t) => {
+  const server = await scopedServer(t);
+  const body = inline("desktop-faux-desktop");
+  body.external.source = "computers";
+  body.external.kind = "held";
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.error.code, "forbidden");
+  assert.equal(refused.body.error.details.reason, "reserved");
+  assert.deepEqual(await server.store.agents.list(), []);
+  assert.deepEqual(await server.store.runs.list({}), []);
+  if (!onPostgres) {
+    const db = await raw(join(server.data, "store.sqlite"), { readOnly: true });
+    t.after(() => db.close());
+    assert.deepEqual(await db.all("SELECT id FROM revisions"), []);
+  }
+  const accepted = await unscoped(server, "POST", "/v2/runs", { body });
+  assert.equal(accepted.status, 202, accepted.text);
+  assert.equal(await server.store.agents.workspace(accepted.body.agent_id), null);
+});
+
+async function checkLaunchDisk({ server, control, region }, started, disk) {
   const { launchOf } = await import("../dist/handed-values.js");
   const { runDiskOf } = await import("../dist/workspace/run-disk.js");
-  const disk = "dsk-0000000000000a11";
-  const { server, control, region } = await launchDiskServer(t, [disk]);
-  const started = await inW1(server, "POST", "/v2/runs", { body: { ...inline("reader"), archil_disk: { disk_id: disk } } });
-  assert.equal(started.status, 202, started.text);
   const { agent_id: agentId, run_id: runId } = started.body;
   assert.deepEqual(await server.store.settings.get(`archil.launch.${disk}`), { workspace: W1 });
   const launch = (await launchOf(server.store, runId)).archilDisk;
@@ -1384,6 +1402,31 @@ test("a scoped inline run names its workspace's launch disk and the claim finds 
     store: server.store, agentId, runId, launch,
     control: { region, key: () => process.env.ARCHIL_API_KEY, baseUrl: control.baseUrl, fetch: control.fetch },
   }), { kind: "launch", diskId: disk });
+}
+
+test("a scoped inline run names its workspace's launch disk and the claim finds it there", async (t) => {
+  const disk = "dsk-0000000000000a11";
+  const fixture = await launchDiskServer(t, [disk]);
+  const started = await inW1(fixture.server, "POST", "/v2/runs", { body: { ...inline("reader"), archil_disk: { disk_id: disk } } });
+  assert.equal(started.status, 202, started.text);
+  await checkLaunchDisk(fixture, started, disk);
+});
+
+test("a scoped first inline run places its upload on the workspace's launch disk before the claim", async (t) => {
+  const disk = "dsk-0000000000000a13";
+  const disks = new Map();
+  const fixture = await launchDiskServer(t, [disk], ({ disk: id }) => {
+    if (!disks.has(id)) disks.set(id, Object.assign(new FakeArchilDisk(), { id }));
+    return disks.get(id);
+  });
+  const uploaded = await bytes(fixture.server, W1, { path: "note.txt" });
+  assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+  const body = { ...inline("reader"), file_ids: [uploaded.body.file.file_id], archil_disk: { disk_id: disk } };
+  const started = await inW1(fixture.server, "POST", "/v2/runs", { body });
+  assert.equal(started.status, 202, started.text);
+  const key = runKey(started.body.agent_id, started.body.run_id);
+  assert.deepEqual(Buffer.from(disks.get(disk).files.get(`${key}/inputs/note.txt`)), Buffer.from("hello"));
+  await checkLaunchDisk(fixture, started, disk);
 });
 
 test("a scoped inline start makes its agent and run in the workspace, reuses its versions and replays only its own key", async (t) => {

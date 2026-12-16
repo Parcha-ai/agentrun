@@ -1102,9 +1102,10 @@ export interface InlineAgent {
 const missingInlineAgent = (): ApiError => new ApiError("not_found", "no agent for this external reference");
 
 /** Check before reading a version on the request and again before preparing the launch, in case a first start raced it. */
-export async function inlineAgentOf(store: Pick<Store, "agents">, ref: string, workspace?: string) {
+/** `workspace`: the one the agent must be in (null: none, a held computer's shared agent); undefined, any. */
+export async function inlineAgentOf(store: Pick<Store, "agents">, ref: string, workspace?: string | null) {
   const mapped = await store.agents.byExternal(ref);
-  if (mapped && workspace !== undefined && await store.agents.workspace(mapped.id) !== workspace) throw missingInlineAgent();
+  if (mapped && workspace !== undefined && ((await store.agents.workspace(mapped.id)) ?? null) !== workspace) throw missingInlineAgent();
   return mapped;
 }
 
@@ -1149,7 +1150,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
   if (storedRevision && canonical(storedRevision.body) !== canonical(revision.body)) throw bodyConflict(external);
-  const agentWorkspace = agentless ? undefined : workspace;
+  const agentWorkspace = agentless ? null : workspace;
   const mapped = await inlineAgentOf(store, ref, agentWorkspace);
   const stored = mapped ? await getAgent(store, mapped.id) : null;
   // Another system's agent is archived only by its delete (its archive route is refused): it starts nothing more, before

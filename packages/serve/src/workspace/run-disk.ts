@@ -38,6 +38,9 @@ export interface RunDiskOptions {
   readonly signal?: AbortSignal;
   /** How long a disk just made may read `creating` before the run is refused (default 120 s). */
   readonly availableMs?: number;
+  /** The workspace a start is made in, read when neither its run's row nor its agent's says one yet (a scoped first
+   *  start's uploads are placed before either row is written). */
+  readonly workspace?: string;
 }
 
 /** The words of the plan's disk limit, its number when Archil said it. */
@@ -72,7 +75,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     // run's workspace (its own, else its agent's; its agent's before its row is written): one another workspace holds
     // reads as a disk Archil does not have, as at the launch.
     if ((await agentsOnDisk(options.store, launch.diskId)).length === 0) {
-      const workspace = (options.runId === undefined ? undefined : await options.store.runs.workspace(options.runId)) ?? (await options.store.agents.workspace(options.agentId)) ?? null;
+      const workspace = (options.runId === undefined ? undefined : await options.store.runs.workspace(options.runId)) ?? (await options.store.agents.workspace(options.agentId)) ?? options.workspace ?? null;
       const hold = await launchDiskHolder(options.store, launch.diskId, workspace);
       if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
       if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
