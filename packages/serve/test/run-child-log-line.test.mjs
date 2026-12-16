@@ -215,8 +215,8 @@ test("what a run wrote that still waits for room on the runner's log when the ru
   let opened = false;
   const shut = new Promise((resolve) => (open = resolve));
   const { lines } = await logged(t, [{ stderr: "before the wait\n" }, { sleep: 300 }, { stderr: "after the wait\n" }, { sleep: 300 }, { stderr: "last words" }], undefined, { logRoom: () => (opened ? undefined : shut) });
-  // The run has ended: its process's tree reaped. Room comes only now.
-  assert.deepEqual(holding(lines, ERR), [ERR + "before the wait"]);
+  // The run has ended: its process's tree reaped. Room comes only now, and none of its lines was written before it.
+  assert.deepEqual(holding(lines, ERR), []);
   opened = true;
   open();
   assert.deepEqual(await awaitLines(lines, ERR, 3), [ERR + "before the wait", ERR + "after the wait", ERR + "last words"]);

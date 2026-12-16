@@ -87,8 +87,10 @@ export interface OutputEnd {
 }
 
 /** Each line `stream` writes (a break: \n; a last line with none, at its end) to `each`, as its head (OUTPUT_HEAD_CHARS at
- *  most) and the line's size in UTF-8 bytes, in turns (see the top of this file). After each line, `room` (undefined:
- *  there is room) says whether `each`'s writer can take more: while its promise is pending, the stream is not read.
+ *  most) and the line's size in UTF-8 bytes, in turns (see the top of this file). Before each line, `room` (undefined:
+ *  there is room) says whether `each`'s writer can take it: while its promise is pending, the line waits and the stream
+ *  is not read. Asked before every write, after a wait too, so readers that wait on one room each ask again in turn and
+ *  together write at most one line past it.
  *  `ended`: the run's end, after which a stream that stays open is let go. Resolves once the stream has ended, closed or
  *  failed and every line read from it is written, or once it is let go; never throws. No stream (a process that never
  *  started): resolves now. */
@@ -142,6 +144,17 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
       clearTimeout(quiet);
       quiet = afterEnd === undefined || done || waiting || finished ? undefined : setTimeout(letGo, END_QUIET_MS);
     };
+    /** True when `each`'s writer has no room now: the reader waits for it, then takes its turn again. */
+    const roomless = () => {
+      const waits = room();
+      if (!waits) return false;
+      waiting = true;
+      void waits.then(() => {
+        waiting = false;
+        schedule(work);
+      });
+      return true;
+    };
     const work: Work = (turnEnds) => {
       while (!done && !waiting) {
         if (from >= text.length) {
@@ -153,7 +166,11 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
             }
             const rest = decoder.end();
             if (rest) take(rest);
-            if (open) line();
+            if (open) {
+              // Its last line waits for room as every other does; read again, the stream and the decoder have no more.
+              if (roomless()) return false;
+              line();
+            }
             settle();
             return false;
           }
@@ -173,18 +190,10 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
           take(text.slice(from));
           from = text.length;
         } else {
+          if (roomless()) return false;
           take(text.slice(from, at));
           from = at + 1;
           line();
-          const waits = room();
-          if (waits) {
-            waiting = true;
-            void waits.then(() => {
-              waiting = false;
-              schedule(work);
-            });
-            return false;
-          }
         }
         if (performance.now() >= turnEnds) return true;
       }

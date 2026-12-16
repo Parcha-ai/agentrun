@@ -31,7 +31,7 @@ test("a line longer than OUTPUT_HEAD_CHARS keeps its head alone and counts the w
   assert.deepEqual(lines, [[OUTPUT_HEAD_CHARS, OUTPUT_HEAD_CHARS + 10], [5, 5]]);
 });
 
-test("while its writer has no room the stream is not read, and it is once there is room", { timeout: 10_000 }, async () => {
+test("while its writer has no room no line is written and the stream is not read, and both go on once there is room", { timeout: 10_000 }, async () => {
   const stream = new PassThrough();
   const lines = [];
   let open;
@@ -44,7 +44,7 @@ test("while its writer has no room the stream is not read, and it is once there 
   stream.write("c\n");
   await tick();
   await tick();
-  assert.deepEqual(lines, ["a"], "nothing more is written once a line finds no room");
+  assert.deepEqual(lines, [], "room is asked before a line is written: the first finds none, and nothing is written");
   assert.equal(stream.readableLength, 2, "what came since waits in the stream, unread");
   open();
   stream.end();
@@ -104,7 +104,7 @@ test("a run's end does not stop the reading: what it wrote is written once there
   stream.end();
   ended.abort();
   await tick();
-  assert.deepEqual(lines, ["before the wait"]);
+  assert.deepEqual(lines, [], "no room: not even the first line is written");
   opened = true;
   open();
   await read;
@@ -148,6 +148,39 @@ test("a stream that gives more than END_READ_BYTES after its run's end is let go
   assert.equal(stream.destroyed, true, "let go");
   assert.ok(gone > 0, `with what it held in hand counted (${gone})`);
   assert.ok(lines * 2 <= END_READ_BYTES, `at most END_READ_BYTES of it written (${lines} lines)`);
+});
+
+test("readers that wait on one room each ask again before each line once it comes: together they write at most one line past it", { timeout: 30_000 }, async () => {
+  // A writer's room as errRoom gives it: none from LIMIT bytes queued, one wait for every reader, freed when it drains.
+  const LIMIT = 1_000;
+  const LINE = 100;
+  let queued = 0;
+  let most = 0;
+  let wait;
+  let free;
+  const room = () => (queued < LIMIT ? undefined : (wait ??= new Promise((resolve) => (free = resolve))));
+  const each = (head, bytes) => {
+    queued += bytes;
+    most = Math.max(most, queued);
+  };
+  const reads = Array.from({ length: 50 }, () => {
+    const stream = new PassThrough({ highWaterMark: 1 << 20 });
+    const read = eachOutputLine(stream, each, room);
+    stream.end(("x".repeat(LINE - 1) + "\n").repeat(20));
+    return read;
+  });
+  let settled = false;
+  void Promise.all(reads).then(() => (settled = true));
+  while (!settled) {
+    await tick();
+    if (wait) {
+      // The writer drained: room again, for every reader at once.
+      queued = 0;
+      wait = undefined;
+      free();
+    }
+  }
+  assert.ok(most <= LIMIT - 1 + LINE, `at most ${most} bytes queued: one line past the limit at most`);
 });
 
 test("a runner's close waits for every reader to write what it read (outputsWritten), within its bound", { timeout: 10_000 }, async () => {
