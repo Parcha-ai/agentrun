@@ -24,7 +24,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { purgeRun } from "../dist/agent-delete.js";
-import { keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { agentsOnDisk, keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { shadowRunId } from "../dist/learn/audit.js";
 import { appendCorrection, learningCommit } from "../dist/learn/commit.js";
 import { learningOf, runMergeOf } from "../dist/learn/rows.js";
@@ -570,6 +570,43 @@ test("a console session that is no owner's (accounts off on a server bound off l
   assert.deepEqual([refused.status, refused.json?.error?.code], [403, "forbidden"], refused.text);
   assert.equal((await server.store.runs.get(run)).purgedAt, null, "nothing purged");
 });
+
+for (const pinned of [false, true]) {
+  test(`a stale first disk row cannot hide a live owner in another workspace from a ${pinned ? "region-pinned" : "legacy"} launch purge`, async t => {
+    const disk = new FakeArchilDisk(), region = "aws-us-east-1", other = "aws-us-west-2";
+    const homeKey = "fake-home-account", eastKey = "fake-east-account";
+    withEnv(t, { AGENTRUN_ARCHIL_REGION: other, ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+      ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+    const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+    const opened = [];
+    const { api, store } = await serve(t, { runner: false, archilControl: {
+      fetch: control.fetch, makeDisk: options => { opened.push(options.region); return disk; },
+    } });
+    for (const id of ["notes", "owner"]) assert.equal((await api("POST", "/agents", agent(id))).status, 201);
+    const run = "run-1";
+    await storedRun(store, "notes", run, { state: "ended" }, { input: {}, title: "Test", place: { mode: "runner" },
+      archil_disk: { disk_id: disk.id, kind: "launch", ...(pinned ? { region } : {}) } });
+    await storeAgentDisk(store, "former", { diskId: disk.id, region: other }, true);
+    await storeAgentDisk(store, "owner", { diskId: disk.id, region }, true);
+    await store.agents.adoptWorkspace("owner", "east");
+    assert.deepEqual(await agentsOnDisk(store, disk.id), ["former", "owner"]);
+    const file = `agents/${agentDirOf("notes")}/runs/${run}/work/keep.txt`;
+    await disk.putObject(file, Buffer.from("data"));
+    const refused = await api("DELETE", `/runs/${run}`);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.retryable, false);
+    assert.match(refused.body.error.message, /another workspace/);
+    assert.deepEqual(opened, []);
+    assert.equal(control.requests.length, 0);
+    assert.ok(disk.files.has(file));
+    assert.equal((await store.runs.get(run)).purgedAt, null);
+    // Once the workspace is correct, only the live owner's account can authorize cleanup.
+    await store.agents.adoptWorkspace("notes", "east");
+    assert.equal((await api("DELETE", `/runs/${run}`)).status, 204);
+    assert.deepEqual(opened, [region]);
+    assert.equal(disk.files.has(file), false);
+  });
+}
 
 for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
   const label = pane ? "a pane" : "a non-pane run naming the workspace disk";

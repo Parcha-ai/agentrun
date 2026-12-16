@@ -316,7 +316,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   /** Delete agents/<agent>/runs/<run> and everything under it (the work folder and exec spill).
    *  On a workspace disk the rest belongs to the users. Elsewhere remove empty parent folders too,
    *  and on a caller's disk scrub legacy learning. A missing folder or a disk Archil confirms
-   *  is gone needs no more work. Another workspace's agent disk gives 403 on a legacy launch.
+   *  is gone needs no more work. Another workspace's agent disk gives 403 on a named launch.
    *  Archil off or a missing key gives 503. An upstream failure gives 424 so the next DELETE can finish the job. */
   async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
     const regional = archilRegionsEnabled(env);
@@ -324,18 +324,28 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     // A legacy launch can name an agent disk explicitly, too. A 404 in the default
     // account says nothing about a disk whose owner row names another region.
     async function folderRegion(defaultRegion: string): Promise<string> {
-      if (region || !regional) return region ?? defaultRegion;
-      const owner = whose === "agent" ? agentId : whose === "launch" ? (await agentsOnDisk(store, diskId))[0] : undefined;
-      const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
-        : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, defaultRegion, true);
-      if (owner !== undefined && owner !== agentId) {
-        // A removed agent has no workspace row, but its disk record still names the
-        // account. An existing owner in another workspace rules out this deletion.
-        const workspace = await store.agents.workspace(owner);
-        if (workspace !== undefined && workspace !== await store.runs.workspace(runId)) {
-          throw new ApiError("forbidden", `Cannot purge this run. The Archil disk ${diskId} belongs to an agent in another workspace.`);
+      if (!regional) return region ?? defaultRegion;
+      let owner = whose === "agent" ? agentId : undefined;
+      if (whose === "launch") {
+        // A region identifies the account, not who may delete files there. Check every
+        // owner before using a pin. Prefer a live owner's row over a removed agent's.
+        const owners = await agentsOnDisk(store, diskId);
+        const workspace = owners.length ? await store.runs.workspace(runId) : undefined;
+        for (const id of owners) {
+          const held = await store.agents.workspace(id);
+          if (held === undefined) {
+            owner ??= id;
+            continue;
+          }
+          if (held !== workspace) {
+            throw new ApiError("forbidden", `Cannot purge this run. The Archil disk ${diskId} belongs to an agent in another workspace.`);
+          }
+          owner = id;
         }
       }
+      if (region) return region;
+      const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
+        : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, defaultRegion, true);
       return managed?.diskId === diskId ? managed.region : defaultRegion;
     }
     // With a single account, purge the run and legacy learning in their original order, each with its
