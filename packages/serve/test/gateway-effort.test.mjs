@@ -97,3 +97,43 @@ for (const model of ["openrouter/particle-ai/particle-1", "team/openai/gpt-6.1-s
     assert.deepEqual(pi.effort_levels, levels);
   });
 }
+
+test("Pi forwards legacy effort through the gateway even if the picker omits that level", async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-4o" }, NAMES);
+  const { api } = await serve(t, { faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const levels = ["low", "medium", "high"];
+  assertLevels(await byLevel(api, gw, "plain", 60_000, levels), (body) => body.reasoning?.effort, "reasoning.effort", levels);
+});
+
+test("saved and new triggers keep Pi's legacy Particle mapping from medium to high", async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "particle/particle-1" }, NAMES);
+  const first = await serve(t, { runner: false, faux: undefined });
+  assert.equal((await first.api("POST", "/agents", agent("particle", { thinking: "max" }))).status, 201);
+  const create = async (api, name) => {
+    const target = { kind: "start_run", agent_id: "particle", input: { content: "Hello." }, effort: "medium" };
+    const made = await api("POST", "/triggers", { name, source: { kind: "schedule", every_s: 3600 }, target });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    return made.body.id;
+  };
+  const saved = await create(first.api, "saved");
+  await first.stop();
+  const { api } = await serve(t, { data: first.data, faux: undefined });
+  for (const id of [saved, await create(api, "new")]) {
+    const before = gw.requests.length;
+    const fired = await api("POST", `/triggers/${id}/fire`, undefined, { "idempotency-key": id });
+    assert.equal(fired.status, 202);
+    const [firing] = (await api("GET", `/triggers/${id}/firings`)).body.firings;
+    assert.equal(firing.status, "started", JSON.stringify(firing));
+    await follow(api, firing.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+    const run = (await api("GET", `/runs/${firing.run_id}`)).body;
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const sent = gw.requests.slice(before).filter((r) => r.method === "POST");
+    assert.ok(sent.length);
+    for (const { body } of sent) assert.equal(body.reasoning?.effort, "high");
+  }
+});

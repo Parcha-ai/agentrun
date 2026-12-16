@@ -2292,10 +2292,14 @@ workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`.
 
 An agentic run accepts a native reasoning `effort` (`low`, `medium`, `high`, `xhigh` or `max`) when its model and
 harness support it. Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
-`model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. An unsupported
-explicit choice returns `422` on the `effort` field. If you omit it, the run uses its revision's `thinking`, then
+`model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. For compatibility with
+older clients and trigger targets, explicit `low`, `medium` and `high` still reach the harness even when the model
+omits the level from its choices. The provider can map or ignore the request. For example, Pi sends `high` for
+`medium` on `particle/particle-1`. If the harness itself cannot take the level, it uses its own default and skips
+saved overrides. An explicit `xhigh` or `max` requires support or the start returns
+`422` on the `effort` field. If you omit it, the run uses its revision's `thinking`, then
 the host's `AGENT_THINKING` if the revision has no setting. An absent or incompatible saved level leaves the
-harness default in effect. The launch and metrics record the supported override. Effort adds no instructions
+harness default in effect. The launch and metrics record the harness override before provider mapping. Effort adds no instructions
 to the prompt. A workflow model node that names its own thinking level keeps it.
 
 ### Per-run model keys (LiteLLM virtual keys)

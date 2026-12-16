@@ -1358,24 +1358,25 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
   const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined });
-  // Explicit effort is checked against the resolved model before launch. Old saved defaults can become invalid
-  // when a model changes: use the model's default instead of promoting them to maximum.
+  // Resolve precedence before checking support. An incompatible override must not fall through to a higher saved level.
   const requestedEffort = thinkingLevel(body.effort);
-  const savedEffort = thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING);
+  const selectedEffort = native ? undefined : requestedEffort ?? thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING);
   const modelRef = model ? `${model.provider}/${model.modelId}` : undefined;
   const effortHarness = pane === undefined ? harness : paneHarnessOf(pane);
-  const advertised = revision.kind === "agentic" && !native && (requestedEffort || savedEffort)
-    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, modelRef)
+  const checkEffort = revision.kind === "agentic" && !native;
+  // Older v2 clients and stored triggers send these three levels even on models that do not list them.
+  // Keep passing them to the harness for its native mapping (e.g. Pi maps Particle medium to high).
+  // A harness that cannot take the request keeps its own default. Never substitute its highest level.
+  const legacy = requestedEffort === "low" || requestedEffort === "medium" || requestedEffort === "high";
+  const advertised = checkEffort && selectedEffort
+    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, legacy ? undefined : modelRef)
     : undefined;
-  // An unlisted Pi model has no evidence for a new explicit override beyond the three original API levels.
-  // Keep existing revision and host defaults unless the model or harness explicitly rules them out.
-  const levels = advertised ?? (revision.kind === "agentic" && !native ? ["low", "medium", "high"] : undefined);
-  if (requestedEffort && levels && !levels.includes(requestedEffort)) {
-    throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: levels.length
-      ? `Effort for this model and harness is one of ${levels.join(", ")}.`
+  if (checkEffort && requestedEffort && !legacy && !advertised?.includes(requestedEffort)) {
+    throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: advertised?.length
+      ? `Effort for this model and harness is one of ${advertised.join(", ")}.`
       : "This model and harness only support default reasoning. Omit effort." }]));
   }
-  const effort = native ? undefined : requestedEffort ?? (savedEffort && (!advertised || advertised.includes(savedEffort)) ? savedEffort : undefined);
+  const effort = selectedEffort && advertised && !advertised.includes(selectedEffort) ? undefined : selectedEffort;
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.
