@@ -58,7 +58,7 @@ import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
-import { keeperImporter } from "../lease-import.js";
+import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
@@ -1130,6 +1130,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly nativeCommands: NativeCommands;
   readonly sealedKeys: SealedKeys;
   readonly computerLedger: ComputerLedger;
+  readonly importAgentLeases: ReturnType<typeof agentImporter>;
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
@@ -3099,6 +3100,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.moveComputerLease = computerLeaseWriter(db);
+    this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));
     this.computerLedger = {
       put: async (provider, sessionId, labels, detail) => {
