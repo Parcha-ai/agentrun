@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -654,7 +654,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const running = t.call(args, callId);
           calls.add(running);
           try {
-            const result = await running;
+            // The CLI's turn waits on this answer, so a stop waits here: a call told to stop has HOST_CALL_STOP_MS to
+            // settle (a paid one reads back what it was charged), and one that ignores it longer is answered as let go,
+            // so the turn ends and the drive's own end follows. Its effect, never finished, is the kernel's to resolve.
+            const result = await letGoAfter(ctx.signal, running, { text: `${t.name} was ${LET_GO_TEXT}`, isError: true });
             const images = (result.images ?? []).map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }));
             // The tool's structured content is not passed on: the pinned CLI replaces an MCP answer's content with
             // JSON.stringify(structuredContent), so sending both would hide the tool's text from the model.

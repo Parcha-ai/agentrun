@@ -3,9 +3,10 @@
 // talking head's voice is read for its length, on fal's own media or, on the MCP route, copied there first. The output
 // is held at that size times any upscale factor the job names, each side rounded up to a multiple of 64, in whole
 // megapixels, and booked at the sizes its output states, up to that hold. Tiny fixture images are built here; no live
-// fal call, get_pricing faked.
+// fal call, get_pricing faked, fal's OpenAPI read from its recorded documents (fixtures/fal-openapi.json).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { after, test } from "node:test";
 
 const load = () => import("../dist/fal-price.js");
 const sizes = () => import("../dist/image-size.js");
@@ -16,6 +17,37 @@ const pricing = (unitPrice, unit) => async (tool, args) => {
   return { structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price: unitPrice, currency: "USD" }] } };
 };
 const usd = (n) => Math.round(n * 1e6) / 1e6;
+
+/** No test here reaches a host off this machine: for the whole file the global fetch refuses every host but loopback,
+ *  recording it for the last test. node --test runs each test file in a process of its own, so the swap is this file's
+ *  alone; it is put back once the file is done. */
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const leftTheMachine = [];
+const globalFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!LOOPBACK.has(url.hostname)) {
+    leftTheMachine.push(url.href);
+    throw new TypeError(`a fetch to ${url.host} was refused: no test here leaves this machine`);
+  }
+  return globalFetch(input, init);
+};
+after(() => {
+  globalThis.fetch = globalFetch;
+});
+
+/** fal's OpenAPI documents as recorded, trimmed to their submit request's input (fixtures/fal-openapi.json). */
+const RECORDED = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
+/** Length rules that read fal's OpenAPI from RECORDED: an endpoint with none recorded can't be read. */
+async function recordedLengths() {
+  const { falLengthRules } = await import("../dist/fal-length-rule.js");
+  return falLengthRules({
+    read: async (endpoint) => {
+      if (!Object.hasOwn(RECORDED, endpoint)) throw new Error("fal's OpenAPI answered 404");
+      return structuredClone(RECORDED[endpoint]);
+    },
+  });
+}
 const MP = { unit: "megapixels" };
 const PMP = { unit: "processed megapixels" };
 
@@ -194,8 +226,10 @@ test("on the MCP route, an image on another host is read whole, measured, copied
 test("an LTX 2.3 endpoint stays refused with a readable image: its output's size is not the image's", async () => {
   const { falQuote } = await load();
   // LTX 2.3 bills width x height x frames of the video it makes; 'auto' derives the video's size from the image's
-  // aspect ratio, not its pixels, and the preset sizes' pixels are not stated: the image does not bound the output.
-  const quote = await falQuote("fal-ai/ltx-2.3-22b/image-to-video", { image_url: IMAGE, prompt: "a fox" }, { ...MP, unitPrice: 0.001605 }, { media: reader({ [IMAGE]: png(1280, 720) }) });
+  // aspect ratio, not its pixels, and the preset sizes' pixels are not stated: the image does not bound the output. Its
+  // OpenAPI (recorded 2026-12-16) names the size video_size, not image_size, so it states no image_size default either.
+  const lengths = await recordedLengths();
+  const quote = await falQuote("fal-ai/ltx-2.3-22b/image-to-video", { image_url: IMAGE, prompt: "a fox" }, { ...MP, unitPrice: 0.001605 }, { media: reader({ [IMAGE]: png(1280, 720) }), lengths });
   assert.ok("unpriceable" in quote, JSON.stringify(quote));
 });
 
@@ -204,4 +238,8 @@ test("each input-image model is listed as priced by the most its input lets it c
   for (const endpoint of ["fal-ai/ben/v2/image", "fal-ai/clarity-upscaler", "fal-ai/flux-2/edit", "fal-ai/image-apps-v2/outpaint", "clarityai/crystal-upscaler"]) {
     assert.deepEqual(falPricedBy(endpoint), { length: BOUNDED_BY }, endpoint);
   }
+});
+
+test("no test in this file reached a host off this machine", () => {
+  assert.deepEqual(leftTheMachine, []);
 });

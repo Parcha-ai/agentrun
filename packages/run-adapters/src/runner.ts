@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -358,6 +358,9 @@ export interface ModelBooking {
   bookCut(): Promise<void>;
 }
 
+/** A booking that is an explicit $0 give-back: a hold let go with nothing spent (`givenBack`, at the number 0, not -0). */
+const givenBackAtZero = (usage: ModelUsage): boolean => usage.givenBack === true && Object.is(usage.usd, 0);
+
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
  *  records (`runner.request` before a request leaves, `runner.turn` with its cost when it answers), the same turn limit
  *  and `beforeRequest`, the same events. `createHarnessRunner` is built on it. */
@@ -693,6 +696,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let admitting: Promise<unknown> = Promise.resolve();
   // A paid request whose cost couldn't be recorded stops the booking itself, whether or not the host gave it a stop.
   let failed: Error | undefined;
+  // Why `failed` was set: by a refused write that was an explicit $0 give-back (a hold let go, nothing spent), the one
+  // cause a retry that lands may clear. Set by anything else, it stays for the booking's claim.
+  let failedByGiveBack = false;
+  // A refused write, or its retry, that was not an explicit $0 give-back, or one refused while a stop held: the booking
+  // never admits again after it, whatever lands later.
+  let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
   const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, noted, inputTokensMaxWithoutNote, inputTokensAgain, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
@@ -867,7 +876,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
-      if (usage.awaitingCharge && paidTurns.has(turn) && usage.usd === null && !booking) data.awaitingCharge = usage.awaitingCharge;
+      // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
+      if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
       if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
@@ -888,10 +898,19 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         settle?.();
         // Written on an ask again: no booking is left to hand on.
         if (again) {
+          // Asked again as anything but the explicit $0 give-back its refused write was: never let go.
+          if (!givenBackAtZero(usage)) keptStopped = true;
           unwritten.delete(turn);
           if (scope !== undefined) {
             handoffOf(scope).refused.delete(turn);
             handoffDone(scope);
+          }
+          // Every refused write of this booking has landed, each, asked and asked again, an explicit $0 give-back, the
+          // first of them the stop's own cause, and the host gave it no stop of its own: nothing is uncounted, so it
+          // admits again. A stop signal (the host's `stopped`) still refuses on its own.
+          if (failed !== undefined && failedByGiveBack && !keptStopped && unwritten.size === 0 && !options.stop) {
+            failed = undefined;
+            failedByGiveBack = false;
           }
         }
       } catch (error) {
@@ -906,7 +925,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         // booking, so it stops here too; a stop that ended it already wins.
         const host = hosts.get(turn);
         const stop = options.stopped?.(host === undefined ? {} : { host });
-        if (!stop || stop instanceof TurnParked) failed ??= end("model_error", `harness node stopped: the cost of a paid request could not be recorded: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+        if (stop && !(stop instanceof TurnParked)) keptStopped = true;
+        else if (failed === undefined) {
+          failed = end("model_error", `harness node stopped: the cost of a paid request could not be recorded: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+          failedByGiveBack = givenBackAtZero(usage);
+        } else if (!givenBackAtZero(usage)) keptStopped = true;
         throw error;
       }
       answered.add(turn);
@@ -1122,16 +1145,25 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | null;
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
-        if (!paidTurns.has(turn) || data.usd !== null) return;
+        // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
+        // the charge and drops the receipt's ceiling, so one already lowered is not priced here and takes no other.
+        const ceiling = data.awaitingCharge.ceilingUsd;
+        const priced = ceiling !== undefined && pricedReceipt(data.awaitingCharge, data.usd);
+        if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;
         const previous = held.get(turn);
         // The rate calculation may be a callback across the runner channel.
-        const amount = await price(data.awaitingCharge.unitUsd);
+        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined);
+        if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
         const { usd } = report;
         const update = { kind: "runner.charge", data: { turn, key, ...report } };
         await append([update]);
-        if (previous === undefined) {
+        if (priced) {
+          // Counted at its charge until now: the spend moves by what the report took off it.
+          if (spentUsd !== null) spentUsd += usd - ceiling;
+          if (capSpentUsd !== null) capSpentUsd += (usd - ceiling) * rateFor(turn);
+        } else if (previous === undefined) {
           // An uncapped step may have no hold. Re-read its previously unknown total.
           const settled = [...records, update];
           spentUsd = sessionSpendOf(settled).chargedUsd;

@@ -80,15 +80,17 @@ function channel() {
 }
 /** Strings with a lone half at the start, inside, at the end, and a whole pair, each where it can sit in a message. */
 const PLACES = [[`${HIGH}start`, '\ufffdstart'], [`mid${LOW}dle`, 'mid\ufffddle'], [`end${HIGH}`, 'end\ufffd'], [`${LOW}${HIGH}`, '\ufffd\ufffd'], [`pair ${EMOJI}`, `pair ${EMOJI}`], [CUT, `${'x'.repeat(98)}\ufffd`]];
-/** A line on the wire holds no surrogate escape, and parses back to the expected text where the sent text was. */
-const noEscape = (line) => assert.equal(/\\u(d[89ab]|d[c-f])[0-9a-f]{2}/i.test(line), false, `a surrogate escape on the wire: ${line.slice(0, 200)}`);
+/** Text that spells escapes (a backslash, then `ud83d`; two backslashes, then `ud83d`): text, never a surrogate. */
+const SPELLED = '\\ud83d and \\\\ude00';
+/** A line on the wire holds no surrogate escape (one after an even run of backslashes: after an odd run it is spelled text), and parses back to the expected text where the sent text was. */
+const noEscape = (line) => assert.equal(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i.test(line), false, `a surrogate escape on the wire: ${line.slice(0, 200)}`);
 
 test('every kind of message the client sends Codex goes out well formed: tool answers, approvals, errors, requests (a prompt, a steer) and notifications', async () => {
   for (const [sent, expected] of PLACES) {
     const ch = channel();
     const rpc = new AppServer(ch, {
       onRequest: async (req) => {
-        if (req.method === 'item/tool/call') return { contentItems: [{ type: 'inputText', text: sent }, { type: 'inputText', text: 'ok' }], success: false };
+        if (req.method === 'item/tool/call') return { contentItems: [{ type: 'inputText', text: sent }, { type: 'inputText', text: 'ok' }, { type: 'inputText', text: SPELLED }, { type: 'inputText', text: `\\${sent}` }], success: false };
         if (req.method === 'item/commandExecution/requestApproval') return { decision: 'decline', reason: { nested: [sent] } };
         throw new Error(sent);
       },
@@ -98,14 +100,19 @@ test('every kind of message the client sends Codex goes out well formed: tool an
     ch.deliver({ id: 3, method: 'item/unknown', params: {} });
     void rpc.request('turn/start', { threadId: 't', input: [{ type: 'text', text: sent, text_elements: [] }] }).catch(() => {});
     void rpc.request('turn/steer', { threadId: 't', input: [{ type: 'text', text: sent }], meta: { [sent]: sent } }).catch(() => {});
+    // What JSON.stringify serializes: a tool's schema with a toJSON, as a host's schema object may have.
+    void rpc.request('thread/start', { dynamicTools: [{ name: 'read', inputSchema: { type: 'object', toJSON: () => ({ type: 'object', description: sent }) } }] }).catch(() => {});
     rpc.notify('initialized', { note: sent });
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(ch.wire.length, 6, `every message went out: ${ch.wire.length}`);
+    assert.equal(ch.wire.length, 7, `every message went out: ${ch.wire.length}`);
     for (const line of ch.wire) noEscape(line);
     const byId = new Map(ch.wire.map((l) => JSON.parse(l)).filter((m) => m.id !== undefined && m.method === undefined).map((m) => [m.id, m]));
     const requests = ch.wire.map((l) => JSON.parse(l)).filter((m) => m.method);
     assert.equal(byId.get(1).result.contentItems[0].text, expected, 'a tool answer');
     assert.equal(byId.get(1).result.contentItems[1].text, 'ok');
+    assert.equal(byId.get(1).result.contentItems[2].text, SPELLED, 'text that spells an escape goes out as written');
+    assert.equal(byId.get(1).result.contentItems[3].text, `\\${expected}`, 'a backslash before the text is kept, and what follows it repaired');
+    assert.equal(requests.find((m) => m.method === 'thread/start').params.dynamicTools[0].inputSchema.description, expected, 'text a toJSON returns');
     assert.deepEqual(byId.get(2).result.reason.nested, [expected], 'an approval, nested');
     assert.equal(byId.get(3).error.message, expected, 'an error answer');
     assert.equal(requests.find((m) => m.method === 'turn/start').params.input[0].text, expected, 'a prompt');
