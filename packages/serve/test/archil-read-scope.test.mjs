@@ -14,9 +14,12 @@ const EAST = "aws-us-east-1";
 const WEST = "aws-us-west-2";
 /** Agent `other`'s disk, in the west account. */
 const OTHER_DISK = "dsk-3e2d0e1e000000d0";
+/** Fake account keys for the default and the west accounts. */
+const EAST_KEY = "fake-east-account-0001";
+const WEST_KEY = "fake-west-account-0001";
 
 test("a run with no launch disk never opens a disk whose settings row names another agent's scope", { timeout: 120_000 }, async (t) => {
-  withEnv(t, { ARCHIL_API_KEY: "fake-east-key", ARCHIL_API_KEY_AWS_US_WEST_2: "fake-west-key" }, ARCHIL_NAMES);
+  withEnv(t, { ARCHIL_API_KEY: EAST_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: WEST_KEY }, ARCHIL_NAMES);
   const control = archilControlFetch({ region: EAST, disks: [] });
   const opened = [];
   const disk = new FakeArchilDisk();
