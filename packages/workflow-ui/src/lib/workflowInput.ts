@@ -1,3 +1,4 @@
+import { format, workflowLabels } from "../labels";
 // The fields of a workflow's input, as the editor's workflow panel edits them: the properties of the schema its
 // `input.schemaId` names. Each change is the DSL's setSchema on that schema, which writes it in its place, so the JSON is
 // the one typing the change writes. A change keeps the schema's examples and its default fitting it, since the run
@@ -40,23 +41,23 @@ const typeOf = (property: unknown): InputField["type"] => {
 
 /** The input schema of `doc` and its id, when the panel edits it: an object schema with properties that only the
  *  input names (an edit to one something else names would change theirs too). */
-function inputOf(doc: WorkflowDocument): { id: string; schema: Obj } | Exclude<InputView, { kind: "fields" }> {
+function inputOf(doc: WorkflowDocument, words = workflowLabels): { id: string; schema: Obj } | Exclude<InputView, { kind: "fields" }> {
   const input = isObject(doc) ? doc.input : undefined;
   if (!isObject(input) || typeof input.schemaId !== "string") return { kind: "none" };
   const id = input.schemaId;
   const schemas = (doc as Obj).schemas;
   const schema = isObject(schemas) && Object.hasOwn(schemas, id) ? schemas[id] : undefined;
-  if (!isObject(schema)) return { kind: "fixed", id, reason: `The input names schema ${id}, which the workflow does not have.` };
+  if (!isObject(schema)) return { kind: "fixed", id, reason: format(words.missingInputSchema, { id }) };
   const others = schemaUsers(doc, id).filter((user) => user !== "/input/schemaId");
-  if (others.length) return { kind: "fixed", id, reason: `Also named by ${others.join(", ")}: it is not edited here, where an edit would change theirs too.` };
-  if (schema.type !== "object" || !isObject(schema.properties ?? {})) return { kind: "fixed", id, reason: `Schema ${id} is not an object of fields: edit it in the JSON.` };
+  if (others.length) return { kind: "fixed", id, reason: format(words.sharedSchema, { paths: others.join(", ") }) };
+  if (schema.type !== "object" || !isObject(schema.properties ?? {})) return { kind: "fixed", id, reason: format(words.inputObject, { id }) };
   const rules = Object.keys(schema).filter((key) => !KEPT.has(key));
-  if (rules.length) return { kind: "fixed", id, reason: `Schema ${id} has rules beyond its fields (${rules.join(", ")}): edit it in the JSON, where a rename can follow them.` };
+  if (rules.length) return { kind: "fixed", id, reason: format(words.inputRules, { id, rules: rules.join(", ") }) };
   return { id, schema };
 }
 
-export function inputView(doc: WorkflowDocument): InputView {
-  const of = inputOf(doc);
+export function inputView(doc: WorkflowDocument, words = workflowLabels): InputView {
+  const of = inputOf(doc, words);
   if ("kind" in of) return of;
   const required = Array.isArray(of.schema.required) ? of.schema.required : [];
   return { kind: "fields", id: of.id, fields: Object.entries((of.schema.properties ?? {}) as Obj).map(([name, property]) => ({ name, type: typeOf(property), required: required.includes(name) })) };

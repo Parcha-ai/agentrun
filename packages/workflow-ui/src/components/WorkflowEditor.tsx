@@ -1,3 +1,4 @@
+import { format, LabelContext, useLabels, type WorkflowLabels } from "../labels";
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { parsePointerWarning } from "@dsl/pointer-warning";
@@ -17,7 +18,7 @@ import { docText, issueMarks, nodeAt, selectionAfter, tryEdit } from "../lib/can
 import { metaOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import { useHistory } from "../lib/useHistory";
-import { drawnNodeCount, type GraphMarks, nodesWord } from "../lib/wfGraph";
+import { drawnNodeCount, type GraphMarks } from "../lib/wfGraph";
 import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "../lib/workflowDoc";
 
 const LINE_PX = 20;
@@ -76,7 +77,8 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
  *  and the errors found on the node are on their fields. The workflow's input and output are a dialog of their own,
  *  opened from the graph's header. `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
  *  sets is then a step of the undo of its own, apart from the typing. */
-export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions, defaultShowCode = false }: {
+export function WorkflowEditor({ labels, text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions, defaultShowCode = false }: {
+  labels?: WorkflowLabels;
   text: string;
   onText: (text: string) => void;
   /** The current revision's workflow: the diff is against it. None for a new agent. */
@@ -103,6 +105,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
    *  not parse shows it, as the canvas edits nothing then, and it stays shown once the text is fixed, until hidden. */
   defaultShowCode?: boolean;
 }) {
+  const words = useLabels(labels);
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
   // Esc in the JSON: the next Tab leaves it instead of indenting, as in a code editor, so the keyboard is never held there.
@@ -258,10 +261,20 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const errors = rows.filter((r) => r.severity === "error").length;
   const warnings = rows.length - errors;
   // The graph's change against the base, in words. A narrow header cuts it short; its title keeps the whole.
-  const against = baseLabel ?? "the current revision";
-  const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
-  const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
-  const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
+  const revision = baseLabel ?? words.currentRevision;
+  const count = drawnNodeCount(graph);
+  const nodeCount = format(count === 1 ? words.oneNode : words.manyNodes, { count });
+  const edited = diff ? diff.changed.length + diff.rewritten.length : 0;
+  const summary = diff && changes ? [
+    diff.added.length && format(words.newCount, { count: diff.added.length }),
+    edited && format(words.editedCount, { count: edited }),
+    diff.removed.length && format(words.removedCount, { count: diff.removed.length }),
+    diff.moved.length && format(words.movedCount, { count: diff.moved.length }),
+    !diff.moved.length && rewired && format(rewired === 1 ? words.connection : words.connections, { count: rewired }),
+  ].filter(Boolean).join(" · ") : null;
+  const comparison = format(summary ? words.since : words.sameAs, { revision });
+  const checkWords = server.mode === "pending" ? words.checking : words.checked;
+  const movingWords = moving ? format(words.moving, { name: graph.nodes.find((n) => n.path === moving)?.label ?? moving }) : "";
   // The header's words give way to their icons as it narrows: Input and output's first (under 720px), then on a phone
   // (under 480px) the check's word and Code's, and the rules between the groups. Its own width decides, not the
   // window's, since the section's nav and the code beside it take part of the window.
@@ -286,59 +299,60 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     // one column, Code stays at the top on a phone, never under the file, and the keyboard meets them in the order they
     // show. At xl with the code shown, grid lines put the code in the first column across both rows, and the header and
     // the graph in the second.
+    <LabelContext.Provider value={words}>
     <div className={cn("grid min-h-0 grid-cols-1 border", showCode && "xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)] xl:grid-rows-[auto_1fr]")}>
       <div data-graph-top="" className={cn("min-w-0", showCode && "xl:col-start-2 xl:row-start-1")}>
         {/* One row, so the actions stay on it: on the left what the graph is and how it changed, in quiet words that give
             way first, cut short with the whole in their title; on the right the check's result, as a status and not a
             button unless it has problems to show, then the actions in groups. The pane is named only beside the code. */}
         <div ref={header} data-graph-header="" className="flex h-12 min-w-0 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          {showCode && <span className="caps shrink-0 text-label font-semibold">Graph</span>}
-          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={diff ? `${nodesWord(drawnNodeCount(graph))}, ${summary ? `${summary} since ${against}` : `same as ${against}`}` : undefined}>
-            {nodesWord(drawnNodeCount(graph))}
-            {diff && <>{" · "}{summary ? <><span className="text-foreground">{summary}</span> since {against}</> : <>same as {against}</>}</>}
+          {showCode && <span className="caps shrink-0 text-label font-semibold">{words.graph}</span>}
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={diff ? `${nodeCount}, ${summary ? `${summary} ${comparison}` : comparison}` : undefined}>
+            {nodeCount}
+            {diff && <>{" · "}{summary ? <><span className="text-foreground">{summary}</span> {comparison}</> : comparison}</>}
           </span>
           <span className="flex-1" />
-          {!parsed.ok && good.current && <span className="min-w-0 truncate font-mono text-label text-warning-text" title="Showing the last JSON that parsed">Showing the last JSON that parsed</span>}
+          {!parsed.ok && good.current && <span className="min-w-0 truncate font-mono text-label text-warning-text" title={words.lastJson}>{words.lastJson}</span>}
           {editable && moving && <span role="status" className="flex min-w-0 items-center gap-2 font-mono text-label">
             <span className="truncate" title={movingWords}>{movingWords}</span>
-            <Button type="button" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
+            <Button type="button" size="xs" className="shrink-0" onClick={() => setMoving(null)}>{words.cancel}</Button>
           </span>}
           {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list, which the button opens.
               A server check that failed is said here too, with its Retry, and never shown as Valid. */}
           {!showCode && !readOnly && (errors
-            ? <Button type="button" variant="destructive" size="xs" className="shrink-0" onClick={() => setCodeShown(true)} title="Show the problems in the code">
-              <CircleAlert aria-hidden />{errors}{!tight && ` ${errors === 1 ? "problem" : "problems"}`}{tight && <span className="sr-only">{errors === 1 ? " problem" : " problems"}</span>}</Button>
+            ? <Button type="button" variant="destructive" size="xs" className="shrink-0" onClick={() => setCodeShown(true)} title={words.showProblems}>
+              <CircleAlert aria-hidden />{errors}{!tight && ` ${errors === 1 ? words.problem : words.problems}`}{tight && <span className="sr-only">{errors === 1 ? ` ${words.problem}` : ` ${words.problems}`}</span>}</Button>
             : server.mode === "failed"
-            ? <span role="status" data-check-failed="" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text" title={`The server's check failed (${server.failed}); the console's own checks find no problem`}>
-              <TriangleAlert className="size-3.5 shrink-0" aria-hidden />{tight ? <span className="sr-only">Server check failed</span> : "Check failed"}
-              <Button type="button" size="xs" className={cn("shrink-0", tight && "w-7 px-0")} onClick={server.retry} aria-label={tight ? "Retry the server's check" : undefined}>{tight ? <RotateCw aria-hidden /> : "Retry"}</Button>
+            ? <span role="status" data-check-failed="" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text" title={format(words.checkReason, { reason: server.failed })}>
+              <TriangleAlert className="size-3.5 shrink-0" aria-hidden />{tight ? <span className="sr-only">{words.serverCheck}</span> : words.checkFailed}
+              <Button type="button" size="xs" className={cn("shrink-0", tight && "w-7 px-0")} onClick={server.retry} aria-label={tight ? words.retryCheck : undefined}>{tight ? <RotateCw aria-hidden /> : words.retry}</Button>
             </span>
             : <span role="status" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"
-              title={server.mode === "server" ? "The server's validator takes this workflow" : "No problems the console can see; the server checks again on save"}>
-              <CircleCheck className="size-3.5" aria-hidden />{tight ? <span className="sr-only">Valid</span> : "Valid"}
-              {warnings > 0 && <span className="inline-flex items-center gap-1 text-warning-text"><span aria-hidden className="text-muted-foreground">·</span><TriangleAlert className="size-3.5" aria-hidden />{warnings}{tight ? <span className="sr-only">{warnings === 1 ? " warning" : " warnings"}</span> : ` ${warnings === 1 ? "warning" : "warnings"}`}</span>}
+              title={server.mode === "server" ? words.serverValid : words.localValid}>
+              <CircleCheck className="size-3.5" aria-hidden />{tight ? <span className="sr-only">{words.valid}</span> : words.valid}
+              {warnings > 0 && <span className="inline-flex items-center gap-1 text-warning-text"><span aria-hidden className="text-muted-foreground">·</span><TriangleAlert className="size-3.5" aria-hidden />{warnings}{tight ? <span className="sr-only">{warnings === 1 ? ` ${words.warning}` : ` ${words.warnings}`}</span> : ` ${warnings === 1 ? words.warning : words.warnings}`}</span>}
             </span>)}
           {!showCode && !readOnly && !tight && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
           <span className="flex shrink-0 items-center gap-2">
             <Button type="button" size="xs" className={cn(showCode && "border-border-strong bg-accent")} aria-pressed={showCode} aria-controls={codeId}
-              disabled={!parsed.ok} title={parsed.ok ? (showCode ? "Hide the JSON" : "Show the workflow's JSON") : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />{tight ? <span className="sr-only">Code</span> : "Code"}</Button>
-            {!readOnly && nodeForm && <Button type="button" size="xs" aria-haspopup="dialog" aria-label="Input and output" title="What a run takes, and what it gives back"
-              disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}><ArrowLeftRight aria-hidden />{roomy && "Input and output"}</Button>}
+              disabled={!parsed.ok} title={parsed.ok ? (showCode ? words.hideJson : words.showJson) : words.keepOpen} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />{tight ? <span className="sr-only">{words.code}</span> : words.code}</Button>
+            {!readOnly && nodeForm && <Button type="button" size="xs" aria-haspopup="dialog" aria-label={words.io} title={words.ioTitle}
+              disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}><ArrowLeftRight aria-hidden />{roomy && words.io}</Button>}
           </span>
           {!readOnly && <>
             {!tight && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
-            <span role="group" aria-label="History" className="flex shrink-0">
-              <Button type="button" size="xs" className="w-7 px-0" aria-label="Undo" title="Undo (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
-              <Button type="button" size="xs" className="-ml-px w-7 px-0" aria-label="Redo" title="Redo (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
+            <span role="group" aria-label={words.history} className="flex shrink-0">
+              <Button type="button" size="xs" className="w-7 px-0" aria-label={words.undo} title={words.undoKey} disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
+              <Button type="button" size="xs" className="-ml-px w-7 px-0" aria-label={words.redo} title={words.redoKey} disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
             </span>
           </>}
         </div>
         {!readOnly && server.mode === "failed" && parsed.ok && <p role="status" data-check-failed-why="" className="min-w-0 break-words border-b px-4 py-2 font-mono text-label text-warning-text">
-          The server's check failed: {failedWhy || "no reason given"}. {!errors ? "The console's own checks find no problem." : serverIssues?.length ? "The problems listed are the console's own checks and those the server gave for the last save." : "The problems listed are the console's own checks."} Retry asks again; a save is checked again.
+          {format(words.checkMessage, { reason: failedWhy || words.noReason })} {!errors ? words.localOk : serverIssues?.length ? words.allErrors : words.localErrors} {words.checkAgain}
         </p>}
-        {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">Not changed: {refusal}</p>}
+        {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">{format(words.notChanged, { reason: refusal })}</p>}
         {editable && unrewritten?.text === text && <p role="status" data-unrewritten="" className="border-b px-4 py-2 font-mono text-label text-warning-text">
-          Check this code: it still names a key the edit renamed, and no edit rewrites code.{" "}
+          {words.checkCode}{" "}
           {unrewritten.paths.map((path, i) => {
             const label = graph.nodes.find((n) => n.path === path)?.label;
             return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => pick(path)}>{label ?? path}</Button></Fragment>;
@@ -352,19 +366,19 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             cut short with the whole in their title, and the counts keep their place on a phone's width. */}
         <div className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
           <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
-          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={format(words.lines, { count: lines })}>{format(words.lines, { count: lines })}</span>
           <span className="flex-1" />
-          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
+          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">{words.readOnly}</span> : <>
           {server.mode === "failed" && parsed.ok
-            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
+            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">{words.localChecks}</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">{words.retry}</Button></span>
             : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
           {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
           <span className="inline-flex shrink-0 items-center gap-1.5">
-            {errors ? <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</span>
-              : <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"><CircleCheck className="size-3.5" aria-hidden />Valid</span>}
+            {errors ? <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden />{errors} {errors === 1 ? words.problem : words.problems}</span>
+              : <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"><CircleCheck className="size-3.5" aria-hidden />{words.valid}</span>}
             {warnings > 0 && <>
               <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
-              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? words.warning : words.warnings}</span>
             </>}
           </span>
           </>}
@@ -375,7 +389,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               <div key={k} className={cn("pr-2", bad.get(k + 1) === "error" && "bg-destructive/15 text-destructive-text", bad.get(k + 1) === "warning" && "bg-warning/15 text-warning-text")}>{k + 1}</div>
             ))}
           </div>
-          <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label="Workflow JSON"
+          <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label={words.workflowJson}
             aria-describedby={readOnly ? undefined : `${codeId}-keys`}
             onChange={(e) => { if (!readOnly) { typed.current = e.target.value; onText(e.target.value); } setCursor(e.target.selectionStart); }}
             onFocus={() => setPicked(null)}
@@ -399,11 +413,11 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </div>
         {/* A line of its own under the JSON, so it never covers the text or the caret. */}
         {!readOnly && <p id={`${codeId}-keys`} className="border-t px-4 py-1.5 font-mono text-label text-muted-foreground">
-          Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.</p>}
-        {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label="Problems">
-          {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? "No problems: the server's validator takes this workflow as it is."
-            : server.mode === "failed" ? "No problems the console can see. The server's check failed, so its own are not listed here; it checks again when you save."
-            : "No problems the console can see. The server checks the workflow again when you save."}</li>}
+          {words.tabHint}</p>}
+        {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label={words.problemsTitle}>
+          {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? words.serverOk
+            : server.mode === "failed" ? words.serverFailed
+            : words.serverPending}</li>}
           {rows.map((r, k) => (
             <li key={k}>
               <button type="button" onClick={() => jump(r.offset)} className="flex w-full items-start gap-2.5 border-b px-4 py-2 text-left hover:bg-accent">
@@ -417,7 +431,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
       </div>
       <div data-graph-pane="" className={cn("flex min-h-0 min-w-0 flex-col", showCode && "xl:col-start-2 xl:row-start-2")}>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
-        <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? "The workflow's canvas" : undefined}
+        <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? words.canvas : undefined}
           className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px] 2xl:h-auto", !parsed.ok && "opacity-60")}
           onKeyDown={(e) => {
             // The canvas's own undo: only for keys pressed on it, never the text's.
@@ -426,7 +440,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             if (key === "z" || key === "y") { e.preventDefault(); step(key === "z" && !e.shiftKey ? history.undo : history.redo); }
           }}>
           {graph.nodes.length ? (
-            <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} roomy={!readOnly} onSelect={(hit) => {
+            <WorkflowGraph graph={graph} marks={marks} label={words.editorGraph} minScale={0.55} roomy={!readOnly} onSelect={(hit) => {
               if (editable) { pick(hit.path); return; }
               // A node's label is what selects it in the text: a container's whole span would select its body too.
               const s = parsed.ok ? parsed.spans.get(`${hit.path}/label`) ?? parsed.spans.get(hit.path) : undefined;
@@ -436,31 +450,31 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
                 onSelect={pick} onOpen={nodeForm ? openForm : undefined} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
             )} />
           ) : <div className="p-6 text-center">
-            <p className="font-mono text-body text-muted-foreground">No root node to draw yet.</p>
-            {editable && <Button type="button" size="sm" className="mt-3" onClick={() => setRootPalette((o) => !o)}><Plus aria-hidden />Add the first node</Button>}
+            <p className="font-mono text-body text-muted-foreground">{words.noRoot}</p>
+            {editable && <Button type="button" size="sm" className="mt-3" onClick={() => setRootPalette((o) => !o)}><Plus aria-hidden />{words.firstNode}</Button>}
             {editable && rootPalette && <NodePalette doc={parsed.value as WorkflowDocument} kinds={kinds} className="mx-auto mt-2 text-left"
               place={(node) => (d) => insert(d, "", "root", 0, node)} onPick={(run) => { setRootPalette(false); apply(run, { adds: true }); }} onClose={() => setRootPalette(false)} />}
           </div>}
         </div>
         {editable && nodeForm && (() => {
           const node = selectedPath ? graph.nodes.find((n) => n.path === selectedPath) : undefined;
-          // The form's first line names the node's kind and path; the title is its label.
-          return <Dialog open={formOpen && !!selectedPath && !io} onClose={() => setFormOpen(false)} size="lg" title={node?.label ?? selectedPath ?? "Node"}>
-            {selectedPath && <div aria-label="Node properties">
+          return <Dialog open={formOpen && !!selectedPath && !io} onClose={() => setFormOpen(false)} size="lg" title={node?.label ?? words.node}>
+            {selectedPath && <div aria-label={words.properties}>
               <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
             </div>}
           </Dialog>;
         })()}
-        {editable && nodeForm && isWorkflowObject(parsed.value) && <Dialog open={io} onClose={() => setIo(false)} size="lg" title="Input and output"
-          description="What a run of this workflow takes, and what it gives back.">
+        {editable && nodeForm && isWorkflowObject(parsed.value) && <Dialog open={io} onClose={() => setIo(false)} size="lg" title={words.io}
+          description={words.ioHelp}>
           <div className="space-y-5">
             <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
             <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
           </div>
         </Dialog>}
         </div>
-        <div className="min-w-0 border-t px-4 py-2"><GraphLegend /></div>
+        <GraphLegend graph={graph} marks={marks} className="min-w-0 border-t px-4 py-2" />
       </div>
     </div>
+    </LabelContext.Provider>
   );
 }

@@ -1,3 +1,4 @@
+import { format, useLabels } from "../labels";
 import { EditError, type EditResult, type WorkflowDocument } from "@dsl/edit";
 import { X } from "lucide-react";
 import * as React from "react";
@@ -11,12 +12,12 @@ import { DraftText } from "./DraftText";
 // required. Each change is one edit of its schema (lib/workflowInput.ts), handed to the host as the node form's are; one
 // refused says why and changes nothing.
 
-const TYPES = INPUT_TYPES.map(({ value, label, ...rest }) => ({ value, label, ...("description" in rest ? { description: rest.description } : {}) }));
-
 export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc: (next: WorkflowDocument, result: EditResult) => void }) {
+  const words = useLabels();
+  const types = INPUT_TYPES.map(({ value }) => ({ value, label: words[value], ...(value === "list" ? { description: words.listHelp } : {}) }));
   const [error, setError] = React.useState<string>();
   const [adding, setAdding] = React.useState(false);
-  const view = inputView(doc);
+  const view = inputView(doc, words);
   // Each row is keyed by its field's name, unique in the schema, so a draft stays with its field through any other change.
   // A rename makes another row. Once the document has the new name, the keyboard goes to the same control there if it
   // was in the old row: on the name after Enter, or where Tab took it. A focus that left the row stays where it went.
@@ -47,25 +48,25 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
     return true;
   };
   return (
-    <section ref={section} aria-label="Workflow input" className="space-y-3">
-      <p className="caps text-small font-semibold">workflow input{view.kind !== "none" && <span className="ml-2 font-mono font-normal normal-case text-muted-foreground">schema {view.id}</span>}</p>
-      {view.kind === "none" ? <p className="text-small text-muted-foreground">This workflow takes no input.</p>
+    <section ref={section} aria-label={words.inputTitle} className="space-y-3">
+      <p className="caps text-small font-semibold">{words.inputTitle.toLowerCase()}{view.kind !== "none" && <span className="ml-2 font-mono font-normal normal-case text-muted-foreground">{words.schema} {view.id}</span>}</p>
+      {view.kind === "none" ? <p className="text-small text-muted-foreground">{words.noInput}</p>
         : view.kind === "fixed" ? <p className="text-small text-muted-foreground">{view.reason}</p>
           : <>
-            <p className="text-small text-muted-foreground">What a run starts with: a node reads a field as {"{name}"}. A run's attached files are in its inputs/, so a list of text holds their paths. Renaming a field leaves the nodes that read it as they are.</p>
+            <p className="text-small text-muted-foreground">{words.inputHelp}</p>
             {view.fields.map((field) => (
               <div key={field.name} data-input-field={field.name} onBlurCapture={(event) => { leaving.current = event.relatedTarget; }} className="grid grid-cols-[minmax(0,1fr)_minmax(0,10rem)_auto] items-center gap-2">
-                <DraftText one code label={`input field ${field.name}`} value={field.name} onCommit={(to) => change({ op: "rename", name: field.name, to: to.trim() })} />
-                <Picker label={`${field.name} type`} value={field.type}
-                  options={field.type === "other" ? [...TYPES, { value: "other", label: "other (in the JSON)", disabled: true }] : TYPES}
+                <DraftText one code label={format(words.inputField, { name: field.name })} value={field.name} onCommit={(to) => change({ op: "rename", name: field.name, to: to.trim() })} />
+                <Picker label={`${field.name} ${words.type.toLowerCase()}`} value={field.type}
+                  options={field.type === "other" ? [...types, { value: "other", label: words.inputOther, disabled: true }] : types}
                   onChange={(type) => { if (type !== field.type && type !== "other") change({ op: "type", name: field.name, type: type as InputType }); }} />
-                <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${field.name}`} onClick={() => change({ op: "remove", name: field.name })}><X aria-hidden /></Button>
-                <Checkbox className="col-span-3" label="required" aria-label={`${field.name} required`} checked={field.required} onChange={(event) => change({ op: "required", name: field.name, required: event.target.checked })} />
+                <Button type="button" variant="ghost" size="icon" aria-label={format(words.remove, { name: field.name })} onClick={() => change({ op: "remove", name: field.name })}><X aria-hidden /></Button>
+                <Checkbox className="col-span-3" label={words.required} aria-label={`${field.name} ${words.required}`} checked={field.required} onChange={(event) => change({ op: "required", name: field.name, required: event.target.checked })} />
               </div>
             ))}
             {adding
-              ? <DraftText one code label="new input field" placeholder="The field's name" value="" onCommit={(name) => { if (!name.trim()) { setAdding(false); return true; } const added = change({ op: "add", name: name.trim() }); if (added) setAdding(false); return added; }} />
-              : <Button type="button" size="xs" onClick={() => setAdding(true)}>Add a field</Button>}
+              ? <DraftText one code label={words.newInput} placeholder={words.fieldHint} value="" onCommit={(name) => { if (!name.trim()) { setAdding(false); return true; } const added = change({ op: "add", name: name.trim() }); if (added) setAdding(false); return added; }} />
+              : <Button type="button" size="xs" onClick={() => setAdding(true)}>{words.addField}</Button>}
           </>}
       {error && <p role="alert" className="font-mono text-small text-destructive-text">{error}</p>}
     </section>

@@ -1,3 +1,4 @@
+import { format, workflowLabels } from "../labels";
 // The state names a node's fields read, asked of the DSL's edits: which of them nothing before the node sets, which
 // fields fill `{placeholders}` from the state, and the names an open placeholder can be completed with.
 
@@ -104,9 +105,9 @@ function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unkno
   return out;
 }
 
-const saidOf = (doc: WorkflowDocument, name: string, from: string): string => {
+const saidOf = (doc: WorkflowDocument, name: string, from: string, words: typeof workflowLabels): string => {
   const label = nodeAt(doc, from)?.label;
-  return from === "input" ? "The workflow's input" : from === "engine" ? (name === "item_index" ? "The place of the item this node is on, from 0" : "The item this node is on") : typeof label === "string" ? `${label} (${from})` : from;
+  return from === "input" ? words.workflowInput : from === "engine" ? (name === "item_index" ? words.itemIndex : words.currentItem) : typeof label === "string" ? `${label} (${from})` : from;
 };
 
 /** The names `field` of the node at `path` may read that begin with `prefix`, once each, in the order the edits give
@@ -115,22 +116,22 @@ const saidOf = (doc: WorkflowDocument, name: string, from: string): string => {
  *  `call.pages.0.image`), each saying its type. A name written more than once is read as its last write leaves it, as
  *  the server's check reads it: the paths come from the out schema of the last node that writes it, or else the input
  *  schema. */
-export function completions(doc: WorkflowDocument, path: string, field: string, prefix: string, deep = prefix.includes(".")): Completion[] {
+export function completions(doc: WorkflowDocument, path: string, field: string, prefix: string, deep = prefix.includes("."), words = workflowLabels): Completion[] {
   const out = new Map<string, Completion>();
   const scope = deep ? schemaScope(doc, path) : "";
   const names = namesInScope(doc, path, field);
   const last = new Map(names.map(({ name, from }) => [name, from]));
   for (const { name, from } of names) {
     if (out.has(name) || !(name.startsWith(prefix) || (deep && prefix.startsWith(`${name}.`)))) continue;
-    if (name.startsWith(prefix)) out.set(name, { name, from: saidOf(doc, name, from) });
+    if (name.startsWith(prefix)) out.set(name, { name, from: saidOf(doc, name, from, words) });
     if (!deep) continue;
     const writer = last.get(name)!;
     const typed = schemaOfName(doc, scope, name, writer);
     if (!typed) continue;
-    const said = saidOf(doc, name, writer);
+    const said = saidOf(doc, name, writer, words);
     for (const { path: into, type } of pathsInto(typed.schema, typed.schema, typed.catalog, { left: PATHS })) {
       const full = `${name}.${into}`;
-      if (full.startsWith(prefix) && !out.has(full)) out.set(full, { name: full, from: type ? `${type}, in ${said}` : `In ${said}` });
+      if (full.startsWith(prefix) && !out.has(full)) out.set(full, { name: full, from: type ? format(words.typeInSource, { type, source: said }) : format(words.inSource, { source: said }) });
     }
   }
   return [...out.values()];
