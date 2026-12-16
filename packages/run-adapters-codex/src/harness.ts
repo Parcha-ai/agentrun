@@ -1551,17 +1551,19 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         heard('turn/start');
         idleArm(t, idleMs);
         const endsBefore = turnEnds;
-        const started = await guard(
-          rpc.request('turn/start', {
-            threadId,
-            clientUserMessageId: clientId,
-            input: [{ type: 'text', text, text_elements: [] }],
-            // No environment is no shell and no apply_patch: the built-ins off.
-            ...(builtinsOn ? {} : { environments: [] }),
-            approvalPolicy: 'untrusted',
-            ...(options.effort ? { effort: options.effort } : {}),
-          })
-        );
+        const starting = rpc.request('turn/start', {
+          threadId,
+          clientUserMessageId: clientId,
+          input: [{ type: 'text', text, text_elements: [] }],
+          // No environment is no shell and no apply_patch: the built-ins off.
+          ...(builtinsOn ? {} : { environments: [] }),
+          approvalPolicy: 'untrusted',
+          ...(options.effort ? { effort: options.effort } : {}),
+        });
+        // A turn ended before Codex answered its start (the quiet bound, on a Codex that never answers turn/start): its end
+        // stands, and the start's late answer or failure is dropped.
+        starting.catch(() => undefined);
+        const started = await guard(Promise.race([starting, completed.then(() => undefined)]));
         t.id ??= started?.turn?.id;
         const steering = steer(t);
         let result: Awaited<ActiveTurn['completed']>;

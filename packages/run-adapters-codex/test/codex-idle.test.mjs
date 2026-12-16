@@ -47,7 +47,7 @@ function manualClock() {
 }
 
 /** A session on the stand-in whose turns do `script`'s steps in order, timed on `clock`. */
-async function session(t, script, tools, clock) {
+async function session(t, script, tools, clock, env = {}) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -56,7 +56,7 @@ async function session(t, script, tools, clock) {
     model: 'luna-test',
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
     sessionsDir: join(dir, 'sessions'),
-    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file, ...env } },
     log: (message, fields) => logs.push(`${message} ${JSON.stringify(fields ?? {})}`),
     idleClock: clock,
   });
@@ -113,6 +113,21 @@ test('Codex that does not end the quiet turn on its interrupt has it ended by th
   const end = await s.turnEnd();
   assert.equal(end.status, 'failed', JSON.stringify(end));
   assert.match(end.error, /^Codex stopped working/);
+  assert.ok(logs.some((line) => /codex: Codex did not end the quiet turn on its interrupt: the harness ends it/.test(line)), logs.join('\n'));
+});
+
+test('a turn whose start Codex never answers fails at the bound too: the harness ends it after the grace', async (t) => {
+  const clock = manualClock();
+  const { s, logs } = await session(t, ['say never'], [], clock, { FAKE_CODEX_DEAF_START: '1' });
+  await s.send('Go.');
+  await settle();
+  clock.advance(CODEX_IDLE_MS);
+  await settle();
+  clock.advance(CODEX_IDLE_GRACE_MS);
+  const end = await s.turnEnd();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /^Codex stopped working: it went 10 min with no model request/);
+  assert.match(end.error, /its last: turn\/start at /, 'what it did last: it was asked to start the turn');
   assert.ok(logs.some((line) => /codex: Codex did not end the quiet turn on its interrupt: the harness ends it/.test(line)), logs.join('\n'));
 });
 

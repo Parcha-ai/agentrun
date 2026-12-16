@@ -276,7 +276,10 @@ test("control: a codex run whose model request runs past the harness's quiet bou
   const { api } = await codexServe(t, gw, "gpt-test", {}, { idleMs: 1_500 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "Do the thing." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  // The gateway holds its answer three times the bound, then lets it go.
+  // The gateway holds its answer three times the bound from when it has the request, then lets it go.
+  const end = Date.now() + 30_000;
+  while (gw.seen.length === 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(gw.seen.length, 1, "setup: the request reached the gateway");
   await new Promise((resolve) => setTimeout(resolve, 4_500));
   assert.equal((await api("GET", `/runs/${run.body.run_id}`)).body.status, "working", "still working while its request is out");
   gw.release();

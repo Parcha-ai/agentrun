@@ -672,6 +672,8 @@ async function handle(m) {
     }
     case 'turn/start': {
       if (!thread || p.threadId !== thread.id) return fail(-32600, 'unknown thread');
+      // As Codex does with a message it cannot read (a lone surrogate's escape): nothing answered, nothing said.
+      if (process.env.FAKE_CODEX_DEAF_START === '1') return;
       const turnId = randomUUID();
       const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
       active = { id: turnId, steers: [] };
