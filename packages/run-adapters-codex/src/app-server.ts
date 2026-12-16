@@ -35,6 +35,41 @@ export class RpcError extends Error {
   }
 }
 
+/** A lone UTF-16 surrogate: a high one with no low one after it, or a low one with no high one before it. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * `value` as Codex can read it: every string in it well formed, a lone UTF-16 surrogate replaced by U+FFFD. Text cut by
+ * UTF-16 index (a script's `line.slice(0, 99)` on a line with an emoji) can end in half a character, and JSON.stringify
+ * writes that half as a `\udXXX` escape, which Codex's reader refuses: it drops the whole message ("Failed to deserialize
+ * JSONRPCMessage: unexpected end of hex escape") and never says so, so a call answered that way stays unanswered and its
+ * turn waits for good. Unchanged parts are kept as they are; a value with nothing to replace is returned itself.
+ */
+export function wellFormed<T>(value: T): T {
+  if (typeof value === 'string') return (/[\uD800-\uDFFF]/.test(value) ? value.replace(LONE_SURROGATE, '\uFFFD') : value) as T;
+  if (Array.isArray(value)) {
+    let out: unknown[] | undefined;
+    value.forEach((v, i) => {
+      const w = wellFormed(v);
+      if (w !== v) (out ??= [...value])[i] = w;
+    });
+    return (out ?? value) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    let out: Record<string, unknown> | undefined;
+    for (const [k, v] of Object.entries(value)) {
+      const key = wellFormed(k);
+      const w = wellFormed(v);
+      if (w === v && key === k) continue;
+      out ??= { ...(value as Record<string, unknown>) };
+      if (key !== k) delete out[k];
+      out[key] = w;
+    }
+    return (out ?? value) as T;
+  }
+  return value;
+}
+
 export interface AppServerOptions {
   onNotification?: (n: RpcNotification) => void;
   onRequest?: (r: RpcServerRequest) => Promise<unknown>;
@@ -94,10 +129,10 @@ export class AppServer {
       const handler = this.options.onRequest;
       if (!handler) throw Object.assign(new Error(`unhandled ${req.method}`), { code: -32601 });
       const result = await handler(req);
-      this.proc.send({ id: req.id, result });
+      this.proc.send(wellFormed({ id: req.id, result }));
     } catch (err) {
       const code = typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : -32000;
-      this.proc.send({ id: req.id, error: { code, message: (err as Error).message ?? String(err) } });
+      this.proc.send(wellFormed({ id: req.id, error: { code, message: (err as Error).message ?? String(err) } }));
     }
   }
 
@@ -107,7 +142,7 @@ export class AppServer {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { method, resolve, reject });
-      if (!this.proc.send({ id, method, params })) {
+      if (!this.proc.send(wellFormed({ id, method, params }))) {
         this.pending.delete(id);
         reject(new Error(`codex app-server: stdin is closed (${method})`));
       }
@@ -115,7 +150,7 @@ export class AppServer {
   }
 
   notify(method: string, params: unknown = {}): void {
-    this.proc.send({ method, params });
+    this.proc.send(wellFormed({ method, params }));
   }
 
   /** `initialize` with the experimental API (dynamic tools, `thread/inject_items`), then `initialized`. */
