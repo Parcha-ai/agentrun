@@ -1119,9 +1119,11 @@ test("capabilities say whether this server keeps workspaces apart: features.work
     assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: true, routes });
     check(answer.body);
   }
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, echoed: true, routes }), [], "the positive control: a wrong value is seen");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, echoed: true, routes }), [], "required_for_tokens is required");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, routes }), [], "echoed is required");
+  // Each fixture below is whole but for the one mistake it names, so it tests that alone.
+  assert.deepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: true, routes }), [], "the whole value passes");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, echoed: true, accounts: true, routes }), [], "the positive control: a wrong value is seen");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, echoed: true, accounts: true, routes }), [], "required_for_tokens is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, accounts: true, routes }), [], "echoed is required");
   assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: "yes", accounts: true, routes }), [], "echoed is a boolean");
   assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, routes }), [], "accounts is required");
   assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, accounts: "yes", routes }), [], "accounts is a boolean");

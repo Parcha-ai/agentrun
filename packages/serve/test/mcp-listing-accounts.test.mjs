@@ -161,6 +161,31 @@ test("a kind's busy spell with more than one turn key says how many, how many ch
   assert.deepEqual(alone, [], "four workspaces of one account are one key");
 });
 
+test("checks that all ran out of time waiting still end their kind's busy spell: their wait is the longest said, and their keys count toward no later spell", async (t) => {
+  // Ahead: a heavy check the worker runs until a 600 ms ceiling stops it. Behind it, light checks of two accounts whose
+  // listings have 120 ms: each is dropped, none taken.
+  listingCheck.ms = 600;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+  const big = escapedListing(512 * 2 ** 10, 4);
+  assert.equal(pathOf(big), "heavy");
+  const lines = await turnsLines(t, async () => {
+    const ahead = inWorkspace("ws-x0", () => unechoedOff(big, SENT, undefined, LEFT), "acct-x0").catch((error) => error);
+    const late = ["acct-x1", "acct-x2"].map((account, at) => inWorkspace(`ws-x${at + 1}`, () => unechoedOff(light, SENT, undefined, 120), account).catch((error) => error));
+    for (const refused of await Promise.all(late)) assert.equal(refused?.code, "upstream_failed");
+    await ahead;
+  });
+  const said = lines.filter((line) => line.kind === "light");
+  assert.equal(said.length, 1, JSON.stringify(lines));
+  assert.equal(said[0].keys, "2");
+  assert.equal(said[0].checks, "0", "none taken");
+  assert.ok(Number(said[0].worst_wait_ms) >= 100, `the dropped checks' wait: ${said[0].worst_wait_ms} ms`);
+  // A later spell of one account says nothing: the dropped checks' keys were cleared with their spell.
+  listingCheck.ms = LISTING_CHECK_MS;
+  const done = [];
+  const alone = await turnsLines(t, () => Promise.all(Array.from({ length: 3 }, (_, at) => checkIn(done, `ws-y${at}`, "acct-y", light, `y${at}`))));
+  assert.deepEqual(alone, []);
+});
+
 test("a request listing many servers keeps its account through each listing read in no workspace (a shared server's); one listing for another workspace than the request's takes that workspace's turns alone", async (t) => {
   const done = [];
   const shared = await turnsLines(t, () => inWorkspace("ws-sh-a", () => Promise.all([

@@ -272,6 +272,8 @@ function dropped(check: Check): void {
   queue.splice(at, 1);
   if (queue.length === 0) within!.waiting.delete(check.workspace);
   if (within!.waiting.size === 0) lane.waiting.delete(check.key);
+  // Its wait counts toward the turns line's longest: the log's alone, never the refusal's words.
+  lane.worst = Math.max(lane.worst, performance.now() - check.queued);
   check.reject(refused(WAITED));
 }
 
@@ -290,7 +292,7 @@ function next(): void {
   if (current) return;
   for (const [kind, lane] of Object.entries(lanes) as [CheckKind, Lane][])
     if (lane.waiting.size === 0) {
-      if (lane.taken > 0) turnsLine(kind, lane);
+      turnsLine(kind, lane);
       lane.spent.clear();
       lane.within.clear();
       lane.level = 0;
