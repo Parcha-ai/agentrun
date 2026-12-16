@@ -71,6 +71,18 @@ function batchReply(raw: Row, held: Held[], items: readonly FalBatchItem[], shar
   return { ...raw, ...(raw.structuredContent ? { structuredContent: merged } : {}), content: [{ type: "text", text: JSON.stringify(merged) }] };
 }
 
+/** The batch's booking. A give-back write that fails (the sizing hold's, an unsent job's) is tried once more on the same
+ *  step: a failed write leaves the step open to be settled again, and a closed step refuses a second settle, so nothing
+ *  is booked twice. Admissions and every other settle go through once. */
+export const givingBackTwice = (booking: PaidBooking): PaidBooking => ({
+  ...booking,
+  admit: (request) => booking.admit(request),
+  settle: (id, usd, options) => {
+    const write = () => booking.settle(id, usd, options);
+    return options?.givenBack ? write().catch(write) : write();
+  },
+});
+
 export async function sendFalBatch(options: {
   items: readonly FalBatchItem[];
   args: Row;
@@ -84,7 +96,8 @@ export async function sendFalBatch(options: {
   sent(): boolean;
   book(id: string, item: FalBatchItem, reply?: Row): Promise<void>;
 }): Promise<McpCallResult | { refused: string }> {
-  const { items, args, paid, name, by, call, fee } = options;
+  const { items, args, name, by, call, fee } = options;
+  const paid = givingBackTwice(options.paid);
   const requests = args.requests;
   if (!Array.isArray(requests) || requests.length !== items.length || !requests.every(object)) {
     return { refused: "Each batch job must be an object. Nothing was sent." };
@@ -125,10 +138,7 @@ export async function sendFalBatch(options: {
     } else {
       // Try every release even when an earlier write failed.
       let failed = false;
-      for (const { id } of held) {
-        const release = () => paid.settle(id, 0, { givenBack: true });
-        await release().catch(release).catch(() => { failed = true; });
-      }
+      for (const { id } of held) await paid.settle(id, 0, { givenBack: true }).catch(() => { failed = true; });
       if (failed) console.warn("[fal] A reservation for an unsent batch could not be released.");
     }
   }

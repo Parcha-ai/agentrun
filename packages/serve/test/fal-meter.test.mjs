@@ -16,6 +16,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -943,13 +944,30 @@ test("a batch validates even a key on a job that would be skipped", async (t) =>
   assert.equal(run.received("submit_jobs"), 0);
 });
 
+test("a batch retries a temporary reservation release once before approval and sends once", async (t) => {
+  const run = await setup(t, { capUsd: 0.06, run: submittedBatch, settleRefusals: (options) => options?.givenBack ? 1 : 0 });
+  let approvals = 0;
+  await run.call("submit_jobs", { requests: [smallJob, smallJob] }, async () => {
+    approvals++;
+    assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id]);
+  });
+  assert.equal(approvals, 1);
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.equal(run.asked.jobs[0].args.requests.length, 2);
+  assert.equal(run.admits.length, 3);
+  await run.settleOpen();
+  near(run.spent(), 0.06);
+  assert.equal((await batchUsage(run)).quantity, 1);
+});
+
 test("a batch stops before approval if its temporary reservation cannot be released", async (t) => {
-  const run = await setup(t, { capUsd: 1, settleRefusals: 1 });
+  const run = await setup(t, { capUsd: 1, settleRefusals: 2 });
   let approvals = 0;
   const answer = await run.call("submit_jobs", { requests: [smallJob, smallJob] }, async () => { approvals++; });
   assert.equal(answer.isError, true);
   assert.equal(approvals, 0);
   assert.equal(run.admits.length, 1);
+  assert.deepEqual(run.settles, [run.admits[0].id, run.admits[0].id]);
   assert.equal(run.received("submit_jobs"), 0);
   near(run.spent(), 0);
 });
@@ -980,6 +998,47 @@ test("declining approval releases all admitted batch items before the next call"
   assert.equal(usage.quantity, 1, "only the second call counts");
   assert.equal(usage.unpriced, 2);
   assert.equal(usage.so_far_usd, 0.03);
+});
+
+test("declining approval retries each refused release once, and the next call has its room back", async (t) => {
+  const run = await setup(t, { capUsd: 0.05, run: submittedBatch, settleRefusals: (options) => options?.givenBack ? 1 : 0 });
+  const args = { requests: [smallJob, unknownJob, unknownJob] };
+  const declined = await run.call("submit_jobs", args, async () => "declined");
+  assert.equal(declined.isError, true);
+  assert.equal(run.received("submit_jobs"), 0);
+  assert.deepEqual(run.settles, run.admits.flatMap((r) => [r.id, r.id]), "each release refused once, then written");
+  assert.deepEqual(await run.turns(), []);
+  await run.call("submit_jobs", args);
+  assert.deepEqual(run.asked.jobs[0].args.requests, args.requests, "the whole room is back for the next call");
+  await run.settleOpen();
+  near(run.spent(), 0.05);
+});
+
+test("the batch's booking writes a refused give-back a second time, and any other settle once, its refusal passed on", async () => {
+  const writes = [];
+  const admits = [];
+  let refusals = 0;
+  const booking = givingBackTwice({
+    admit: async (request) => (admits.push(request.id), {}),
+    settle: async (id, usd, options) => {
+      writes.push([id, usd, options?.givenBack === true]);
+      if (refusals > 0) { refusals--; throw new Error("the write was refused"); }
+      return usd;
+    },
+  });
+  await booking.admit({ id: "a" });
+  assert.deepEqual(admits, ["a"], "an admission goes through once");
+  refusals = 1;
+  await assert.rejects(booking.settle("charge", 0.25), /the write was refused/);
+  assert.deepEqual(writes, [["charge", 0.25, false]], "a charge's settle is written once, never retried: its refusal is the caller's");
+  writes.length = 0;
+  refusals = 1;
+  await booking.settle("hold", 0, { givenBack: true });
+  assert.deepEqual(writes, [["hold", 0, true], ["hold", 0, true]], "a give-back refused once is written again");
+  writes.length = 0;
+  refusals = 2;
+  await assert.rejects(booking.settle("hold", 0, { givenBack: true }), /the write was refused/);
+  assert.deepEqual(writes, [["hold", 0, true], ["hold", 0, true]], "twice at most");
 });
 
 test("a batch at exact exhaustion submits nothing, and a batch at exactly the floors admits every unknown", async (t) => {
