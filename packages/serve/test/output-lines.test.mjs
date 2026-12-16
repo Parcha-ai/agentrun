@@ -1,10 +1,13 @@
 // A run's process's stdout and stderr, read by its runner as lines (runner/output-lines.ts): each line to its writer as
-// its head and its size, and the reading stopped while the writer has no room, so the process's writes wait in its pipe.
+// its head and its size, in turns that leave the runner's thread to its other work between them, and the reading stopped
+// while the writer has no room, so the process's writes wait in its pipe. A run's end does not stop it: a stream is let
+// go only once it stays open after the end, quiet or giving more than its pipe could have held.
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
-const { eachOutputLine, OUTPUT_HEAD_CHARS } = await import("../dist/runner/output-lines.js");
+const { eachOutputLine, OUTPUT_HEAD_CHARS, OUTPUT_TURN_MS, END_QUIET_MS, END_READ_BYTES } = await import("../dist/runner/output-lines.js");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -37,36 +40,112 @@ test("while its writer has no room the stream is not read, and it is once there 
   const read = eachOutputLine(stream, (head) => void lines.push(head), room);
   stream.write("a\nb\n");
   await tick();
+  await tick();
   stream.write("c\n");
   await tick();
-  assert.deepEqual(lines, ["a", "b"], "nothing more is read while there is no room");
+  await tick();
+  assert.deepEqual(lines, ["a"], "nothing more is written once a line finds no room");
   assert.equal(stream.readableLength, 2, "what came since waits in the stream, unread");
   open();
-  await tick();
-  assert.deepEqual(lines, ["a", "b", "c"]);
   stream.end();
   await read;
+  assert.deepEqual(lines, ["a", "b", "c"]);
 });
 
-test("a run that ends while its reading waits for room lets its stream go, the rest unread and the line it was in the middle of dropped; one read as it comes goes on to its end", { timeout: 10_000 }, async () => {
-  const waiting = new PassThrough();
+/** Spins the thread for `ms`: a line whose write costs that much (a cut with a run's values held costs tens of us). */
+const spin = (ms) => {
+  for (const until = performance.now() + ms; performance.now() < until;);
+};
+
+test("a chunk of many lines is written in turns: the thread's other work runs between them, and two streams take turns", { timeout: 30_000 }, async () => {
+  // 4,000 lines in one chunk each, each line's write 0.1 ms: one turn writes about OUTPUT_TURN_MS of them.
+  const order = [];
+  let ticks = 0;
+  const perTick = new Map();
+  const reads = ["A", "B"].map((name) => {
+    const stream = new PassThrough({ highWaterMark: 1 << 20 });
+    const read = eachOutputLine(stream, () => {
+      spin(0.1);
+      order.push(name);
+      perTick.set(ticks, (perTick.get(ticks) ?? 0) + 1);
+    });
+    stream.end("x\n".repeat(4_000));
+    return read;
+  });
+  // The thread's other work: a callback each pass, as a claim's renew or another run's channel would be.
+  let other = true;
+  const pass = () => {
+    ticks += 1;
+    if (other) setImmediate(pass);
+  };
+  setImmediate(pass);
+  await Promise.all(reads);
+  other = false;
+  assert.equal(order.length, 8_000, "every line is written");
+  const most = Math.max(...perTick.values());
+  // A turn is OUTPUT_TURN_MS: at 0.1 ms a line, about 20 lines (a loaded machine's slower lines, fewer). Unturned, a
+  // chunk is written whole between two passes: 4,000 lines.
+  assert.ok(most <= 10 * (OUTPUT_TURN_MS / 0.1), `at most ${most} lines between two passes of the thread's other work`);
+  assert.ok(order.indexOf("B") < order.lastIndexOf("A"), "the second stream is written before the first one is done");
+});
+
+test("a run's end does not stop the reading: what it wrote is written once there is room, its last line too", { timeout: 10_000 }, async () => {
+  const stream = new PassThrough();
   const ended = new AbortController();
   const lines = [];
-  const read = eachOutputLine(waiting, (head) => void lines.push(head), () => new Promise(() => {}), ended.signal);
-  // The chunk read before the wait ends in the middle of a line (a held value's head, its end unread).
-  waiting.write("a\nsk-held-value-01234");
+  let open;
+  let opened = false;
+  const shut = new Promise((resolve) => (open = resolve));
+  let gone;
+  const read = eachOutputLine(stream, (head) => void lines.push(head), () => (opened ? undefined : shut), { signal: ended.signal, letGo: (unread) => (gone = unread) });
+  stream.write("before the wait\n");
   await tick();
-  waiting.write("b\n");
+  stream.write("after the wait\nlast words");
+  stream.end();
+  ended.abort();
+  await tick();
+  assert.deepEqual(lines, ["before the wait"]);
+  opened = true;
+  open();
+  await read;
+  assert.deepEqual(lines, ["before the wait", "after the wait", "last words"]);
+  assert.equal(gone, undefined, "nothing is let go");
+});
+
+test("a stream still open and quiet after its run's end is let go after END_QUIET_MS, the line it was in the middle of dropped and counted", { timeout: 10_000 + END_QUIET_MS }, async () => {
+  const stream = new PassThrough();
+  const ended = new AbortController();
+  const lines = [];
+  let gone;
+  const read = eachOutputLine(stream, (head) => void lines.push(head), undefined, { signal: ended.signal, letGo: (unread) => (gone = unread) });
+  // The last chunk ends in the middle of a line (a held value's head, its end never written).
+  stream.write("a\nsk-held-value-01234");
+  await tick();
   ended.abort();
   await read;
-  assert.equal(waiting.destroyed, true, "let go once its run has ended");
+  assert.equal(stream.destroyed, true, "let go");
   assert.deepEqual(lines, ["a"], "the line it was in the middle of is dropped, never written as a whole one");
-  const reading = new PassThrough();
-  const done = new AbortController();
-  const more = [];
-  const all = eachOutputLine(reading, (head) => void more.push(head), () => undefined, done.signal);
-  done.abort();
-  reading.end("c\nd\n");
-  await all;
-  assert.deepEqual(more, ["c", "d"], "a stream with room is read to its end");
+  assert.equal(gone, Buffer.byteLength("sk-held-value-01234"), "and counted as unwritten");
+});
+
+test("a stream that gives more than END_READ_BYTES after its run's end is let go, though it never goes quiet", { timeout: 30_000 }, async () => {
+  const stream = new PassThrough();
+  const ended = new AbortController();
+  ended.abort();
+  let lines = 0;
+  let gone;
+  const read = eachOutputLine(stream, () => void (lines += 1), undefined, { signal: ended.signal, letGo: (unread) => (gone = unread) });
+  // A process outside the run's tree writes on: a chunk every pass, never ending.
+  const chunk = "y\n".repeat(32 * 1024);
+  const write = () => {
+    if (!stream.destroyed) {
+      stream.write(chunk);
+      setImmediate(write);
+    }
+  };
+  write();
+  await read;
+  assert.equal(stream.destroyed, true, "let go");
+  assert.ok(gone > 0, `with what it held in hand counted (${gone})`);
+  assert.ok(lines * 2 <= END_READ_BYTES, `at most END_READ_BYTES of it written (${lines} lines)`);
 });

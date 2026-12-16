@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { Writable } from "node:stream";
 import { test } from "node:test";
 
-const { errRoom, LINE_QUEUE_BYTES, lineWriter, runnerLine } = await import("../dist/line-out.js");
+const { errRoom, LINE_QUEUE_BYTES, OUTPUT_ROOM_BYTES, lineWriter, runnerLine } = await import("../dist/line-out.js");
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
@@ -159,7 +159,7 @@ test("a runner's log line is written in the runner's name at info, and the run i
   ]);
 });
 
-test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwritten, and has room again once it drains; a file always has room", { timeout: 60_000 }, async () => {
+test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwritten, or a file's queue OUTPUT_ROOM_BYTES, and has room again once it drains", { timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "err-room-"));
   try {
     const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
@@ -182,14 +182,14 @@ test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwrit
     const code = await new Promise((resolve) => piped.on("close", resolve));
     assert.equal(code, 0);
     assert.equal(out, "waits\ndrained\n");
-    // A file: its queue drops and counts what does not fit, and never waits.
+    // A file: its queue holds more than OUTPUT_ROOM_BYTES (the lines past the queue's bound dropped), and is written out.
     const fd = openSync(join(dir, "err"), "w");
     const filed = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", fd] });
     closeSync(fd);
     let fileOut = "";
     filed.stdout.on("data", (chunk) => (fileOut += chunk));
     assert.equal(await new Promise((resolve) => filed.on("close", resolve)), 0);
-    assert.equal(fileOut, "now\n");
+    assert.equal(fileOut, "waits\ndrained\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -208,4 +208,73 @@ test("writers that wait on one stream share one wait, and its listeners are the 
   await first;
   assert.equal(errRoom(stream), undefined, "room once it drains");
   assert.equal(stream.listenerCount("drain"), 0, "its listeners gone with it");
+});
+
+test("a file's queue has no room for a writer that can wait from `limit` bytes queued, one wait for every caller, and room once written below it", async () => {
+  const fd = heldWrites();
+  const out = lineWriter(9, { writes: fd.writes, maxBytes: 100 });
+  out.line("x".repeat(9)); // 10 bytes, in flight
+  out.line("y".repeat(9)); // 20 queued
+  assert.equal(out.room(21), undefined, "room below the limit");
+  const wait = out.room(20);
+  assert.ok(wait, "none at the limit");
+  assert.equal(out.room(20), wait, "the same wait for every caller");
+  let roomy = false;
+  void wait.then(() => (roomy = true));
+  fd.answer();
+  await settle();
+  assert.equal(roomy, true, "room once fewer than the limit are queued");
+  assert.equal(out.room(20), undefined);
+  out.line("z".repeat(19));
+  const gone = out.room(10);
+  assert.ok(gone);
+  fd.answer({ error: "EPIPE" });
+  await gone;
+  assert.equal(out.room(10), undefined, "a fd that is gone never holds a writer");
+});
+
+test("a pipe has room below LINE_QUEUE_BYTES unwritten and none from it", () => {
+  const at = (writableLength) => errRoom({ writableLength, destroyed: false, once() {}, off() {} });
+  assert.equal(at(LINE_QUEUE_BYTES - 1), undefined);
+  assert.ok(at(LINE_QUEUE_BYTES));
+});
+
+test("with stderr a file, a run's flood of lines waits for the file's queue: the runner's own lines and the run's are all written, none dropped", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "err-flood-"));
+  try {
+    const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
+    const outputLines = pathToFileURL(join(import.meta.dirname, "../dist/runner/output-lines.js")).href;
+    // The runner's path for a run's output (run-child-host.ts childLoop): its lines read in turns, each written with
+    // runnerLine while errRoom has room; the runner's own lines meanwhile, every millisecond, never waiting.
+    const script = `
+      import { Readable } from "node:stream";
+      const { errRoom, runnerLine } = await import(${JSON.stringify(lineOut)});
+      const { eachOutputLine } = await import(${JSON.stringify(outputLines)});
+      const LINES = 300_000;
+      const chunk = "a\\n".repeat(32 * 1024);
+      let sent = 0;
+      const flood = new Readable({ read() { this.push(sent < LINES ? chunk : null); sent += 32 * 1024; } });
+      let own = 0;
+      const said = setInterval(() => runnerLine("own " + own++), 1);
+      await eachOutputLine(flood, (head) => runnerLine("run a wrote on stderr: " + head, "a"), () => errRoom());
+      clearInterval(said);
+      runnerLine("own total " + own);
+    `;
+    const file = join(dir, "err");
+    const fd = openSync(file, "w");
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", fd], env });
+    closeSync(fd);
+    assert.equal(await new Promise((resolve) => child.on("exit", resolve)), 0);
+    const lines = readFileSync(file, "utf8").trimEnd().split("\n");
+    assert.deepEqual(lines.filter((line) => line.includes("log_lines_dropped")), [], "no line is dropped");
+    assert.equal(lines.filter((line) => line === "agentrun-serve runner: run a wrote on stderr: a").length, Math.ceil(300_000 / 32_768) * 32_768);
+    const total = Number(lines.at(-1).match(/own total (\d+)$/)?.[1]);
+    assert.ok(total > 0, lines.at(-1));
+    const own = new Set(lines.filter((line) => /^agentrun-serve runner: own \d+$/.test(line)));
+    assert.equal(own.size, total, "every one of the runner's own lines is written");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

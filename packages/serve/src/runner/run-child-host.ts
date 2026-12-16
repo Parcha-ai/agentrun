@@ -632,7 +632,9 @@ export async function storeCall(store: object, method: string, args: unknown[], 
     throw new ClaimRefused("a run's process must use its browser wait binding to write its wait notice");
   const check = STORE_CALLS.get(method);
   if (!check || !check(args, bound)) {
-    log(`run ${bound.claim.runId}: its process asked the store for ${method}, which a run's process may not`);
+    // The method is the process's own text: quoted, so where it starts and ends is plain (the runner's log hands the
+    // line its run, so its record is that run's whatever it says).
+    log(`run ${bound.claim.runId}: its process asked the store for ${JSON.stringify(method)}, which a run's process may not`);
     throw new ClaimRefused(`a run's process may not call the store's ${method}${check ? " of another run or agent" : ""}`);
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
@@ -1787,13 +1789,13 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
     launchOf: async (runId, epoch, signal) => {
       const at = stepNow();
       const row = await reseeded(runId, epoch, signal);
-      stepMarks(runId, options.log)("runner.reseed", at);
+      stepMarks(runId, (line) => options.log(line, runId))("runner.reseed", at);
       return row;
     },
     resolve: async (harness, launch, runId) => {
       const at = stepNow();
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
-      stepMarks(runId, options.log)("runner.place", at);
+      stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
@@ -1901,16 +1903,18 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
   // A line that holds a run's text, the run's own lines among them, is cut to its shown head, then written as one line.
-  const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)));
+  // Every line this loop writes is of the run it claimed (one run a loop): its record is that run's, whatever run its
+  // words name, and a word of the run's in it (a store method it asked for, a folder it named) reaches no other run's.
+  const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)), claimed);
   // A line in a run's own words (posted, or written to its stdout or stderr): marked as the run's, ahead of anything it
-  // says, and its record the run's. `bytes`: the whole line's size, when `line` is only its head (output-lines.ts).
+  // says (the mark stands outside the cut, so even a line shown as its size alone says whose it is), and its record the
+  // run's. `bytes`: the whole line's size, when `line` is only its head (output-lines.ts).
   const wrote = (runId: string, how: string, line: string, bytes?: number) => {
-    const marked = `run ${runId} wrote${how}: `;
-    options.log(oneLine(headCut(cut, marked + line, SHOWN_HEAD_CHARS, bytes === undefined ? undefined : Buffer.byteLength(marked) + bytes)), runId);
+    options.log(`run ${runId} wrote${how}: ${oneLine(headCut(cut, line, SHOWN_HEAD_CHARS, bytes))}`, runId);
   };
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
-  // Told once the run's process's tree is reaped: its output still waiting for the runner's log is let go then.
+  // Told once the run's process's tree is reaped: from then a stream of its output that stays open is let go.
   let outputEnded: AbortController | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
   /** The process's exit once it came (exited's), else undefined. */
@@ -2324,7 +2328,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // never written to the runner's own streams as it came.
           outputEnded = new AbortController();
           for (const [stream, how] of [[child.stdout, " on stdout"], [child.stderr, " on stderr"]] as const) {
-            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()), outputEnded.signal);
+            const end = { signal: outputEnded.signal, letGo: (unread: number) => log(`run ${claim.runId}: its output${how} was still open after its end, held by a process outside its tree: let go, ${unread} bytes of it unwritten and what came after unread`) };
+            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()), end);
           }
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no

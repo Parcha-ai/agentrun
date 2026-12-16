@@ -302,7 +302,7 @@ test("the child store refuses foreign data and generic wait writes, and its own 
   await writer.clear();
   assert.deepEqual(called.slice(before.length), [`browserWait.mark ${key}`, `settings.get ${key}`, `browserWait.clear ${key}`]);
   assert.equal(saved.size, 0, "the ended wait was removed");
-  assert.ok(lines.some((line) => /asked the store for readJournal, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "readJournal", which a run's process may not/.test(line)), lines.join("\n"));
   assert.ok(lines.some((line) => /asked for another agent's revision/.test(line)), lines.join("\n"));
 });
 
@@ -401,7 +401,7 @@ test("generic browser clears are refused and the binding clears only its own obs
   assert.deepEqual(removed, [], "a later claim's row was removed");
   assert.deepEqual(rows.get(ENDED), { at, why: "gone", epoch: 4 });
   assert.deepEqual(rows.get(HOLD), { session: "s2", at, epoch: 4 });
-  assert.ok(lines.some((line) => /asked the store for settings\.remove/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "settings\.remove"/.test(line)), lines.join("\n"));
   // Its own claim's row, and one an earlier claim left behind, go; a key with no row is left as it is.
   rows.set(HOLD, { session: "s1", at, epoch: 3 });
   rows.set(ENDED, `{ "epoch": 2.0, "why": "gone", "at": "${at}" }`);
@@ -432,7 +432,7 @@ test("a run's process lists no runs: another caller's run of the same agent, its
     assert.ok(listed instanceof Error && /may not call the store's runs\.list/.test(listed.message), `runs.list ${JSON.stringify(filter)} answered ${JSON.stringify(listed)}`);
   }
   assert.deepEqual(called, [], "a refused list reached the store");
-  assert.ok(lines.every((line) => /asked the store for runs\.list/.test(line)) && lines.length === 5, lines.join("\n"));
+  assert.ok(lines.every((line) => /asked the store for "runs\.list"/.test(line)) && lines.length === 5, lines.join("\n"));
 });
 
 test("a capped run's process reads what was spent beside it, its own learning grades and its own audit's shadow run, and no other run's", async () => {
@@ -621,7 +621,7 @@ test("a run's process that asks its channel for its agent's runs is refused: ano
   assert.equal(answered.listed, undefined, `caller b's run read the agent's runs: ${second.result.final_answer}`);
   assert.match(answered.refused ?? "", /may not call the store's runs\.list/, second.result.final_answer);
   assert.ok(!second.result.final_answer.includes(first.run_id ?? first.id), "caller a's run id reached caller b's run");
-  assert.ok(said().split("\n").some((line) => /its process asked the store for runs\.list, which a run's process may not/.test(line)), "the refusal is said on the runner's log");
+  assert.ok(said().split("\n").some((line) => /its process asked the store for "runs\.list", which a run's process may not/.test(line)), "the refusal is said on the runner's log");
 });
 
 test("a run whose process writes a frame its channel never sends fails, in words, and the server goes on; the store's files are the server's alone (0600)", { timeout: 180_000 }, async (t) => {

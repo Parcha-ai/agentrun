@@ -10,8 +10,10 @@
 //
 // A terminal or a pipe keeps Node's own stream, looked up at each line (console.log, console.error): a pipe's writes
 // are already asynchronous, and a test in this process that reads console or the stream sees every line as before. A
-// pipe's writes wait in its stream while its reader is slow: a writer that can wait (a run's output, read by its runner:
-// runner/output-lines.ts) asks errRoom first, and waits while LINE_QUEUE_BYTES of them are unwritten.
+// pipe's writes wait in its stream while its reader is slow. A writer that can wait (a run's output, read by its runner:
+// runner/output-lines.ts) asks errRoom first, and waits while a pipe holds LINE_QUEUE_BYTES of lines unwritten, or a
+// file's queue holds OUTPUT_ROOM_BYTES: the rest of a file's queue is the runner's own lines', which never wait and so
+// are never the ones a run's output pushes out.
 //
 // With OTLP logs on (otel/logs-on.ts: an OTLP endpoint is set), each line is also a log record at the level its caller
 // says (LineLevel; a line its caller says is no log record, the runner's gauge, is not one), handed to otel/logs.ts,
@@ -25,6 +27,9 @@ import { logLine } from "./print.js";
 
 /** The most bytes a fd's queue holds, the write in flight included. */
 export const LINE_QUEUE_BYTES = 4 * 1024 * 1024;
+/** The most bytes of a file's queue a writer that can wait fills (errRoom): half of it, the other half kept for the lines
+ *  that never wait. */
+export const OUTPUT_ROOM_BYTES = LINE_QUEUE_BYTES / 2;
 /** The most bytes one write takes from the queue. */
 const BATCH_BYTES = 64 * 1024;
 /** How long a close waits for the lines still queued to be written (flushLines): a runner's, before its caller goes on
@@ -53,6 +58,9 @@ export interface LineWriter {
   drainSync(): void;
   /** Lines dropped and not said yet. */
   readonly dropped: number;
+  /** Undefined while fewer than `limit` bytes are queued (or the fd is gone); else a promise that resolves once fewer
+   *  are, the same one for every caller while it waits. */
+  room(limit: number): Promise<void> | undefined;
 }
 
 /** A writer of lines to `fd` off the event loop (see the top of this file). `writes` and `maxBytes`: a test's. */
@@ -65,7 +73,14 @@ export function lineWriter(fd: number, { writes = FS_WRITES, maxBytes = LINE_QUE
   /** The fd refused for good (closed, its reader gone): every line from then is dropped unsaid. */
   let broken = false;
   let emptied: (() => void)[] = [];
+  /** Each limit a caller waits under (room), and its one wait. */
+  const rooms = new Map<number, { wait: Promise<void>; resolve: () => void }>();
   const settle = () => {
+    for (const [limit, { resolve }] of rooms) {
+      if (bytes >= limit && !broken) continue;
+      rooms.delete(limit);
+      resolve();
+    }
     if (bytes > 0) return;
     const waiting = emptied;
     emptied = [];
@@ -163,6 +178,16 @@ export function lineWriter(fd: number, { writes = FS_WRITES, maxBytes = LINE_QUE
     get dropped() {
       return dropped;
     },
+    room(limit) {
+      if (bytes < limit || broken) return undefined;
+      let waiting = rooms.get(limit);
+      if (!waiting) {
+        let resolve!: () => void;
+        const wait = new Promise<void>((done) => (resolve = done));
+        rooms.set(limit, (waiting = { wait, resolve }));
+      }
+      return waiting.wait;
+    },
   };
 }
 
@@ -220,12 +245,14 @@ export function errLine(line: string, level: LineLevel | null = "info", run?: st
 /** Each stream's wait for room (errRoom): one at a time, however many writers wait on it. */
 const roomWaits = new WeakMap<NodeJS.WritableStream, Promise<void>>();
 
-/** Undefined when stderr can take more lines now; else a promise that resolves once it can: stderr is a pipe or a
- *  terminal (Node's stream, no file's queue) with LINE_QUEUE_BYTES or more of its lines unwritten, and it resolves when
- *  the stream drains or ends. Every writer that asks while it waits gets the same promise, so the stream holds one
- *  wait's listeners alone. A file's lines never wait: its queue drops and counts what does not fit (lineWriter). */
+/** Undefined when stderr can take more lines now; else a promise that resolves once it can. A pipe or a terminal (Node's
+ *  stream) has none while LINE_QUEUE_BYTES or more of its lines are unwritten, and has it again when the stream drains or
+ *  ends; a file has none while its queue holds OUTPUT_ROOM_BYTES, and has it again once the queue is written below that
+ *  (or the fd is gone). Every writer that asks while it waits gets the same promise, so the stream holds one wait's
+ *  listeners alone. */
 export function errRoom(stream: NodeJS.WriteStream = process.stderr): Promise<void> | undefined {
-  if (stream === process.stderr && writerFor(2)) return undefined;
+  const file = stream === process.stderr ? writerFor(2) : null;
+  if (file) return file.room(OUTPUT_ROOM_BYTES);
   if (stream.writableLength < LINE_QUEUE_BYTES || stream.destroyed) return undefined;
   const waiting = roomWaits.get(stream);
   if (waiting) return waiting;

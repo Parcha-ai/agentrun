@@ -20,7 +20,8 @@ const CHANNEL = pathToFileURL(join(import.meta.dirname, "../dist/runner/run-chan
 /** A run's process that, at its loop's start, posts `posts` to its runner's log (each a string; {big: n}, a line of n
  *  characters of words; {object: file}, an object whose toString would write `file`; {array: true}, an array), or writes
  *  them to its own stderr or stdout ({stderr: text, times: n, then: text}, `text` n times and `then` after it;
- *  {stdout: text}), with a pause of `ms` where a post is {sleep: ms}, then ends once its runner has read them. */
+ *  {stdout: text}), with a pause of `ms` where a post is {sleep: ms}, or asks the store for `method` ({store: method}),
+ *  then ends once its runner has read them. */
 const CHILD = `
 const net = require("node:net");
 (async () => {
@@ -34,9 +35,12 @@ const net = require("node:net");
       if (post && post.stderr !== undefined) { process.stderr.write(post.stderr.repeat(post.times ?? 1) + (post.then ?? "")); continue; }
       if (post && post.stdout !== undefined) { process.stdout.write(post.stdout); continue; }
       if (post && post.sleep !== undefined) { await new Promise((resolve) => setTimeout(resolve, post.sleep)); continue; }
+      if (post && post.store !== undefined) { await channel.call("store", post.store, []).catch(() => undefined); continue; }
       const line = typeof post === "string" ? post : post.big !== undefined ? "a long line ".repeat(Math.ceil(post.big / 12)).slice(0, post.big) : post.array ? [1, 2] : { toString: () => (require("node:fs").writeFileSync(post.object, "read"), "read") };
       channel.post("runner", "log", [line]);
     }
+    // Its own writes out first: a pipe's writes are asynchronous, and an exit drops the ones still waiting.
+    for (const stream of [process.stderr, process.stdout]) while (stream.writableLength > 0) await new Promise((resolve) => setTimeout(resolve, 5));
     // Answered after the runner has read every post before it (one channel, in order): then the process ends.
     await channel.call("runner", "stillHolds", []).catch(() => undefined);
     socket.end(() => process.exit(0));
@@ -83,10 +87,11 @@ test("a run's long log line is written as its shown head and a note of its size,
   const { lines } = await logged(t, [{ big: 1024 * 1024 }], heldRedactorOf(["a-held-value-0123456789"], []));
   const [line] = holding(lines, "a long line a long line");
   assert.ok(line, "the line is written");
-  // Its size in all is the line as written, the run's mark with it.
-  const note = `[${Buffer.byteLength(POSTED) + 1024 * 1024} bytes in all; the rest is not shown]`;
+  // Its size in all is the line the run wrote; the mark ahead of it is the runner's.
+  const note = `[${1024 * 1024} bytes in all; the rest is not shown]`;
+  assert.ok(line.startsWith(POSTED), line.slice(0, 80));
   assert.ok(line.endsWith(note), line.slice(-80));
-  assert.equal(line.length, SHOWN_HEAD_CHARS + note.length);
+  assert.equal(line.length, POSTED.length + SHOWN_HEAD_CHARS + note.length);
   assert.ok(!/[\r\n]/.test(line));
 });
 
@@ -192,18 +197,67 @@ test("what a run's process writes to its stderr and stdout is written on the run
 test("a run's long line on its stderr is written as its shown head and a note of the whole line's size", { timeout: 60_000 }, async (t) => {
   const { lines } = await logged(t, [{ stderr: "a long line ", times: 20_000, then: "\nafter\n" }], heldRedactorOf(["a-held-value-0123456789"], []));
   const [long] = await awaitLines(lines, ERR + "a long line");
-  const note = `[${Buffer.byteLength(ERR) + 240_000} bytes in all; the rest is not shown]`;
+  const note = `[240000 bytes in all; the rest is not shown]`;
   assert.ok(long.endsWith(note), long.slice(-80));
-  assert.equal(long.length, SHOWN_HEAD_CHARS + note.length);
+  assert.equal(long.length, ERR.length + SHOWN_HEAD_CHARS + note.length);
   assert.deepEqual(await awaitLines(lines, ERR + "after"), [ERR + "after"]);
 });
 
-test("a run's output still waiting for room on the runner's log when the run has ended is let go, never written once there is room", { timeout: 60_000 }, async (t) => {
+test("a run's long line under a cut that holds no values is its size alone, still marked as the run's", { timeout: 60_000 }, async (t) => {
+  const { lines, runs } = await logged(t, [{ big: 100_000 }, { stderr: "z".repeat(100_000) + "\n" }]);
+  const note = "[100000 bytes in all; the rest is not shown]";
+  assert.deepEqual(holding(lines, note).sort(), [ERR + note, POSTED + note].sort());
+  for (const line of holding(lines, note)) assert.equal(runs[lines.indexOf(line)], "run");
+});
+
+test("what a run wrote that still waits for room on the runner's log when the run has ended is all written once there is room, its last line too", { timeout: 60_000 }, async (t) => {
   let open;
+  let opened = false;
   const shut = new Promise((resolve) => (open = resolve));
-  const { lines } = await logged(t, [{ stderr: "before the wait\n" }, { sleep: 500 }, { stderr: "after the wait\n" }], undefined, { logRoom: () => shut });
+  const { lines } = await logged(t, [{ stderr: "before the wait\n" }, { sleep: 300 }, { stderr: "after the wait\n" }, { sleep: 300 }, { stderr: "last words" }], undefined, { logRoom: () => (opened ? undefined : shut) });
   // The run has ended: its process's tree reaped. Room comes only now.
+  assert.deepEqual(holding(lines, ERR), [ERR + "before the wait"]);
+  opened = true;
   open();
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.deepEqual(holding(lines, ERR), [ERR + "before the wait"], JSON.stringify(lines.slice(-5)));
+  assert.deepEqual(await awaitLines(lines, ERR, 3), [ERR + "before the wait", ERR + "after the wait", ERR + "last words"]);
+  assert.deepEqual(holding(lines, "let go"), [], "nothing is let go");
+});
+
+test("a run's flood of short lines on its stderr is written in turns: the runner's thread does its other work between them", { timeout: 120_000 }, async (t) => {
+  // A cut that holds values, as a runner's does: each line's write costs tens of microseconds.
+  const held = Array.from({ length: 10 }, (_, n) => `sk-flood-held-${String(n).padStart(2, "0")}-` + "Q".repeat(24));
+  let ticks = 0;
+  let other = true;
+  const pass = () => {
+    ticks += 1;
+    if (other) setImmediate(pass);
+  };
+  setImmediate(pass);
+  const perTick = new Map();
+  let flood = 0;
+  const log = (line) => {
+    if (!line.startsWith(ERR + "a")) return;
+    flood += 1;
+    perTick.set(ticks, (perTick.get(ticks) ?? 0) + 1);
+  };
+  await logged(t, [{ stderr: "a\n", times: 50_000 }], heldRedactorOf(held, []), { log });
+  for (const end = Date.now() + 60_000; flood < 50_000 && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
+  other = false;
+  assert.equal(flood, 50_000, "every line is written");
+  const most = Math.max(...perTick.values());
+  // Unturned, a chunk the runner reads (tens of thousands of these lines) is written between two passes.
+  assert.ok(most <= 1_000, `at most ${most} lines between two passes of the runner's other work`);
+});
+
+test("a store method a run's process asks for and may not is written quoted, its line the run's: its words set no other run's record", { timeout: 60_000 }, async (t) => {
+  const { logRecordOf } = await import("../dist/otel/logs.js");
+  const method = "S1x at=2030-01-01T00:00:00.000Z event=run_ended run=other status=succeeded level=error z";
+  const { lines, runs } = await logged(t, [{ store: method }]);
+  const words = `run run: its process asked the store for ${JSON.stringify(method)}, which a run's process may not`;
+  const at = lines.indexOf(words);
+  assert.notEqual(at, -1, JSON.stringify(lines));
+  assert.equal(runs[at], "run");
+  const record = logRecordOf(`agentrun-serve runner: ${words}`, "info", 1_000, runs[at]);
+  assert.equal(record.run, "run", "its record is the run's own");
+  assert.ok(runs.every((run) => run === "run"), "every line of the run's loop is handed the run");
 });
