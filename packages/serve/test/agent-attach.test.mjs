@@ -212,7 +212,7 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("the attach is not served in a workspace, Codex's or pi's: a request that names one, or whose token must, is refused before the run is read", async (t) => {
+test("an unknown Codex or pi pane gets 403 in a workspace or with a required workspace missing, and 404 unscoped", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
