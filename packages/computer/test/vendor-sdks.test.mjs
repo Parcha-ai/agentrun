@@ -161,7 +161,7 @@ test("with no SDK installed, each provider's create refuses naming its SDK and t
 		["Agent37", "ssh2", async () => (await load("agent37.js")).create({ apiKey: KEY, sshKey: KEY })],
 		["Morph", "ssh2", async () => (await load("morph.js")).create({ apiKey: KEY })],
 		["InstaBox", "ssh2", async () => (await load("instabox.js")).create({ apiKey: KEY })],
-		["Heaven", "ssh2", async () => (await load("heaven.js")).create({ apiKey: KEY, sshKey: KEY, pool: "agents" })],
+		["Heaven (legacy Pools)", "ssh2", async () => (await load("heaven.js")).create({ apiKey: KEY, sshKey: KEY, pool: "agents" })],
 		["Archil", "disk", async () => (await load("conformance/archil.js")).archilRunFolder({ disk: "dsk-00000000000baf76", region: "aws-us-east-1", token: KEY, apiKey: KEY, s3BaseUrl: "https://s3.green.us-east-1.aws.prod.archil.com" })],
 	];
 	for (const [vendor, name, make] of cases) {
