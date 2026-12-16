@@ -7250,12 +7250,14 @@ and says how its figure was reached.
   Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
   claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
   ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
-- `billable_usd` (on `GET /runs/{id}` alone, `billable/1`): `usd` less what its absorbed usage lines cost, the figure a
+- `billable_usd` (on `GET /runs/{id}` alone, `billable/2`): `usd` less what its absorbed usage lines cost, the figure a
   caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time so the run's cost record is
   whole; `billable_usd` alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run
   has none), so a run whose `usd` is known never has it null for want of a race; while the run is at work it is `usd`
   less the absorbed time booked so far, read from the same journal records as `usd`, and a bound `usd` gives a bound. Null only when `usd` is null or an absorbed
-  line's cost is unknown.
+  line's cost is unknown. Since `billable/2`, one exception: an ended run whose every unknown part is a paid call
+  absorbed with no figure (`absorbed: "cut_unpriced"`) reports its known billable lines, those calls left out; its
+  `usd` and `unpriced` stay as they are, and `learning_spend` reads its room and `bill_usd` against those lines.
 - `GET /stats` (`cost.basis`) and `GET /usage` (`basis`) say the same words over the runs they sum: `estimate` when any
   run's is, else `reported` when any run's is, else `unpriced`. A run whose end stored no basis (one that ended before
   this, or a workflow run: its run read still says its basis from its booking) counts as `estimate` when it cost anything.

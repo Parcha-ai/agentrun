@@ -768,12 +768,13 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
 /** What the absorbed lines of a run whose journal is `entries` cost, the run read's absorbed part of `usd`
  *  (`cost.billable_usd` is `usd` less this): the sum of its `absorbed` lines' `usd` as GET /runs/{run_id}/usage serves
  *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
- *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). */
-export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false): number | null {
+ *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). `leaving`: the lines of that kind left out
+ *  of the sum, as the run read's known lines read them (store-view.ts knownLinesOverStore). */
+export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, leaving?: Absorbed): number | null {
   if (!holdsAbsorbed(entries, ended)) return 0;
   let sum = 0;
   for (const line of usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
-    if (!line.absorbed) continue;
+    if (!line.absorbed || line.absorbed === leaving) continue;
     if (line.usd === null) return null;
     sum += line.usd;
   }

@@ -59,7 +59,7 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { absorbedUsdOf, holdsAbsorbed, unpricedPaidCalls, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -954,6 +954,37 @@ async function absorbedOfRecords(store: Store, runId: string, records: Awaited<R
   return absorbedUsdOf(entries, attempts, ended);
 }
 
+/** The known lines of an ended run `runId` whose every unknown part is a paid call it absorbs with no figure (run-usage.ts
+ *  unpricedPaidCalls, a `cut_unpriced` line): `billable_usd`, its job's booking by the one rule its cost is (metrics.ts
+ *  runCostOf) over its job entries less each absorbed one (withoutAbsorbed), and `usd`, that and its other absorbed
+ *  lines' known cost, its `usd` as it would read with those calls left out (what its learning's room is read against).
+ *  Its `usd` and `unpriced` stay as they are. Undefined when it absorbs no such call, when any other part is unknown or
+ *  a bound (an unpriced model request, a cut one booked at its hold, an absorbed line of another kind with no figure),
+ *  and for a run at work, an imported, native or SDK run. */
+export async function knownLinesOverStore(store: Store, runId: string): Promise<{ usd: number; billable_usd: number } | undefined> {
+  const runRow = await store.runs.get(runId);
+  if (!runRow || !FINAL_STATES.includes(runRow.state)) return undefined;
+  const launch = await launchOf(store, runId);
+  if (runRow.importedFrom || launch?.native || launch?.sdk) return undefined;
+  const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
+  const entries = jobEntriesOf(records);
+  if (unpricedPaidCalls(entries).size === 0) return undefined;
+  const known = runCostOf(withoutAbsorbed(entries, true));
+  // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
+  if (known.usd === null || known.atMost > 0) return undefined;
+  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
+  const absorbed = absorbedUsdOf(entries, attempts, true, "cut_unpriced");
+  if (absorbed === null) return undefined;
+  return { usd: Math.round((known.usd + absorbed) * 1e12) / 1e12, billable_usd: known.usd };
+}
+
+/** The run read's `cost.billable_usd` and the job's figure its learning's room is read against (`usd`): `usd` less
+ *  `absorbed` (billableUsdOf) and `jobUsd`, as ever; where those are unknown and the run's known lines are read (`known`,
+ *  knownLinesOverStore), their billable part and their whole, its known absorbed time in. */
+export function billableOfRead(usd: unknown, jobUsd: number | null, absorbed: number | null, known?: { readonly usd: number; readonly billable_usd: number }): { billable_usd: number | null; usd: number | null } {
+  return { billable_usd: billableUsdOf(usd, absorbed) ?? known?.billable_usd ?? null, usd: jobUsd ?? known?.usd ?? null };
+}
+
 /** The run read's `cost.billable_usd`: its `usd` less `absorbed` (paidPartsOverStore's `absorbed_usd`), what a caller
  *  bills. Null only when `usd` is null or an absorbed line's cost is unknown; with nothing absorbed, `usd` itself. */
 export function billableUsdOf(usd: unknown, absorbed: number | null): number | null {
@@ -970,15 +1001,18 @@ export function billableUsdOf(usd: unknown, absorbed: number | null): number | n
  *  connection, never grows with the agent's runs. `atWork`: what the view's own read found absorbed while the run was
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
  *  that ended since reads both from the snapshot. */
-export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null }> {
+export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null; known_lines?: { usd: number; billable_usd: number } }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
   const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
-    return { mine, ...(mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null }) };
+    const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null };
+    // A cost unknown (`unpriced`) with an absorbed line of no figure: its known lines, when those calls are all it lacks.
+    const known_lines = unpriced && parts.absorbed_usd === null ? await knownLinesOverStore(snapshot, runId) : undefined;
+    return { mine, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
-  return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd };
+  return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
 }
 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures

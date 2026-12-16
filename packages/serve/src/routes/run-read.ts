@@ -15,7 +15,7 @@ import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import type { Store } from "../store/store.js";
-import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
+import { billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID } from "../validate.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
@@ -50,18 +50,21 @@ export function runReadRoutes({
    *  `tools_usd`: the part of `usd` its paid tool calls cost (store-view.ts toolsUsdOverStore), read with `usd` at one
    *  moment (store-view.ts runCostOverStore). `billable_usd`: `usd` less its absorbed lines' cost (the infrastructure's,
    *  run-usage.ts absorbedUsdOf), what a caller bills: `usd` itself with none, null only when `usd` is or an absorbed
-   *  line's cost is unknown. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
+   *  line's cost is unknown, except where every unknown part is a paid call it absorbs with no figure (`cut_unpriced`):
+   *  then its known lines (store-view.ts knownLinesOverStore), `usd` and `unpriced` as they are, and its learning's room
+   *  read against them. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
    *  work (store-view.ts runViewOverStore), so a run at work subtracts only time its `usd` holds. */
   const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
     const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
-    const { all, tools_usd, absorbed_usd } = await runCostOverStore(from, runId, own, atWork);
+    const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
+    const { all, tools_usd, absorbed_usd, known_lines } = await runCostOverStore(from, runId, own, atWork, unpriced);
     if (!all) return {};
     // A bound stays the view's bound. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
     const { learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } = all;
     const usd = cost.upper_bound === true ? cost.usd : all.usd;
-    const billable_usd = billableUsdOf(usd, absorbed_usd);
+    const { billable_usd, usd: jobUsd } = billableOfRead(usd, all.usd, absorbed_usd, known_lines);
     // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
     // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
     // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
@@ -71,7 +74,7 @@ export function runReadRoutes({
     const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
     const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
     const held = cost.upper_bound === true || (cost as { repair?: unknown }).repair === "pending";
-    const learning_spend = learningSpendOf({ capUsd, usd: held ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
+    const learning_spend = learningSpendOf({ capUsd, usd: held ? null : jobUsd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
     // The view's own figure was known (the run's whole cost: its job and its compile turn together), but its end could
     // not split the job's part from learning's (a job request booked after its compile turn read the job's cost, reflect-
     // hook.ts), so `usd` reads null from the job's row: said in `unknown` (costunknown/2: `job_unsplit`), never a bare null.
