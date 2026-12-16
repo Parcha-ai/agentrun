@@ -2524,8 +2524,8 @@ describes one-minute increments after the instance launches and passes health ch
 The static price and a capacity read are estimates. Neither reserves a machine.
 
 The [launch API](https://docs.lambda.com/api/cloud) accepts one registered SSH key, cloud-init user data
-and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint and labels
-in the provider store. Use the server's sealed store for recovery across restarts. Direct library
+and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint
+in the provider store. Use the server's sealed store for SSH across restarts. Direct library
 users must supply a persistent `secrets` store for that guarantee. A fresh host key is installed
 through [cloud-init ssh_keys](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh).
 SSH verifies that key before sending the login. It connects directly to the
@@ -2536,9 +2536,11 @@ Send the returned header to that address. The server forwards the request over S
 loopback and leaves the account firewall alone.
 
 Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
-and matches the run, epoch, deadline, agent, instance name and saved lease. It checks again before
+and checks the scoped run hash in the instance name and the run, epoch, deadline, agent and lease tags.
+It can list and terminate an instance even after losing the entire local store. Losing the SSH pin
+prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
 requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
-and confirm termination** to end billing. A guest shutdown alone cannot do that.
+and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
 
 ## Agent37
 

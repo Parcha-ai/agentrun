@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { create, capacity } from "../dist/lambda.js";
-import { PROVIDERS, routeComputer } from "../dist/index.js";
+import { PROVIDERS, routeComputer, sweep } from "../dist/index.js";
+import { HostedProvider } from "../dist/hosted/provider.js";
 import { runHashOf } from "../dist/labels.js";
 import { newEd25519 } from "../dist/hosted/ssh-key.js";
 import { pemOf } from "../dist/hosted/ssh-exec.js";
@@ -10,8 +11,8 @@ import { fakeLambda, listen, offer } from "./fake-lambda.mjs";
 const gpu = { type: "H100", count: 1 };
 const ctx = { timeoutMs: 900_000 };
 const labels = { "agentrun.run": "train", "agentrun.run.server": "scope", "agentrun.epoch": "5", "agentrun.agent": "trainer",
-	"agentrun.computer.name": "test", "agentrun.computer.deadline": "2026-01-02T00:00:00.000Z" };
-const req = { gpu, name: "test", image: "lambda-stack", labels, backstopAt: labels["agentrun.computer.deadline"], lifetimeMs: 86400000, egress: true };
+	"agentrun.computer": "1", "agentrun.computer.name": "computer-0123456789ab", "agentrun.computer.deadline": "2026-01-02T00:00:00.000Z" };
+const req = { gpu, name: "computer-0123456789ab", image: "lambda-stack", labels, backstopAt: labels["agentrun.computer.deadline"], lifetimeMs: 86400000, egress: true };
 const lost = "instance-operations/launch/insufficient-capacity";
 const reads = (f) => f.reads.filter((one) => one.path === "/instance-types").length;
 
@@ -160,4 +161,104 @@ test("the launch deadline wins if the only remaining capacity is in the region j
 	await assert.rejects((await create(f.options)).host.create(req, ctx), /capacity/i);
 	assert.equal(f.launches.length, 1);
 	assert.equal(reads(f), 2);
+});
+
+const fresh = (f) => create({ ...f.options, secrets: fakeLambda().options.secrets, connect: () => assert.fail("must not dial") });
+const ref = (id) => ({ id, name: req.name });
+
+test("a fresh store lists and deletes a tagged computer but cannot open its SSH session or a port", async () => {
+	const f = fakeLambda();
+	const scoped = { ...labels, "agentrun.run.start": "123", "agentrun.workspace": "scope-a", "agentrun.computer.network": "none" };
+	const { id } = await (await create(f.options)).host.create({ ...req, labels: scoped }, ctx);
+	const provider = await fresh(f);
+	const found = await provider.host.list({ "agentrun.run.server": "scope" }, ctx);
+	assert.deepEqual(found.map((m) => m.labels), [scoped]);
+	assert.equal(found[0].endsAt.toISOString(), req.backstopAt);
+	assert.ok(f.instances[0].tags.every(({ value }) => value.length <= 128));
+	const message = /this Lambda computer's SSH pin is gone from this server; release it/i;
+	await assert.rejects(provider.host.exec(id, ["id"], ctx), message);
+	await assert.rejects(provider.host.port(id, 8080, ctx), message);
+	for (const answer of [await provider.connect(ref(id)), await provider.attach({ id }), await provider.port(ref(id), 8080)]) {
+		assert.equal(answer.ok, false);
+		assert.match(answer.error.message, message);
+	}
+	await provider.host.delete(id, ctx);
+	assert.deepEqual(f.killed, [id]);
+});
+
+test("the janitor recovers a lost launch response without the login or pin, even while the box is booting", async () => {
+	for (const status of ["booting", "active"]) {
+		const f = fakeLambda();
+		f.status = status;
+		const send = f.options.fetch;
+		f.options.fetch = async (...args) => {
+			const response = await send(...args);
+			if (String(args[0]).endsWith("/launch")) throw new Error("response lost");
+			return response;
+		};
+		await assert.rejects((await create(f.options)).host.create(req, ctx), /response lost/);
+		const provider = await fresh(f);
+		f.now = Date.parse(req.backstopAt) + 1;
+		const result = await sweep(provider, { now: new Date(f.now), labels: { "agentrun.run.server": "scope" } });
+		assert.equal(result.ok, true, result.error?.message);
+		assert.deepEqual(f.killed, ["1"]);
+	}
+});
+
+test("ownership requires the exact scoped run hash and all five well-formed tags, never a copied name prefix", async () => {
+	const f = fakeLambda();
+	await (await create(f.options)).host.create(req, ctx);
+	const [row] = f.instances;
+	const foreign = [
+		{ ...row, name: "agentrun-" + runHashOf("another", "scope") },
+		{ ...row, name: "agentrun-" + runHashOf("train") },
+		{ ...row, tags: [] },
+		{ ...row, tags: row.tags.concat(row.tags[0]) },
+	];
+	for (const [key, invalid] of Object.entries({ "agentrun-run": "", "agentrun-agent": "", "agentrun-epoch": "02",
+		"agentrun-deadline": "yesterday", "agentrun-lease": "not-a-secret" })) {
+		foreign.push({ ...row, tags: row.tags.filter((tag) => tag.key !== key) });
+		foreign.push({ ...row, tags: row.tags.map((tag) => tag.key === key ? { ...tag, value: invalid } : tag) });
+	}
+	for (const [i, entry] of foreign.entries()) f.instances.push({ ...entry, id: "foreign-" + i });
+	const { host } = await fresh(f);
+	assert.deepEqual((await host.list({}, ctx)).map((m) => m.id), [row.id]);
+	for (const item of f.instances.slice(1)) await host.delete(item.id, ctx);
+	assert.deepEqual(f.killed, []);
+});
+
+test("only SSH material reaches the store, and a restarted connect and attach select the actual instance architecture", async (t) => {
+	const f = fakeLambda();
+	const saved = [];
+	const put = f.options.secrets.putIfAbsent;
+	f.options.secrets.putIfAbsent = (name, value) => { saved.push([name, value]); return put(name, value); };
+	const { id } = await (await create(f.options)).host.create(req, ctx);
+	assert.equal(saved.length, 2);
+	assert.match(saved.find(([key]) => key !== "lambda-login")[1], /^SHA256:[A-Za-z0-9+/]{43}$/);
+	for (const method of ["connect", "attach"]) {
+		t.mock.method(HostedProvider.prototype, method, async function () { return this.host.facts.arch; });
+	}
+	for (const [name, arch] of [["gpu_1x_gh200", "arm64"], ["gpu_1x_h100_pcie", "amd64"]]) {
+		f.instances[0].instance_type.name = name;
+		assert.equal(await (await create(f.options)).connect(ref(id)), arch);
+		assert.equal(await (await create(f.options)).attach({ id }), arch);
+		assert.equal(await (await create(f.options)).attach({ labels: { "agentrun.run": "train" } }), arch);
+	}
+});
+
+test("the five tags alone recover a plain run, but a malformed epoch, lease or deadline is not ownership", async () => {
+	const f = fakeLambda();
+	const tags = { run: "example", epoch: "3", agent: "job", deadline: req.backstopAt, lease: "a".repeat(64) };
+	const { host } = await fresh(f);
+	for (const patch of [{}, { epoch: "-1" }, { epoch: "04" }, { agent: "" }, { deadline: "bad" }, { lease: "short" }]) {
+		f.instances.push({ id: String(f.instances.length + 1), status: "active", ip: "192.0.2.7", name: "agentrun-" + runHashOf(tags.run),
+			tags: Object.entries({ ...tags, ...patch }).map(([key, value]) => ({ key: "agentrun-" + key, value })) });
+	}
+	const [machine, ...other] = await host.list({}, ctx);
+	assert.deepEqual(other, []);
+	assert.equal(machine.id, "1");
+	assert.equal(machine.labels["agentrun.run"], tags.run);
+	assert.equal(machine.labels["agentrun.epoch"], tags.epoch);
+	assert.equal(machine.labels["agentrun.agent"], tags.agent);
+	assert.equal(machine.endsAt.toISOString(), tags.deadline);
 });

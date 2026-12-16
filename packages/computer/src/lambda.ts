@@ -6,15 +6,17 @@ import { createConnection, isIP, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ProviderSecrets } from "./descriptor.js";
 import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
-import { DEADLINE_LABEL } from "./drift.js";
+import { COMPUTER_LABEL, DEADLINE_LABEL } from "./drift.js";
 import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { bounded } from "./hosted/process.js";
-import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
+import { bounded, codeOfError, words } from "./hosted/process.js";
+import { HostedProvider, NAME_LABEL, type HostedOptions } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
-import { pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
+import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
 import { ed25519PublicOf, newEd25519 } from "./hosted/ssh-key.js";
-import { EPOCH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
+import { epochOf, EPOCH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
 import type { ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import { packLabels, unpackLabels } from "./hosted/values.js";
+import { failFor } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
 export interface LambdaOptions extends HostedOptions {
@@ -32,7 +34,6 @@ type Type = { name: string; price_cents_per_hour: number; specs: { vcpus: number
 type Catalog = Record<string, { instance_type: Type; regions_with_capacity_available: { name: string }[] }>;
 type Tag = { key: string; value: string };
 type Instance = { id: string; name: string; status: string; ip?: string; tags?: Tag[]; instance_type: Type; created_at?: string };
-type Lease = { labels: Record<string, string>; hostKey: string; gpu: GpuSpec; deadline: string; name: string };
 type Options = LambdaOptions & { ssh2: Ssh2Module; secrets: ProviderSecrets };
 
 const arch = (type: string) => type === "GH200" ? "arm64" : "amd64";
@@ -72,12 +73,55 @@ export function capacity(types: Catalog, gpu: GpuSpec, exclude?: string, need?: 
 	return choice;
 }
 
-function tagsFor(lease: Lease): Tag[] {
-	const labels = lease.labels;
-	return Object.entries({
-		run: labels[RUN_LABEL] ?? lease.name, epoch: labels[EPOCH_LABEL] ?? "0", deadline: lease.deadline,
-		agent: labels["agentrun.agent"] ?? labels["agentrun.owner"] ?? "run", lease: hash(lease.hostKey),
-	}).map(([key, value]) => ({ key: "agentrun-" + key, value: value.length > 128 ? hash(value) : value }));
+const AGENT = "agentrun.agent";
+const leaseKey = (id: string) => "lambda-" + id;
+const pinGone = "this Lambda computer's SSH pin is gone from this server; release it";
+
+// The server and start are part of a scoped run hash. Keep them with the other run
+// labels on the instance, including the computer name the shared janitor needs.
+function tagsFor(req: MachineRequest, deadline: string, lease: string): Tag[] {
+	const labels = req.labels;
+	const packed = packLabels(labels, req.name, { packed: { valueBytes: 128 } });
+	if ("problem" in packed) throw new HostError("refused", packed.problem);
+	const values = {
+		...packed.labels,
+		"agentrun-run": labels[RUN_LABEL] ?? req.name,
+		"agentrun-epoch": labels[EPOCH_LABEL] ?? "0",
+		"agentrun-deadline": deadline,
+		"agentrun-agent": labels[AGENT] ?? labels["agentrun.owner"] ?? "run",
+		"agentrun-lease": lease,
+	};
+	return Object.entries(values).map(([key, value]) => ({ key, value }));
+}
+
+function ownership(name: string, tags?: Tag[]) {
+	if (!Array.isArray(tags)) return;
+	const values: Record<string, string> = Object.create(null);
+	for (const tag of tags) {
+		if (!tag || typeof tag.key !== "string" || !/^agentrun(?:-|$)/.test(tag.key)) continue;
+		if (values[tag.key] !== undefined || typeof tag.value !== "string" || !tag.value.trim() || tag.value.length > 128 || /[\x00-\x1f\x7f]/.test(tag.value)) return;
+		values[tag.key] = tag.value;
+	}
+	const run = values["agentrun-run"];
+	const epoch = values["agentrun-epoch"];
+	const deadline = values["agentrun-deadline"];
+	const agent = values["agentrun-agent"];
+	const lease = values["agentrun-lease"];
+	if (!run || !epoch || !agent || !lease || !/^[a-f0-9]{64}$/.test(lease) || !deadline) return;
+	const endsAt = new Date(deadline);
+	if (!Number.isFinite(endsAt.getTime()) || endsAt.toISOString() !== deadline) return;
+	const saved = unpackLabels(values);
+	if (!saved && (values.agentrun || values["agentrun-0"])) return;
+	const server = saved?.[RUN_SERVER_LABEL];
+	const start = saved?.[RUN_START_LABEL];
+	if (server !== undefined && !server.trim()) return;
+	if (start !== undefined && (!server || !/^(0|[1-9][0-9]*)$/.test(start) || !Number.isSafeInteger(Number(start)))) return;
+	if (name !== "agentrun-" + runHashOf(run, server, start)) return;
+	const computer = saved?.[NAME_LABEL] ?? values.agentrun ?? "computer-" + lease.slice(0, 12);
+	if (!/^computer-[0-9a-f]{12}$/.test(computer) || (values.agentrun && values.agentrun !== computer)) return;
+	const core = { [COMPUTER_LABEL]: "1", [NAME_LABEL]: computer, [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, [DEADLINE_LABEL]: deadline, [AGENT]: agent };
+	if (!epochOf(core).ok || Object.entries(core).some(([key, value]) => saved?.[key] !== undefined && saved[key] !== value)) return;
+	return { lease, endsAt, labels: { ...saved, ...core } };
 }
 
 function cloudConfig(key: string, deadline: string) {
@@ -114,7 +158,7 @@ class LambdaHost implements MachineHost {
 	readonly #slots: Slots;
 	readonly #now: () => number;
 	readonly #sleep: NonNullable<LambdaOptions["sleep"]>;
-	readonly #instances = new Map<string, { lease: Lease; ip: string }>();
+	readonly #instances = new Map<string, { lease: string; ip: string; hostKey?: string; gpu: GpuSpec | undefined }>();
 	readonly #ports = new Map<string, Map<number, { server: Server; opened: PortOpen }>>();
 	#key?: string;
 	readonly #options: Options;
@@ -127,7 +171,7 @@ class LambdaHost implements MachineHost {
 		this.#slots = slotsFor(this.#now, hash(this.#url + options.apiKey));
 		this.#ssh = new SshExec({
 			ssh2: options.ssh2, pinned: true,
-			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)!.lease.hostKey }),
+			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)!.hostKey! }),
 			tunnelOf: (id) => {
 				const host = this.#instances.get(id)!.ip;
 				const duplex = options.connect?.(host, 22) ?? createConnection({ host, port: 22 });
@@ -215,14 +259,15 @@ class LambdaHost implements MachineHost {
 		const host = newEd25519();
 		const labels = req.labels;
 		const name = "agentrun-" + runHashOf(labels[RUN_LABEL] ?? req.name, labels[RUN_SERVER_LABEL], labels[RUN_START_LABEL]);
-		const lease = { labels, name, deadline, gpu, hostKey: ed25519PublicOf(host)!.fingerprint };
-		// Persist only the public pin and the labels before launch. A restart can recover a lost response.
-		const packed = JSON.stringify(lease);
-		if (await this.#options.secrets.putIfAbsent("lambda-" + hash(lease.hostKey), packed) !== packed)
+		const pin = ed25519PublicOf(host)!.fingerprint;
+		const lease = hash(pin);
+		const tags = tagsFor(req, deadline, lease);
+		if (!ownership(name, tags)) throw new HostError("refused", "Lambda cannot represent these run labels as ownership tags");
+		if (await this.#options.secrets.putIfAbsent(leaseKey(lease), pin) !== pin)
 			throw new HostError("vendor", "Cannot keep the Lambda host key pin");
 		const launch = () => this.#api<{ instance_ids: string[] }>(launchPath, left(), {
 			region_name: choice.region, instance_type_name: choice.type, ssh_key_names: [login],
-			name, tags: tagsFor(lease), user_data: cloudConfig(host, deadline),
+			name, tags, user_data: cloudConfig(host, deadline),
 		});
 		const answer = await launch().catch(async (error: unknown) => {
 			if (!(error instanceof HostError) || error.message !== lost) throw error;
@@ -255,20 +300,26 @@ class LambdaHost implements MachineHost {
 		}
 	}
 
-	async #owned(row: Instance): Promise<Machine | undefined> {
-		const tag = row.tags?.find((t) => t.key === "agentrun-lease")?.value;
-		if (!tag || !/^[a-f0-9]{64}$/.test(tag) || row.status === "terminated") return;
-		const packed = await this.#options.secrets.get("lambda-" + tag);
-		if (!packed) return;
-		const lease = JSON.parse(packed) as Lease;
-		if (lease.name !== row.name || !tagsFor(lease).every(({ key, value }) => row.tags?.some((t) => t.key === key && t.value === value))) return;
+	#owned(row: Instance): Machine | undefined {
+		const owner = ownership(row.name, row.tags);
+		if (!owner || row.status === "terminated") {
+			this.#instances.delete(row.id);
+			return;
+		}
+		const { lease, endsAt, labels } = owner;
 		const running = row.status === "active" && row.ip && isIP(row.ip);
-		if (running) this.#instances.set(row.id, { ip: row.ip!, lease });
 		const specs = row.instance_type?.specs;
+		const type = model(row.instance_type?.name ?? "");
+		const gpu = type && specs ? { type, count: specs.gpus } : undefined;
+		if (running) this.#instances.set(row.id, { ip: row.ip!, lease, gpu });
+		else this.#instances.delete(row.id);
+		// The shared list excludes machines still starting. An expired boot is a
+		// stopped attempt that the janitor must be able to terminate.
+		const stopped = endsAt.getTime() <= this.#now() || ["terminating", "unhealthy"].includes(row.status);
 		return {
-			id: row.id, labels: lease.labels, state: running ? "running" : ["terminating", "unhealthy"].includes(row.status) ? "stopped" : "starting",
-			endsAt: new Date(lease.deadline), ...(row.created_at ? { createdAt: new Date(row.created_at) } : {}),
-			...(specs ? { resources: { cpus: specs.vcpus, memoryMb: specs.memory_gib * 1024, gpu: { type: lease.gpu.type, count: specs.gpus } } } : {}),
+			id: row.id, labels, state: running ? "running" : stopped ? "stopped" : "starting",
+			endsAt, ...(row.created_at ? { createdAt: new Date(row.created_at) } : {}),
+			...(specs ? { resources: { cpus: specs.vcpus, memoryMb: specs.memory_gib * 1024, ...(gpu ? { gpu } : {}) } } : {}),
 		};
 	}
 
@@ -291,7 +342,7 @@ class LambdaHost implements MachineHost {
 			seen.add(token);
 			const page = await this.#api<Instance[]>("/instances?page_size=100" + (token ? "&page_token=" + encodeURIComponent(token) : ""), ctx);
 			for (const row of page.data) {
-				const machine = await this.#owned(row);
+				const machine = this.#owned(row);
 				if (machine && Object.entries(labels).every(([key, value]) => machine.labels[key] === value)) result.push(machine);
 			}
 			token = page.page_token ?? "";
@@ -310,19 +361,28 @@ class LambdaHost implements MachineHost {
 		this.#instances.delete(id);
 	}
 
-	async exec(id: string, argv: readonly string[], ctx: HostCall) {
+	async session(id: string, ctx: HostCall) {
 		if (!this.#instances.has(id)) await this.get(id, ctx);
-		if (!this.#instances.has(id)) throw new HostError("not_found", "No active Lambda computer with that id");
+		const instance = this.#instances.get(id);
+		if (!instance) throw new HostError("not_found", "No active Lambda computer with that id");
+		const pin = await this.#options.secrets.get(leaseKey(instance.lease));
+		if (!pin || !HOST_KEY_PIN.test(pin) || hash(pin) !== instance.lease) throw new HostError("denied", pinGone);
+		instance.hostKey = pin;
 		if (!this.#key) {
 			const saved = await this.#options.secrets.get(keySlot);
 			if (!saved || !pemOf(saved)) throw new HostError("denied", "Lambda SSH login unavailable");
 			this.#key = pemOf(saved)!;
 		}
+		return instance.gpu;
+	}
+
+	async exec(id: string, argv: readonly string[], ctx: HostCall) {
+		await this.session(id, ctx);
 		return this.#ssh.exec(id, ["sudo", "-n", "--", ...argv], ctx);
 	}
 
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
-		if (!this.#instances.has(id) || !this.#key) throw new HostError("not_found", "No active Lambda SSH connection");
+		await this.session(id, ctx);
 		const ports = this.#ports.get(id) ?? new Map<number, { server: Server; opened: PortOpen }>();
 		this.#ports.set(id, ports);
 		const existing = ports.get(port);
@@ -358,7 +418,7 @@ class LambdaHost implements MachineHost {
 		return opened;
 	}
 
-	gpu(id: string) { return this.#instances.get(id)?.lease.gpu; }
+	gpu(id: string) { return this.#instances.get(id)?.gpu; }
 }
 
 // Two immutable daemon choices share one machine host. A concurrent GH200 launch must
@@ -382,15 +442,25 @@ export class LambdaProvider extends HostedProvider {
 		return this.hostFor(args[0].gpu) === this.host ? super.create(...args) : this.#arm.create(...args);
 	}
 
-	override connect(...args: Parameters<HostedProvider["connect"]>) {
-		return this.hostFor(this.machines.gpu(args[0].id)) === this.host ? super.connect(...args) : this.#arm.connect(...args);
+	override async connect(...args: Parameters<HostedProvider["connect"]>) {
+		try {
+			const gpu = await this.machines.session(args[0].id, { timeoutMs: 30000 });
+			return this.hostFor(gpu) === this.host ? super.connect(...args) : this.#arm.connect(...args);
+		} catch (error) {
+			return failFor(this.id)(codeOfError(this.host, error), words(error));
+		}
 	}
 
 	override async attach(...args: Parameters<HostedProvider["attach"]>) {
 		const [ref, context] = args;
 		const ctx = { timeoutMs: 30000, ...context };
-		const found = "id" in ref ? await this.machines.get(ref.id, ctx) : (await this.machines.list(ref.labels, ctx))[0];
-		return found && this.hostFor(this.machines.gpu(found.id)) !== this.host ? this.#arm.attach(...args) : super.attach(...args);
+		try {
+			const id = "id" in ref ? ref.id : (await this.machines.list(ref.labels, ctx))[0]?.id;
+			const gpu = id ? await this.machines.session(id, ctx) : undefined;
+			return this.hostFor(gpu) === this.host ? super.attach(...args) : this.#arm.attach(...args);
+		} catch (error) {
+			return failFor(this.id)(codeOfError(this.host, error), words(error));
+		}
 	}
 
 	override release(...args: Parameters<HostedProvider["release"]>) {
