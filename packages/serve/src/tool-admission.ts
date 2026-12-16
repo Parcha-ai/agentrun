@@ -32,6 +32,7 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  beforeClaim?: () => Promise<void>;
   rememberDecision?: (id: string) => Promise<void>;
 }
 
@@ -154,10 +155,16 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (!owner) return await recover(decision);
 
     const booking = await bookToolDecision(options.runner, options.paid, c, decision);
-    const claim = await journal.claim(c, read, () => options.roomRevision()).catch(async (error) => {
+    // Spend a saved approval after booking. A wait here still precedes
+    // the final locked read. A refused or failed approval retires the group.
+    let claim;
+    try {
+      await options.beforeClaim?.();
+      claim = await journal.claim(c, read, () => options.roomRevision());
+    } catch (error) {
       await booking.release();
       throw error;
-    });
+    }
     if (!claim.won) {
       await booking.release();
       if (claim.reason) {
@@ -170,6 +177,9 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
       for (const { call_id, input_digest, quote_id, carrier, route } of itemsOf(c)) {
+        // A later failure cannot undo evidence already saved for this member.
+        if (carrier === "mcp" && (await journal.history({ host_scope, run_id, turn_id, call_id }))
+          .some(event => event.decision_id === decision_id)) continue;
         await journal.record({
           host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
           ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain",

@@ -6,6 +6,7 @@ import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { mcpGateway } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { storeOn } from "./store-helpers.mjs";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
 
 const key = { host_scope: call.host_scope, run_id: call.run_id, turn_id: call.turn_id, claim_epoch: 3 };
@@ -13,7 +14,7 @@ const signal = new AbortController().signal;
 const batch = { requests: [{ prompt: "one" }, { prompt: "one" }] };
 
 async function setup(t, name = "batch") {
-  const { journal, clock, store, restart, reclaim } = await scenario(t);
+  const { journal, clock, store, restart, reclaim, file } = await scenario(t);
   const fake = await startFakeMcp({ token: "fixture" });
   t.after(() => fake.close());
   fake.tools.submit_jobs = { description: "Batch", input: { type: "object" },
@@ -63,7 +64,7 @@ async function setup(t, name = "batch") {
     return (args = batch, options = {}) => gateway.call("fake", args.requests ? "submit_jobs" : "add", args,
       { signal, callId: "model-call", ...options });
   }
-  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake };
+  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file };
 }
 
 test("one assessment and one RPC bind the entire ordered group, including identical members", async t => {
@@ -278,4 +279,73 @@ test("a protected child closes an older runner bridge before it can call", async
   } finally {
     setHeld(previous);
   }
+});
+
+test("a concurrent second runner cannot consume the batch during the approval wait", async t => {
+  const { bridge, open, invoke, store, file, clock, assessed, sent } = await setup(t);
+  const other = await storeOn(t, { file, clock, role: "runner" });
+  assert.notEqual(other.store, store);
+  const replay = open({ ...bridge, journal: other.store.toolAdmissions });
+  const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+  const owner = invoke(batch, { sending: async () => { waiting.resolve(); await release.promise; } });
+  await waiting.promise;
+  try {
+    assert.equal((await replay()).isError, true);
+    assert.equal(sent.length, 0);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await owner).isError, undefined);
+  assert.deepEqual([assessed.length, sent.length], [1, 1]);
+});
+
+test("a lost response after transport keeps every member uncertain across replay", async t => {
+  const { bridge, invoke, receipts, sent } = await setup(t);
+  bridge.observe = async () => { throw new Error("no receipt"); };
+  assert.equal((await invoke()).isError, true);
+  assert.equal((await invoke()).isError, true);
+  assert.deepEqual(receipts.map(r => r.outcome), ["uncertain", "uncertain"]);
+  assert.equal(sent.length, 1);
+});
+
+test("a contradictory receipt cannot release a reserved member", async t => {
+  const { bridge, invoke, receipts, sent } = await setup(t);
+  const observe = bridge.observe;
+  bridge.observe = async c => {
+    const rows = await observe(c);
+    rows[1].outcome = "not_charged";
+    return rows;
+  };
+  assert.equal((await invoke()).isError, true);
+  assert.deepEqual(receipts.map(r => r.outcome), ["uncertain", "uncertain"]);
+  assert.equal(sent.length, 1);
+  assert.equal(await bridge.runner.spentUsd(), 0.04);
+});
+
+test("mixed known and unknown prices still travel together", async t => {
+  const { bridge, invoke, sent, receipts } = await setup(t);
+  const resolve = bridge.resolve, assess = bridge.host.assessTool;
+  bridge.resolve = async input => {
+    const items = await resolve(input);
+    Object.assign(items[1], { provider_micros: null, quote_basis: "unknown" });
+    return items;
+  };
+  bridge.host.assessTool = async c => {
+    const answer = await assess(c);
+    Object.assign(answer.items[1], { provider_ceiling_micros: null, reserved_provider_micros: null,
+      rated_cost_micros: null, rated_cash_micros: null, covered_provider_micros: 0 });
+    return answer;
+  };
+  assert.equal((await invoke()).isError, undefined);
+  assert.deepEqual(sent[0]._meta["agentrun.dev/admission"].items.map(i => i.reserved_provider_micros), [10000, null]);
+  assert.deepEqual([sent.length, receipts.length], [1, 2]);
+});
+
+test("a local ledger failure after receipt does not downgrade or erase any metered item", async t => {
+  const { bridge, invoke, receipts, sent } = await setup(t);
+  bridge.paid = { ...bridge.paid, settle: async () => { throw new Error("local settlement unavailable"); } };
+  assert.equal((await invoke()).isError, true);
+  assert.equal((await invoke()).isError, true);
+  assert.deepEqual(receipts.map(r => r.outcome), ["metered", "metered"]);
+  assert.equal(sent.length, 1);
 });

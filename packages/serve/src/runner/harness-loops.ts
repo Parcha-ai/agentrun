@@ -37,6 +37,7 @@ import { SECRET_NAMES } from "../secrets.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { requiredCarriers } from "./tool-routes.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -175,6 +176,14 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  if (launch.features?.tool_admission_v1) {
+    if (!revision) throw new Error("Protected tool grants are unavailable.");
+    const tools = await toolingOf(runRevision(revision, launch) as unknown as Revision);
+    const required = requiredCarriers(launch, tools);
+    if (required.some(c => c === "web" || c === "monid") && !("directTools" in deps && typeof deps.directTools === "function")) {
+      throw new Error("Protected direct tool route is unavailable.");
+    }
+  }
   if (launch.mediaProgram) {
     const { createMediaLoop } = await import("./media-loop.js");
     return createMediaLoop(launch, launch.mediaProgram, deps);
