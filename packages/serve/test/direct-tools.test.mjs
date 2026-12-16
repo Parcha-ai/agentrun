@@ -413,3 +413,79 @@ test("workflow hold calculation leaves protected web pricing to the direct sende
   bindDirectWeb(web, false);
   assert.deepEqual(holds(), [0, 0]);
 });
+
+for (const vector of ["unknown", "requote", "estimate"]) test(`direct dispatch applies the ${vector} fixture`, async t => {
+  const { direct, paid, events, booked } = await fixture(t);
+  const { dispatchTool, observation } = await import("../dist/direct-tools.js");
+  const { cases, request, response } = await import("./tool-admission-support.mjs");
+  const { expect } = cases[vector];
+  let sends = 0;
+  const submit = async (name, stale = false) => {
+    const input = request(name);
+    const expected = response(name);
+    const { call_id, carrier, provider, operation, input_digest, quote_basis, estimated } = input;
+    const action = { call_id, carrier, provider, operation, input_digest };
+    direct.roomRevision = () => expected.room_revision;
+    direct.read = async () => ({ ...await read(), capRemainingMicros: input.cap_remaining_micros });
+    direct.host.assessTool = async c => ({ ...expected, decision_id: c.decision_id,
+      coverage_status: name === "unknown" ? "exempt" : "fit" });
+    // The future unreadable-length example supplies a pre-bounded amount.
+    // Direct adapters have no authority to grant a partial reservation.
+    const provider_micros = name === "estimate"
+      ? Math.min(input.provider_micros, expected.provider_ceiling_micros) : input.provider_micros;
+    return dispatchTool(direct, paid, new AbortController().signal, action,
+      async () => ({ quote_basis, estimated, provider_micros }), async (c, booking) => {
+        const saved = await direct.journal.lookup(c);
+        assert.deepEqual(saved.decision, { ...expected, decision_id: c.decision_id,
+          ...(name === "estimate" && { reason: "fits" }) });
+        if (stale) {
+          await booking.release();
+          const proof = request("stale_unsent");
+          await direct.journal.record({ ...proof, decision_id: c.decision_id, quote_id: c.quote_id });
+        } else {
+          sends++;
+          const actual = expect.actual_provider_micros ?? provider_micros;
+          if (actual !== null) await booking.settle(c.call_id, actual);
+          await direct.journal.record({ ...observation(c, actual === null ? "uncertain" : "metered"),
+            actual_provider_micros: actual });
+        }
+        return c;
+      }, assert.fail);
+  };
+  if (vector === "requote") {
+    const first = await submit("equality", true);
+    assert.equal(sends, cases.stale_unsent.expect.new_posts);
+    assert.equal(events[0].outcome, request("stale_unsent").outcome);
+    const second = await submit(vector);
+    assert.notEqual(first.decision_id, second.decision_id);
+    assert.notEqual(first.quote_id, second.quote_id);
+    assert.equal(first.call_id, second.call_id);
+    assert.equal(booked.filter(b => b.holdUsd !== undefined).length - booked.filter(b => b.givenBack).length, expect.active_exposures);
+    assert.equal(sends, expect.new_posts);
+  } else {
+    const sent = await submit(vector);
+    if (vector === "unknown") {
+      assert.equal(sends, expect.new_posts);
+      assert.equal(booked[0].holdUsd, expect.guessed_debits);
+      assert.equal(sent.provider_micros, null);
+    } else {
+      assert.ok(request(vector).provider_micros > sent.provider_micros);
+      assert.equal(events[0].actual_provider_micros, expect.actual_provider_micros);
+      assert.equal(events[0].actual_provider_micros - sent.provider_micros, expect.overrun_provider_micros);
+    }
+  }
+});
+
+test("an estimate cannot authorize a partial reservation on the direct route", async t => {
+  const { direct, paid, booked } = await fixture(t);
+  const { dispatchTool } = await import("../dist/direct-tools.js");
+  const { request, response } = await import("./tool-admission-support.mjs");
+  const { call_id, carrier, provider, operation, input_digest, provider_micros, estimated, quote_basis } = request("estimate");
+  const expected = response("estimate");
+  assert.ok(provider_micros > expected.provider_ceiling_micros);
+  direct.roomRevision = () => expected.room_revision;
+  direct.host.assessTool = async c => ({ ...expected, decision_id: c.decision_id, coverage_status: "fit" });
+  await assert.rejects(dispatchTool(direct, paid, new AbortController().signal, { call_id, carrier, provider, operation, input_digest },
+    async () => ({ provider_micros, estimated, quote_basis }), assert.fail, assert.fail), /invalid tool assessment/);
+  assert.deepEqual(booked, []);
+});
