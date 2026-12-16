@@ -20,7 +20,7 @@ import { RunnerBelowFloor } from "../store.js";
 import { buildIndex, concurrentIndex, indexState } from "./concurrent-index.js";
 import { answered, ROLLBACK_ANSWER_MS, SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
 import { findings } from "./migration-policy.js";
-import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
+import { cleanupFailure, exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
 
 /** `schema` as SQL takes it here, unquoted: refused (TypeError) unless it is a store schema name (SCHEMA_NAME), before any
@@ -385,6 +385,7 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
   // Keep ordinary files together. Before committing the first prefix, take the same lock at
   // session scope too. Even a migrator using only the old transaction lock must wait throughout.
   let sessionLock = false;
+  let failure: unknown;
   let remaining: readonly Migration[] | undefined;
   try {
     for (;;) {
@@ -414,10 +415,10 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
       committed.push(...batch.files);
       if (!batch.build) return batch.version;
       const { index, migration, rest } = batch.build;
-      // The prefix has released its table locks, but we still hold the migration lock. Validate now
-      // so an interrupted build need not leave checks alongside pending SQL. The usual final pass
-      // still retries and reports any deferred checks.
-      if (batch.files.length) await validateChecks(client, schema, VALIDATED_AT_OPEN, limits);
+      // Validate without the prefix's table locks, still under the migration lock. A retry after
+      // a crash between COMMIT and validation can have an empty prefix and outstanding checks.
+      const left = await validateChecks(client, schema, VALIDATED_AT_OPEN, limits);
+      if (left.length) throw new Error(`${step} cannot proceed until validation succeeds. ${left.join(" ")}`);
       await buildIndex(client, schema, index, limits, step);
       await transaction(async () => {
         if (await indexState(client, schema, index) !== "valid") throw new Error(`${step}: expected a valid matching index in ${schema}`);
@@ -428,6 +429,9 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
       if (!rest.length) return known;
       remaining = rest;
     }
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     if (sessionLock) {
       try {
@@ -435,7 +439,7 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
           ROLLBACK_ANSWER_MS, "releasing the migration lock");
         if (!result.rows[0]?.released) throw new Error("migration lock was not held");
       } catch (error) {
-        throw new SetupTransactionUncertain(`${placeOf(schema)}: migration lock release unconfirmed`, { cause: error });
+        throw cleanupFailure(`${placeOf(schema)}: migration lock release unconfirmed`, failure, error);
       }
     }
   }

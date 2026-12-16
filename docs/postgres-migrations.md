@@ -59,11 +59,22 @@ are supported. Leave out predicates, expressions and the usual `store_meta` upda
 The runner updates that version together with the ledger after it verifies the index. A companion
 `.check.sql` still runs in the preceding transaction. Ordinary index builds block writers and are refused.
 
-Use a direct connection or session pooling. The migration lock spans the whole run. Each concurrent build
-commits the preceding batch, attempts validation of registered checks after releasing table locks, then
-runs alone under the same lock and statement timeouts. A later failure leaves committed batches in place.
-A crash before validation or a deferred check can leave both pending SQL and outstanding validations.
-Run `agentrun-serve migrate --plan` again before retrying.
+Use a direct connection or session pooling. The migration lock spans the whole run. Before each index,
+the runner commits the preceding batch and validates outstanding registered checks after releasing the
+table locks. If any check remains unvalidated, migration stops before the index, even on a retry.
+
+A concurrent build waits for older transactions. Only `CREATE INDEX CONCURRENTLY` runs with
+`lock_timeout`, `statement_timeout` and, on Postgres 17 or newer, `transaction_timeout` disabled.
+The client uses its longest timer for this statement. The runner restores the session settings before
+recording the index. Inspection, removal of an invalid index and ledger writes retain their usual bounds.
+
+**Recovery.** Earlier batches stay committed. A crash between commit and validation can leave both
+pending SQL and outstanding checks. Run `agentrun-serve migrate --plan` to inspect both. Resolve any
+validation error and run `agentrun-serve migrate` again. It retries the checks even if the index is now
+first. If deployment requires all checks validated before applying pending SQL, have the table owner
+validate the named constraints separately with `ALTER TABLE ... VALIDATE CONSTRAINT ...`, then plan again.
+Do not edit the ledger.
+
 The runner reuses a matching valid index and drops a matching invalid index concurrently before rebuilding it.
 A different definition under the same name stops the migration. Resolve the conflict before retrying.
 Keep other schema changes under the migration lock so they cannot replace an index during repair.

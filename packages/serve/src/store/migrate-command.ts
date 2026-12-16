@@ -18,8 +18,9 @@
 //
 // Exit 0 once planned with no refusal and every check run, or applied; 1 on a refusal or a check not run, or when the
 // store could not be read or migrated; 2 for bad arguments, or a store that is not Postgres (the SQLite store's server
-// upgrades it at its start: store/open.ts). With --json, exit 3 if validation remains after commit, even on a retry
-// with no pending files. The server with AGENTRUN_MIGRATE=off never retries it.
+// upgrades it at its start: store/open.ts). With --json, exit 3 if final validation remains, even on a retry with no
+// pending files. Unvalidated checks before a concurrent index stop that migration (exit 1).
+// The server with AGENTRUN_MIGRATE=off never retries validation.
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import type pg from "pg";
@@ -160,7 +161,7 @@ export function planLines(schema: string, plan: MigrationPlan): string[] {
 /** The longest wait a Node timer keeps (ms): a longer one fires at once. */
 const TIMER_MAX_MS = 2_147_483_647;
 
-/** How long the command waits for any one answer from the database (ms): past every limit a statement or a lock has
+/** How long the command waits for an answer other than a concurrent build (ms): past the ordinary statement and lock limits
  *  (migrationLimits), so it fires only for a database that took the connection and went silent, and fails the command
  *  instead of holding the deploy. At most a Node timer's longest wait, which a limit near its own maximum reaches. */
 export const answerMs = (limits: MigrationLimits): number => Math.min(TIMER_MAX_MS, Math.max(limits.lock, limits.statement, limits.validation) + 10_000);

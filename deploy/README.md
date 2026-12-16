@@ -371,8 +371,8 @@ What each takes, from its environment alone:
 | `AGENTRUN_STORE_SCHEMA` | optional | optional | The Postgres schema the store is in (default `agentrun`). One server holds a schema at a time (its owner lock). A server started while another holds it waits up to 2 minutes for it to let go, then serves; past that it exits 1. Deploy the server with recreate (stop the old one, start the new one): the new one takes the schema as soon as the old one lets it go. API calls fail for the few seconds the new server takes to start, so a launcher should retry them. A deploy that waits for the new server to be healthy before stopping the old one can't hand a schema over, since the new one isn't healthy until it holds the schema. A server whose owner-lock connection is lost (a failover, a restarted database) refuses calls while it takes the lock back, and exits 1 if another server has taken it, so its platform restarts it. |
 | `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. A runner process of its own (`agentrun-serve runner`) holds up to three more for its renew keeper (`AGENTRUN_RENEW_KEEPER`): up to the size plus four in all. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
 | `AGENTRUN_MIGRATE` | `auto` | — | Whether the server applies the Postgres store's pending migrations at its start. `auto` (unset or empty too): it does, as before. `off`: it applies none and writes nothing to `schema_migrations`; on a store behind its build, or an empty database, it refuses to start, naming the pending files and `agentrun-serve migrate`, which applies them as a deploy step of its own (see "Upgrading on Postgres"). Any other value stops the start, in words. The SQLite store refuses `off` at the server's start: it has no migrate step, and its server upgrades the file at its start after a snapshot of it. |
-| `AGENTRUN_STORE_MIGRATION_LOCK_MS` | 5000 | — | Milliseconds to wait for each Postgres migration or validation lock. |
-| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per Postgres migration statement, including concurrent index builds. |
+| `AGENTRUN_STORE_MIGRATION_LOCK_MS` | 5000 | — | Milliseconds to wait for each Postgres migration or validation lock except during a concurrent index build. |
+| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per Postgres migration statement except for `CREATE INDEX CONCURRENTLY`. |
 | `AGENTRUN_STORE_MIGRATION_VALIDATION_MS` | 30000 | — | Milliseconds per statement when finding or validating Postgres checks after the migration commits. |
 | `AGENTRUN_STORE_MIGRATION_ATTEMPTS` | 2 | — | Total migration attempts. A transient lock, deadlock or serialization failure can retry after rollback is confirmed. |
 | `AGENTRUN_STORE_MIGRATION_BACKOFF_MS` | 250 | — | Milliseconds to wait between migration attempts, after releasing the transaction's locks. |
@@ -398,8 +398,9 @@ What each takes, from its environment alone:
 
 Set the migration options on the Postgres server process, and on `agentrun-serve migrate` when it applies the migrations. Each accepts a positive whole number up to 2147483647. A
 migration that exceeds a limit can refuse startup. The refusal names the setting and value so you can raise the limit for
-the upgrade and restart. Postgres's own lower session `statement_timeout`, when set, still applies. A timed-out constraint
-validation after commit warns and is retried by `migrate` or the next server start with automatic migration enabled.
+the upgrade and restart. A lower session `statement_timeout` also applies except during a concurrent index build.
+A timed-out validation after the last batch warns and is retried by `migrate` or the next automatic start.
+Before a concurrent index, any outstanding validation stops migration with exit 1.
 
 The server listens where `--listen` says: above, its container's own address (its hostname), where Docker publishes the
 port. A runner listens on nothing.
@@ -519,7 +520,7 @@ the separate check files. An empty ledger hashes `[]`. A successful plan guarant
 matching checksums for every applied version this build knows. It cannot verify later versions against local files.
 
 `migrate --json` returns `formatVersion`, `version`, `build`, `applied` (filenames applied by this invocation) and
-`validationPending`. Exit 0 means validation finished. **Exit 3 means SQL has committed and validation remains.**
+`validationPending`. Exit 0 means validation finished. **Exit 3 means all SQL has committed and final validation remains.**
 Resolve the cause and run `migrate --json` again even with zero pending files. A server with `AGENTRUN_MIGRATE=off`
 does not retry. Text mode keeps its warning and exit 0 for deferred validation.
 
@@ -553,8 +554,12 @@ statement number, rule and remedy. Use a corrected build and leave applied files
 The marked batch limit bounds how many rows one statement can update. The time a full backfill holds
 locks depends on how it runs. Adjacent ordinary files share a transaction and hold locks until it ends.
 A [concurrent index build](../docs/postgres-migrations.md#build-an-index) commits the preceding batch first.
-Use a direct connection or session pooling so the migration lock spans the build. If a migration fails,
-plan again to see which files remain.
+Use a direct connection or session pooling so the migration lock spans the build. Only the build suspends
+Postgres lock, statement and transaction timeouts. Index repair still bounds the concurrent drop.
+On a self-hosted server, automatic migration waits for the build before serving and holds the owner lock.
+A startup deadline can interrupt it. For a large index, run `agentrun-serve migrate` separately while
+the compatible previous release serves, then start the new server with `AGENTRUN_MIGRATE=off`.
+After an interruption, plan again. A committed batch may still need validation before the next index.
 
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands

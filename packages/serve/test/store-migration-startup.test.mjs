@@ -58,7 +58,7 @@ const track = (conn, intercept) => {
   return {
     queries,
     async query(sql, params) {
-      queries.push(sql);
+      queries.push(sql.text ?? sql);
       return intercept ? intercept(sql, params) : conn.query(sql, params);
     },
   };
@@ -515,7 +515,12 @@ test("retry waits for acknowledged rollback and never replays an uncertain commi
     if (sql === "ROLLBACK") throw new Error("rollback refused");
     return conn.query(sql, params);
   });
-  await assert.rejects(migrate(broken, schema, at, [candidate]), /rollback/i);
+  await assert.rejects(migrate(broken, schema, at, [candidate]), error => {
+    assert.equal(error.name, "SetupTransactionUncertain");
+    assert.equal(error.cause.errors[0], transient);
+    assert.match(error.cause.errors[1].message, /rollback refused/);
+    return true;
+  });
   assert.equal(broken.queries.filter((sql) => sql === "BEGIN").length, 1);
   await conn.query("ROLLBACK");
   const ambiguous = track(conn, async (sql, params) => {
@@ -561,6 +566,16 @@ const indexSql = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS 
 const jobs = migration(shipped.length + 1, "jobs", "CREATE TABLE jobs (id integer, slot integer)");
 const bySlot = migration(jobs.version + 1, "by_slot", indexSql);
 const indexed = [...shipped, jobs, bySlot];
+const byEpoch = migration(47, "runs_by_epoch", "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch)");
+
+async function waitForBuild(t, observer, builder, table) {
+  await t.waitFor(async () => {
+    const { rowCount } = await observer.query(
+      "SELECT 1 FROM pg_locks WHERE pid = $1 AND relation = $2::regclass AND mode = 'ShareUpdateExclusiveLock' AND NOT granted",
+      [builder.processID, table]);
+    assert.equal(rowCount, 1);
+  }, { timeout: 5000 });
+}
 
 test("only an isolated, marked concurrent build on plain columns can leave the transaction", () => {
   assert.deepEqual(migrationFindings([bySlot]), []);
@@ -580,11 +595,15 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
   await migrate(conn, schema, at, indexed.slice(0, -1));
   await conn.query("SET search_path TO public");
   await conn.query("SET statement_timeout = '20s'");
+  const hasTransactionTimeout = (await conn.query("SELECT current_setting('transaction_timeout', true) AS value")).rows[0].value !== null;
+  if (hasTransactionTimeout) await conn.query("SET transaction_timeout = '22s'");
   await holder.query("BEGIN");
   await holder.query("INSERT INTO jobs VALUES (1, 1)");
   const state = async () => (await writer.query("SELECT indexrelid, indisvalid FROM pg_index WHERE indexrelid = to_regclass('jobs_by_slot')")).rows[0];
-  const attempt = assert.rejects(migrate(conn, schema, at, indexed), {
-    name: "MigrationLimitError", message: /by_slot.*cancel.*AGENTRUN_STORE_MIGRATION_STATEMENT_MS.*20000 ms/i,
+  const attempt = assert.rejects(migrate(conn, schema, at, indexed), error => {
+    assert.match(error.message, /by_slot.*cancel.*inspect the plan/i);
+    assert.equal(error.cause.code, "57014");
+    return true;
   });
   try {
     await t.waitFor(async () => assert.equal((await state())?.indisvalid, false));
@@ -600,11 +619,20 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
   }
   const interrupted = await state();
   assert.equal(interrupted.indisvalid, false);
+  await holder.query("BEGIN; LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE");
+  try {
+    const short = migrationLimits({ [lockEnv]: "150" });
+    await assert.rejects(migrate(conn, schema, at, indexed, undefined, short), /by_slot.*lock timeout.*150 ms/);
+    assert.deepEqual(await state(), interrupted, "repair still bounds DROP INDEX CONCURRENTLY");
+  } finally {
+    await holder.query("ROLLBACK");
+  }
   const different = migration(bySlot.version, "other", indexSql.replace("slot, id", "id, slot"));
   await assert.rejects(migrate(writer, schema, at, [...shipped, jobs, different]), /different definition/);
   assert.deepEqual(await state(), interrupted, "a different invalid index is untouched");
   assert.equal((await runnerFloorOf(writer, schema)).version, jobs.version);
   assert.equal((await conn.query("SHOW statement_timeout")).rows[0].statement_timeout, "20s");
+  if (hasTransactionTimeout) assert.equal((await conn.query("SHOW transaction_timeout")).rows[0].transaction_timeout, "22s");
   assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "0");
   assert.equal((await writer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, true);
   const told = [];
@@ -622,7 +650,7 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
 test("a valid build without its ledger entry is verified on retry, with the original plan and checksum", pgOnly, async (t) => {
   const { schema, conn } = await setup(t);
   const interrupted = track(conn, async (sql, params) => {
-    if (sql.startsWith("INSERT INTO") && params?.[0] === bySlot.version) throw new Error("lost ledger write");
+    if ((sql.text ?? sql).startsWith("INSERT INTO") && params?.[0] === bySlot.version) throw new Error("lost ledger write");
     return conn.query(sql, params);
   });
   await assert.rejects(migrate(interrupted, schema, at, indexed), /lost ledger write/);
@@ -667,21 +695,21 @@ test("committed checks are validated before a concurrent index can fail and leav
   const observer = await connect();
   await migrate(conn, schema, at, shipped.slice(0, 45));
   await validateChecks(conn, schema);
-  const index = migration(47, "runs_by_epoch", "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch)");
-  const files = [...shipped.slice(0, 46), index];
-  await observer.query("BEGIN");
-  await observer.query("LOCK TABLE runs IN SHARE UPDATE EXCLUSIVE MODE");
+  const files = [...shipped.slice(0, 46), byEpoch];
+  await observer.query("BEGIN; LOCK TABLE runs IN SHARE UPDATE EXCLUSIVE MODE");
   const seen = track(conn, async (sql, params) => {
-    if (sql.includes('VALIDATE CONSTRAINT "runners_relay_pair"')) {
+    if ((sql.text ?? sql).includes('VALIDATE CONSTRAINT "runners_relay_pair"')) {
       // Another session can write runners after the prefix commits, but cannot take over migration.
       await observer.query("LOCK TABLE runners IN ROW EXCLUSIVE MODE NOWAIT");
       assert.equal((await observer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, false);
     }
     return conn.query(sql, params);
   });
-  const blocked = migrationLimits({ [lockEnv]: "250" });
+  const attempt = assert.rejects(migrate(seen, schema, at, files), /runs_by_epoch.*cancel/);
   try {
-    await assert.rejects(migrate(seen, schema, at, files, undefined, blocked), /runs_by_epoch.*lock timeout/);
+    await waitForBuild(t, observer, conn, "runs");
+    await observer.query("SELECT pg_cancel_backend($1)", [conn.processID]);
+    await attempt;
   } finally {
     await observer.query("ROLLBACK");
   }
@@ -691,6 +719,98 @@ test("committed checks are validated before a concurrent index can fail and leav
   assert.deepEqual(plan.validationPending, []);
   const applied = [];
   await migrate(conn, schema, at, files, undefined, undefined, (batch) => applied.push(...batch));
-  assert.deepEqual(applied, [index]);
+  assert.deepEqual(applied, [byEpoch]);
   assert.equal((await planMigrations(observer, schema, files)).ledgerSha256, plan.buildSha256);
+});
+
+test("only CREATE waits past the session, client and migration timeouts and restores them before recording", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  await migrate(conn, schema, at, indexed.slice(0, -1));
+  await validateChecks(conn, schema);
+  const { default: pg } = await import("pg");
+  const builder = new pg.Client({ connectionString: PG_URL, query_timeout: 700 });
+  builder.on("error", () => {});
+  await builder.connect();
+  const settings = async () => (await builder.query("SELECT name, setting FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout','transaction_timeout') ORDER BY name")).rows;
+  try {
+    await builder.query("SET lock_timeout = '350ms'; SET statement_timeout = '500ms'");
+    if ((await settings()).some(row => row.name === "transaction_timeout")) await builder.query("SET transaction_timeout = '600ms'");
+    const original = await settings();
+    await conn.query("BEGIN; LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE");
+    const seen = track(builder, async (sql, params) => {
+      if ((sql.text ?? sql).startsWith("INSERT INTO")) assert.deepEqual(await settings(), original);
+      return builder.query(sql, params);
+    });
+    const short = migrationLimits({ [lockEnv]: "350", [statementEnv]: "500" });
+    const result = migrate(seen, schema, at, indexed, undefined, short).catch(error => error);
+    try {
+      await waitForBuild(t, conn, builder, "jobs");
+      await conn.query("SELECT pg_sleep(0.85)");
+    } finally {
+      await conn.query("ROLLBACK");
+    }
+    assert.equal(await result, bySlot.version);
+    assert.deepEqual(await settings(), original);
+    assert.equal((await planMigrations(conn, schema, indexed)).pending.length, 0);
+  } finally {
+    await builder.end();
+  }
+});
+
+test("failed index and cleanup retain every cause and require discarding the connection", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  const failed = new Error("build failed"), restore = new Error("restore failed"), unlock = new Error("unlock failed");
+  let building = false;
+  const seen = track(conn, async (sql, params) => {
+    const text = sql.text ?? sql;
+    if (text.startsWith("CREATE INDEX CONCURRENTLY")) {
+      building = true;
+      throw failed;
+    }
+    if (building && text.includes("set_config")) throw restore;
+    if (text.includes("pg_advisory_unlock")) throw unlock;
+    return conn.query(sql, params);
+  });
+  await assert.rejects(migrate(seen, schema, at, indexed), error => {
+    assert.equal(error.name, "SetupTransactionUncertain");
+    assert.match(error.message, /build failed.*restore.*lock release/);
+    const [uncertain, release] = error.cause.errors;
+    assert.equal(release, unlock);
+    assert.equal(uncertain.name, "SetupTransactionUncertain");
+    assert.equal(uncertain.cause.errors[0].cause, failed);
+    assert.equal(uncertain.cause.errors[1], restore);
+    return true;
+  });
+});
+
+test("a validation failure stops the next index even on a retry with no preceding files", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  const holder = await connect();
+  await migrate(conn, schema, at, shipped.slice(0, 45));
+  await validateChecks(conn, schema);
+  const files = [...shipped.slice(0, 46), byEpoch];
+  const seen = track(conn, async (sql, params) => {
+    if ((sql.text ?? sql).includes('VALIDATE CONSTRAINT "runners_relay_pair"')) {
+      await holder.query("LOCK TABLE runners IN SHARE UPDATE EXCLUSIVE MODE NOWAIT");
+    }
+    return conn.query(sql, params);
+  });
+  await holder.query("BEGIN");
+  try {
+    const short = migrationLimits({ [lockEnv]: "150" });
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(migrate(seen, schema, at, files, undefined, short), /runs_by_epoch.*runners_relay_pair.*lock_timeout/);
+      const plan = await planMigrations(conn, schema, files);
+      assert.equal(plan.version, 46);
+      assert.deepEqual(plan.pending, ["0047_runs_by_epoch.sql"]);
+      assert.deepEqual(plan.validationPending, [{ table: "runners", name: "runners_relay_pair" }]);
+      assert.ok(!seen.queries.some(q => /^CREATE INDEX CONCURRENTLY/.test(q)));
+    }
+  } finally {
+    await holder.query("ROLLBACK");
+  }
+  await migrate(conn, schema, at, files);
+  const after = await planMigrations(conn, schema, files);
+  assert.deepEqual(after.validationPending, []);
+  assert.equal(after.ledgerSha256, after.buildSha256);
 });

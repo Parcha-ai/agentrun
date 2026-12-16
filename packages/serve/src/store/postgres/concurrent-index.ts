@@ -1,7 +1,7 @@
 import type pg from "pg";
-import { answered, ROLLBACK_ANSWER_MS, SetupTransactionUncertain } from "./connection.js";
+import { answered, ROLLBACK_ANSWER_MS } from "./connection.js";
 import type { Migration } from "./migrate.js";
-import { MigrationLimitError, migrationTimeouts, sqlstate, type MigrationLimits } from "./migration-limits.js";
+import { cleanupFailure, MigrationLimitError, migrationTimeouts, sqlstate, type MigrationLimits } from "./migration-limits.js";
 
 export const INDEX_HEADER = "-- index: concurrent";
 
@@ -41,9 +41,14 @@ export async function indexState(client: pg.ClientBase, schema: string, index: I
 /** The migration lock spans the catalog check, repair and ledger write. A failed standalone statement
  *  can have committed part of its work. Only a fresh inspection on the next invocation may retry it. */
 export async function buildIndex(client: pg.ClientBase, schema: string, index: Index, limits: MigrationLimits, file: string) {
-  const { lockMs, statementMs, lock, statement } = await migrationTimeouts(client, limits, "statement");
-  const timeouts = (l: number, s: number) => client.query(
-    "SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', $2, false)", [String(l), String(s)]);
+  const { lockMs, statementMs, lock, statement, transaction } = await migrationTimeouts(client, limits, "statement");
+  // transaction_timeout exists from Postgres 17. Leave it alone for the catalog lookup and DROP.
+  const timeouts = (l: number, s: number, tx?: string) => client.query(
+    "SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', $2, false)" +
+      (tx === undefined ? "" : ", pg_catalog.set_config('transaction_timeout', $3, false)"),
+    tx === undefined ? [String(l), String(s)] : [String(l), String(s), tx]);
+  let building = false;
+  let failure: Error | undefined;
   try {
     await timeouts(lockMs, statementMs);
     const state = await indexState(client, schema, index);
@@ -51,18 +56,26 @@ export async function buildIndex(client: pg.ClientBase, schema: string, index: I
     if (state === "valid") return;
     if (state === "invalid") await client.query(`DROP INDEX CONCURRENTLY "${schema}"."${index.name}"`);
     const columns = index.columns.map((column) => `"${column}"`).join(", ");
-    await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${index.name}" ON "${schema}"."${index.table}" (${columns})`);
+    // CREATE waits for old transactions by design. pg treats a zero query_timeout as the client's
+    // default (the CLI's short answer timer), so use the longest Node timer for this query alone.
+    const create = {
+      text: `CREATE INDEX CONCURRENTLY IF NOT EXISTS "${index.name}" ON "${schema}"."${index.table}" (${columns})`,
+      query_timeout: 2_147_483_647,
+    };
+    await timeouts(0, 0, transaction === undefined ? undefined : "0");
+    building = true;
+    await client.query(create);
   } catch (error) {
     const message = `${file}: ${(error as Error).message}. Inspect the plan before retrying.`;
-    if (sqlstate(error) === "55P03" || sqlstate(error) === "57014") {
-      throw new MigrationLimitError(`${message} AGENTRUN_STORE_MIGRATION_LOCK_MS limits this build to ${lockMs} ms per lock and AGENTRUN_STORE_MIGRATION_STATEMENT_MS to ${statementMs} ms per statement.`, false, { cause: error });
-    }
-    throw new Error(message, { cause: error });
+    failure = !building && (sqlstate(error) === "55P03" || sqlstate(error) === "57014")
+      ? new MigrationLimitError(`${message} Index inspection and repair allow ${lockMs} ms per lock (AGENTRUN_STORE_MIGRATION_LOCK_MS) and ${statementMs} ms per statement (AGENTRUN_STORE_MIGRATION_STATEMENT_MS).`, false, { cause: error })
+      : new Error(message, { cause: error });
+    throw failure;
   } finally {
     try {
-      await answered(timeouts(lock, statement), ROLLBACK_ANSWER_MS, "restoring index timeouts");
+      await answered(timeouts(lock, statement, transaction), ROLLBACK_ANSWER_MS, "restoring index timeouts");
     } catch (error) {
-      throw new SetupTransactionUncertain(`${file}: could not restore index timeouts`, { cause: error });
+      throw cleanupFailure(`${file}: could not restore index timeouts`, failure, error);
     }
   }
 }
