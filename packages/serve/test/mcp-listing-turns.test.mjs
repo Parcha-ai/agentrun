@@ -111,7 +111,7 @@ test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running ha
 });
 
 test("a check that waits past what its listing has left is refused in words of tenths of a second, and the worker's check runs on", async (t) => {
-  const slow = escapedListing(256 * 2 ** 10, 4);
+  const slow = escapedListing(512 * 2 ** 10, 4);
   listingCheck.ms = LISTING_CHECK_MS;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-e", () => unechoedOff(slow, SENT, undefined, LEFT)));
@@ -127,11 +127,13 @@ test("a check that waited for the worker runs for what its listing has left afte
   assert.deepEqual([slow, slower].map((listed) => pathOf(listed)), ["heavy", "heavy"]);
   assert.ok((await outcome(() => inWorkspace("ws-g", () => unechoedOff(slow, SENT, undefined, LEFT)))).ok);
   const alone = await outcome(() => inWorkspace("ws-g", () => unechoedOff(slow, SENT, undefined, LEFT)));
-  // Behind one slow check, a listing twice its size with twice its time left: about one of those left once the
-  // worker takes it, and its check needs about two.
+  // Behind one slow check, a listing twice its size against eight long header values, with twice the slow check's time
+  // left: about one of those left once the worker takes it, and its check needs many times that on any host.
+  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
+  assert.ok(checkEstimateOf(slower, long) > 20 * checkEstimateOf(slow, SENT));
   const left = Math.round(2 * alone.ms);
   const ahead = outcome(() => inWorkspace("ws-g", () => unechoedOff(slow, SENT, undefined, LEFT)));
-  const behind = await outcome(() => inWorkspace("ws-h", () => unechoedOff(slower, SENT, undefined, left)));
+  const behind = await outcome(() => inWorkspace("ws-h", () => unechoedOff(slower, long, undefined, left)));
   assert.ok((await ahead).ok);
   assert.equal(behind.code, "upstream_failed", `refused, not answered: ${behind.ms.toFixed(0)} ms`);
   assert.ok(behind.ms < left + 500, `refused when its listing's ${left} ms ran out, the wait included: ${behind.ms.toFixed(0)} ms (${behind.message})`);
@@ -454,7 +456,7 @@ test("the header values count toward where a listing is checked: one checked inl
   assert.equal(pathOf(mid, eight), "heavy");
   listingCheck.ms = LISTING_CHECK_MS;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
-  const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(256 * 2 ** 10, 4), SENT, undefined, LEFT)));
+  const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(512 * 2 ** 10, 4), SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-u", () => unechoedOff(small, long, undefined, 120)));
   assert.equal(late.message, "The MCP server's listing could not be checked: it waited 0.1 s for other listings' checks. Try again.");
   assert.ok((await running).ok);
