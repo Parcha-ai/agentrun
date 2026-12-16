@@ -110,6 +110,7 @@ function driver() {
     },
     runAttempts: { forRun: async () => history.attempts },
     computerIntervals: { forRun: async () => [{ ...open, endedAt: epoch === 1 ? null : now }] },
+    commands: async () => [],
     readJournal: () => ({ conversation: async () => ({ id: 1 }), scanEntries: async () => ({ items: [browser] }), close: async () => {} }),
     snapshot: fn => fn(store),
     usageSnapshots: {

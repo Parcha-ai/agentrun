@@ -394,6 +394,8 @@ export type RunViewMeta = {
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
+  balance?: boolean;
+  protectedBudget?: boolean;
   /** A media program takes no user or model turns, including while waiting on a receipt. */
   mediaProgram?: boolean;
   id: string;
@@ -541,7 +543,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
+export type Pending = { kind: "balance" } | { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
 export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
   const last = meaningful(rows);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
@@ -582,6 +584,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.balance || run.protectedBudget || (run.mediaProgram && facts.budgetWaiting())) return { status: "input_required", state: "waiting" };
   if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a

@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { raw } from "./store-target.mjs";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { startRunner } from "../dist/runner/runner.js";
+import { pauseForBalance } from "../dist/balance.js";
+import { fauxLoops, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+
+const runId = "held";
+const request = { runId, turnId: "first", stopId: "empty" };
+const host = { verifyBalanceStop: async () => ({ ok: true, revision: 1 }) };
+async function setup(store, now, live = false) {
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Hold", input: { content: "Continue." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
+    turn_id: "first", features: { turn_budget_v1: true, ...(live ? { live_usage_v1: true } : {}) },
+  } });
+  await store.computerIntervals.opened({ runId, provider: "sample", providerId: "gpu", startedAt: now(),
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
+}
+
+test("the runner drains after commit, leaving the generation billable until confirmed", async t => {
+  const { server, runners: [store], now } = await stores();
+  await setup(server, now);
+  const { createLoop, loops } = fauxLoops({ turnMs: 60000 });
+  const runner = startRunner({ store, createLoop, name: "runner", pollMs: 10, ...STEADY_LEASE });
+  t.after(() => runner.close());
+  await until(() => loops[0]?.claim, "running");
+  const stop = await pauseForBalance(server, host, request);
+  assert.equal(stop.resources.length, 1);
+  await until(async () => (await server.runs.get(runId)).state === "parked", "park");
+  assert.equal(loops[0].stopCalls[0].kind, "shutdown");
+  await server.computerIntervals.ended("sample", "gpu", now());
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+  assert.equal((await server.commands(runId, 0))[0].body.finished, false);
+});
+
+test("an expired claim, missing proof and stale generation survive restart and cancellation", async () => {
+  const { releasePending, releaseStats } = await import("../dist/balance-release.js");
+  let wall = Date.now(), tick = 0;
+  const now = () => wall;
+  const clock = { now, monotonic: () => tick, processId: "first" };
+  const { server, file, runners: [other] } = await stores({ time: now });
+  await setup(server, now, true);
+  const claim = await server.claim(runId, "failed", { leaseMs: 60000 });
+  const journal = server.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
+      data: { provider: "sample", opened_at: wall, tag: "browser" } } }], BACKGROUND_CONTEXT);
+  const stop = await pauseForBalance(server, host, request, clock);
+  assert.equal(stop.resources.length, 2);
+  const db = await raw(file);
+  try { await db.run("UPDATE runs SET claimed_until = 0 WHERE id = ?", runId); } finally { await db.close(); }
+  wall += 5000;
+  tick += 1200;
+  await releasePending(server, async ({ resource }) => resource.kind === "browser"
+    ? { resource, billingStoppedAt: wall }
+    : { resource: { ...resource, startedAt: wall }, billingStoppedAt: wall }, clock);
+  const saved = async () => (await server.commands(runId, 0))[0].body;
+  const partial = await saved();
+  assert.equal(partial.resources.find(r => r.kind === "browser").elapsedMs, 1200);
+  assert.equal(releaseStats([partial]).unresolved, 1);
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+  await server.command(runId, { kind: "cancel" });
+  wall += 400;
+  const restart = { ...clock, processId: "second" };
+  await releasePending(other, async () => undefined, restart);
+  assert.equal((await saved()).finished, false);
+  await releasePending(other, async ({ resource }) => ({ resource, billingStoppedAt: wall }), restart);
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, wall);
+  assert.equal((await saved()).resources.find(r => r.kind === "fast").elapsedMs, 5400);
+  assert.deepEqual(await server.runs.timeSources(), []);
+  assert.ok((await server.usageSnapshots.head(runId)).sequence >= 4);
+  assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
+});
+
+test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {
+  const { releaseStats } = await import("../dist/balance-release.js");
+  const trials = Array.from({ length: 100 }, (_, i) => ({ finished: true, resources: [{ elapsedMs: 0 }, { elapsedMs: i + 1 }] }));
+  assert.deepEqual(releaseStats([...trials.reverse(), { resources: [{}] }]),
+    { count: 100, unresolved: 1, p99Ms: 99, maximumMs: 100, tailMs: [100] });
+});
+
+test("a local deadline interrupts and releases without creating a funding control", async t => {
+  const { enqueueRelease } = await import("../dist/store/balance-control.js");
+  const { releaseStart, signalRelease, releasePending } = await import("../dist/balance-release.js");
+  const { server, file, runners: [store], now } = await stores();
+  await setup(server, now);
+  const { createLoop, loops } = fauxLoops({ turnMs: 60000 });
+  const runner = startRunner({ store, createLoop, name: "deadline", pollMs: 10, ...STEADY_LEASE });
+  t.after(() => runner.close());
+  await until(() => loops[0]?.claim, "running");
+  const tx = await raw(file);
+  tx.dialect = tx.kind === "postgres" ? (await import("../dist/store/postgres/dialect.js")).postgresDialect(file.slice(3))
+    : (await import("../dist/store/dialect.js")).SQLITE;
+  const input = { runId, turnId: "first", releaseId: "deadline", ...releaseStart() };
+  try {
+    await tx.exec("BEGIN");
+    await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+    await enqueueRelease(tx, input);
+    await enqueueRelease(tx, input);
+    await tx.exec("COMMIT");
+  } finally { await tx.close(); }
+  signalRelease(server, runId);
+  await until(async () => (await server.runs.get(runId)).state === "parked", "deadline park");
+  assert.equal(loops[0].stopCalls[0].kind, "shutdown");
+  await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: now() }));
+  const commands = await server.commands(runId, 0);
+  assert.deepEqual(commands.map(c => c.kind), ["resource_release"]);
+  assert.equal(commands[0].body.finished, true);
+  assert.equal(commands[0].body.revision, undefined);
+  assert.equal(commands[0].body.stop_id, undefined);
+  assert.ok((await server.computerIntervals.forRun(runId))[0].endedAt);
+});

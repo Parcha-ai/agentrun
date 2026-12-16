@@ -22,6 +22,7 @@ import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, 
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { balanceControls, parkBalance, unfinished } from "../balance-control.js";
 import { usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
@@ -260,7 +261,16 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
-      AND NOT ${pin.sql}` : ""}))))`,
+      AND NOT ${pin.sql}` : ""}))))
+  AND ((NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind = 'resource_release' AND ${unfinished(d)})
+    AND NOT EXISTS (
+    SELECT 1 FROM commands p WHERE p.run_id = runs.id AND p.kind = 'balance_pause' AND p.refused IS NULL
+      AND p.id = (SELECT MAX(id) FROM commands WHERE run_id = runs.id AND kind = 'balance_pause' AND refused IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM commands r WHERE r.run_id = runs.id AND r.kind = 'balance_resume'
+        AND r.refused IS NULL AND r.taken_at IS NOT NULL AND r.id > p.id
+        AND ${d.jsonText(readableJson(d, "r.body"), ["turn_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["turn_id"])}
+        AND ${d.jsonText(readableJson(d, "r.body"), ["pause_id"])} = ${d.jsonText(readableJson(d, "p.body"), ["pause_id"])})))
+    OR EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND kind IN ('stop','cancel') AND taken_at IS NULL))`,
     params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
   };
 };
@@ -1059,8 +1069,11 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
+  if (await tx.get(`SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(tx.dialect)}`, runId)) {
+    throw new StoreConstraint("The run still has pending provider releases.");
+  }
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
-  await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
+  await tx.run(`DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
@@ -1127,6 +1140,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly balance: Store["balance"];
   readonly usageSnapshots: Store["usageSnapshots"];
   readonly mcp: Mcp;
   readonly live: Live;
@@ -1854,6 +1868,8 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.usageSnapshots = usageSnapshots(db);
+    this.balance = balanceControls(db, now, (runId, what) => wakeCommands(this.where, { runId, what }),
+      runId => this.#sampleReleased(runId));
     this.runs = {
       timeSources: async () => (await db.all<{ id: string; epoch: string | number }>(
         `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
@@ -3189,7 +3205,9 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
       },
       ended: async (provider, providerId, at) => {
-        const [result] = await db.write([{ sql: "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id", params: [at, provider, providerId] }]);
+        const [result] = await db.write([{ sql: `UPDATE computer_intervals SET ended_at = ?
+          WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND NOT EXISTS
+          (SELECT 1 FROM commands WHERE run_id = computer_intervals.run_id AND ${unfinished(d)}) RETURNING run_id`, params: [at, provider, providerId] }]);
         const ended = result!.rows[0] as { run_id: string } | undefined;
         if (ended) await this.#sampleReleased(ended.run_id);
       },
@@ -3858,6 +3876,11 @@ class SqliteStore implements Store, LeaseStore {
       if (final && isFinalRunState(final.state) && final.runner === null) return;
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
+      if (await parkBalance(tx, claim.runId, this.#now(), state === "parked" || final?.state === "parked")) {
+        state = "parked";
+        cut = undefined;
+        backoffUntil = null;
+      }
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
       // Why the claim let its run go unfinished, on its own row, in the release's transaction: the next claim reads it.
       // A death's hand-back says how the run's process died on the same row, in this same write (after the fenced move of

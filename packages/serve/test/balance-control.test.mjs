@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { asOwner, serve } from "./support.mjs";
+import { agentWithRevision } from "./store-helpers.mjs";
+import { evidence } from "./turn-evidence.mjs";
+
+const scope = { source: "sample", kind: "session", id: "one", version: "1" };
+const id = "run-1";
+const path = "/runs/" + id;
+const key = { "idempotency-key": "funded" };
+const turn = { expected_turn_id: "first" };
+
+async function setup(t, releaseResource) {
+  const host = {
+    releaseResource,
+    verifyBalanceStop: async () => ({ ok: true, revision: 9 }),
+    verifyFundedResume: async () => ({ ok: true, revision: 10 }),
+  };
+  const server = await serve(t, { runner: false, balanceHost: host });
+  const { api, store } = server;
+  await agentWithRevision(store);
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    input: { content: "Count." }, title: "First", place: { mode: "runner" }, max_cost_usd: 8,
+    host_scope: scope, turn_id: "first", features: { turn_budget_v1: true },
+  } });
+  await evidence(store, id, 21);
+  const pause = (stop_id = "stop", headers) => api("POST", path + "/pause", { ...turn, stop_id }, headers);
+  const resume = (pause_id, headers = key) => api("POST", path + "/resume", { ...turn, pause_id }, headers);
+  return { api, store, pause, resume, host, server };
+}
+
+test("only verified host controls mutate the run", async t => {
+  const { pause, resume, store, host, server } = await setup(t);
+  const made = await asOwner(server)("POST", "/settings/api-keys", { name: "faux" });
+  assert.equal(made.status, 201);
+  const scoped = { ...key, authorization: `Bearer ${made.body.api_key}` };
+  assert.equal((await pause("s", scoped)).status, 403);
+  assert.equal((await resume("p", scoped)).status, 403);
+  const delegated = { ...key, "agentrun-caller": "person" };
+  assert.equal((await pause("s", delegated)).status, 403);
+  assert.equal((await resume("p", delegated)).status, 403);
+  for (const reason of ["unknown", "scope_mismatch"]) {
+    host.verifyBalanceStop = async () => ({ ok: false, reason });
+    const result = await pause();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, "balance_stop_unverified");
+    assert.equal(result.body.error.details.reason, reason);
+  }
+  for (const verify of [async () => { throw new Error("lost"); }, () => new Promise(() => {})]) {
+    host.verifyBalanceStop = verify;
+    assert.equal((await pause()).status, 503);
+  }
+  assert.deepEqual(await store.commands(id, 0), []);
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
+});
+
+test("duplicate stop and funded resume replay their receipts and retain input, session and spend", async t => {
+  const { api, store, pause, resume, host } = await setup(t);
+  const original = await store.runs.launch(id);
+  const identity = { hostScope: scope, runId: id, turnId: "first", stopId: "stop" };
+  host.verifyBalanceStop = async value => {
+    assert.deepEqual(value, identity);
+    return { ok: true, revision: 9 };
+  };
+  const first = await pause();
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const pauseId = first.body.pause_id;
+  assert.ok(pauseId);
+  host.verifyBalanceStop = () => assert.fail("replay must precede verification");
+  assert.deepEqual((await pause()).body, first.body);
+  assert.equal(await store.claim(id, "runner", { leaseMs: 30000 }), null);
+  const read = (await api("GET", path)).body;
+  assert.equal(read.status, "input_required");
+  assert.equal(read.pending.kind, "balance");
+  assert.equal(read.pause_id, pauseId);
+  assert.equal((await resume("stale")).status, 409);
+  host.verifyFundedResume = async () => ({ ok: false, reason: "still_empty" });
+  const empty = await resume(pauseId);
+  assert.equal(empty.status, 409);
+  assert.equal(empty.body.error.details.reason, "still_empty");
+  host.verifyFundedResume = async value => {
+    assert.deepEqual(value, { ...identity, stopRevision: 9 });
+    return { ok: true, revision: 10 };
+  };
+  const [a, b] = await Promise.all([resume(pauseId), resume(pauseId)]);
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.deepEqual(a.body, b.body);
+  assert.equal(a.body.resumed, true);
+  assert.deepEqual(a.body.turn_budget, { turn_id: "first", baseline_sequence: 0, usage_sequence: 22,
+    turn_spent_micros: 5_000_000, guard_remaining_micros: 995_000_000, cap_remaining_micros: 3_000_000 });
+  host.verifyFundedResume = () => assert.fail("a replay never verifies again");
+  assert.deepEqual((await resume(pauseId)).body, a.body);
+  assert.equal((await api("PATCH", path, { ...turn, max_cost_micros: 9_000_000 }, key)).status, 409);
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 22);
+  assert.deepEqual(await store.runs.launch(id), original);
+  assert.deepEqual((await store.commands(id, 0)).map(c => c.kind), ["balance_pause", "balance_resume"]);
+  assert.ok(await store.claim(id, "runner", { leaseMs: 30000 }));
+});
+
+test("a newer stop or cancellation racing verification wins", async t => {
+  const { pause, resume, store, host, server } = await setup(t);
+  const first = (await pause()).body.pause_id;
+  const verification = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  host.verifyFundedResume = async () => { entered.resolve(); return verification.promise; };
+  assert.ok(first);
+  const stale = resume(first);
+  await entered.promise;
+  host.verifyBalanceStop = async () => ({ ok: true, revision: 12 });
+  const latest = await pause("newer");
+  assert.equal(latest.status, 202);
+  verification.resolve({ ok: true, revision: 11 });
+  assert.equal((await stale).status, 409);
+  host.verifyBalanceStop = async () => ({ ok: true, revision: 11 });
+  assert.equal((await pause("stale")).status, 409);
+  await store.command(id, { kind: "steer", body: { text: "later" } });
+  assert.equal(await store.claim(id, "runner", { leaseMs: 30000 }), null);
+  await store.command(id, { kind: "cancel" });
+  host.verifyFundedResume = async () => ({ ok: true, revision: 13 });
+  assert.equal((await resume(latest.body.pause_id)).status, 409);
+  assert.ok(await store.claim(id, "runner", { leaseMs: 30000 }));
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
+});
+
+test("funding clears only the balance park, leaving independent budget and session intact", async t => {
+  const { api, store, pause, resume } = await setup(t);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const journal = store.journal(claim);
+  const marker = await journal.mintId();
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: marker, conversationId: 1, kind: "agentrun.budget",
+      data: { pending: { kind: "budget", limit: "user", cap_usd: 8, spent_usd: 5, needs_usd: 4, least_cap_usd: 9 },
+        words: "Raise the cap to at least $9.00." } } }], BACKGROUND_CONTEXT);
+  await store.release(claim, { state: "parked" });
+  const stop = await pause();
+  const pauseId = stop.body.pause_id;
+  assert.ok(pauseId);
+  assert.equal((await resume(pauseId, {})).status, 400);
+  const delegated = (await api("GET", path, undefined, { "agentrun-caller": "someone" })).body;
+  assert.deepEqual(delegated.pending, { kind: "balance" });
+  assert.equal(delegated.pause_id, undefined);
+  const response = await resume(pauseId);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.resumed, false);
+  assert.equal(await store.claim(id, "runner", { leaseMs: 30000 }), null);
+  const read = (await api("GET", path)).body;
+  assert.equal(read.pending.kind, "budget");
+  assert.equal(read.pending.cap_micros, 8000000);
+  assert.equal(read.pending.spent_micros, 5000000);
+  assert.equal(read.pause_id, undefined);
+});
+
+test("the server starts release on receipt, with no funded resume until closure", async t => {
+  const requested = Promise.withResolvers();
+  const { store, pause, resume } = await setup(t, async value => { requested.resolve(value); });
+  await store.computerIntervals.opened({ runId: id, provider: "sample", providerId: "unit", startedAt: Date.now(),
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
+  const stop = await pause();
+  assert.equal(stop.status, 202);
+  const { runId, turnId, pauseId, resource } = await requested.promise;
+  assert.equal(runId, id);
+  assert.equal(turnId, "first");
+  assert.equal(pauseId, stop.body.pause_id);
+  assert.equal(resource.id, "unit");
+  assert.equal((await resume(pauseId)).status, 409);
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
+  const { releasePending } = await import("../dist/balance-release.js");
+  await releasePending(store, async () => ({ resource, billingStoppedAt: Date.now() }));
+  assert.equal((await resume(pauseId)).status, 200);
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 22);
+});
+
+test("a resume for a different pause cannot clear the active stop in run reads", async t => {
+  const { api, store, pause } = await setup(t);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  const { pause_id } = (await pause()).body;
+  const unrelated = await store.command(id, { kind: "balance_resume", body: { pause_id: "other", turn_id: "first" } });
+  await store.take(claim, unrelated.id);
+  await store.release(claim, { state: "running" });
+  const read = (await api("GET", path)).body;
+  assert.equal(read.pause_id, pause_id);
+  assert.deepEqual(read.pending, { kind: "balance" });
+  assert.equal(await store.claim(id, "next", { leaseMs: 30000 }), null);
+});

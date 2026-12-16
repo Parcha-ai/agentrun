@@ -574,7 +574,10 @@ export type RunSummary = {
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
   } | {
+    kind: "balance";
+  } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -993,7 +996,10 @@ export type Run = {
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
   } | {
+    kind: "balance";
+  } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;

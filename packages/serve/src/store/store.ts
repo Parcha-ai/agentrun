@@ -2487,6 +2487,7 @@ export interface Store {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly balance: ReturnType<typeof import("./balance-control.js").balanceControls>;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
   readonly mcp: Mcp;
   readonly live: Live;

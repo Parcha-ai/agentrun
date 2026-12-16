@@ -7,6 +7,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
+import { appliedBalancePause } from "./store/balance-control.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
@@ -744,7 +745,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
   const cancelling = !terminal && (await commandsNow()).some((command) => command.kind === "cancel" && command.refused === null);
+  const balance = appliedBalancePause(commands);
   const view: RunView = {
+    ...(balance ? { balance: true } : {}),
+    ...(budget?.kind === "budget" && budget.limit ? { protectedBudget: true } : {}),
     ...(launch?.mediaProgram ? { mediaProgram: true } : {}),
     id: row.id,
     agentId: row.agent,
@@ -1190,7 +1194,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A turn a person stopped reads kind stopped (stoppedTurn, which the run.needs_input webhook reads through this field):
   // it holds none of the run's words, so a withheld run says it too.
   const redactor = redactorOf(values);
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? view.balance ? { kind: "balance" } : (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 

@@ -1219,6 +1219,10 @@ export function startRunner(options: RunnerOptions): Runner {
             if (!blocked) held.cursor = Math.max(held.cursor, row.id);
             continue;
           }
+          if (row.kind === "balance_pause" || row.kind === "resource_release") {
+            stopLoop(held, { kind: "shutdown" });
+            break;
+          }
           if (row.kind === "stop" || row.kind === "cancel") {
             if (!blocked) held.cursor = Math.max(held.cursor, row.id);
             stopLoop(held, { kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });

@@ -17,6 +17,7 @@ import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
 import { UsageCutUnavailable } from "../store/usage-snapshots.js";
 import { turnBudget, usageUnavailable } from "../turn-budget.js";
+import { appliedBalancePause } from "../store/balance-control.js";
 import { privateBudget } from "../turn-limits.js";
 import { hostScopeOf } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
@@ -127,7 +128,11 @@ export function runReadRoutes({
           const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
           const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending) });
+          const waiting = (run.pending as { kind?: string } | null)?.kind === "balance";
+          const pause = waiting ? appliedBalancePause(await readSources.store.commands(id, 0)) : undefined;
+          if (waiting && pause?.turn_id !== head.turnId) throw usageUnavailable();
+          const pause_id = pause?.pause_id;
+          return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending), pause_id });
         } catch (error) {
           if (error instanceof UsageCutUnavailable) throw usageUnavailable();
           throw error;

@@ -3,6 +3,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { BoundTimer } from "./runner/loop.js";
 import type { RunnerStore } from "./runner/store-port.js";
 import { StoreLaunchMissing, type Store } from "./store/store.js";
+import type { ReleaseRecord } from "./store/balance-control.js";
 import type { TimeSource } from "./store/usage-snapshots.js";
 import type { EntryLike } from "./timeline/index.js";
 
@@ -40,7 +41,23 @@ async function browserEntries(store: Store, runId: string) {
   } finally {
     await journal.close(BACKGROUND_CONTEXT);
   }
-  return entries;
+  // A journal end can mean only that deletion was requested. During
+  // balance cleanup use the provider proof, including after a runner crash.
+  if (!entries.length) return entries;
+  const ends = new Map<string, number | undefined>();
+  for (const command of await store.commands(runId, 0)) {
+    if (command.kind !== "balance_pause" && command.kind !== "resource_release") continue;
+    for (const r of (command.body as ReleaseRecord).resources ?? []) {
+      if (r.kind === "browser" && ends.get(r.id) === undefined) ends.set(r.id, r.closedAt);
+    }
+  }
+  if (!ends.size) return entries;
+  const kind = "agentrun.browser_session_ended";
+  const result = entries.filter(e => e.kind !== kind || !ends.has((e.data as { tag: string }).tag));
+  for (const [tag, at] of ends) if (at !== undefined) {
+    result.push({ ...entries[0]!, kind, data: { tag, ended_at: new Date(at).toISOString() } });
+  }
+  return result;
 }
 
 async function publish(store: Reader, runId: string, source: TimeSource, now: () => number, env: NodeJS.ProcessEnv, epoch?: number) {

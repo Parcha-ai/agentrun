@@ -1292,10 +1292,11 @@ __all__ = [
     "RunPending1",
     "RunPending2",
     "RunPending3",
-    "RunPending3Allowance",
     "RunPending4",
+    "RunPending4Allowance",
     "RunPending5",
     "RunPending6",
+    "RunPending7",
     "RunPlace1",
     "RunPlace2",
     "RunRecordingsItem",
@@ -1335,10 +1336,11 @@ __all__ = [
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
-    "RunSummaryPending3Allowance",
     "RunSummaryPending4",
+    "RunSummaryPending4Allowance",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending7",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -3848,7 +3850,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     error: RunError | None
     learning: RunSummaryLearning | None
     review: RunSummaryReview | None
-    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | None
+    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | RunSummaryPending7 | None
     imported_from: RunSummaryImportedFrom | None
     trigger: RunSummaryTrigger | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
@@ -4218,30 +4220,35 @@ class RunSummaryPending2(_RunSummaryPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunSummaryPending3Required(TypedDict):
+class RunSummaryPending3(TypedDict):
+    kind: Literal["balance"]
+
+
+class _RunSummaryPending4Required(TypedDict):
     kind: Literal["budget"]
     cap_usd: float
     said: str
     at: str
 
 
-class RunSummaryPending3(_RunSummaryPending3Required, total=False):
+class RunSummaryPending4(_RunSummaryPending4Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
-    allowance: RunSummaryPending3Allowance
+    allowance: RunSummaryPending4Allowance
     node: str | None
 
 
-class RunSummaryPending3Allowance(TypedDict):
+class RunSummaryPending4Allowance(TypedDict):
     provider: str | None
     allowance_left_usd: float | None
     pool_left_usd: float
 
 
-class RunSummaryPending4(TypedDict):
+class RunSummaryPending5(TypedDict):
     kind: Literal["browser"]
     instruction: str
     completion_condition: str
@@ -4249,7 +4256,7 @@ class RunSummaryPending4(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending5(TypedDict):
+class RunSummaryPending6(TypedDict):
     kind: Literal["computer"]
     computer: Literal["desktop", "phone"]
     instruction: str
@@ -4258,7 +4265,7 @@ class RunSummaryPending5(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending6(TypedDict):
+class RunSummaryPending7(TypedDict):
     kind: Literal["stopped"]
 
 
@@ -7342,7 +7349,7 @@ class Run(_RunRequired, total=False):
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
-    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | None
+    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | RunPending7 | None
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
@@ -7675,30 +7682,35 @@ class RunPending2(_RunPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunPending3Required(TypedDict):
+class RunPending3(TypedDict):
+    kind: Literal["balance"]
+
+
+class _RunPending4Required(TypedDict):
     kind: Literal["budget"]
     cap_usd: float
     said: str
     at: str
 
 
-class RunPending3(_RunPending3Required, total=False):
+class RunPending4(_RunPending4Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
-    allowance: RunPending3Allowance
+    allowance: RunPending4Allowance
     node: str | None
 
 
-class RunPending3Allowance(TypedDict):
+class RunPending4Allowance(TypedDict):
     provider: str | None
     allowance_left_usd: float | None
     pool_left_usd: float
 
 
-class RunPending4(TypedDict):
+class RunPending5(TypedDict):
     kind: Literal["browser"]
     instruction: str
     completion_condition: str
@@ -7706,7 +7718,7 @@ class RunPending4(TypedDict):
     expires_at: str
 
 
-class RunPending5(TypedDict):
+class RunPending6(TypedDict):
     kind: Literal["computer"]
     computer: Literal["desktop", "phone"]
     instruction: str
@@ -7715,7 +7727,7 @@ class RunPending5(TypedDict):
     expires_at: str
 
 
-class RunPending6(TypedDict):
+class RunPending7(TypedDict):
     kind: Literal["stopped"]
 
 

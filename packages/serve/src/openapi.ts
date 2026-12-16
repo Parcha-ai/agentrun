@@ -5162,9 +5162,14 @@ const PENDING: Json = {
       "x-agentrun-serve": "approvals/1",
     },
     {
+      type: "object", additionalProperties: false, required: ["kind"], properties: { kind: { const: "balance" } },
+      description: "The host must confirm funding before the run can continue.",
+    },
+    {
       type: "object", additionalProperties: false, required: ["kind", "cap_usd", "said", "at"],
       properties: {
         kind: { const: "budget" },
+        limit: { enum: ["user", "guard"] },
         cap_usd: { type: "number", exclusiveMinimum: 0, description: "The run's cap (`max_cost_usd`)." },
         spent_usd: { type: "number", minimum: 0, description: "What the run had spent when the cap refused: its requests that answered, at what each cost, and any a crash or lost claim cut, at what was held for it. Never the hold of a request still answering (`held_usd`). Absent for a refusal written before the figures were kept." },
         held_usd: { type: "number", minimum: 0, description: "What the cap held, when it refused, for steps still running: a hold is the worst a step can cost, never spend; each settles at what it cost. A request that does not fit only because of other requests' holds waits for them to settle and is not refused, so this is mostly 0. Absent with `spent_usd`." },
