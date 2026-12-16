@@ -16,6 +16,7 @@ import { FAUX_ENV } from "../model.js";
 import { hasActiveBalanceStop } from "../store/balance-stop.js";
 import { readUsageHead } from "../store/usage-snapshots.js";
 import { MediaWait } from "../media-tools.js";
+import { flushToolOutcomes } from "../tool-admission.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
@@ -220,7 +221,10 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           await actions.persist(entry);
           history.push(entry);
         }
-        const outcome = await mediaEffects(program, actions, history);
+        const delivery = history.findLast(entry => entry.type === "delivery");
+        const outcome = delivery?.type === "delivery"
+          ? { state: "ended" as const, output: delivery.output }
+          : await mediaEffects(program, actions, history);
         signal.throwIfAborted();
         if (outcome.state === "parked") {
           const summary = "Waiting for a media job.";
@@ -231,6 +235,21 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
           await append(journal, MEDIA_WAIT, { wakeAt: outcome.wakeAt }, { summary });
           return { ...outcome, again: true };
+        }
+        // A result read may have published the last meter or credit. Keep the
+        // finished output across retries, without running the program again.
+        if (actions.tools) {
+          const { journal: receipts, host: sink, key, log } = actions.tools;
+          const failure = await flushToolOutcomes(receipts, sink, key, signal, log);
+          if (failure) {
+            const { error } = failure;
+            if (signal.aborted || stop.snapshot.reason ||
+                (error instanceof Error && "status" in error && error.status === 403)) throw error;
+            if (!delivery) await actions.persist({ type: "delivery", output: outcome.output });
+            const wakeAt = Date.now() + 5_000;
+            await append(journal, "agentrun.media.delivery", { wakeAt, turn_id: activeTurn }, { summary: "Waiting for media receipts." });
+            return { state: "parked", again: true, wakeAt };
+          }
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {

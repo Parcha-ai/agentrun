@@ -21,6 +21,7 @@ export type MediaEntry =
   | { type: "cancel"; cancel: boolean }
   | { type: "requested"; step: string }
   | { type: "job"; job: MediaJobState }
+  | { type: "delivery"; output: JsonValue }
   | { type: "answer"; record: MediaRecord; receipt?: MediaReceipt };
 
 export interface MediaHost {
