@@ -7,12 +7,16 @@ import net from "node:net";
 import test from "node:test";
 import { fetch as undiciFetch } from "undici";
 import { createWeb, webFetchText } from "../dist/index.js";
+import { deciderFrom, PAGE_MAX_BYTES } from "../dist/server.js";
+import { scoringProvider } from "./fixtures/decide-runs.mjs";
 import { guard } from "./support.mjs";
 
 const lookup = async () => ["93.184.216.34"];
 const web = () => createWeb({ order: { search: [], fetch: ["direct"] }, guard });
 const lastLine = (text) => text.split("\n").at(-1);
 const RESET = "The host reset the connection before the page was closed, so the page may end early.";
+const FOUND_RESET = "The host reset the connection before the page was closed, so the page may end early: these chunks are from the part that came.";
+const decider = () => deciderFrom(scoringProvider({}).provider, { price: { requestUsd: 0.0002 } });
 
 /** `n` characters of numbered lines. */
 function lines(n) {
@@ -87,6 +91,24 @@ test("a page whose connection was reset before its host closed it says, on every
 test("a page cut at the bytes the direct fetch reads keeps its save line when its connection was reset too", () => {
   const page = { ok: true, url: "http://public.example/big", status: 200, title: "", text: "start", chars: 5, cut_bytes: 5 * 1024 * 1024, cut_reset: true, links: [], via: "direct" };
   assert.match(lastLine(webFetchText(page, "web_fetch", "web_save")), /^The page is longer than the 5 MiB web_fetch reads, so its text here is only the start; the rest wasn't read\. To keep the whole page, save it as a file with web_save/);
+});
+
+test("an objective's answer for a page whose connection was reset says the page may end early, and never points at web_save", async (t) => {
+  const text = lines(120_000);
+  const fetchImpl = await served(t, text, (socket, read) => read.then(() => socket.resetAndDestroy()));
+  const w = createWeb({ order: { search: [], fetch: ["direct"] }, guard, judge: { decider: decider() } });
+  const { answer } = await w.fetch("http://public.example/reset", { lookup, fetchImpl, find: "the line numbered 00000042" });
+  assert.ok(Array.isArray(answer.found), JSON.stringify(answer).slice(0, 300));
+  assert.equal(answer.cut_reset, true);
+  assert.equal(lastLine(webFetchText(answer)), FOUND_RESET);
+  // A save reads the same reply the same way, so a reset alone names no save tool.
+  assert.equal(lastLine(webFetchText(answer, "web_fetch", "web_save")), FOUND_RESET);
+  assert.doesNotMatch(webFetchText(answer, "web_fetch", "web_save"), /web_save/);
+});
+
+test("an objective's answer for a page cut at the bytes the direct fetch reads keeps its save line when its connection was reset too", () => {
+  const page = { ok: true, url: "http://public.example/big", status: 200, title: "", cut_bytes: PAGE_MAX_BYTES, cut_reset: true, via: "direct", found: [{ offset: 0, relevance: 1, text: "start" }], sift: "picked" };
+  assert.match(lastLine(webFetchText(page, "web_fetch", "web_save")), /^These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched\. To keep the whole page, save it as a file with web_save/);
 });
 
 test("the same page closed by its host reads whole, and nothing says it may end early", async (t) => {

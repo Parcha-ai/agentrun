@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { test } from "node:test";
 import { ATTACH_PATH } from "@parcha/agentrun-computer";
+import { loopDoing } from "../dist/loop-doing.js";
 import { callerNow } from "../dist/run-caller.js";
 import { openStore } from "../dist/store/index.js";
 import { workspaceNow } from "../dist/workspace-scope.js";
@@ -65,15 +66,54 @@ test("caller syntax precedes workspace syntax and a wrong workspace bearer is lo
   assert.deepEqual(failures(), ["route=/v2/runs reason=wrong_token"]);
 });
 
-test("a workspace token needs the header and the caller reply names its scope", async (t) => {
+test("malformed workspace syntax wins before a wrong bearer can be logged", async (t) => {
+  const { get, lines } = await site(t, { apiOnly: true });
+  refusal(await get("/v2/runs", { authorization: "Bearer wrong", [workspace]: "two words" }),
+    400, "bad_request", "The AgentRun-Workspace header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.");
+  assert.deepEqual(lines.filter((line) => line.includes("reason=wrong_token")), []);
+});
+
+function workspaceSite(t) {
   const token = randomBytes(24).toString("hex");
-  const { get } = await site(t, { apiOnly: true, tokens: [{ id: "backend", token }], workspaceTokens: ["backend"] });
+  return site(t, { apiOnly: true, tokens: [{ id: "backend", token }], workspaceTokens: ["backend"] });
+}
+
+test("a missing workspace is refused before the API-only route check", async (t) => {
+  const { get } = await workspaceSite(t);
+  refusal(await get("/v2/agents"), 403, "forbidden",
+    "This token's every request carries the AgentRun-Workspace header (AGENTRUN_WORKSPACE_TOKENS): send it.");
+});
+
+test("a workspace token needs the header and the caller reply names its scope", async (t) => {
+  const { get } = await workspaceSite(t);
   refusal(await get("/v2/caller"), 403, "forbidden",
     "This token's every request carries the AgentRun-Workspace header (AGENTRUN_WORKSPACE_TOKENS): send it.");
   const reply = await get("/v2/caller", { [workspace]: "one" });
   assert.equal(reply.status, 200);
   assert.equal(reply.headers[workspace], "one");
   assert.equal(reply.text, '{"kind":"server_token","key":{"id":"backend","name":"backend"},"workspace":{"id":"one","name":"one"}}');
+});
+
+test("a refused request leaves the in-flight count when its response closes", { timeout: 30_000 }, async (t) => {
+  const { get, listener } = await site(t);
+  const path = "/v2/absent";
+  const released = [];
+  const begin = loopDoing.begin;
+  t.mock.method(loopDoing, "begin", function (label) {
+    const end = begin.call(this, label);
+    if (label !== "GET " + path) return end;
+    return () => {
+      const before = loopDoing.inFlight();
+      end();
+      released.push(before - loopDoing.inFlight());
+    };
+  });
+  // Wait for the server's close independently of the callback under test.
+  const closed = Promise.withResolvers();
+  listener.prependOnceListener("request", (_req, res) => res.once("close", closed.resolve));
+  refusal(await get(path), 404, "not_found", "no route /absent");
+  await closed.promise;
+  assert.deepEqual(released, [1]);
 });
 
 test("overlapping reads keep their caller and workspace through a lookup and its refusal", { timeout: 120_000 }, async (t) => {

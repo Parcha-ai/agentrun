@@ -253,8 +253,8 @@ export interface ModelRequest {
    *  spent; given back on a lost claim, never booked as cut (its holder's charges book the money, each its own step).
    *  `pending`: a step that may settle after its call returns (a fal job its submit left running, settled by a later
    *  answer that names it): judged by the cap's rule like any paid step, held while open and never waited on (no request
-   *  waits for it: only a later call settles it), and one still open when an earlier process left it is booked at its
-   *  hold (runner.ts bookCut, PENDING_AT_HOLD), never at an unknown price.
+   *  waits for it: only a later call settles it). On recovery the hold is booked as the price unless
+   *  `pendingEstimate` is set. An estimate counts against the cap while its charge stays unknown.
    *  `ref`: the one booking it names (a browser charge's session and time): a second admit of the same ref is not booked.
    *  `under`: the key of the model session whose tool call it runs in (the CLI's session): a request of that session
    *  still in flight may be the one that asked for the call, unbooked until the call returns (Claude Code books its
@@ -269,7 +269,7 @@ export interface ModelRequest {
    *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
    *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
    *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;

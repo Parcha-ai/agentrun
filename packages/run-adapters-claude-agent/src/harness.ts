@@ -1064,7 +1064,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const stopSteering = steering();
           try {
             for (;;) {
-              const ended = await nextTurnEnd();
+              let ended: TurnEnd;
+              try {
+                ended = await nextTurnEnd();
+              } catch (error) {
+                // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
+                transcript.sayHeld();
+                throw error;
+              }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
               const end = capCut ? { ...ended, capCut } : ended;
               transcript.endTurn(end);

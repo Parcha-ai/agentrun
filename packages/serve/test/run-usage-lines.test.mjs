@@ -262,11 +262,20 @@ test("a run at work says so with no lines and no end; an unknown run is undefine
   assert.equal(await runUsageOverStore(snapshotStore(undefined).store, "run_nope"), undefined);
 });
 
-test("not_booked: an imported run and an SDK run, whose figure is their harness's, never split into lines", async () => {
+test("not_booked: an imported run, an SDK run and a native run, whose figure is their harness's, never split into lines", async () => {
   const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  // A native binding the launch reader keeps (native/binding.ts nativeBindingOf); one it rejects would read as no launch.
+  const native = { runtime: "claude-code", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  const nativeLaunch = { place: { mode: "runner" }, native };
+  assert.equal(readLaunchBody(nativeLaunch)?.native?.runtime, "claude-code", "the binding is read back, so the case below is a native run");
+  // Its record is a CLI harness's with the model's answer and no request booked: what a managed CLI run past its proxy
+  // reads as lines (below). A native run's figure is its own CLI's, so it reads not_booked all the same.
+  const cliPastProxy = [...keys(), e(5, "agentrun.message", { role: "model", content: [{ type: "text", text: "Done." }] })];
   const cases = [
     snapshotStore(ended({ importedFrom: { harness: "claude-code", session: "s" } })),
     snapshotStore(ended(), { launch: { place: { mode: "runner" }, sdk: { runtime: "claude-agent-sdk", instructions: "" } } }),
+    snapshotStore(ended(), { entries: cliPastProxy, launch: nativeLaunch }),
   ];
   for (const { store } of cases) {
     const read = await runUsageOverStore(store, "run_1");
