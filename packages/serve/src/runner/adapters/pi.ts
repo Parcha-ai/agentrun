@@ -16,7 +16,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@e
 import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
-import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
+import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
 import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
@@ -486,7 +486,10 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   };
   // A call whose turn could not be read before it ran, blocked (beforeTool): its result is these words alone, an error.
   const unread = new Set<string>();
-  const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
+  // Whether the session is stopping its turn (interrupt, settleOpenTurn) until the next send: a call let go then is closed
+  // by the stopped turn's end, as interrupted (piTool).
+  let stopping = false;
+  const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
   // A refused call's words (the gate's deny, main's), by call: its result is those words alone, as main gives them.
   const refusals = refusalWords();
   const extension = defineExtension({
@@ -648,6 +651,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       return state;
     },
     async send(text, options) {
+      stopping = false;
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
       // With `origin` (a trigger's first input), the host's input entry carries it, as a trigger's steer's does.
       const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
@@ -660,6 +664,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       if (input) watch(input);
     },
     async settleOpenTurn() {
+      stopping = true;
       await root.abort(context).catch(() => undefined);
       await run.harness.waitForIdle(context).catch(() => undefined);
       state = "idle";
@@ -669,6 +674,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       return running;
     },
     async interrupt() {
+      stopping = true;
       await root.abort(context).catch(() => undefined);
     },
     async close() {
@@ -882,7 +888,7 @@ export function boundedProgress(forward: (chunk: string) => void, max: number): 
  *  which a file read sizes an image by), and pi's output stream (the running tool's live slot); and its attempt
  *  (`attemptOf`: above 0 for a call the gate did not pass in this session, pi's rerun after a crash). Exported for the
  *  test of what its tool streams to pi (test/pi-tool-progress.test.mjs); the session builds it (sessionOn). */
-export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: string) => number | undefined = () => undefined, touched: Set<string> = new Set(), nestedRefusals: ReadonlyMap<string, string> = new Map(), windowOf: (ref: { readonly provider: string } | undefined) => number | undefined = () => undefined, turnOf?: (conversationId: unknown) => TurnBudget, restoreOf?: (conversationId: unknown, context: Context) => Promise<void>) {
+export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: string) => number | undefined = () => undefined, touched: Set<string> = new Set(), nestedRefusals: ReadonlyMap<string, string> = new Map(), windowOf: (ref: { readonly provider: string } | undefined) => number | undefined = () => undefined, turnOf?: (conversationId: unknown) => TurnBudget, restoreOf?: (conversationId: unknown, context: Context) => Promise<void>, stopping: () => boolean = () => false) {
   return defineTool({
     name: tool.name,
     description: tool.description,
@@ -908,19 +914,26 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
         throw new Error(TURN_UNREAD_RESUMED, { cause: error instanceof Error && error.cause !== undefined ? error.cause : error });
       });
       const max = await maxOf(window, claim);
-      const answer = await tool.call(args ?? {}, {
-        callId: api.callId, signal: toolContext.abortSignal ?? io.signal,
+      const signal = toolContext.abortSignal ?? io.signal;
+      // A call told to stop (an interrupt aborts pi's task) has HOST_CALL_STOP_MS to settle, so a paid one reads back what
+      // it was charged; one that ignores its stop longer is answered as let go, so the turn settles and the stop ends it.
+      const letGo = { text: LET_GO_TEXT, isError: true };
+      const answer = await letGoAfter(signal, tool.call(args ?? {}, {
+        callId: api.callId, signal,
         ...(model ? { model } : {}),
         // What the tool streams is what pi's slot keeps, and the result pi writes without its hooks (past its restart
         // limit) is that text: held to the same bound as the answer (boundedProgress).
         output: boundedProgress((chunk) => api.output(chunk), max),
         ...(attempt === undefined ? {} : { attempt }),
         ...(tool.nests ? { nested: piNested(api, toolContext, touched, nestedRefusals, io.nestedEnded) } : {}),
-      });
+      }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
       const { text, truncated } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
-      io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
+      // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
+      // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
+      // here, an error in the let-go words, so its record closes.
+      if (answer !== letGo || !stopping()) io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
       const images = (answer.images ?? []).map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }));
       // A nested call's (its id `<callId>/<key>`) value in the result's details (which the model never reads), recorded
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.

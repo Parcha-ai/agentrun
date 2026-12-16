@@ -474,7 +474,7 @@ job carry no content yet: their spans are as they are with capture off.
 | `invoke_agent` | `gen_ai.system_instructions` | The session's system prompt, a text part per piece. |
 | `invoke_agent` | `gen_ai.input.messages` | Each message the run's model was given in the claim (its input, a follow-up, a steer), role `user`, once its session placed it: one placed again under the same request id is one message. |
 | `invoke_agent` | `gen_ai.output.messages` | Each message of the model's text in the claim, role `assistant`. |
-| `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON. A call the harness refused has none. |
+| `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON, with the text each fill, type, press or select action types into a page replaced by `[typed text, N chars]` (the action and its selector stay), a script that types into a page or sets a value (in any tool's arguments) by `[script with typed text, N chars]`, and arguments that never became whole JSON by `[unparsed arguments, N chars]`. A call the harness refused has none. |
 | `execute_tool` | `gen_ai.tool.call.result` | Its result, for a call that succeeded: the conventions keep none for a failed one. |
 
 A `chat` span holds none: a request's body is its harness's wire, which the runner passes on unread. Each value is the
@@ -2017,6 +2017,14 @@ passes the binding's conformance cases (below) needs no change here.
   Unset, the saved settings, if any, hold again. A runner started on its own (`agentrun-serve runner`) reads them from its
   own environment, as it reads `ARCHIL_API_KEY`, so give it the same values.
 
+**Additional Archil accounts.** The settings above select the default account. To give the server and its runners
+another account, set `ARCHIL_API_KEY_<REGION>` on each of them. Use a region listed by `GET /v2/workspace/archil`,
+in uppercase with dashes changed to underscores. For example, a server with `AGENTRUN_ARCHIL_REGION=gcp-us-central1`
+uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
+region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
+environment keys. A missing regional key stops the operation. The default key is used only in the default region.
+Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
@@ -2917,10 +2925,27 @@ shape). A call node naming a tool the table cannot run that way is refused befor
 loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare name goes under `media/`), so `..`, an
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
-declared type and the path's extension agree (`media/card.png`, never `media/card`); any other type only to a path whose
+declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
 extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
+
+#### A workspace media program
+
+A backend can start a media program for a workspace without first creating an agent. On an API-only
+server check `features.inline_media_program` in `GET /v2/capabilities`. Send `POST /v2/runs/media`
+with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON fields:
+
+- `run_id` (a reserved UUIDv7), `input` (an object), `model_key` (the gateway key for this run)
+  and `max_cost_usd` (the run's spending cap).
+- `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
+  runs in the script jail. It can send selected files to fal.
+
+The server builds a fixed definition granting fal. Its internal reference and revision never appear in
+the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
+for any other run, including `GET /v2/runs/{id}/usage`. If the answer is lost, send the same request
+with `AgentRun-Replay-Only: true` and an empty object to look up the run without starting it again.
 
 #### fal on the model gateway
 
@@ -5571,7 +5596,11 @@ with its group or workspace, by its runner (a run whose tools run in the server'
 
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
-without `--apply` writes nothing and prints what it would do. On SQLite it adds the workspace columns first when a server
+without `--apply` writes nothing and prints what it would do. It never writes an agent the server owns: one whose
+external source is among the server's own (`SERVER_SOURCES`, the shared agents behind its in-process starts, such as a
+held computer's). Such an agent serves every workspace only while it is in none: one in none is skipped and stays
+there, and one a workspace already holds is named, since the server's own starts answer 404 until its workspace is
+cleared. Either exits 1, as a refused agent does. On SQLite it adds the workspace columns first when a server
 of this build has not yet opened the store. A store behind this build (on Postgres, below migration 0040) is refused with
 exit 2 and never migrated: start a server of this build once, then run it again.
 
@@ -7296,7 +7325,19 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
 - A field a meter does not use is null, and so is a name the record does not keep: never `""`.
 - A charge of unknown cost makes its line's `usd` null, with `so_far_usd` and `unpriced` beside it, never $0. `total`
   joins the lines by the rule `cost.usd` is, so `total.usd` is the run's `cost.usd`, with the same `so_far_usd`,
-  `unpriced` and `upper_bound` beside it; the `tools` lines sum to `cost.tools_usd`.
+  `unpriced` and `upper_bound` beside it; the `tools` lines sum to `cost.tools_usd`, with one exception. When an off-key
+  paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for
+  it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total`
+  follows it. `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount.
+  The runner's own check against the cap does not: it counts the runner's amount at the run's rate, so after a mismatch
+  the room it leaves can differ from what those fields show. Only acknowledgements written after this server records
+  mismatches are corrected.
+- For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
+  serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
+  figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:
+  the split's room is the cap, divided by the run's highest rate on a run with `limits.rates`, less `cost.usd`, never
+  below 0. A $10 cap at rate 2 with a $3 job leaves $2 for learning. Which of these a host bills depends on how it
+  meters the run: no single read decides every bill.
 - Learning is not on the lines. A learning run's end-of-run turn is this server's work for the agent, not the run's
   task, and `cost.usd` leaves it out too; its spend is `learning_usd` on the run read.
 - When the lines can change: only while the run works. A follow-up opens an ended run again (a trigger's often does),

@@ -16,6 +16,7 @@
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
 import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { consoleOf } from "./target.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -51,7 +52,7 @@ export const PI = {
   command: ["pi"],
   pathParams: [],
   summary: "EXPERIMENTAL: pi's TUI on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox",
-  route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi",
+  route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi, PATCH /runs/{run_id} (the TUI's /raise-cap)",
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its session as it was left"],
@@ -82,16 +83,19 @@ export const PI = {
     const up = { cli, target, io, runId, path, name: "pi", label: "pi session" };
     await paneUp(up);
 
-    // The run's end (a stop, a cancel, its cap) ends the TUI, which would only try to attach again. The wait for the
-    // session again (after a drop) can be first to find it, as the end it is.
-    let end;
-    const ended = new Promise((resolve) => (end = resolve));
-    const watch = setInterval(async () => {
-      const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
-      if (read?.answer && ENDED.has(read.answer.status)) end(read.answer.status);
-    }, WATCH_MS);
     // While the TUI draws, nothing of this CLI's goes to the terminal: what the wait says is the footer's.
     const quiet = { ...io, stderr: { write: () => true } };
+    // The run's end (a stop, a cancel, its cap) ends the TUI, which would only try to attach again. The wait for the
+    // session again (after a drop) can be first to find it, as the end it is. Each read goes to the TUI too
+    // (watchRun), which says a pause a person ends: the workspace out of credits, or the run's spend cap.
+    let end;
+    const ended = new Promise((resolve) => (end = resolve));
+    const watchers = [];
+    const watch = setInterval(async () => {
+      const read = await call(cli, target, quiet, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
+      if (read?.answer) for (const watcher of watchers) watcher(read.answer);
+      if (read?.answer && ENDED.has(read.answer.status)) end(read.answer.status);
+    }, WATCH_MS);
     const url = new URL(target.base.replace(/^http/, "ws"));
     url.pathname = path;
     const { runPiTui } = await tui;
@@ -102,6 +106,10 @@ export const PI = {
       open,
       waitUp: (say, signal) => paneUp({ ...up, io: quiet, say, patient: true, signal, ended: end }),
       ended,
+      watchRun: (watcher) => watchers.push(watcher),
+      // The TUI's /raise-cap, the person's own ask: the run's new cap (PATCH max_cost_usd), as runs raise-cap sends it.
+      raiseCap: (usd) => call(cli, target, quiet, "PATCH", `/runs/${encodeURIComponent(runId)}`, { max_cost_usd: usd }),
+      consoleUrl: consoleOf(target.base),
     });
     clearInterval(watch);
     // Said before the TUI drew, which cleared the screen: said again, now it is gone.
