@@ -32,7 +32,7 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
   }, [doc]);
   const change = (what: InputChange): boolean => {
     let result: EditResult | undefined;
-    try { result = editInput(doc, what); } catch (refused) {
+    try { result = editInput(doc, what, words); } catch (refused) {
       if (!(refused instanceof EditError)) throw refused;
       setError(refused.message);
       return false;

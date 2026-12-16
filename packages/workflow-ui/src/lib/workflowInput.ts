@@ -74,18 +74,18 @@ const replaced = (entries: Obj, name: string, put: (value: unknown) => [string, 
 
 /** The document after `change` to its input's fields, as setSchema writes it; undefined when it changes nothing. A name
  *  taken, one that is not letters, digits and "_", or an input the panel does not edit is refused with an EditError. */
-export function editInput(doc: WorkflowDocument, change: InputChange): EditResult | undefined {
-  const of = inputOf(doc);
-  if ("kind" in of) throw new EditError("FIELD_INVALID", "/input", of.kind === "none" ? "The workflow takes no input." : of.reason);
+export function editInput(doc: WorkflowDocument, change: InputChange, words = workflowLabels): EditResult | undefined {
+  const of = inputOf(doc, words);
+  if ("kind" in of) throw new EditError("FIELD_INVALID", "/input", of.kind === "none" ? words.noInputFields : of.reason);
   const { id, schema } = of;
   const properties = (schema.properties ?? {}) as Obj;
   const required = Array.isArray(schema.required) ? schema.required as unknown[] : undefined;
   const at = `/schemas/${id}/properties`;
   const fresh = (name: string) => {
-    if (!KEY_NAME.test(name) || isPrototypeName(name)) throw new EditError("NAME_INVALID", at, `A field's name takes letters, digits and "_": ${JSON.stringify(name)}`);
-    if (Object.hasOwn(properties, name)) throw new EditError("NAME_INVALID", at, `The input has a field ${name} already.`);
+    if (!KEY_NAME.test(name) || isPrototypeName(name)) throw new EditError("NAME_INVALID", at, format(words.invalidInputName, { name: JSON.stringify(name) }));
+    if (Object.hasOwn(properties, name)) throw new EditError("NAME_INVALID", at, format(words.inputExists, { name }));
   };
-  if (change.op !== "add" && !Object.hasOwn(properties, change.name)) throw new EditError("FIELD_INVALID", at, `The input has no field ${change.name}.`);
+  if (change.op !== "add" && !Object.hasOwn(properties, change.name)) throw new EditError("FIELD_INVALID", at, format(words.inputAbsent, { name: change.name }));
   const next: Obj = { ...schema };
   /** Each example, and the default, that is an object with `name`'s value given by `put`, or left out (undefined); a
    *  value not there yet is added last. */

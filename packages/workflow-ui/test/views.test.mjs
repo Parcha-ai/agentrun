@@ -134,3 +134,28 @@ test('translated item totals include failures and reviews', () => {
   assert.match(html, />1 Fallo</);
   assert.match(html, />1 Revisión</);
 });
+
+test('decision details localize the state caption, image receipt and probability hints', () => {
+  const path = '/root';
+  const d = {
+    node: path, status: 'answered', cost_usd: null, state: { text: 'Original' }, state_truncated: true,
+    images: [{ token: 'pic', ref: 'input.png' }], rule: { kind: 'pick', options: ['a','b','c','d','e','f'] },
+    answers: { choice: { type: 'choice', choice: 'a', probabilities: { a: 0.5, b: 0.1, c: 0.1, d: 0.1, e: 0.1, f: 0.1 } } },
+  };
+  const data = {
+    graph: { nodes: [{ path, kind: 'pick', label: 'choose' }] }, workflow: { root: { node: 'pick' } },
+    run: { status: 'done' }, nodes: { [path]: { status: 'done' } }, effects: [], decisions: [d],
+  };
+  const labels = { modelSaw: 'Seen', stateCut: 'Shortened', tokenLabel: 'Key', extraOptions: 'Others {count}', unknownCost: 'No price' };
+  const html = render(views.NodeDrawer, { data, selected: { path }, shared: true, labels });
+  for (const text of ['Seen Shortened', 'Original', 'Key', 'Others 1', 'No price']) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /What the model saw|cut at 64 KB|more options/);
+});
+
+test('the editor translates its syntax errors without replacing the source text', () => {
+  const text = '{"name": "first",}';
+  const labels = { objectComma: 'Extra separator', jsonIssue: 'Syntax: {message}' };
+  const html = render(views.WorkflowEditor, { text, labels, onText() {} });
+  assert.match(html, /Syntax: Extra separator/);
+  assert.doesNotMatch(html, /a trailing comma/);
+});

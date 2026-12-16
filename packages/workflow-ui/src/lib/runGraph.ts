@@ -102,8 +102,8 @@ export function headerStatus(status: string, graph: Pick<RunGraph["run"], "pause
 }
 
 /** Every node's meta, from the graph node when it carries it, else from the workflow. */
-export function metaOf(workflow: unknown, graph: WorkflowGraph): Record<string, NodeMeta> {
-  return Object.fromEntries(graph.nodes.map((n) => [n.path, nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>)]));
+export function metaOf(workflow: unknown, graph: WorkflowGraph, words = workflowLabels): Record<string, NodeMeta> {
+  return Object.fromEntries(graph.nodes.map((n) => [n.path, nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>, words)]));
 }
 
 const pct = (p: number) => (p >= 0.995 ? "1.00" : p.toFixed(2));
@@ -234,7 +234,7 @@ export function runMarks(g: RunGraph, selected: Selection, words = workflowLabel
   // What each node ran on (a model node's model and tier), for its card's kind line.
   const ran: Record<string, { model: string; tier?: string }> = {};
   for (const [path, n] of Object.entries(g.nodes)) if (n.model) ran[path] = { model: n.model, ...(n.tier ? { tier: n.tier } : {}) };
-  return { status, taken, items, fired, verdict, meta: metaOf(g.workflow, g.graph), selected, ...(Object.keys(ran).length ? { ran } : {}) };
+  return { status, taken, items, fired, verdict, meta: metaOf(g.workflow, g.graph, words), selected, ...(Object.keys(ran).length ? { ran } : {}) };
 }
 
 /** How an outcome reads, for a cell's colour only: words a workflow's branches commonly use. An outcome not listed here
@@ -303,9 +303,9 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
  *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
  *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected another item's failure), and for
  *  a call that was not cut. */
-export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
+export function stoppedBy(g: RunGraph, e: Effect, words = workflowLabels): string | undefined {
   if (e.status !== "stopped") return undefined;
-  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `item ${index + 1}${label ? ` (${label})` : ""}`; };
+  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `${words.item.toLowerCase()} ${index + 1}${label ? ` (${label})` : ""}`; };
   const mapOf = (node: string | null) => (node ? g.graph.nodes.find((n) => n.kind === "map" && node.startsWith(`${n.path}/body`))?.path : undefined);
   // A map that collects its items' failures (`onItemFailure: "collect"`) runs its other items on: none of its failures
   // stopped anything.
@@ -325,7 +325,7 @@ export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
     .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && mine !== undefined && itemRun(x) === mine); });
   if (!failed) return undefined;
   const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
-  return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
+  return `"${label}"${failed.item !== null ? ` ${format(words.onItem, { number: failed.item + 1 })}` : ""}`;
 }
 
 /** Counts of a map's items by state. */

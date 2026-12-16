@@ -181,7 +181,7 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
   const ran = ctx.marks.ran?.[node.path];
   const name = kindLabel(ctx.words, node.kind).toLowerCase();
   const kind = (ran && !meta?.decision ? kindWithModel(name, ran, ctx.words) : name) + (mcp ? ` · ${format(ctx.words.onServer, mcp)}` : meta?.tool ? ` · ${meta.tool}` : node.via ? ` · ${node.via}` : "") + (meta?.decision && nq ? ` · ${nq} ${nq === 1 ? ctx.words.question : ctx.words.questions}` : "");
-  const badges = [meta?.images?.length ? "IMG" : "", meta?.web ? "WEB" : "", mcp ? "MCP" : ""].filter(Boolean);
+  const badges = [meta?.images?.length ? ctx.words.imageBadge : "", meta?.web ? ctx.words.webBadge : "", mcp ? ctx.words.mcpBadge : ""].filter(Boolean);
   const badgeW = badges.reduce((s, b) => s + tagWidth(b) + 4, 0);
   ctx.cards[node.path] = { x, y, w: W, h };
   if (l.selected) g.appendChild(el("rect", { x: x - 4, y: y - 4, width: W + 8, height: h + 8, class: "sel" }));

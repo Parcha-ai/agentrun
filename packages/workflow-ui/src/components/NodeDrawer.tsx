@@ -85,7 +85,7 @@ function Drawer({ data, selected, onSelect, onClose, readFile, shared = false }:
           : <>
               {node.kind === "parallel" && <Jury data={data} path={node.path} onSelect={onSelect} />}
               {decisionsHere.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={setZoom} shared={shared} />)}
-              {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} sibling={stoppedBy(data, e)} />)}
+              {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} sibling={stoppedBy(data, e, words)} />)}
               {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={shownState(run?.status, held)} meta={meta} />}
             </>}
         <Definition workflow={data.workflow} path={node.path} kind={node.kind} />
@@ -133,7 +133,7 @@ function ItemTable({ data, mapPath, onSelect, held }: { data: RunGraph; mapPath:
                   {o.outcome ? <><span className={cn("font-semibold", TONE_TEXT[o.tone ?? ""])}>{o.outcome}</span>{o.p !== undefined && <span className="ml-2 tabular-nums text-muted-foreground">{p2(o.p)}</span>}</>
                     : ds.map((d) => verdictOf(d, words)).filter(Boolean).join(", ") || <span className="text-muted-foreground">—</span>}
                 </td>
-                <td className="border-b py-1.5 text-right tabular-nums">{cost === undefined ? <span className="text-muted-foreground">—</span> : usd(cost)}</td>
+                <td className="border-b py-1.5 text-right tabular-nums">{cost === undefined ? <span className="text-muted-foreground">—</span> : cost === null ? words.unknownCost : usd(cost)}</td>
               </tr>
             );
           })}
@@ -208,7 +208,7 @@ function Jury({ data, path, onSelect }: { data: RunGraph; path: string; onSelect
       <dl className="grid grid-cols-3 border-t font-mono text-small">
         <div className="border-r px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.meanYes}</dt><dd className="font-semibold tabular-nums">{p2(mean)}</dd></div>
         <div className="border-r px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.spread}</dt><dd className={cn("font-semibold tabular-nums", spread > 0.3 && "text-warning-text")}>{p2(spread)}</dd></div>
-        <div className="px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.cost}</dt><dd className="tabular-nums">{usd(votes.some((v) => v.d.cost_usd === null) ? null : votes.reduce((a, v) => a + (v.d.cost_usd ?? 0), 0))}</dd></div>
+        <div className="px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.cost}</dt><dd className="tabular-nums">{votes.some((v) => v.d.cost_usd === null) ? words.unknownCost : usd(votes.reduce((a, v) => a + (v.d.cost_usd ?? 0), 0))}</dd></div>
       </dl>
     </section>
   );
@@ -227,7 +227,7 @@ function ItemDetail({ data, mapPath, index, status, readFile, zoom, shared = fal
       {records.map(({ n, ds, es }) => (ds.length || es.length) ? (
         <div key={n.path} className="space-y-3">
           <p className="caps text-label text-muted-foreground">{n.label}</p>
-          {es.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={zoom} compact shared={shared} sibling={stoppedBy(data, e)} />)}
+          {es.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={zoom} compact shared={shared} sibling={stoppedBy(data, e, words)} />)}
           {ds.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={zoom} shared={shared} />)}
         </div>
       ) : null)}
@@ -241,11 +241,12 @@ const pct = (p: number) => `${Math.round(p * 100)}%`;
 const p2 = (p: number) => p.toFixed(2);
 
 function Bar({ p, strong, tick, tone = "fg" }: { p: number; strong?: boolean; tick?: number; tone?: "fg" | "success" | "warning" | "muted" }) {
+  const words = useLabels();
   const fill = { fg: "bg-foreground", success: "bg-success", warning: "bg-warning", muted: "bg-muted-foreground/50" }[tone];
   return (
     <span className="relative block h-2 flex-1 bg-muted">
       <span className={cn("absolute inset-y-0 left-0 transition-[width] duration-slow", strong ? fill : "bg-muted-foreground/45")} style={{ width: pct(Math.max(0, Math.min(1, p))) }} />
-      {tick !== undefined && <span className="absolute -inset-y-1 w-px bg-primary" style={{ left: pct(tick) }} title={`threshold ${p2(tick)}`} />}
+      {tick !== undefined && <span className="absolute -inset-y-1 w-px bg-primary" style={{ left: pct(tick) }} title={format(words.thresholdTitle, { value: p2(tick) })} />}
     </span>
   );
 }
@@ -281,7 +282,7 @@ function AnswerRows({ id, q, a, rule }: { id: string; q?: Question; a?: Answer; 
                 </div>
               );
             })}
-            {rule?.kind === "pick" && Object.keys(a.probabilities).length > 5 && <p className="font-mono text-label text-muted-foreground">{Object.keys(a.probabilities).length - 5} more options, each less likely</p>}
+            {rule?.kind === "pick" && Object.keys(a.probabilities).length > 5 && <p className="font-mono text-label text-muted-foreground">{format(words.extraOptions, { count: Object.keys(a.probabilities).length - 5 })}</p>}
           </div>
         )}
     </div>
@@ -329,7 +330,7 @@ export function VerdictCard({ d, readFile, zoom, shared = false }: { d: Decision
       </header>
       <dl className="grid grid-cols-[minmax(0,1fr)_100px_92px] border-b font-mono text-small">
         <div className="border-r px-4 py-2"><dt className="caps text-micro text-muted-foreground">{Object.keys(d.answers ?? {}).length > 1 && d.rule?.kind !== "route" ? words.leastSure : words.verdict}</dt><dd className="break-words font-semibold">{verdictOf(d, words) ?? "—"}</dd></div>
-        <div className="border-r px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.cost}</dt><dd className="tabular-nums" title={d.cost_basis ?? undefined}>{usd(d.cost_usd)}</dd></div>
+        <div className="border-r px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.cost}</dt><dd className="tabular-nums" title={d.cost_basis ?? undefined}>{d.cost_usd == null ? words.unknownCost : usd(d.cost_usd)}</dd></div>
         <div className="px-4 py-2"><dt className="caps text-micro text-muted-foreground">{words.latency}</dt><dd className="tabular-nums">{ms(d.latency_ms)}</dd></div>
       </dl>
       {d.error && <p className={cn("border-b px-4 py-2.5 font-mono text-small", d.status === "cancelled" ? "text-warning-text" : "text-destructive-text")}>{d.error}</p>}
@@ -344,10 +345,10 @@ export function VerdictCard({ d, readFile, zoom, shared = false }: { d: Decision
               </button>}
               <figcaption className="min-w-0 flex-1 space-y-1.5 font-mono text-label">
                 <p className="caps text-micro text-muted-foreground">{words.modelSaw}</p>
-                <p><span className="text-muted-foreground">token </span>{img.token}</p>
+                <p><span className="text-muted-foreground">{words.tokenLabel} </span>{img.token}</p>
                 <p className="break-all"><span className="text-muted-foreground">{words.page.toLowerCase()} </span>{img.ref}</p>
-                {img.sha256 && <p className="break-all" title={img.sha256}><span className="text-muted-foreground">sha256 </span>{img.sha256.slice(0, 16)}…</p>}
-                {(img.mime || img.bytes) && <p className="text-muted-foreground">{[img.mime, img.bytes ? `${Math.round(img.bytes / 1024)} KB` : null].filter(Boolean).join(" · ")}</p>}
+                {img.sha256 && <p className="break-all" title={img.sha256}><span className="text-muted-foreground">{words.hashLabel} </span>{img.sha256.slice(0, 16)}…</p>}
+                {(img.mime || img.bytes) && <p className="text-muted-foreground">{[img.mime, img.bytes ? format(words.fileSize, { count: Math.round(img.bytes / 1024) }) : null].filter(Boolean).join(" · ")}</p>}
               </figcaption>
             </figure>
           ))}
@@ -362,7 +363,7 @@ export function VerdictCard({ d, readFile, zoom, shared = false }: { d: Decision
       {d.state != null && (
         <details className="group border-t">
           <summary className="caps flex cursor-pointer list-none items-center gap-1.5 px-4 py-2.5 text-label text-muted-foreground hover:text-foreground">
-            <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> What the model saw{d.state_truncated ? " (cut at 64 KB)" : ""}
+            <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> {words.modelSaw}{d.state_truncated ? ` ${words.stateCut}` : ""}
           </summary>
           <Pre value={d.state} />
         </details>
@@ -403,7 +404,10 @@ function Citations({ evidence }: { evidence: Evidence[] }) {
 /** A tool as a person reads it: an MCP server's (`mcp:<server>/<tool>`) as "<tool> on <server>", any other by its name. */
 const toolName = (tool: string, words: Labels) => { const m = mcpCallTool(tool); return m ? format(words.onServer, m) : tool; };
 /** The mark beside an MCP server's tool, as the graph's card badges it. */
-const McpMark = () => <Chip tone="muted" title={useLabels().mcpHint}><span data-mcp>MCP</span></Chip>;
+function McpMark() {
+  const words = useLabels();
+  return <Chip tone="muted" title={words.mcpHint}><span data-mcp>{words.mcpBadge}</span></Chip>;
+}
 
 /** A tool call: its input, and its output (a rendered page shows as its image). */
 /** `sibling`: what failed beside a cut call, as the graph knows it (stoppedBy), said as why it stopped. */

@@ -74,8 +74,8 @@ function schemaOfName(doc: WorkflowDocument, scope: string, name: string, from: 
 
 /** A property name a path can hold: the placeholder grammar's characters, no `.`, which would read two keys. */
 const PART = /^[A-Za-z0-9_$]+$/;
-const typeWords = (schema: Record<string, unknown>): string | undefined =>
-  typeof schema.type === "string" ? schema.type : Array.isArray(schema.type) ? schema.type.join(" or ") : undefined;
+const typeWords = (schema: Record<string, unknown>, or: string): string | undefined =>
+  typeof schema.type === "string" ? schema.type : Array.isArray(schema.type) ? schema.type.join(` ${or} `) : undefined;
 /** `schema` with its `$ref`s followed, as a workflow's schema writes one (`#/definitions/<id>`): an inline definition of
  *  the schema it is in (`root`), else a schema of its workflow (`catalog`). */
 function followed(schema: unknown, root: unknown, catalog: Record<string, unknown>): unknown {
@@ -89,7 +89,7 @@ function followed(schema: unknown, root: unknown, catalog: Record<string, unknow
 }
 /** The paths into a value of `schema` its schema lists, each with its type's words: an object's properties, and a list's
  *  first item (`.0`), then the paths into each, to DEPTH segments and at most `budget.left` paths. */
-function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unknown>, budget: { left: number }, depth = 0): { path: string; type?: string }[] {
+function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unknown>, budget: { left: number }, or: string, depth = 0): { path: string; type?: string }[] {
   const here = followed(schema, root, catalog);
   if (!isObject(here) || depth >= DEPTH) return [];
   const out: { path: string; type?: string }[] = [];
@@ -98,9 +98,9 @@ function pathsInto(schema: unknown, root: unknown, catalog: Record<string, unkno
     if (budget.left <= 0) break;
     budget.left -= 1;
     const resolved = followed(sub, root, catalog);
-    const type = isObject(resolved) ? typeWords(resolved) : undefined;
+    const type = isObject(resolved) ? typeWords(resolved, or) : undefined;
     out.push({ path: part, ...(type ? { type } : {}) });
-    for (const inner of pathsInto(resolved, root, catalog, budget, depth + 1)) out.push({ ...inner, path: `${part}.${inner.path}` });
+    for (const inner of pathsInto(resolved, root, catalog, budget, or, depth + 1)) out.push({ ...inner, path: `${part}.${inner.path}` });
   }
   return out;
 }
@@ -129,7 +129,7 @@ export function completions(doc: WorkflowDocument, path: string, field: string, 
     const typed = schemaOfName(doc, scope, name, writer);
     if (!typed) continue;
     const said = saidOf(doc, name, writer, words);
-    for (const { path: into, type } of pathsInto(typed.schema, typed.schema, typed.catalog, { left: PATHS })) {
+    for (const { path: into, type } of pathsInto(typed.schema, typed.schema, typed.catalog, { left: PATHS }, words.or)) {
       const full = `${name}.${into}`;
       if (full.startsWith(prefix) && !out.has(full)) out.set(full, { name: full, from: type ? format(words.typeInSource, { type, source: said }) : format(words.inSource, { source: said }) });
     }
