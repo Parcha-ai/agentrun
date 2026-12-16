@@ -143,7 +143,7 @@ export interface RunTools {
    *  own model key, whose gateway bills it (ModelRequest.paid.on_model_key). `least`: the least it may be sent at
    *  and why (ModelRequest.paid.least): a price the cap does not hold is held at what is left when that holds the least;
    *  the admission's `fitUsd` says what was held, and the caller sends no more than that buys. */
-  admit(request: { readonly id: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly pendingEstimate?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
+  admit(request: { readonly id: string; readonly ledgerId?: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly pendingEstimate?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null>;
@@ -240,7 +240,22 @@ export function runCap(options: RunCapOptions): RunCap {
   // settles, so with only such steps beside the ones that stay, the refusal is the rule's own.
   const roomOf = async (request: Parameters<BeforeRequest>[0], refused: Refusal, rule: BeforeRequest, turn?: TurnBudget): Promise<Refusal> => {
     if (refused.forGood !== false || !refused.figures || !request.inFlight.some((flight) => !flight.stays && flight.holdUsd !== 0)) return refused;
-    const alone = await rule({ ...request, inFlight: request.inFlight.filter((flight) => flight.stays) });
+    // Remove the same requests from both views for this hypothetical check
+    // only. A subsequent admission reads a fresh cut after settlement.
+    const inFlight = request.inFlight.filter(flight => flight.stays);
+    let without = rule;
+    if (turn?.heldByFlight) {
+      const pending = { ...turn.heldByFlight };
+      let released = 0;
+      for (const flight of request.inFlight) {
+        const id = flight.usageId;
+        if (flight.stays || !id || !Object.hasOwn(pending, id)) continue;
+        released += pending[id]!;
+        delete pending[id];
+      }
+      without = makeRule({ ...turn, heldUsd: Math.max(0, turn.heldUsd - released), heldByFlight: pending });
+    }
+    const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
     const capUsd = options.capUsd() ?? turn?.guardUsd;
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
@@ -314,7 +329,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
   const refsOf = () => (refs ??= writer.read().then((records) => new Set(records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data as { ref?: unknown } | undefined)?.ref).filter((ref): ref is string => typeof ref === "string"))));
   const book = (request: Parameters<RunTools["admit"]>[0]) =>
     // A hold that is no figure (an unpriced browser provider's) goes to the rule as given, which refuses it for good.
-    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.reserve ? { reserve: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
+    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.reserve ? { reserve: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
   return {
     admit: async (request) => {
       // With a run cap, runBooking waits just before reading all sessions.

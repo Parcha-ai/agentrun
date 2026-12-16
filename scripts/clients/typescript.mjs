@@ -163,11 +163,28 @@ export function clientText(ops, map, commandOf) {
     // An operation that shipped as (path parameters, options) before it had parameters: its second argument may still be
     // the options, told apart by naming none of its parameters (paramsOrOptions, emitted once below).
     const late = op.optionsSecond;
-    if (late && (op.body || download || rawBody || !params.length || params.some((p) => p.required) || params.some((p) => OPTION_KEYS.includes(p.name)))) {
-      throw new Error(`${id} is x-agentrun-options-second, which takes no body, no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);
+    const names = params.map(p => p.name);
+    const bodyFields = Object.keys(op.body?.type?.properties ?? {});
+    if (late && op.body && (op.body.required || !bodyFields.length || bodyFields.some(field => [...names, ...OPTION_KEYS].includes(field)))) {
+      throw new Error(`${id} needs an optional object body distinct from its parameters and options`);
+    }
+    if (late && (download || rawBody || !params.length || params.some((p) => p.required) || params.some((p) => OPTION_KEYS.includes(p.name)))) {
+      throw new Error(`${id} is x-agentrun-options-second, which takes no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);
     }
     if (late) optionsSecond = true;
-    const method = late
+    // Keep both shipped signatures while allowing an optional JSON body before the parameters.
+    const method = late && op.body
+      ? [
+          `      /** ${doc(op.summary)} (${route}). Omit the body for ordinary workflow control. */`,
+          `      ${key(name)}: (${pathParams.map(p => `${argName(p)}: string`).join(', ')}, ...args: [params?: ${P}Params | RequestOptions, options?: RequestOptions] | [body: ${P}Body, params?: ${P}Params, options?: RequestOptions]): Promise<${result}> => {`,
+          `        const [first, second, third] = args;`,
+          `        if (first && Object.keys(first).some(k => ${JSON.stringify(bodyFields)}.includes(k))) {`,
+          `          return call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], first, second, third);`,
+          `        }`,
+          `        return call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], undefined, ...paramsOrOptions(first as ${P}Params | RequestOptions | undefined, second as RequestOptions | undefined, ${JSON.stringify(names)}));`,
+          `      },`,
+        ].join('\n')
+      : late
       ? [
           `      /** ${doc(op.summary)} (${route}). Its second argument may be the options, as it was before it took parameters. */`,
           `      ${key(name)}: (${pathParams.map((p) => `${argName(p)}: string`).join(', ')}, params?: ${P}Params | RequestOptions, options?: RequestOptions): Promise<${result}> => call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], undefined, ...paramsOrOptions(params, options, ${JSON.stringify(params.map((p) => p.name))})),`,

@@ -1067,7 +1067,10 @@ __all__ = [
     "OpenHeldComputerPortBody",
     "OpenHeldComputerPortResponse",
     "OpenHeldComputerPortResponseAuth",
+    "PauseRunBody",
     "PauseRunResponse",
+    "PauseRunResponseObject1",
+    "PauseRunResponseObject2",
     "PersonAction",
     "PollRemoteConnectorBody",
     "PollRemoteConnectorBodyActiveItem",
@@ -1194,7 +1197,12 @@ __all__ = [
     "RestoreSuggestionResponseIntegration",
     "RestoreSuggestionResponseIntegrationCallSite",
     "RestoreSuggestionResponseScan",
+    "ResumeRunBody",
     "ResumeRunResponse",
+    "ResumeRunResponseObject1",
+    "ResumeRunResponseObject2",
+    "ResumeRunResponseObject2HostScope",
+    "ResumeRunResponseObject2TurnBudget",
     "ReviewSourceProjectBody",
     "ReviewSourceProjectBodyReceiptsItem1",
     "ReviewSourceProjectBodyReceiptsItem2",
@@ -10227,10 +10235,24 @@ class MessageResult(TypedDict):
     poll_after_ms: int
 
 
-class PauseRunResponse(TypedDict):
+class PauseRunBody(TypedDict):
+    expected_turn_id: str
+    stop_id: str
+
+
+PauseRunResponse: TypeAlias = "PauseRunResponseObject1 | PauseRunResponseObject2"
+
+
+class PauseRunResponseObject1(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class PauseRunResponseObject2(TypedDict):
+    run_id: str
+    pause_id: str
+    paused: Literal[True]
 
 
 class RaiseRunCapBody(TypedDict, total=False):
@@ -10279,10 +10301,43 @@ class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class ResumeRunResponse(TypedDict):
+class ResumeRunBody(TypedDict):
+    expected_turn_id: str
+    pause_id: str
+
+
+ResumeRunResponse: TypeAlias = "ResumeRunResponseObject1 | ResumeRunResponseObject2"
+
+
+class ResumeRunResponseObject1(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class ResumeRunResponseObject2(TypedDict):
+    run_id: str
+    resumed: bool
+    status: Literal["queued", "input_required"]
+    state: Literal["working", "waiting"]
+    host_scope: ResumeRunResponseObject2HostScope
+    turn_budget: ResumeRunResponseObject2TurnBudget
+
+
+class ResumeRunResponseObject2HostScope(TypedDict):
+    source: str
+    kind: str
+    id: str
+    version: str
+
+
+class ResumeRunResponseObject2TurnBudget(TypedDict):
+    turn_id: str
+    baseline_sequence: int
+    usage_sequence: int
+    turn_spent_micros: int
+    guard_remaining_micros: int
+    cap_remaining_micros: int | None
 
 
 class ListRunRolloutsResponse(TypedDict):
@@ -15001,10 +15056,10 @@ OPERATIONS: dict[str, Operation] = {
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "sendMessage": Operation(method="POST", path="/runs/{run_id}/messages", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
-    "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15861,9 +15916,9 @@ class RunsResource(Group):
         """Send the run a message (POST /runs/{run_id}/messages)."""
         return self._call("sendMessage", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def pause(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> PauseRunResponse:
-        """Pause a workflow run (POST /runs/{run_id}/pause)."""
-        return self._call("pauseRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+    def pause(self, run_id: str, body: PauseRunBody | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> PauseRunResponse:
+        """Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause)."""
+        return self._call("pauseRun", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def raise_cap(self, run_id: str, body: RaiseRunCapBody, *, timeout: float | None = None) -> RaiseRunCapResponse:
         """Raise a run's spend cap (PATCH /runs/{run_id})."""
@@ -15877,9 +15932,9 @@ class RunsResource(Group):
         """One file's raw bytes (GET /runs/{run_id}/files/{path})."""
         return self._call("readRunFile", (run_id, path), None, {"download": download, "Range": range, "cut": cut}, timeout=timeout, stream=stream)
 
-    def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
-        """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
-        return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+    def resume(self, run_id: str, body: ResumeRunBody | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
+        """Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume)."""
+        return self._call("resumeRun", (run_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def rollouts(self, run_id: str, *, after: str | None = None, limit: int | None = None, timeout: float | None = None) -> ListRunRolloutsResponse:
         """EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts)."""

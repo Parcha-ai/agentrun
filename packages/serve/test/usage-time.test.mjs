@@ -111,9 +111,9 @@ function driver() {
     runAttempts: { forRun: async () => history.attempts },
     computerIntervals: { forRun: async () => [{ ...open, endedAt: epoch === 1 ? null : now }] },
     commands: async () => [],
-    readJournal: () => ({ conversation: async () => ({ id: 1 }), scanEntries: async () => ({ items: [browser] }), close: async () => {} }),
     snapshot: fn => fn(store),
     usageSnapshots: {
+      prepareBrowser: async () => {}, pendingTime: async () => undefined, browserEntries: async () => [browser],
       head: async () => ({ turnId: "a", sequence }),
       turns: async () => history.turns,
       async recordTimeSample(sample) {
@@ -204,6 +204,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 test("a parked browser and computer stay discoverable through restart, until each closes", async t => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, env);
   const { store, file, clock } = await storeOn(t);
   const runId = "example";
   await agentWithRevision(store);
@@ -356,4 +358,88 @@ test("a released-resource poll runs on its own timer, independently of claim dea
   await runner.close();
   releasedTimeTimer.advance(5000);
   assert.equal(polls, 1);
+});
+
+async function measuring(t) {
+  const { store, file, clock } = await storeOn(t);
+  const runId = open.runId;
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  const journal = store.journal(claim);
+  const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
+  return { store, file, clock, runId, claim, journal, entry };
+}
+
+for (const source of ["browser_time", "compute_time"]) test(`a failed final ${source} write is retried after restart`, async t => {
+  const { store, clock, runId, file, claim, journal, entry } = await measuring(t);
+  const browserRun = source === "browser_time";
+  if (browserRun) await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, await entry(BROWSER_SESSION_OPEN, { ...browser.data, opened_at: clock.now }),
+  ], BACKGROUND_CONTEXT);
+  else await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
+  clock.now += 5000;
+  const save = store.usageSnapshots.recordTimeSample;
+  store.usageSnapshots.recordTimeSample = async sample => {
+    if (sample.source === source) throw new Error("sample failed");
+    return save(sample);
+  };
+  if (browserRun) await commitWrites(journal, [await entry(BROWSER_SESSION_ENDED,
+    { tag: "session", provider: "sample", ended_at: new Date(clock.now).toISOString() })], BACKGROUND_CONTEXT);
+  else await store.computerIntervals.ended("sample", "test", clock.now);
+  await store.release(claim, { state: "parked" });
+  await store.close();
+  const next = (await storeOn(t, { clock, file })).store;
+  const epoch = (await next.runs.get(runId)).epoch;
+  assert.deepEqual(await next.runs.timeSources(), [{ runId, epoch }]);
+  clock.now += 5000;
+  await sampleTime(next, runId, () => clock.now, env, epoch);
+  const { cut } = await next.usageSnapshots.latest(runId, clock.now);
+  assert.equal(cut.lines.find(l => browserRun ? l.meter === source : l.resource === "vcpu").quantity, browserRun ? "5" : "10");
+  assert.deepEqual(await next.runs.timeSources(), []);
+});
+
+test("browser sampling never decodes unrelated root output", async t => {
+  const { store, clock, runId, claim, journal, entry } = await measuring(t);
+  const unrelated = await entry("output", { text: "unrelated-root-output" });
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, unrelated, await entry(BROWSER_CHARGED, charge.data)], BACKGROUND_CONTEXT);
+  const parse = JSON.parse;
+  t.mock.method(JSON, "parse", (text, ...args) => {
+    if (String(text).includes("unrelated-root-output")) assert.fail("decoded unrelated output");
+    return parse(text, ...args);
+  });
+  await sampleTime(store, runId, () => clock.now, env, claim.epoch);
+  const { cut } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.equal(cut.lines.find(l => l.meter === "browser_time").providerMicros, 300);
+});
+
+test("an older observation cannot clear the retry of a second concurrent close", async t => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, env);
+  const { store, clock, runId, claim } = await measuring(t);
+  for (const providerId of ["one", "two"]) {
+    await store.computerIntervals.opened({ ...open, providerId, kind: "sandbox", startedAt: clock.now });
+  }
+  clock.now += 5000;
+  const usage = store.usageSnapshots, save = usage.recordTimeSample;
+  let second = false;
+  usage.recordTimeSample = async (sample, token) => {
+    if (sample.source === "compute_time") {
+      if (second) throw new Error("second write failed");
+      second = true;
+      await store.computerIntervals.ended("sample", "two", clock.now);
+    }
+    return save(sample, token);
+  };
+  await store.computerIntervals.ended("sample", "one", clock.now);
+  usage.recordTimeSample = save;
+  await store.release(claim, { state: "parked" });
+  assert.equal((await store.runs.timeSources()).length, 1);
+  await sampleTime(store, runId, () => clock.now, env);
+  assert.deepEqual(await store.runs.timeSources(), []);
+  const { cut } = await usage.latest(runId, clock.now);
+  assert.equal(cut.lines.find(l => l.resource === "vcpu").open_computers, 0);
 });

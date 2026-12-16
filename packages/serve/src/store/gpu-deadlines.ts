@@ -29,11 +29,25 @@ type Alarm = { id: string; at: number };
 type Saved = Alarm & {
   releasedAt?: number;
   turnId: string; claimEpoch: number; sequence: number; revision: number;
-  resources: Resource[]; candidate?: Candidate & { admissionId: string; providerId?: string }; state: "pending" | "armed" | "released" | "ready";
+  resources: Resource[]; candidate?: Candidate & { admissionId: string; providerId?: string; startedAt?: number }; state: "pending" | "armed" | "released" | "ready";
 };
 type Result = { alarm?: Alarm; request?: GpuRoomRequest; released?: true; allowed?: boolean; legacy?: true };
 type Update = { request: GpuRoomRequest; room: GpuRoomReading };
 type Start = ReturnType<typeof releaseStart>;
+
+// The interval writer is best effort. Until it records this computer, its
+// successful create is the only durable handle for a verified release.
+export async function unrecordedGpu(tx: Tx, runId: string) {
+  const row = await tx.get<{ value: string; updated_at: number }>(
+    "SELECT value, updated_at FROM settings WHERE key = ?", prefix + runId);
+  const created: Saved["candidate"] = row && JSON.parse(row.value).candidate;
+  if (!row || !created?.providerId) return;
+  // Even a closed interval takes precedence. Never reopen a proven end.
+  if (await tx.get("SELECT 1 FROM computer_intervals WHERE provider = ? AND provider_id = ? AND run_id = ?",
+    created.provider, created.providerId, runId)) return;
+  return { provider: created.provider, id: created.providerId, kind: created.type,
+    startedAt: created.startedAt ?? Number(row.updated_at) };
+}
 
 async function active(tx: Tx, runId: string) {
   const rows = await tx.all<{ provider: string; provider_id: string; started_at: number; gpu_type: string | null; gpu_count: number | null }>(
@@ -87,14 +101,14 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     const { enqueueRelease } = await import("./balance-control.js");
     if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew)) return {};
     // If a create was interrupted before an interval opened, keep its class for
-    // the next admission check. Only actual intervals enter the release command.
+    // the next admission check. Never send the request ID to the provider.
     const targets = deadline.candidate ? [...deadline.resources, requested(deadline.candidate)] : deadline.resources;
     await write({ ...deadline, resources: targets, candidate: undefined, state: "released", sequence, releasedAt: at });
     return { released: true };
   };
   // A committed create consumes room before the provider replies. Until its
   // interval appears, no second candidate may spend against that generation.
-  if (saved?.candidate && (!sameOwner || at >= saved.at)) {
+  if (saved?.candidate && (!sameOwner || at >= saved.at || row.ended_at !== null || missingUsage)) {
     return release({ ...saved, turnId, claimEpoch, resources, candidate: arrived ? undefined : saved.candidate });
   }
   const replacement = !resources.length && !candidate && (saved?.state === "released" || saved?.state === "ready");
@@ -157,6 +171,8 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
       at: saved.state === "released" || saved.state === "ready" ? Infinity : saved.at },
   });
   if (!decision.changed || decision.at === undefined) return retained;
+  // A complete cut can still omit the time of an unrecorded paid start.
+  if (pending?.providerId && saved && decision.at > saved.at) return retained;
   const id = randomUUID();
   const next: Saved = { turnId, claimEpoch, id, sequence, revision: room.room_revision,
     resources: replacement ? saved!.resources : resources, releasedAt: replacement ? saved!.releasedAt : undefined,
@@ -178,7 +194,10 @@ export function gpuDeadlines(db: StoreConnection, now: () => number) {
       if (!row) return;
       const saved: Saved = JSON.parse(row.value);
       if (saved.candidate?.admissionId !== id || saved.candidate.providerId) return;
-      if (providerId !== null) saved.candidate.providerId = providerId;
+      if (providerId !== null) {
+        saved.candidate.providerId = providerId;
+        saved.candidate.startedAt = now();
+      }
       else if (saved.resources.length) delete saved.candidate;
       else { await tx.run("DELETE FROM settings WHERE key = ?", key); return; }
       await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify(saved), key);

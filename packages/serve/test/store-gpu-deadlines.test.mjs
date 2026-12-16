@@ -6,6 +6,7 @@ import { raw } from "./store-target.mjs";
 import { gpuDeadline, gpuDecision } from "../dist/gpu-room.js";
 import { gpuGuard, watchGpuDeadlines } from "../dist/gpu-deadline.js";
 import { releasePending, releaseStart } from "../dist/balance-release.js";
+import { intervalWrites } from "../dist/workspace/computer-intervals.js";
 
 const runId = "run-1";
 const scope = { source: "example", kind: "session", id: "one", version: "1" };
@@ -385,6 +386,64 @@ for (const replace of [false, true]) test("late success is released once after "
   }, timer);
   assert.deepEqual(calls, ["late"]);
   assert.equal((await store.computerIntervals.forRun(runId))[0].endedAt, clock.now);
+});
+
+for (const ended of [false, true]) test("a missing interval cannot hide a paid GPU at " + (ended ? "run end" : "expiry"), async t => {
+  const { store, claim, watch, clock, timer, commands, host, observe } = await setup(t, { count: 0 });
+  const watcher = await watch();
+  const provider = gpuGuard({ create: async () => ({ ok: true, value: { id: "paid" } }) }, store, claim, "example");
+  const result = await provider.create({ gpu: { type: "h100", count: 1 } }, { requestId: "request" });
+  const warnings = [];
+  const writes = intervalWrites({ computerIntervals: { async opened() { throw new Error("write failed"); } } },
+    line => warnings.push(line), timer.now);
+  await writes.opened("example", result.value.id, runId, "sandbox", { gpuType: "h100", gpuCount: 1 });
+  assert.match(warnings[0], /write failed/);
+  assert.deepEqual(await store.computerIntervals.forRun(runId), []);
+  await watcher.stop();
+  const purge = () => store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+  if (ended) {
+    await store.runs.update(claim, { state: "ended", costUsd: 0 });
+    await assert.rejects(purge(), /pending provider releases/);
+  } else {
+    await observe();
+    host.readRoom = async request => reading(request, 1000000);
+  }
+  await watch();
+  if (!ended) {
+    await timer.advance(53999);
+    assert.deepEqual(await commands(), []);
+    await timer.advance(1);
+    await store.release(claim);
+  }
+  assert.deepEqual(await commands(), ["resource_release"]);
+  const calls = [];
+  const release = async ({ resource }) => {
+    calls.push(resource);
+    if (calls.length > 1) return { resource, billingStoppedAt: clock.now };
+  };
+  await releasePending(store, release, timer);
+  if (ended) await assert.rejects(purge(), /pending provider releases/);
+  await releasePending(store, release, timer);
+  await releasePending(store, release, timer);
+  assert.deepEqual(calls, Array(2).fill({ provider: "example", id: "paid", kind: "h100", startedAt: T0 }));
+  if (ended) await purge();
+});
+
+for (const closed of [false, true]) test("a recorded " + (closed ? "closed" : "open") + " interval takes precedence over the create", async t => {
+  const { store, claim, clock, timer, open, watch } = await setup(t, { count: 0 });
+  await watch();
+  const provider = gpuGuard({ create: async () => ({ ok: true, value: { id: "paid" } }) }, store, claim, "example");
+  const result = await provider.create({ gpu: { type: "h100", count: 1 } }, { requestId: "request" });
+  clock.now += 500;
+  await open(result.value.id);
+  if (closed) await store.computerIntervals.ended("example", result.value.id, clock.now);
+  await timer.advance(53500);
+  const calls = [];
+  await releasePending(store, async ({ resource }) => {
+    calls.push(resource);
+    return { resource, billingStoppedAt: clock.now };
+  }, timer);
+  assert.deepEqual(calls, closed ? [] : [{ provider: "example", id: "paid", kind: "h100", startedAt: T0 + 500 }]);
 });
 
 test("a surviving GPU keeps the shared deadline when a peer closes", async t => {

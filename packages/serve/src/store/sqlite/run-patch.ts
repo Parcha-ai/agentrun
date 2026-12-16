@@ -7,7 +7,7 @@ import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, t
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import { parkBalance } from "../balance-control.js";
+import { captureFinalReleases, parkBalance } from "../balance-control.js";
 import type { Tx, SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -64,7 +64,7 @@ export const runOf = (r: RunRecord): RunRow => ({
  *  `now` (the store's clock, read in the transaction). A final state with no `endedAt` is stamped `now`, and releases the
  *  run in the same statement. `dialect`: the connection's (store/dialect.ts), SQLite's by default. `clock`: the deadlines'
  *  clock (fence.ts storeNow) the fence and left_running_at read; `now` bound by default. */
-export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "all">, claim: Pick<Claim, "runId" | "epoch">, patch: RunPatch, also: readonly AlsoRow[], now: number, dialect: Dialect = SQLITE, clock: StoreNow = storeNow(dialect, () => now)): Promise<RunRow> {
+export async function applyRunPatch(tx: Tx, claim: Pick<Claim, "runId" | "epoch">, patch: RunPatch, also: readonly AlsoRow[], now: number, dialect: Dialect = SQLITE, clock: StoreNow = storeNow(dialect, () => now)): Promise<RunRow> {
   const sets: string[] = [];
   const params: SqliteValue[] = [];
   const set = (column: string, value: SqliteValue) => (sets.push(`${column} = ?`), params.push(value));
@@ -97,6 +97,9 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (patch.signInHanded !== undefined) await dialect.lockKey(tx, SIGN_IN_HANDED_LOCK);
   const row = await tx.get<RunRecord>(`UPDATE runs SET ${assignments} WHERE ${fence.where} RETURNING ${RUN_COLUMNS}`, ...params, ...fence.params);
   if (!row) throw new Fenced(claim.runId, claim.epoch);
+  // Final journal writes are visible here, before this commit takes or refuses
+  // commands. A browser may have opened after the stop's initial capture.
+  if (ending) await captureFinalReleases(tx, claim.runId);
   // Released, the run holds nothing a runner showed: its run_live row goes in the same transaction, so a run read ended
   // never shows a running tool or a partial answer beside it.
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);

@@ -4649,13 +4649,28 @@ export const COMMANDS = [
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
       }
     ],
-    "bodyFlags": [],
-    "hasBody": false,
+    "bodyFlags": [
+      {
+        "name": "expected_turn_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "stop_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
     "bodyRequired": false,
-    "bodyTypes": [],
+    "bodyTypes": [
+      "application/json"
+    ],
     "secretBody": false,
     "raw": false,
-    "summary": "Pause a workflow run"
+    "summary": "Pause a workflow or request a verified balance stop"
   },
   {
     "command": [
@@ -4763,13 +4778,28 @@ export const COMMANDS = [
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
       }
     ],
-    "bodyFlags": [],
-    "hasBody": false,
+    "bodyFlags": [
+      {
+        "name": "expected_turn_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "pause_id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
     "bodyRequired": false,
-    "bodyTypes": [],
+    "bodyTypes": [
+      "application/json"
+    ],
     "secretBody": false,
     "raw": false,
-    "summary": "Resume a paused workflow run"
+    "summary": "Resume a workflow or lift a verified balance stop"
   },
   {
     "command": [

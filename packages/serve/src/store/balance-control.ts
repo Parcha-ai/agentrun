@@ -1,10 +1,12 @@
 // Balance controls share the run's command lock. Verification and resource
 // cleanup are external calls and must happen outside these transactions.
+import { requireTimeSample } from "./time-evidence.js";
 import { PI_TABLE } from "./schema.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
 import { storeNow } from "./fence.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
+import { unrecordedGpu } from "./gpu-deadlines.js";
 import { commitReceipt, reserveReceipt, turnScope, type MutationKey, type MutationResult } from "./mutation-receipt.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
@@ -68,6 +70,9 @@ export const browserKey = (runId: string, tag: string) =>
   "usage-browser." + createHash("sha256").update(JSON.stringify([runId, tag])).digest("hex");
 
 async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
+  // Read the fallback first. An interval inserted between the reads must
+  // win over the fallback without leaving a gap in which neither is seen.
+  const created = await unrecordedGpu(tx, runId);
   const resources = await tx.all<{ provider: string; provider_id: string; kind: string; started_at: number; gpu_type: string | null }>(
     "SELECT provider, provider_id, kind, started_at, gpu_type FROM computer_intervals WHERE run_id = ? AND ended_at IS NULL", runId);
   // A late create may need a second local release. Keep each generation on
@@ -80,6 +85,7 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
     if (!pause.resources.some(r => sameResource(resource, r))) pause.resources.push(resource);
   };
   for (const r of resources) add({ provider: r.provider, kind: r.gpu_type ?? r.kind, id: r.provider_id, startedAt: Number(r.started_at) });
+  if (created && !resources.some(r => r.provider === created.provider && r.provider_id === created.id)) add(created);
   const tags = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key LIKE 'usage-browser.%'
     AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
   for (const { key, value } of tags) {
@@ -102,6 +108,19 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
 
 export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider &&
   a.kind === b.kind && a.id === b.id && a.startedAt === b.startedAt;
+
+// An end can refuse the control, but its cleanup still owns everything opened
+// before the claim was released. Leave the disposition to the end transaction.
+export async function captureFinalReleases(tx: Tx, runId: string) {
+  const rows = await tx.all<Row>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL
+    AND refused IS NULL AND ${unfinished(tx.dialect)}`, runId);
+  for (const row of rows) {
+    const pause: ReleaseRecord = JSON.parse(row.body);
+    const before = pause.resources.length;
+    await capture(tx, runId, pause);
+    if (pause.resources.length !== before) await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(pause), row.id);
+  }
+}
 
 /** The runner relinquishes its claim in this transaction. A concurrent
  * budget or question park still needs its own answer after funding. */
@@ -182,6 +201,7 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
               proof.elapsedMs === undefined || !Number.isFinite(proof.elapsedMs) || proof.elapsedMs < 0) return false;
           target.closedAt = proof.closedAt;
           target.elapsedMs = proof.elapsedMs;
+          await requireTimeSample(tx, tx.dialect, runId, target.kind === "browser" ? "browser_time" : "compute_time", now());
           if (target.kind === "browser") {
             const field = (name: string) => tx.dialect.jsonText("value", [name]);
             await tx.run(`DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND ${field("runId")} = ?

@@ -6738,7 +6738,11 @@ export interface SendMessageParams {
 }
 export type SendMessageResponse = MessageResult;
 
-/** Pause a workflow run (POST /runs/{run_id}/pause). */
+/** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). */
+export type PauseRunBody = {
+  expected_turn_id: string;
+  stop_id: string;
+};
 export interface PauseRunParams {
   "Idempotency-Key"?: string;
 }
@@ -6746,6 +6750,10 @@ export type PauseRunResponse = {
   run_id: string;
   paused: boolean;
   status: RunStatus;
+} | {
+  run_id: string;
+  pause_id: string;
+  paused: true;
 };
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
@@ -6787,7 +6795,11 @@ export interface ReadRunFileParams {
   Range?: string;
 }
 
-/** Resume a paused workflow run (POST /runs/{run_id}/resume). */
+/** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). */
+export type ResumeRunBody = {
+  expected_turn_id: string;
+  pause_id: string;
+};
 export interface ResumeRunParams {
   "Idempotency-Key"?: string;
 }
@@ -6795,6 +6807,25 @@ export type ResumeRunResponse = {
   run_id: string;
   paused: boolean;
   status: RunStatus;
+} | {
+  run_id: string;
+  resumed: boolean;
+  status: "queued" | "input_required";
+  state: "working" | "waiting";
+  host_scope: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
+  turn_budget: {
+    turn_id: string;
+    baseline_sequence: number;
+    usage_sequence: number;
+    turn_spent_micros: number;
+    guard_remaining_micros: number;
+    cap_remaining_micros: number | null;
+  };
 };
 
 /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
@@ -9555,10 +9586,10 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
-  resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10018,14 +10049,26 @@ export function resources(call: Call) {
       list: (params?: ListAllRunsParams, options?: RequestOptions): Promise<ListAllRunsResponse> => call("listAllRuns", [], undefined, params, options),
       /** Send the run a message (POST /runs/{run_id}/messages). */
       message: (runId: string, body: SendMessageBody, params?: SendMessageParams, options?: RequestOptions): Promise<SendMessageResponse> => call("sendMessage", [runId], body, params, options),
-      /** Pause a workflow run (POST /runs/{run_id}/pause). Its second argument may be the options, as it was before it took parameters. */
-      pause: (runId: string, params?: PauseRunParams | RequestOptions, options?: RequestOptions): Promise<PauseRunResponse> => call("pauseRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). Omit the body for ordinary workflow control. */
+      pause: (runId: string, ...args: [params?: PauseRunParams | RequestOptions, options?: RequestOptions] | [body: PauseRunBody, params?: PauseRunParams, options?: RequestOptions]): Promise<PauseRunResponse> => {
+        const [first, second, third] = args;
+        if (first && Object.keys(first).some(k => ["expected_turn_id","stop_id"].includes(k))) {
+          return call("pauseRun", [runId], first, second, third);
+        }
+        return call("pauseRun", [runId], undefined, ...paramsOrOptions(first as PauseRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
+      },
       /** Raise a run's spend cap (PATCH /runs/{run_id}). */
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
-      /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
-      resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). Omit the body for ordinary workflow control. */
+      resume: (runId: string, ...args: [params?: ResumeRunParams | RequestOptions, options?: RequestOptions] | [body: ResumeRunBody, params?: ResumeRunParams, options?: RequestOptions]): Promise<ResumeRunResponse> => {
+        const [first, second, third] = args;
+        if (first && Object.keys(first).some(k => ["expected_turn_id","pause_id"].includes(k))) {
+          return call("resumeRun", [runId], first, second, third);
+        }
+        return call("resumeRun", [runId], undefined, ...paramsOrOptions(first as ResumeRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
+      },
       /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
       rollouts: (runId: string, params?: ListRunRolloutsParams, options?: RequestOptions): Promise<ListRunRolloutsResponse> => call("listRunRollouts", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */

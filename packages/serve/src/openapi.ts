@@ -1243,6 +1243,20 @@ const SLACK_ATTEMPT = closed({
   retry_at: { type: ["string", "null"], format: "date-time", description: "When the message is tried again after this one, if it is." },
   redelivery: { type: "boolean", description: "Sent again by POST .../redeliver." },
 });
+const balanceId = { type: "string", minLength: 1, maxLength: 512, pattern: "\\S" };
+const balanceBody = (field: "stop_id" | "pause_id") => ({
+  required: false,
+  description: "Only a server credential may request a verified balance control for this turn. Omit the body for ordinary workflow control.",
+  content: { "application/json": { schema: closed({ expected_turn_id: balanceId, [field]: balanceId }) } },
+});
+const balancePaused = closed({ run_id: { type: "string" }, pause_id: balanceId, paused: { type: "boolean", enum: [true] } });
+const balanceResumed = closed({
+  run_id: { type: "string" }, resumed: { type: "boolean" },
+  status: { type: "string", enum: ["queued", "input_required"] }, state: { type: "string", enum: ["working", "waiting"] },
+  host_scope: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string" } }),
+  turn_budget: closed({ turn_id: balanceId, baseline_sequence: { type: "integer" }, usage_sequence: { type: "integer" },
+    turn_spent_micros: { type: "integer" }, guard_remaining_micros: { type: "integer" }, cap_remaining_micros: { type: ["integer", "null"] } }),
+});
 const PAUSED = { type: "object", additionalProperties: false, required: ["run_id", "paused", "status"], properties: { run_id: { type: "string" }, paused: { type: "boolean" }, status: ref("schemas/RunStatus") } };
 
 /** POST .../archive and .../unarchive: hide an agent and its runs, or one run, from the lists, and show them again. */
@@ -3458,19 +3472,21 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   "/runs/{run_id}/pause": {
     post: {
-      operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow run",
-      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second pause, so it never undoes a resume sent since.",
+      operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow or request a verified balance stop",
+      description: "Without a body, pause a workflow after in-flight work finishes. With a body, a verified balance stop interrupts the current turn and starts resource release. Keep the returned pause_id for resume.",
       parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
-      responses: { "200": json(PAUSED, "The run, paused."), ...errors(401, 404, 409, 429, 500, 501) },
+      requestBody: balanceBody("stop_id"),
+      responses: { "200": json(PAUSED, "The workflow is paused."), "202": json(balancePaused, "The balance stop was accepted."), ...errors(400, 401, 403, 404, 409, 422, 429, 500, 501, 503) },
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
   "/runs/{run_id}/resume": {
     post: {
-      operationId: "resumeRun", tags: ["runs"], summary: "Resume a paused workflow run",
-      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second resume, so it never undoes a pause sent since.",
+      operationId: "resumeRun", tags: ["runs"], summary: "Resume a workflow or lift a verified balance stop",
+      description: "Without a body, resume a paused workflow. To lift a balance stop, send the pause_id and expected turn with an Idempotency-Key. The host must verify funding. Retry release_pending after resource closure. Independent stops remain in force.",
       parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
-      responses: { "200": json(PAUSED, "The run, going again."), ...errors(401, 404, 409, 429, 500, 501) },
+      requestBody: balanceBody("pause_id"),
+      responses: { "200": json({ oneOf: [PAUSED, balanceResumed] }, "Workflow status or the result of lifting a balance stop."), ...errors(400, 401, 403, 404, 409, 422, 429, 500, 501, 503) },
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },

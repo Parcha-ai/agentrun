@@ -7296,11 +7296,18 @@ export interface operations {
     };
   };
   pauseRun: {
-    body: never;
+    body: {
+      expected_turn_id: string;
+      stop_id: string;
+    };
     answer: {
       run_id: string;
       paused: boolean;
       status: components["RunStatus"];
+    } | {
+      run_id: string;
+      pause_id: string;
+      paused: true;
     };
   };
   pollRemoteConnector: {
@@ -8110,11 +8117,33 @@ export interface operations {
     };
   };
   resumeRun: {
-    body: never;
+    body: {
+      expected_turn_id: string;
+      pause_id: string;
+    };
     answer: {
       run_id: string;
       paused: boolean;
       status: components["RunStatus"];
+    } | {
+      run_id: string;
+      resumed: boolean;
+      status: "queued" | "input_required";
+      state: "working" | "waiting";
+      host_scope: {
+        source: string;
+        kind: string;
+        id: string;
+        version: string;
+      };
+      turn_budget: {
+        turn_id: string;
+        baseline_sequence: number;
+        usage_sequence: number;
+        turn_spent_micros: number;
+        guard_remaining_micros: number;
+        cap_remaining_micros: number | null;
+      };
     };
   };
   retireLearningFile: {
