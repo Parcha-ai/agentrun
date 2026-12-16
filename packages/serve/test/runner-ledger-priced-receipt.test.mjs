@@ -1,6 +1,7 @@
 // The runner's own ledger of a run's paid steps keeps a priced receipt (a step settled at a known charge, its ceiling that
 // charge) beside the charge: a report of the units delivered lowers its tally once, never raises it, and a later claim of
-// the run takes no second report.
+// the run takes no second report. Only the claim that holds the run's runner ledger amends: a stale claim never writes, and
+// a report the runner committed before its acknowledgement was lost is delivered by the next claim at that amount.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
@@ -20,12 +21,14 @@ async function run({ capUsd = 10, hold = CHARGE, receipt = { key: "receipt", uni
     putIfAbsent: async (_, value) => (row ??= value),
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
-  const claim = async (epoch) => ({
-    own: runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, capUsd),
-    paid: await runCap({ sessions, capUsd: () => capUsd, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION)),
-  });
+  // `wrap` stands in for the run's ledger as the claim hands it to the runner (a lost acknowledgement).
+  const claim = async (epoch, wrap = (paid) => paid) => {
+    const own = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, capUsd);
+    const paid = await runCap({ sessions, capUsd: () => capUsd, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    return { own, paid, booking: own.over(wrap(paid)) };
+  };
   const first = await claim(1);
-  const booking = first.own.over(first.paid);
+  const booking = first.booking;
   await booking.admit({ id: "job", name: "fal fal-ai/flux/schnell", holdUsd: hold, basis: "quote", chargedBy: "fal" });
   await booking.settle("job", CHARGE, { awaitingCharge: receipt });
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge");
@@ -58,7 +61,7 @@ test("a reclaimed claim re-collecting the same job takes no second report, up or
   const { booking, claim, charges } = await run();
   assert.equal(await booking.amend("receipt", delivered(16)), 0.048);
   const next = await claim(2);
-  const again = next.own.over(next.paid);
+  const again = next.booking;
   for (const price of [delivered(4), delivered(900), () => 0]) assert.equal(await again.amend("receipt", price), undefined);
   near(await next.own.spentUsd(), 0.048, "the runner's tally");
   near(next.paid.spentUsd(), 0.048, "the run's ledger");
@@ -68,7 +71,7 @@ test("a reclaimed claim re-collecting the same job takes no second report, up or
 test("a reclaim before the report lowers it once on the next claim", async () => {
   const { claim, charges } = await run();
   const next = await claim(2);
-  const again = next.own.over(next.paid);
+  const again = next.booking;
   assert.equal(await again.amend("receipt", delivered(16)), 0.048);
   assert.equal(await again.amend("receipt", delivered(16)), undefined);
   near(await next.own.spentUsd(), 0.048, "the runner's tally");
@@ -82,4 +85,65 @@ test("a receipt beside a known charge it does not name as its ceiling is not kep
     assert.equal(await booking.amend("receipt", () => 0.01), undefined);
     near(await own.spentUsd(), CHARGE, "unchanged");
   }
+});
+
+const outcome = async (pending) => {
+  try {
+    return { value: await pending };
+  } catch (error) {
+    return { thrown: String(error?.message ?? error) };
+  }
+};
+
+test("a stale claim's amend after a reclaim throws and leaves the ledger as it was; the holder lowers it once", async () => {
+  const { booking, claim, charges, row } = await run();
+  const next = await claim(2);
+  near(await next.own.spentUsd(), CHARGE, "the new claim takes the runner's ledger at the charge");
+  const stale = await outcome(booking.amend("receipt", delivered(16)));
+  assert.equal(row().settled, Math.round(CHARGE * 1e6), "the runner's ledger is unchanged");
+  assert.equal(row().awaiting.receipt.reported, undefined, "no report committed");
+  assert.match(stale.thrown ?? "", /written by another claim/, JSON.stringify(stale));
+  assert.equal((await charges()).length, 0, "nothing reached the run's ledger");
+  near(next.paid.spentUsd(), CHARGE, "the run's ledger is unchanged");
+  assert.equal(await next.booking.amend("receipt", delivered(16)), 0.048);
+  assert.equal(await next.booking.amend("receipt", delivered(8)), undefined);
+  near(await next.own.spentUsd(), 0.048, "lowered once by the holder");
+  near(next.paid.spentUsd(), 0.048, "the run's ledger");
+  assert.equal((await charges()).length, 1);
+});
+
+test("after the holder's amend, a reclaim and the stale claim take nothing: it stays applied once", async () => {
+  const { booking, claim, charges } = await run();
+  assert.equal(await booking.amend("receipt", delivered(16)), 0.048);
+  const next = await claim(2);
+  for (const price of [delivered(4), delivered(900), () => 0]) assert.equal(await next.booking.amend("receipt", price), undefined);
+  const stale = await outcome(booking.amend("receipt", delivered(4)));
+  assert.ok(stale.thrown !== undefined || stale.value === undefined, JSON.stringify(stale));
+  near(await next.own.spentUsd(), 0.048, "the runner's tally");
+  near(next.paid.spentUsd(), 0.048, "the run's ledger");
+  const third = await claim(3);
+  near(await third.own.spentUsd(), 0.048, "a third claim");
+  assert.equal((await charges()).length, 1);
+});
+
+test("a lost acknowledgement after the runner committed is delivered by the next claim at that amount, no second delta", async () => {
+  const { claim, charges, row } = await run();
+  // A claim whose run ledger answers the runner's price read, then loses the acknowledgement before it books.
+  const lossy = await claim(2, (paid) => ({
+    ...paid,
+    amend: async (key, price) => {
+      await price(undefined, key);
+      throw new Error("acknowledgement lost");
+    },
+  }));
+  assert.ok((await outcome(lossy.booking.amend("receipt", delivered(16)))).thrown !== undefined);
+  assert.equal(row().awaiting.receipt.reported, 0.048, "the runner committed its report first");
+  assert.equal((await charges()).length, 0, "the run's ledger never took it");
+  const next = await claim(3);
+  near(await next.own.spentUsd(), 0.048, "the next claim reads the committed tally");
+  assert.equal(await next.booking.amend("receipt", delivered(4)), 0.048, "the committed amount, not 4 units");
+  near(await next.own.spentUsd(), 0.048, "no second delta in the runner's tally");
+  near(next.paid.spentUsd(), 0.048, "the run's ledger takes it once");
+  assert.equal(await next.booking.amend("receipt", delivered(4)), undefined);
+  assert.equal((await charges()).length, 1);
 });
