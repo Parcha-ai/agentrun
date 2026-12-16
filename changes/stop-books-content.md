@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-kernel
-kind: fix
----
-A request stopped part way (a person's Esc in a Claude Code, codex or agy pane, a stop) after its answer began streaming is now booked at what streamed: its content (text, reasoning shown, tool arguments) and the stop's allowance, with its input. Before, the model proxy added the reasoning budget it had not seen, up to the model's fastest speed for every second the request had been open, even after content showed the model was writing. An Esc 12 s into a Claude answer counted about 12,000 tokens of output it never wrote, and was booked at about $0.55 where the whole answer after it cost $0.06. The time bound now counts only for a stop that streamed no content (an Esc during thinking it never showed), as the most that stop can have cost. A stop is still booked as an estimate (rule `stopped`). A provider that bills more hidden reasoning than it shows (a thinking summary) can be under-counted after the first visible delta. Every streamed byte still counts as one token, about four times the text's tokens.
