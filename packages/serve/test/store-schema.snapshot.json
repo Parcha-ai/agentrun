@@ -2978,6 +2978,12 @@
         "nullable": false,
         "default": null,
         "collation": null
+      },
+      "version": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
       }
     },
     "primaryKey": [
