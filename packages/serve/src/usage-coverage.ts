@@ -48,23 +48,27 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
       // A racing adapter advances the sequence even when its checkpoint says
       // nothing about the journal. Observe again before sending or retiring the run.
       for (let attempt = 0; attempt < 3; attempt++) {
-        const { live, coverage, completedTurn } = await store.usageSnapshots.latest(id, now);
+        const { live, cut, closed, completedTurn } = await store.usageSnapshots.latest(id, now);
         if (signal.aborted) return;
         if (!live) { idle.set(id, -1); return; }
         const run = await store.runs.get(id);
         if (!run) return;
-        const journal = coverage.find(part => part.source === "journal");
-        const closed = run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt &&
-          journal && Date.parse(journal.observed_through) >= run.endedAt;
-        let measured = false;
-        if (run.purgedAt === null && !closed) {
+        const final = closed && run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt;
+        let idleAt = final || run.purgedAt !== null ? cut.sequence : undefined;
+        if (idleAt === undefined) {
           const sample = await usageJournalSample(store, id, now);
           if (!sample || signal.aborted) return;
-          if (await store.usageSnapshots.recordSource(sample) === "stale") continue;
-          measured = sample.complete && run.endedAt !== null && Date.parse(sample.observedThrough) >= run.endedAt;
+          const result = await store.usageSnapshots.recordSource(sample);
+          if (result === "stale") continue;
+          // Polling cannot price a missing bill. A journal notification or a new
+          // adapter sequence will wake this run again.
+          if (run.endedAt !== null && Date.parse(sample.observedThrough) >= run.endedAt &&
+              sample.lines.some(line => line.billable && line.providerMicros === null)) {
+            idleAt = result === "stored" ? sample.revision : sample.revision - 1;
+          }
         }
         await deliver(id, now);
-        if ((closed || measured || run.purgedAt !== null) && sent.has(id)) idle.set(id, sent.get(id)!);
+        if (idleAt !== undefined && sent.get(id) === idleAt) idle.set(id, idleAt);
         return;
       }
       throw new Error("Journal refresh lost the usage revision. Retry on the next scan.");

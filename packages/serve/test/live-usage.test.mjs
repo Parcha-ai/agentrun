@@ -18,6 +18,7 @@ test("the operator alone can read pinned live usage through a switch rollback an
   await store.runs.create({ id, agentId, revisionId }, { body: { ...body, features: { live_usage_v1: true } } });
   const path = "/runs/" + id + "/usage/live";
   const first = await answered(api("GET", path), 200);
+  assert.equal(first.headers.get("cache-control"), "no-store");
   assert.deepEqual(first.body.host_scope, host_scope);
   assert.equal(first.body.complete, false);
   assert.equal(first.body.observed_through, null);

@@ -261,6 +261,8 @@ export function recordUsageSample(tx: Tx, sample: Sample): Promise<Result> {
   return recordSample(tx, sample);
 }
 
+const sampleDigest = (sample: Sample) => createHash("sha256").update(canonical(sample)).digest("hex");
+
 async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Result> {
   const { runId, source, revision } = sample;
   if (!sources.includes(source) || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid usage source or revision.");
@@ -273,7 +275,7 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   if (value.head.turnId !== sample.turnId) return "stale";
   const previous = value.evidence[source];
   if (previous?.proof && !proof) throw new Error("A certified source needs an adapter checkpoint.");
-  const digest = createHash("sha256").update(canonical(sample)).digest("hex");
+  const digest = sampleDigest(sample);
   if (previous?.revision === revision) {
     if (previous.digest !== digest) throw new Error("Usage source revision conflict.");
     return "duplicate";
@@ -283,7 +285,9 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   const evidence = evidenceOf(sample, digest, previous);
   if (proof) evidence.proof = proof;
   value.evidence[source] = evidence;
-  if (run.ended_at === null || value.completedTurn !== run.epoch + "." + run.ended_at) delete value.closed;
+  const end = run.ended_at === null ? undefined : run.epoch + "." + run.ended_at;
+  const sameEnd = end !== undefined && value.completedTurn === end;
+  if (!sameEnd) delete value.closed;
   value.head = { ...value.head, sequence: revision };
   const cut = pinned(value);
   const known = new Set(value.turns.map(t => t.turnId));
@@ -294,12 +298,28 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   }
   // Only a journal read taken after the end can certify its epoch, even if the
   // last running sample has the same millisecond timestamp as the end.
-  if (run.ended_at === null) delete value.completedTurn;
-  else if (source === "journal") value.completedTurn = run.epoch + "." + run.ended_at;
-  // A closed interval remains authoritative for later receipt corrections. Never renew the
-  // individual deadlines or carry this exception into a new turn.
-  value.closed = run.ended_at !== null && value.completedTurn === run.epoch + "." + run.ended_at && cut.complete && Date.parse(cut.observedThrough) >= run.ended_at &&
+  if (!end) delete value.completedTurn;
+  else if (source === "journal") value.completedTurn = end;
+  // A last journal read can seal a fixed interval even when the adapters reported
+  // farther apart than the live freshness window. Every source must cover the end
+  // and be observed by this read. Keep each original deadline for live decisions.
+  const endRead = value.live === true && source === "journal" && end !== undefined;
+  const recut = endRead && sources.every(key => {
+    const part = value.evidence[key];
+    return part?.complete && Date.parse(part.observedThrough) < Date.parse(part.validUntil) &&
+      Date.parse(part.observedThrough) <= Date.parse(sample.observedThrough);
+  });
+  const closed = run.ended_at !== null && value.completedTurn === end && (cut.complete || recut) &&
+    Date.parse(cut.observedThrough) >= run.ended_at &&
     !cut.unmatched.length && !cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null));
+  // Incomplete evidence retains the last usable lines. Compare the original input
+  // digest instead, ignoring only the poll time and proposed sequence.
+  if (endRead && sameEnd && previous && run.ended_at !== null && Date.parse(previous.observedThrough) >= run.ended_at &&
+      (!closed || value.closed) &&
+      previous.digest === sampleDigest({ ...sample, revision: previous.revision, observedThrough: previous.observedThrough })) {
+    return "duplicate";
+  }
+  value.closed = closed;
   await save(tx, value);
   return "stored";
 }
@@ -437,7 +457,7 @@ export function usageSnapshots(db: StoreConnection) {
         const part = value.evidence[source];
         return part?.complete ? [{ source, revision: part.proof?.revision ?? part.revision, observed_through: part.observedThrough }] : [];
       });
-      return { cut, missing, coverage, completedTurn: value.completedTurn, live: value.live === true,
+      return { cut, missing, coverage, completedTurn: value.completedTurn, closed: value.closed === true, live: value.live === true,
         calls: value.evidence.tools?.proof?.ids ?? [], gateway: value.evidence.gateway?.proof?.ids ?? [] };
     }, { read: true }),
     head: (runId: string) => db.transaction(tx => readUsageHead(tx, runId), { read: true }),
