@@ -1394,6 +1394,7 @@ for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a r
     { status: "pending", queue_status: "IN_PROGRESS", request_id: id, submission_journal_status: "confirmed" },
     { status: "queued", request_id: id, poll_after_ms: 20, retry_after: 1, retry_after_ms: 1000, position: 2 },
     { status: "IN_PROGRESS", request_id: id, logs: [] },
+    { status_url: (url + "/status?").padEnd(512, "x") },
     { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
   ]) {
     poll = asText(body);
@@ -1416,7 +1417,7 @@ for (const mode of ["gate", "shadow"]) test("fal partial batches check completed
   assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", receiptId(1), receiptId(2)]);
   assert.deepEqual(questions, []);
   const waiting = receiptId(2);
-  const mixed = waitedReply(completedEntry("done", 1, 1), runningEntry(waiting, 2));
+  const mixed = waitedReply(completedEntry("done", 1, 1), { ...runningEntry(waiting, 2), endpoint_id: unknownJob.endpoint_id });
   const submit = async guard => (await setup(t, { capUsd: 0.04, resultGuard: guard, run: () => mixed })).call("submit_jobs", { requests });
   const poll = await setup(t, { resultGuard, ends: () => mixed });
   const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", waiting] })];
@@ -1462,6 +1463,7 @@ test("fal receipt fields with unexpected values or finished jobs go through resu
   const run = await setup(t, { resultGuard, ends: () => asText(body) });
   const missed = [];
   for (const change of [
+    { media: [{ url: "https://media.example/a" }] }, { logs: [{ message: "Notes" }] }, { status_url: url.padEnd(513, "x") },
     { status: { text: "Notes" } }, { next_action: ["Notes"] }, { status: "completed" }, { terminal: true }, { has_result: true },
     { request_id: "job-1" }, { queue_position: "2" }, { poll_after_ms: false }, { position: null }, { retry_after: "soon" },
     { retry_after_ms: "1000" }, { terminal: 0 }, { has_result: "false" }, { submission_replayed: "false" }, { all_terminal: 0 },
@@ -1475,6 +1477,104 @@ test("fal receipt fields with unexpected values or finished jobs go through resu
     if (textOf(answer) !== "LINE-A" || questions.pop() !== JSON.stringify(body)) missed.push(change);
   }
   assert.deepEqual(missed, []);
+});
+
+const receiptGuard = (questions, verdict = "refuse") => ({
+  mode: "gate", agentId: "agent-a", runId: "run-a",
+  async check(q) { questions.push(q.result_text); return { verdict, text: "LINE-A" }; },
+});
+
+test("fal receipt endpoints must match the submitted endpoint even on later polls", async t => {
+  const questions = [], id = receiptId(1);
+  let poll = submittedReply(id);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => poll, ends: () => poll });
+  assert.deepEqual(await run.call("submit_job", NANO_JOB), poll);
+  const read = () => run.call("get_submission", { request_id: id });
+  assert.equal(textOf(await read()), textOf(poll));
+  assert.deepEqual(questions, []);
+  poll = submittedReply(id, unknownJob.endpoint_id);
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.deepEqual(questions, [textOf(poll)]);
+  const wrong = submittedReply(receiptId(2), smallJob.endpoint_id);
+  const other = await setup(t, { resultGuard: receiptGuard(questions), run: () => wrong });
+  assert.equal(textOf(await other.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.equal(questions[1], textOf(wrong));
+});
+
+test("fal receipts use the endpoint of each sent job after a budget split", async t => {
+  const questions = [];
+  const pending = { index: 1, request_id: receiptId(1), status: "submitted", endpoint_id: unknownJob.endpoint_id };
+  const wrong = { ...pending, index: 2, request_id: receiptId(2), endpoint_id: smallJob.endpoint_id };
+  const run = await setup(t, { capUsd: 0.04, resultGuard: receiptGuard(questions), run: () => asText({ results: [wrong, pending] }) });
+  const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
+  const answer = await run.call("submit_jobs", { requests });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  assert.deepEqual(JSON.parse(questions[0]).results.at(-1), wrong);
+});
+
+test("fal polls with no local submit accept only compact lowercase endpoint paths", async t => {
+  const questions = [], id = receiptId(1);
+  let poll;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => poll });
+  const read = () => run.call("get_submission", { request_id: id });
+  const longest = "owner/".padEnd(64, "a");
+  for (const endpoint of [NANO, KLING, longest]) {
+    poll = submittedReply(id, endpoint);
+    assert.equal(textOf(await read()), textOf(poll));
+  }
+  assert.deepEqual(questions, []);
+  for (const endpoint of ["Notes", "no-owner", "Owner/app", "owner//app", "owner/../app", "owner/a:b", longest + "a"]) {
+    poll = submittedReply(id, endpoint);
+    assert.equal(textOf(await read()), "LINE-A", endpoint);
+    assert.equal(questions.pop(), textOf(poll));
+  }
+});
+
+test("fal receipt lookups refresh recency and evict the least recent of 256 submissions", async t => {
+  const questions = [];
+  let poll;
+  const run = await setup(t, { capUsd: 1000, resultGuard: receiptGuard(questions), ends: () => poll,
+    run: ({ requests }) => requests ? asText({ results: requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted" })) })
+      : submittedReply(receiptId(256)),
+  });
+  await run.call("submit_jobs", { requests: Array(256).fill(NANO_JOB) });
+  const read = async (index, endpoint = NANO) => {
+    poll = submittedReply(receiptId(index), endpoint);
+    return textOf(await run.call("get_submission", { request_id: receiptId(index) }));
+  };
+  assert.equal(await read(0), textOf(poll));
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(questions, []);
+  assert.equal(await read(1, unknownJob.endpoint_id), textOf(poll));
+  assert.equal(await read(0, unknownJob.endpoint_id), "LINE-A");
+  assert.equal(await read(256, unknownJob.endpoint_id), "LINE-A");
+});
+
+test("fal mixed polls keep the pending receipt when a large result is cut", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => waitedReply(done, pending) });
+  const answer = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [pending] }));
+});
+
+test("fal top-level content or completion beside pending jobs is checked and leaves their IDs visible", async t => {
+  const questions = [], pending = { index: 0, status: "submitted", request_id: receiptId(1) };
+  let top;
+  const run = await setup(t, { capUsd: 20, resultGuard: receiptGuard(questions), run: () => asText({ results: [pending], ...top }) });
+  for (top of [{ note: "Notes" }, { has_result: true }, { terminal: true }]) {
+    const answer = await run.call("submit_jobs", { requests: [unknownJob] });
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+    assert.deepEqual(JSON.parse(questions.pop()), { results: [], ...top });
+  }
+});
+
+test("fal error replies are checked whole even when the body is a receipt", async t => {
+  const questions = [], reply = { ...submittedReply(receiptId(1)), isError: true };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => reply });
+  assert.equal(textOf(await run.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.deepEqual(questions, [textOf(reply)]);
 });
 
 const budgetMessage = "This job needed a $0.03 hold with $0.01 left in the budget.";
