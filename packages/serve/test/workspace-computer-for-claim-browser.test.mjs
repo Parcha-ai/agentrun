@@ -212,3 +212,125 @@ test("a browser computer's claim releases this server's run's sessions of a lowe
   await next.release();
 });
 
+test("a browser claim accepts only its active assignments, including recovery from a provider listing", async () => {
+  const { claimBrowser } = await import("../dist/workspace/computer-for-claim.js");
+  const labels = sessionLabels("own", 2);
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("kernel", "wss://browser.test/local", record);
+  const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels }, SERVER);
+  const { browser } = target;
+  const mine = await browser.open("current", 30);
+  assert.equal(await browser.url(mine), "wss://browser.test/local");
+  const saved = (id, scope) => ({ id, labels: { ...scope, "agentrun.session": "saved" } });
+  record.created.push(saved("recover", labels), saved("other", sessionLabels("other", 2)), saved("prior", sessionLabels("own", 1)));
+  const list = provider.list;
+  provider.list = () => list({});
+  assert.deepEqual(await browser.find("saved"), ["recover"]);
+  assert.equal(await browser.running("recover"), true);
+  for (const id of ["other", "prior", "absent"]) {
+    assert.equal(await browser.running(id), false);
+    await assert.rejects(browser.url(id), { code: "not_found" });
+    await browser.close(id);
+  }
+  assert.equal(record.connects, 1);
+  assert.deepEqual(record.released, []);
+  await browser.close(mine);
+  await assert.rejects(browser.url(mine), { code: "not_found" });
+  await target.release();
+  await assert.rejects(browser.open("late", 30), { code: "not_found" });
+  await assert.rejects(browser.url("recover"), { code: "not_found" });
+  assert.equal(record.connects, 1);
+});
+
+test("a release during connect discards the pending browser address", async () => {
+  const { claimBrowser } = await import("../dist/workspace/computer-for-claim.js");
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("kernel", "wss://browser.test/local", record);
+  const target = claimBrowser(provider, { image: "browser", lifetimeMs: 60000, labels: sessionLabels("own", 2) }, SERVER);
+  const id = await target.browser.open("current", 30);
+  const start = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const connect = provider.connect;
+  provider.connect = async ref => { const result = await connect(ref); start.resolve(); await finish.promise; return result; };
+  const pending = target.browser.url(id);
+  await start.promise;
+  await target.release();
+  finish.resolve();
+  await assert.rejects(pending, { code: "not_found" });
+});
+
+test("a saved release records final usage after the provider drops the session from its live list", async (t) => {
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { createRegistry, defineDoc, Harness } = await import("@earendil-works/pi-durable");
+  const { sessionEnds, browserSessionsOf } = await import("../dist/browser-sessions.js");
+  const { agentWithRevision, storeOn } = await import("./store-helpers.mjs");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { store, dir, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Browse." }, title: "t", place: { mode: "runner" }, harness: "pi" }) });
+  const first = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const inventory = defineDoc({ kind: "browser.inventory", version: 1, scope: "session", initial: () => ({ rows: {} }), checkpointWhen: () => false });
+  const harness = await Harness.open(store.journal(first), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    const { id } = await harness.root(ctx);
+    await harness.commit(async (tx) => {
+      const { rows } = await tx.doc(inventory);
+      rows.saved = { tag: "saved", conversationId: id, provider: "browserbase", resourceId: "ended", state: "releasing" };
+      rows.other = { tag: "other", conversationId: id, provider: "kernel", resourceId: "different", state: "releasing" };
+    }, ctx);
+  } finally {
+    await harness.close(ctx);
+  }
+  clock.now += 61_000;
+  const next = await store.claim("run-1", "runner-b", { leaseMs: 60_000 });
+  const record = { created: [], released: [], connects: 0 };
+  const provider = browserProvider("browserbase", "wss://browser.test/local", record);
+  const caps = provider.capabilities();
+  provider.capabilities = () => ({ ...caps, kind: "browser", browser: { timeout: "wall-clock" } });
+  const reads = [];
+  const startedAt = "2026-01-01T12:00:00.000Z";
+  const endedAt = "2026-01-01T12:01:00.000Z";
+  provider.sessionUsage = async ({ id }) => {
+    reads.push(id);
+    return { ok: true, value: { startedAt, endedAt, proxyBytes: 1234 } };
+  };
+  const sealKey = randomBytes(32);
+  await putSealedKey(store, sealKey, "BROWSERBASE_API_KEY", "fake-key");
+  await putSealedKey(store, sealKey, "BROWSERBASE_PROJECT_ID", "fake-project");
+  const answer = await computerForClaim({ runId: next.runId, epoch: next.epoch, ...WHOSE, computer: { kind: "browser", provider: "browserbase" } }, store, {
+    mode: 1, kinds: KINDS, sealKey, providers: { browserbase: () => provider }, workspace: localWorkspace(dir),
+    spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), check: { readBackOf, epoch: next.epoch },
+  });
+  t.after(() => answer.release());
+  const { browser } = answer.computer;
+  assert.equal(browser.sweptOlder, undefined);
+  assert.equal(await browser.running("ended"), false);
+  await assert.rejects(browser.url("ended"), { code: "not_found" });
+  await browser.close("ended");
+  assert.equal(await browser.usage("different"), undefined);
+  assert.equal(await browser.usage("unknown"), undefined);
+  const { runEntries } = await import("../dist/store-reads/journal.js");
+  const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
+  const plane = planeBrowsersOn({}, {}, { ...WHOSE, runId: next.runId, epoch: next.epoch }, { store, provider: async () => provider });
+  t.after(() => plane.release());
+  const handle = await plane.open("browserbase");
+  const resumed = await Harness.open(store.journal(next), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    await resumed.commit(async (tx) => { delete (await tx.doc(inventory)).rows.saved; }, ctx);
+    const end = sessionEnds({ usage: browser.usage, commit: (change) => resumed.commit(change, ctx) });
+    await end({ tag: "saved", resourceId: "ended", provider: "browserbase", createdAt: startedAt, endedAt, releaseReason: "close" }, 1);
+  } finally {
+    await resumed.close(ctx);
+  }
+  const [line] = browserSessionsOf(await runEntries(store, next.runId, ctx));
+  assert.equal(line.provider_record_status, "read");
+  assert.deepEqual(line.provider_record, { started_at: startedAt, ended_at: endedAt, proxy_bytes: 1234 });
+  assert.deepEqual(reads, ["ended"]);
+  assert.equal((await handle.usage("ended")).proxyBytes, 1234);
+  assert.equal(await handle.usage("different"), undefined);
+  await assert.rejects(handle.url("ended"), /no session of this run/);
+  assert.deepEqual(reads, ["ended", "ended"]);
+  assert.deepEqual(record.released, []);
+  assert.equal(record.connects, 0);
+});

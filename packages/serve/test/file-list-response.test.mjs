@@ -96,9 +96,11 @@ test("a host-owned home folder counts as one sorted entry and hides its contents
 async function diskList(desk, agents, files, truncated) {
   const roots = [];
   const archil = {
-    async workspaceDiskFiles(_workspace, root) {
-      roots.push(root);
-      return root === "desk" ? desk : agents;
+    async workspaceDiskFiles(_workspace) {
+      return (root) => {
+        roots.push(root);
+        return root === "desk" ? desk : agents;
+      };
     },
   };
   const routes = workspaceRoutes({ archil });
