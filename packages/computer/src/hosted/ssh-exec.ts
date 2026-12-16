@@ -49,6 +49,7 @@ export interface Ssh2ConnectConfig {
 export interface Ssh2Client {
 	connect(config: Ssh2ConnectConfig): unknown;
 	exec(command: string, callback: (error: Error | undefined, channel: Ssh2Channel) => void): unknown;
+	forwardOut?(from: string, fromPort: number, host: string, port: number, callback: (error: Error | undefined, channel: Duplex) => void): void;
 	end(): unknown;
 	destroy(): unknown;
 	once(event: "ready", listener: () => void): unknown;
@@ -183,6 +184,32 @@ const DENIED_RETRY_MS = 2_000;
 
 /** MachineHost.exec over SSH: argv as the host's login, as channels on one connection per machine, shared by its execs. */
 export class SshExec {
+	/** Open one direct-tcpip channel on the pinned SSH session. Only the guest's loopback is reachable. */
+	async forward(id: string, port: number, ctx: HostCall): Promise<Duplex> {
+		const { link, client } = await this.#lease(id, ctx);
+		try {
+			const stream = await new Promise<Duplex>((resolve, reject) => {
+				if (!client.forwardOut) return reject(new HostError("unsupported", "SSH forwarding is unavailable"));
+				const stop = AbortSignal.timeout(ctx.timeoutMs);
+				const signal = ctx.signal ? AbortSignal.any([stop, ctx.signal]) : stop;
+				const abort = () => reject(new HostError("timeout", "SSH port connection ended"));
+				if (signal.aborted) return abort();
+				signal.addEventListener("abort", abort, { once: true });
+				client.forwardOut("127.0.0.1", 0, "127.0.0.1", port, (error, channel) => {
+					signal.removeEventListener("abort", abort);
+					if (error) reject(error);
+					else if (signal.aborted) channel.destroy();
+					else resolve(channel);
+				});
+			});
+			stream.once("close", () => this.#letGo(link));
+			return stream;
+		} catch (error) {
+			this.#letGo(link);
+			throw this.#redacted(id, error);
+		}
+	}
+
 	readonly #ssh2: Ssh2Module;
 	readonly #loginOf: (id: string) => SshLogin;
 	readonly #tunnelOf: SshTunnelOf;

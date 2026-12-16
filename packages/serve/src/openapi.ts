@@ -1786,7 +1786,7 @@ const HELD_SIZES = {
   description: "The sizes a sandbox or a desktop may ask of it (`needs.size` by name, or `needs.cpus` and `needs.memory_gb` at least). Null for another kind: a phone and a browser take no size.",
 };
 /** A pick of the router's, as GET /computers/providers answers it (computers-held.ts pickOf). */
-const HELD_PICK = closed({
+const HELD_PICK = closedWith({
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
   unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: its benchmark numbers are null, but a flat list price may be known." },
   in_region: { type: "boolean", description: "Whether it was measured in the region asked." },
@@ -1806,7 +1806,7 @@ const HELD_PICK = closed({
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
-});
+}, { billing: { type: "string", description: "The unit and starting point of the provider’s hourly rate." } });
 const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */

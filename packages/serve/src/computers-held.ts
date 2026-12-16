@@ -65,7 +65,7 @@
 // ran, how it ended, and its GPU-seconds.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, PROVIDERS, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall, readExec, WAIT_MS } from "./computer-exec.js";
@@ -154,9 +154,11 @@ export const WALK_MS = MAX_TRIES * (START_MS + END_MS) + 60_000;
 /** A whole start's deadline where it asked an image (its first run's WALK.image label): IMAGE_START_MS each try. */
 export const IMAGE_WALK_MS = MAX_TRIES * (IMAGE_START_MS + END_MS) + 60_000;
 /** One attempt's deadline for a walk of `needs` (IMAGE_START_MS where it asked an image), a test's where it says one. */
-const startMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">): number => deps.timing?.startMs ?? (needs.image === undefined ? START_MS : IMAGE_START_MS);
+const startMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">, provider?: string): number =>
+  deps.timing?.startMs ?? Math.max(needs.image === undefined ? START_MS : IMAGE_START_MS, PROVIDERS.find((p) => p.id === provider)?.startMs ?? 0);
 /** A whole walk's deadline for `needs`, as WALK_MS is of START_MS; a test's where it says one. */
-const walkMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">): number => deps.timing?.walkMs ?? MAX_TRIES * (startMsOf(deps, needs) + END_MS) + 60_000;
+const walkMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">, plan: string[] = []): number =>
+  deps.timing?.walkMs ?? MAX_TRIES * (Math.max(startMsOf(deps, needs), ...plan.map((id) => startMsOf(deps, needs, id))) + END_MS) + 60_000;
 
 /** The label every held computer's run carries, which the list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
@@ -717,6 +719,7 @@ function sizesOf(entry: ProviderEntry, kind: ComputerSettingKind, image: CallerI
  *  was (age_days, shown only: it never reorders or removes a pick), its last conformance pass, and why it is demoted when
  *  the sweep measured it with no pass (a flat list price may be known even without a row); and what it offers (offersOf). */
 function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
+  if (pick.billing !== undefined) offers = { ...offers, billing: pick.billing };
   if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: pick.usdPerHour ?? null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
   const row = pick.why;
   const measured = Date.parse(row.measuredAt);
@@ -1177,7 +1180,7 @@ const capPassed = (walk: Walk): boolean => Date.now() >= (capAtOf(walk.first.lab
 
 /** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create, longer where it asked an image),
  *  or past its cap (capPassed). */
-const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps, needsOf(walk.first)) || capPassed(walk);
+const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps, needsOf(walk.first), walk.plan) || capPassed(walk);
 
 /** What words a step's refusal has, for `replay` (a retry under the start's key) or not. */
 function overWords(walk: Walk, replay: boolean) {
@@ -1211,7 +1214,6 @@ const letGoOf = (run: RunRead, provider: string, outcome: string, left: string):
  *  `replay`: the words of a retry under the start's key. */
 async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay: boolean): Promise<Step> {
   let walk = await walkOf(call, first);
-  const startMs = startMsOf(deps, needsOf(walk.first));
   const record = await recordOf(deps, first);
   // A different reader may have made a fallback while the last picks were being skipped. The check must
   // use a snapshot taken after the closing record, even when this reader started before the other one.
@@ -1222,7 +1224,8 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   const ahead = record !== undefined && record.at > k;
   const run = walk.attempts[k]!;
   const provider = walk.plan[k]!;
-  const tried = walk.attempts.slice(0, k).map((one, i) => triedOf(one, walk.plan[i]!, startMs));
+  const startMs = startMsOf(deps, needsOf(walk.first), provider);
+  const tried = walk.attempts.slice(0, k).map((one, i) => triedOf(one, walk.plan[i]!, startMsOf(deps, needsOf(walk.first), walk.plan[i])));
   if (!ahead && isUp(run)) {
     // Up: the runs say so without the record (a later read finds the attempt up, or let go after it was).
     // Removing this exact record and committing exhaustion compete for the same decision. A loser must
@@ -1262,14 +1265,14 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
  *  provider (none left: over, keeping a refusal if the remaining picks were skipped). A DELETE that stopped the walk while it was made, or its deadline passed
  *  meanwhile, lets it go at once. */
 async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number, replay: boolean, record: WalkRecord | undefined): Promise<Step> {
-  const startMs = startMsOf(deps, needsOf(walk.first));
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const first = walk.first.run_id;
   const done = walk.attempts[n - 1]!;
   const provider = walk.plan[n - 1]!;
+  const startMs = startMsOf(deps, needsOf(walk.first), provider);
   const words = overWords(walk, replay);
   const left = await letGo(call, done.run_id, pollMs);
-  const all = [...walk.attempts.slice(0, n - 1).map((one, i) => triedOf(one, walk.plan[i]!, startMs)), letGoOf(done, provider, `its computer was not up within ${startMs / 1000} s`, left)];
+  const all = [...walk.attempts.slice(0, n - 1).map((one, i) => triedOf(one, walk.plan[i]!, startMsOf(deps, needsOf(walk.first), walk.plan[i]))), letGoOf(done, provider, `its computer was not up within ${startMs / 1000} s`, left)];
   // Not seen to end: the record stays on the next attempt, so a later read lets this one go again and goes on.
   if (left !== "nothing") return words.unconfirmed(done, provider, left, all);
   if (n >= walk.plan.length) {
@@ -1323,9 +1326,8 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
  *  deadline or its cap (its record removed here; ended_by expired for the cap). Each attempt not ended is let go (a DELETE's
  *  own work, again where it was cut short). An exhausted plan also drains a concurrent create before replaying its refusal. */
 async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late" | "exhausted", record?: WalkRecord): Promise<Step> {
-  const startMs = startMsOf(deps, needsOf(walk.first));
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
-  const walkMs = walkMsOf(deps, needsOf(walk.first));
+  const walkMs = walkMsOf(deps, needsOf(walk.first), walk.plan);
   const seconds = why === "late" && capPassed(walk) ? maxSecondsOf(walk.first.labels) : undefined;
   const words = overWords(walk, replay);
   const all: Json[] = [];
@@ -1333,7 +1335,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
     const provider = walk.plan[i]!;
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
     const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
-    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, outcome, left));
+    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMsOf(deps, needsOf(walk.first), provider)) : letGoOf(run, provider, outcome, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
   if (record?.ended) return words.unavailable(record.ended);

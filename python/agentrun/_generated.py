@@ -1903,7 +1903,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2440,7 +2440,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -4958,7 +4958,7 @@ class ListComputerProvidersResponseObject1(TypedDict):
     skipped: list[ListComputerProvidersResponseObject1SkippedItem]
 
 
-class ListComputerProvidersResponseObject1PicksItem(TypedDict):
+class _ListComputerProvidersResponseObject1PicksItemRequired(TypedDict):
     provider: str
     unmeasured: bool
     in_region: bool
@@ -4978,6 +4978,10 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     size: ListComputerProvidersResponseObject1PicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject1PicksItem(_ListComputerProvidersResponseObject1PicksItemRequired, total=False):
+    billing: str
 
 
 class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
@@ -5072,7 +5076,7 @@ class ListComputerProvidersResponseObject2KindsItem(TypedDict):
     skipped: list[ListComputerProvidersResponseObject2KindsItemSkippedItem]
 
 
-class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
+class _ListComputerProvidersResponseObject2KindsItemPicksItemRequired(TypedDict):
     provider: str
     unmeasured: bool
     in_region: bool
@@ -5092,6 +5096,10 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItem(_ListComputerProvidersResponseObject2KindsItemPicksItemRequired, total=False):
+    billing: str
 
 
 class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
@@ -5290,7 +5298,7 @@ class StartHeldComputerResponseObject1Limits(TypedDict):
     max_seconds: int
 
 
-class StartHeldComputerResponseObject1Why(TypedDict):
+class _StartHeldComputerResponseObject1WhyRequired(TypedDict):
     provider: str
     unmeasured: bool
     in_region: bool
@@ -5310,6 +5318,10 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     size: StartHeldComputerResponseObject1WhySize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class StartHeldComputerResponseObject1Why(_StartHeldComputerResponseObject1WhyRequired, total=False):
+    billing: str
 
 
 class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
@@ -7575,7 +7587,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -11315,7 +11327,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -11333,7 +11345,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):

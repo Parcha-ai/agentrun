@@ -2504,6 +2504,42 @@ A live run must show:
 `packages/envd/internal/services/process/start.go`, `.../process/handler/handler.go:395-420`), and E2B's docs
 (network/restrict-public-access and network/internet-access, read 2026-11-07). Each is cited where it is used above and in `src/e2b.ts`.
 
+## Lambda Cloud
+
+Use a sandbox with provider `lambda` and an explicit GPU request, for example
+`{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 15 minutes
+to boot, within the run's own limit. Read the returned computer id while it is starting.
+The provider uses the default Lambda Stack image. Files use the normal computer file operations.
+
+[Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
+the instance type catalog, launch limits and the instance lifecycle. The adapter reads
+`GET /instance-types` once and picks a region with capacity. Only an explicit insufficient-capacity
+answer permits a second catalog read and one launch in a different region. Requests sharing a key
+in this process are spaced a second apart, launches at least twelve seconds apart. The catalog's
+`price_cents_per_hour` is for the whole instance. Discovery shows the [published list price](https://lambda.ai/pricing)
+and `billing: "per hour, from launch"`. That label gives the rate unit and warns that startup counts
+toward the reservation. [Lambda's billing guide](https://docs.lambda.com/on-demand-cloud/billing/)
+describes one-minute increments after the instance launches and passes health checks.
+The static price and a capacity read are estimates. Neither reserves a machine.
+
+The [launch API](https://docs.lambda.com/api/cloud) accepts one registered SSH key, cloud-init user data
+and tags. The provider keeps an Ed25519 login key and each instance's public fingerprint and labels
+in the provider store. Use the server's sealed store for recovery across restarts. Direct library
+users must supply a persistent `secrets` store for that guarantee. A fresh host key is installed
+through [cloud-init ssh_keys](https://docs.cloud-init.io/en/latest/reference/modules.html#ssh).
+SSH verifies that key before sending the login. It connects directly to the
+[instance IP as ubuntu](https://docs.lambda.com/public-cloud/on-demand/creating-managing-instances/)
+on port 22. The server uploads the arm64 daemon for [GH200](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)
+and amd64 for the other supported types. A port URL works on the server's loopback only.
+Send the returned header to that address. The server forwards the request over SSH to the guest's
+loopback and leaves the account firewall alone.
+
+Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
+and matches the run, epoch, deadline, agent, instance name and saved lease. It checks again before
+requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
+and confirm termination** to end billing. A guest shutdown alone cannot do that.
+
 ## Agent37
 
 ```ts

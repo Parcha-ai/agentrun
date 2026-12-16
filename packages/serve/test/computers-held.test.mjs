@@ -1695,3 +1695,18 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   }
   assert.equal(routes.bodies.length, made, "no run made");
 });
+
+test("a slow GPU provider shows its hourly basis and gets its declared boot window", async () => {
+  const routes = fakeRoutes({ kind: "sandbox", providers: async () => PROVIDERS, ready: ["lambda"], script: { lambda: [STARTING] } });
+  const query = new URLSearchParams({ kind: "sandbox", gpu_type: "GH200", gpu_count: "1" });
+  const [pick] = (await routes.route("listComputerProviders", { query })).body.picks;
+  assert.equal(pick.billing, "per hour, from launch");
+  assert.equal(pick.usd_per_hour, 2.59);
+  const body = { kind: "sandbox", provider: "lambda", wait: false, needs: { gpu: { type: "GH200", count: 1 } } };
+  const { id } = (await routes.route("startHeldComputer", { body }, {})).body;
+  routes.runs.get(id).created -= 14 * 60_000;
+  assert.equal((await routes.route("getHeldComputer", { id }, {})).body.state, "starting");
+  routes.runs.get(id).created -= 2 * 60_000;
+  await assert.rejects(routes.route("getHeldComputer", { id }, {}), { code: "computer_unavailable" });
+  assert.equal(routes.runs.get(id).cancelled, true);
+});

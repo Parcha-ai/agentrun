@@ -1,0 +1,424 @@
+// Lambda Cloud API v1, OpenAPI 1.10.0. See the Lambda section of the README for sources.
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer, request, type Server } from "node:http";
+import { createConnection, isIP, type Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { ProviderSecrets } from "./descriptor.js";
+import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
+import { DEADLINE_LABEL } from "./drift.js";
+import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
+import { bounded } from "./hosted/process.js";
+import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
+import { httpsBase } from "./hosted/rest.js";
+import { pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
+import { ed25519PublicOf, newEd25519 } from "./hosted/ssh-key.js";
+import { EPOCH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
+import type { ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import { vendorSdk } from "./vendor-sdk.js";
+
+export interface LambdaOptions extends HostedOptions {
+	apiKey: string;
+	apiUrl?: string;
+	secrets?: ProviderSecrets;
+	ssh2?: Ssh2Module;
+	fetch?: typeof fetch;
+	connect?: (host: string, port: number) => Socket;
+	now?: () => number;
+	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+type Type = { name: string; price_cents_per_hour: number; specs: { vcpus: number; memory_gib: number; gpus: number } };
+type Catalog = Record<string, { instance_type: Type; regions_with_capacity_available: { name: string }[] }>;
+type Tag = { key: string; value: string };
+type Instance = { id: string; name: string; status: string; ip?: string; tags?: Tag[]; instance_type: Type; created_at?: string };
+type Lease = { labels: Record<string, string>; hostKey: string; gpu: GpuSpec; deadline: string; name: string };
+type Options = LambdaOptions & { ssh2: Ssh2Module; secrets: ProviderSecrets };
+
+const arch = (type: string) => type === "GH200" ? "arm64" : "amd64";
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const lost = "instance-operations/launch/insufficient-capacity";
+const launchPath = "/instance-operations/launch";
+const keySlot = "lambda-login";
+
+function model(name: string) {
+	const raw = /^gpu_\d+x_(.+)$/.exec(name)?.[1];
+	if (!raw) return undefined;
+	if (/^h100_sxm\d*$/.test(raw)) return "H100-SXM";
+	if (raw === "h100_pcie") return "H100-PCIe";
+	if (raw === "a100_80gb") return "A100-80GB";
+	if (/^a100(_sxm\d*|_pcie)?$/.test(raw)) return "A100";
+	return raw.replace(/_sxm\d*$/, "").replace("rtx_6000", "rtx6000").toUpperCase();
+}
+
+/** Inspect one catalog response. A lost race excludes the entire region on the one fresh read. */
+export function capacity(types: Catalog, gpu: GpuSpec, exclude?: string, need?: Pick<MachineRequest, "cpus" | "memoryMb">) {
+	const available: string[] = [];
+	const choices = [];
+	for (const { instance_type: type, regions_with_capacity_available: regions } of Object.values(types)) {
+		const kind = model(type.name);
+		if (!kind || !Number.isSafeInteger(type.price_cents_per_hour) || type.price_cents_per_hour < 0) continue;
+		for (const { name: region } of regions) {
+			if (!region || region === exclude) continue;
+			const { gpus, vcpus, memory_gib } = type.specs;
+			available.push(`${gpus}x ${kind} in ${region}`);
+			if (gpu.count !== gpus || (kind !== gpu.type && !(gpu.type === "H100" && kind.startsWith("H100-")))) continue;
+			if (vcpus < (need?.cpus ?? 0) || memory_gib * 1024 < (need?.memoryMb ?? 0)) continue;
+			choices.push({ type: type.name, region, arch: arch(kind), usdPerHour: type.price_cents_per_hour / 100 });
+		}
+	}
+	const choice = choices.sort((a, b) => a.usdPerHour - b.usdPerHour)[0];
+	if (!choice) throw new HostError("refused", `No Lambda capacity for ${gpu.count}x ${gpu.type} in any matching region. Capacity: ${available.join(", ") || "none"}.`);
+	return choice;
+}
+
+function tagsFor(lease: Lease): Tag[] {
+	const labels = lease.labels;
+	return Object.entries({
+		run: labels[RUN_LABEL] ?? lease.name, epoch: labels[EPOCH_LABEL] ?? "0", deadline: lease.deadline,
+		agent: labels["agentrun.agent"] ?? labels["agentrun.owner"] ?? "run", lease: hash(lease.hostKey),
+	}).map(([key, value]) => ({ key: "agentrun-" + key, value: value.length > 128 ? hash(value) : value }));
+}
+
+function cloudConfig(key: string, deadline: string) {
+	const privateKey = pemOf(key)!.trim().split("\n").map((line) => "    " + line).join("\n");
+	return `#cloud-config
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+${privateKey}
+  ed25519_public: ${ed25519PublicOf(key)!.line}
+runcmd:
+  - [systemctl, restart, ssh]
+  - [systemd-run, "--on-calendar=@${Math.floor(Date.parse(deadline) / 1000)}", shutdown, -h, now]
+`;
+}
+
+// Keep the rate limit across provider objects using the same account credential. Reserve the
+// next slot synchronously before yielding. Neither credentials nor request bodies are retained.
+type Slots = { next: number; launch: number; registrations: WeakMap<ProviderSecrets, Promise<string>> };
+const clocks = new WeakMap<() => number, Map<string, Slots>>();
+function slotsFor(now: () => number, account: string) {
+	const slots = clocks.get(now) ?? new Map<string, Slots>();
+	clocks.set(now, slots);
+	if (!slots.has(account)) slots.set(account, { next: 0, launch: 0, registrations: new WeakMap() });
+	return slots.get(account)!;
+}
+
+class LambdaHost implements MachineHost {
+	readonly descriptor = LAMBDA;
+	readonly facts: HostFacts = { daemon: "child", isolation: "vm", lifetime: "janitor", maxLifetimeMs: 86_400_000, arch: "amd64", vendorAgentPorts: [22] };
+	readonly #ssh: SshExec;
+	readonly #url: string;
+	readonly #slots: Slots;
+	readonly #now: () => number;
+	readonly #sleep: NonNullable<LambdaOptions["sleep"]>;
+	readonly #instances = new Map<string, { lease: Lease; ip: string }>();
+	readonly #ports = new Map<string, Map<number, { server: Server; opened: PortOpen }>>();
+	#key?: string;
+	readonly #options: Options;
+
+	constructor(options: Options) {
+		this.#options = options;
+		this.#url = httpsBase(options.apiUrl ?? "https://cloud.lambda.ai/api/v1", "Lambda Cloud API");
+		this.#now = options.now ?? Date.now;
+		this.#sleep = options.sleep ?? ((ms, signal) => sleep(ms, undefined, { signal }));
+		this.#slots = slotsFor(this.#now, hash(this.#url + options.apiKey));
+		this.#ssh = new SshExec({
+			ssh2: options.ssh2, pinned: true,
+			loginOf: (id) => ({ username: "ubuntu", privateKey: this.#key!, hostKey: this.#instances.get(id)!.lease.hostKey }),
+			tunnelOf: (id) => {
+				const host = this.#instances.get(id)!.ip;
+				const duplex = options.connect?.(host, 22) ?? createConnection({ host, port: 22 });
+				const opened = once(duplex, "connect").then(() => {}, () => { throw new SshTunnelError("Lambda SSH connection failed"); });
+				return { host, duplex, opened };
+			},
+		});
+	}
+
+	async #api<T>(path: string, ctx: HostCall, body?: object): Promise<{ data: T; page_token?: string }> {
+		const launch = path === launchPath;
+		const signal = bounded(ctx.timeoutMs, ctx.signal);
+		const end = this.#now() + ctx.timeoutMs;
+		for (;;) {
+			const start = Math.max(this.#slots.next, launch ? this.#slots.launch : 0);
+			const now = this.#now();
+			if (ctx.signal?.aborted) throw new HostError("aborted", "Lambda request cancelled");
+			if (Math.max(now, start) >= end || signal.aborted) throw new HostError("timeout", "Lambda request deadline passed");
+			if (start <= now) {
+				this.#slots.next = now + 1000;
+				if (launch) this.#slots.launch = now + 12000;
+				break;
+			}
+			await this.#sleep(start - now, signal);
+		}
+		const response = await (this.#options.fetch ?? fetch)(this.#url + path, {
+			method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${this.#options.apiKey}`, "Content-Type": "application/json" },
+			...(body ? { body: JSON.stringify(body) } : {}), signal, redirect: "error",
+		});
+		const result = await response.json().catch(() => undefined);
+		if (!response.ok || result?.data === undefined) {
+			if (launch && response.status === 400 && result?.error?.code === lost) throw new HostError("refused", lost);
+			throw new HostError(response.status === 404 ? "not_found" : response.status === 401 || response.status === 403 ? "denied" : "vendor",
+				`Lambda ${path.split("?")[0]} answered ${response.status}`, response.status, response.status === 429);
+		}
+		return result;
+	}
+
+	async #register(ctx: HostCall) {
+		const store = this.#options.secrets;
+		const key = await store.get(keySlot) ?? await store.putIfAbsent(keySlot, newEd25519());
+		const pub = key && ed25519PublicOf(key);
+		if (!pub || !key) throw new HostError("vendor", "Cannot keep the Lambda SSH key");
+		this.#key = pemOf(key)!;
+		const name = "agentrun-" + pub.hash.slice(0, 32);
+		const { data } = await this.#api<{ name: string; public_key: string }[]>("/ssh-keys", ctx);
+		const prior = data.find((k) => k.name === name);
+		if (prior) {
+			if (prior.public_key.split(" ")[1] !== pub.line.split(" ")[1]) throw new HostError("denied", "Lambda login key does not match");
+		} else await this.#api("/ssh-keys", ctx, { name, public_key: pub.line });
+		return name;
+	}
+
+	check(spec: Partial<ComputerSpec>): Refusal[] {
+		const out: Refusal[] = [];
+		if (spec.image && spec.image !== "lambda-stack") out.push({ field: "image", message: "Lambda uses lambda-stack" });
+		const shape = LAMBDA_SHAPES.find((s) => s.type === spec.gpu?.type && s.count === spec.gpu.count);
+		if (!shape || (spec.cpus ?? 0) > shape.cpus || (spec.memoryMb ?? 0) > shape.memoryGb * 1024)
+			out.push({ field: "gpu", message: "Lambda needs an offered GPU type and count with enough CPU and memory" });
+		return out;
+	}
+
+	async create(req: MachineRequest, ctx: HostCall) {
+		const refusal = this.check(req)[0];
+		if (refusal) throw new HostError("refused", refusal.message);
+		const deadline = req.labels[DEADLINE_LABEL] ?? req.backstopAt;
+		const end = Math.min(Date.parse(deadline), this.#now() + Math.min(ctx.timeoutMs, LAMBDA.startMs, req.lifetimeMs));
+		const left = () => {
+			if (ctx.signal?.aborted) throw new HostError("aborted", "Lambda start cancelled");
+			const timeoutMs = end - this.#now();
+			if (!(timeoutMs > 0)) throw new HostError("timeout", "Lambda start deadline passed");
+			return { ...ctx, timeoutMs };
+		};
+		const gpu = req.gpu!;
+		const read = async () => (await this.#api<Catalog>("/instance-types", left())).data;
+		let choice = capacity(await read(), gpu, undefined, req);
+		const { registrations } = this.#slots;
+		const { secrets } = this.#options;
+		let registration = registrations.get(secrets);
+		if (!registration) {
+			registration = this.#register(left()).catch((error: unknown) => { registrations.delete(secrets); throw error; });
+			registrations.set(secrets, registration);
+		}
+		const login = await registration;
+		const host = newEd25519();
+		const labels = req.labels;
+		const name = "agentrun-" + runHashOf(labels[RUN_LABEL] ?? req.name, labels[RUN_SERVER_LABEL], labels[RUN_START_LABEL]);
+		const lease = { labels, name, deadline, gpu, hostKey: ed25519PublicOf(host)!.fingerprint };
+		// Persist only the public pin and the labels before launch. A restart can recover a lost response.
+		const packed = JSON.stringify(lease);
+		if (await this.#options.secrets.putIfAbsent("lambda-" + hash(lease.hostKey), packed) !== packed)
+			throw new HostError("vendor", "Cannot keep the Lambda host key pin");
+		const launch = () => this.#api<{ instance_ids: string[] }>(launchPath, left(), {
+			region_name: choice.region, instance_type_name: choice.type, ssh_key_names: [login],
+			name, tags: tagsFor(lease), user_data: cloudConfig(host, deadline),
+		});
+		const answer = await launch().catch(async (error: unknown) => {
+			if (!(error instanceof HostError) || error.message !== lost) throw error;
+			const types = await read();
+			const previous = choice.region;
+			choice = capacity(types, gpu, previous, req);
+			try { return await launch(); }
+			catch (again) {
+				if (!(again instanceof HostError) || again.message !== lost) throw again;
+				const others = Object.values(types).flatMap(({ instance_type: t, regions_with_capacity_available: regions }) =>
+					regions.filter((r) => r.name !== previous && r.name !== choice.region || model(t.name) !== model(choice.type))
+						.map((r) => `${t.specs.gpus}x ${model(t.name)} in ${r.name}`));
+				throw new HostError("refused", `Lambda capacity changed for ${gpu.count}x ${gpu.type}. Other capacity: ${others.join(", ") || "none"}.`);
+			}
+		});
+		const id = answer.data.instance_ids[0];
+		if (!id) throw new HostError("vendor", "Lambda launch returned no instance id");
+		try {
+			for (;;) {
+				const machine = await this.get(id, left());
+				const remaining = left();
+				if (machine?.state === "running") return { id, machine };
+				if (machine?.state === "stopped") throw new HostError("vendor", "Lambda instance stopped during boot");
+				await this.#sleep(Math.min(5000, remaining.timeoutMs), ctx.signal);
+			}
+		} catch (error) {
+			// The caller's deadline has passed. Give the ownership check and termination their own bound.
+			await this.delete(id, { timeoutMs: 30000 });
+			throw error;
+		}
+	}
+
+	async #owned(row: Instance): Promise<Machine | undefined> {
+		const tag = row.tags?.find((t) => t.key === "agentrun-lease")?.value;
+		if (!tag || !/^[a-f0-9]{64}$/.test(tag) || row.status === "terminated") return;
+		const packed = await this.#options.secrets.get("lambda-" + tag);
+		if (!packed) return;
+		const lease = JSON.parse(packed) as Lease;
+		if (lease.name !== row.name || !tagsFor(lease).every(({ key, value }) => row.tags?.some((t) => t.key === key && t.value === value))) return;
+		const running = row.status === "active" && row.ip && isIP(row.ip);
+		if (running) this.#instances.set(row.id, { ip: row.ip!, lease });
+		const specs = row.instance_type?.specs;
+		return {
+			id: row.id, labels: lease.labels, state: running ? "running" : ["terminating", "unhealthy"].includes(row.status) ? "stopped" : "starting",
+			endsAt: new Date(lease.deadline), ...(row.created_at ? { createdAt: new Date(row.created_at) } : {}),
+			...(specs ? { resources: { cpus: specs.vcpus, memoryMb: specs.memory_gib * 1024, gpu: { type: lease.gpu.type, count: specs.gpus } } } : {}),
+		};
+	}
+
+	async get(id: string, ctx: HostCall) {
+		if (!/^[a-zA-Z0-9_-]+$/.test(id)) return;
+		try {
+			const { data } = await this.#api<Instance>("/instances/" + id, ctx);
+			if (data.id === id) return this.#owned(data);
+		} catch (error) {
+			if (!(error instanceof HostError && error.code === "not_found")) throw error;
+		}
+	}
+
+	async list(labels: Record<string, string>, ctx: HostCall) {
+		const result: Machine[] = [];
+		const seen = new Set<string>();
+		let token = "";
+		do {
+			if (seen.has(token)) throw new HostError("vendor", "Lambda repeated an instance page");
+			seen.add(token);
+			const page = await this.#api<Instance[]>("/instances?page_size=100" + (token ? "&page_token=" + encodeURIComponent(token) : ""), ctx);
+			for (const row of page.data) {
+				const machine = await this.#owned(row);
+				if (machine && Object.entries(labels).every(([key, value]) => machine.labels[key] === value)) result.push(machine);
+			}
+			token = page.page_token ?? "";
+		} while (token);
+		return result;
+	}
+
+	async delete(id: string, ctx: HostCall) {
+		for (const { server } of this.#ports.get(id)?.values() ?? []) {
+			server.close();
+			server.closeAllConnections();
+		}
+		this.#ports.delete(id);
+		this.#ssh.closeAll(id);
+		if (await this.get(id, ctx)) await this.#api("/instance-operations/terminate", ctx, { instance_ids: [id] });
+		this.#instances.delete(id);
+	}
+
+	async exec(id: string, argv: readonly string[], ctx: HostCall) {
+		if (!this.#instances.has(id)) await this.get(id, ctx);
+		if (!this.#instances.has(id)) throw new HostError("not_found", "No active Lambda computer with that id");
+		if (!this.#key) {
+			const saved = await this.#options.secrets.get(keySlot);
+			if (!saved || !pemOf(saved)) throw new HostError("denied", "Lambda SSH login unavailable");
+			this.#key = pemOf(saved)!;
+		}
+		return this.#ssh.exec(id, ["sudo", "-n", "--", ...argv], ctx);
+	}
+
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		if (!this.#instances.has(id) || !this.#key) throw new HostError("not_found", "No active Lambda SSH connection");
+		const ports = this.#ports.get(id) ?? new Map<number, { server: Server; opened: PortOpen }>();
+		this.#ports.set(id, ports);
+		const existing = ports.get(port);
+		if (existing) return existing.opened;
+		const auth = { type: "provider_token" as const, header: "x-agentrun-port", value: randomBytes(32).toString("hex") };
+		const server = createServer((req, res) => {
+			if (req.headers[auth.header] !== auth.value) return res.writeHead(403).end();
+			delete req.headers[auth.header];
+			const fail = () => res.headersSent ? res.destroy() : res.writeHead(502).end(`Cannot reach port ${port}`);
+			this.#ssh.forward(id, port, { timeoutMs: ctx.timeoutMs }).then((channel) => {
+				if (res.destroyed) return channel.destroy();
+				const upstream = request({ method: req.method, path: req.url, headers: { ...req.headers, connection: "close" },
+					createConnection: () => channel }, (answer) => {
+					res.writeHead(answer.statusCode ?? 502, answer.headers);
+					answer.on("error", fail).pipe(res);
+				});
+				upstream.on("error", fail);
+				res.on("close", () => upstream.destroy());
+				req.pipe(upstream);
+			}).catch(fail);
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const at = server.address();
+		if (!at || typeof at === "string" || !this.#instances.has(id) || ports.has(port)) {
+			server.close();
+			const winner = ports.get(port);
+			if (winner) return winner.opened;
+			throw new HostError("gone", "Lambda port closed");
+		}
+		const opened = { url: `http://127.0.0.1:${at.port}`, auth };
+		ports.set(port, { server, opened });
+		return opened;
+	}
+
+	gpu(id: string) { return this.#instances.get(id)?.lease.gpu; }
+}
+
+// Two immutable daemon choices share one machine host. A concurrent GH200 launch must
+// never change the daemon selected by an x86 launch, even while waiting for SSH.
+export class LambdaProvider extends HostedProvider {
+	readonly #arm: HostedProvider;
+	constructor(private readonly machines: LambdaHost, options: HostedOptions) {
+		super(machines, options);
+		const arm: MachineHost = {
+			descriptor: LAMBDA, facts: { ...machines.facts, arch: "arm64" },
+			create: machines.create.bind(machines), get: machines.get.bind(machines), list: machines.list.bind(machines),
+			delete: machines.delete.bind(machines), exec: machines.exec.bind(machines), port: machines.port.bind(machines),
+			check: machines.check.bind(machines),
+		};
+		this.#arm = new HostedProvider(arm, options);
+	}
+
+	hostFor(gpu?: GpuSpec) { return gpu && arch(gpu.type) === "arm64" ? this.#arm.host : this.host; }
+
+	override create(...args: Parameters<HostedProvider["create"]>) {
+		return this.hostFor(args[0].gpu) === this.host ? super.create(...args) : this.#arm.create(...args);
+	}
+
+	override connect(...args: Parameters<HostedProvider["connect"]>) {
+		return this.hostFor(this.machines.gpu(args[0].id)) === this.host ? super.connect(...args) : this.#arm.connect(...args);
+	}
+
+	override async attach(...args: Parameters<HostedProvider["attach"]>) {
+		const [ref, context] = args;
+		const ctx = { timeoutMs: 30000, ...context };
+		const found = "id" in ref ? await this.machines.get(ref.id, ctx) : (await this.machines.list(ref.labels, ctx))[0];
+		return found && this.hostFor(this.machines.gpu(found.id)) !== this.host ? this.#arm.attach(...args) : super.attach(...args);
+	}
+
+	override release(...args: Parameters<HostedProvider["release"]>) {
+		return this.hostFor(this.machines.gpu(args[0].id)) === this.host ? super.release(...args) : this.#arm.release(...args);
+	}
+}
+
+const inMemory = new Map<string, ProviderSecrets>();
+function memoryStore(account: string): ProviderSecrets {
+	const current = inMemory.get(account);
+	if (current) return current;
+	const held = new Map<string, string>();
+	const secrets = {
+		get: async (name: string) => held.get(name),
+		putIfAbsent: async (name: string, value: string) => {
+			if (!held.has(name)) held.set(name, value);
+			return held.get(name);
+		},
+	};
+	inMemory.set(account, secrets);
+	return secrets;
+}
+
+export async function create(options: LambdaOptions): Promise<LambdaProvider> {
+	if (!options?.apiKey?.trim()) throw new Error("Lambda Cloud needs LAMBDA_API_KEY");
+	const ssh2 = options.ssh2 ?? await vendorSdk<Ssh2Module>(LAMBDA.label, "ssh2");
+	const secrets = options.secrets ?? memoryStore(hash((options.apiUrl ?? "") + options.apiKey));
+	const host = new LambdaHost({ ...options, ssh2, secrets });
+	return new LambdaProvider(host, { ...options, timeouts: { createMs: LAMBDA.startMs, ...options.timeouts } });
+}
+export const conformance = () => import("./conformance/lambda.js");
