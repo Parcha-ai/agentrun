@@ -89,3 +89,61 @@ test("a pending step a lost claim left open is booked at its hold by the next cl
   assert.deepEqual((await turnsOf(settled)).map(({ usd, rule }) => ({ usd, rule })), [{ usd: 0, rule: undefined }], "settled once, at its charge");
   assert.equal(adapters.PENDING_AT_HOLD, "pending", "the rule's name");
 });
+
+/** The receipt the MCP gateway keeps for a priced fal job a later claim may answer: its key, its source, the endpoint it was
+ *  priced for, its hold as its ceiling, and the price read at its submit. */
+const custody = { key: "receipt-1", source: "fal-mcp", endpoint: "fal-ai/nano-banana-pro", ceilingUsd: 0.3, listedUsd: 0.15, listedUnit: "images", quotedUnits: 2 };
+const leftOpen = async (receipt) => {
+  const store = memorySessionStore();
+  const tools = await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION));
+  await tools.admit(job);
+  await tools.rememberCharge(job.id, receipt);
+  return { store, next: await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION)) };
+};
+
+test("a priced fal MCP job a lost claim left open comes back at its hold beside its own receipt, and its report lowers it once, never raises it", async () => {
+  const { store, next } = await leftOpen(custody);
+  const [turn] = await turnsOf(store);
+  assert.deepEqual(turn, { turn: 1, usd: 0.3, rule: adapters.PENDING_AT_HOLD, awaitingCharge: custody }, "at its hold, its receipt as written, no bookedUsd a reader would read first");
+  near(next.spentUsd(), 0.3, "its hold until it is answered");
+  const asked = [];
+  assert.equal(await next.amend("receipt-1", (...args) => (asked.push(args), 0.4)), undefined, "a report above its hold changes nothing");
+  near(next.spentUsd(), 0.3, "still its hold");
+  near(await next.amend("receipt-1", (...args) => (asked.push(args), 0.15)), 0.15, "lowered");
+  assert.deepEqual(asked.map(([, , ceiling, evidence]) => [ceiling, evidence]), Array(2).fill([0.3, { listedUsd: 0.15, listedUnit: "images", quotedUnits: 2, endpoint: "fal-ai/nano-banana-pro" }]), "judged by its ceiling and the evidence its receipt kept");
+  near(next.spentUsd(), 0.15, "the run's spend moves once");
+  assert.equal(await next.amend("receipt-1", () => assert.fail("asked again")), undefined, "a second report is not asked");
+  const records = await store.read(cap.TOOL_SESSION);
+  assert.deepEqual(sessionSpendOf(records).cost, { usd: 0.15, soFarUsd: 0.15, unpriced: 0 }, "its cost");
+  const folded = adapters.reportedTurns(records);
+  assert.deepEqual(adapters.reportedTurns(folded), folded, "folding twice is folding once");
+  const turnOf = (rows) => rows.find((row) => row.kind === RUNNER_RECORDS.turn).data;
+  assert.equal(turnOf(folded).awaitingCharge.ceilingUsd, undefined, "the fold drops its ceiling");
+  near(turnOf(adapters.ratedRecords(records, () => 2)).usd, 0.3, "at a rate of 2, its lowered figure doubled");
+  near(turnOf(adapters.ratedRecords(adapters.ratedRecords(records, () => 1), () => 2)).usd, 0.3, "and read again, the same");
+  near((await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION))).spentUsd(), 0.15, "a third claim reads it lowered");
+});
+
+test("a recovered receipt's turn takes only its first report below its hold, however many are written", async () => {
+  const { store, next } = await leftOpen(custody);
+  near(await next.amend("receipt-1", () => 0.15), 0.15, "lowered");
+  const writer = await store.open(cap.TOOL_SESSION);
+  await writer.append([{ kind: "runner.charge", data: { turn: 1, key: "receipt-1", usd: 0.05 } }]);
+  const records = await store.read(cap.TOOL_SESSION);
+  assert.deepEqual(adapters.reportedTurns(records).filter((row) => row.kind === RUNNER_RECORDS.turn).map((row) => row.data.usd), [0.15], "the first report");
+  near((await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION))).spentUsd(), 0.15, "a later claim reads the first");
+});
+
+for (const [why, receipt] of [
+  ["no source", (({ source: _s, ...rest }) => rest)(custody)],
+  ["another source", { ...custody, source: "browser" }],
+  ["no endpoint", (({ endpoint: _e, ...rest }) => rest)(custody)],
+  ["an empty endpoint", { ...custody, endpoint: "" }],
+  ["a ceiling other than its hold", { ...custody, ceilingUsd: 0.25 }],
+]) test(`a receipt with a ceiling but ${why}, beside a pending step a lost claim left open, is not kept: the step is booked at its hold as before`, async () => {
+  const { store, next } = await leftOpen(receipt);
+  const turns = await turnsOf(store);
+  assert.deepEqual(turns, [{ turn: 1, usd: 0.3, bookedUsd: 0.3, rule: adapters.PENDING_AT_HOLD }]);
+  assert.equal(await next.amend("receipt-1", () => assert.fail("asked")), undefined);
+  near(next.spentUsd(), 0.3, "its hold");
+});

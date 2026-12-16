@@ -2,22 +2,30 @@
  *  run-local receipt digest and, when known, the dollar rate of a reported unit. A step
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
  *  report can lower it once, never raise it (delivered below what was charged). */
-export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number };
+export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; source?: "fal-mcp"; endpoint?: string };
 /** What a priced receipt keeps of the quote it was charged at, read once at its submit beside that quote: the provider's
  *  listed rate (`listedUsd`, per `listedUnit`) and the whole units the quote pinned (`quotedUnits`). Handed to its report
  *  as written, never worked out again from the charge. */
-export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: string; readonly quotedUnits: number };
+export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: string; readonly quotedUnits: number; readonly endpoint?: string };
 export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
 
-/** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. */
-export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined): ChargeEvidence | undefined =>
+/** A receipt's evidence (ChargeEvidence) when it carries all three fields, each of its type; else none. The endpoint its
+ *  job was priced for goes with them when the receipt names one. */
+export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown; endpoint?: unknown } | undefined): ChargeEvidence | undefined =>
   typeof receipt?.listedUsd === "number" && typeof receipt.listedUnit === "string" && typeof receipt.quotedUnits === "number"
-    ? { listedUsd: receipt.listedUsd, listedUnit: receipt.listedUnit, quotedUnits: receipt.quotedUnits }
+    ? { listedUsd: receipt.listedUsd, listedUnit: receipt.listedUnit, quotedUnits: receipt.quotedUnits, ...(typeof receipt.endpoint === "string" && receipt.endpoint ? { endpoint: receipt.endpoint } : {}) }
     : undefined;
 
 /** Whether `receipt` is one a step settled at the known charge `usd` may keep: its ceiling is that charge. */
 export const pricedReceipt = (receipt: AwaitingCharge | undefined, usd: number | null | undefined): boolean =>
   typeof usd === "number" && Number.isFinite(usd) && usd > 0 && receipt?.ceilingUsd === usd;
+
+/** Whether `receipt`, kept for a step an earlier process left open at its hold `usd`, may come back beside that hold: a
+ *  priced fal MCP job's own receipt (`source`, written only by the MCP gateway's open step), naming the endpoint it was
+ *  priced for, its ceiling that hold. Any other receipt beside a hold is not kept: the step is booked at its hold as
+ *  before, and no report can change it. */
+export const recoveredReceipt = (receipt: AwaitingCharge | undefined, usd: number | null | undefined): boolean =>
+  receipt?.source === "fal-mcp" && typeof receipt.endpoint === "string" && receipt.endpoint !== "" && pricedReceipt(receipt, usd);
 
 /** Admissions read spend after any reports already being written on this cap.
  *  Reports and ordinary settles never wait on admissions or one another here. */

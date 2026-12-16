@@ -19,7 +19,7 @@
 // it books is unchanged.
 import { createHash } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { evidenceOf } from "@parcha/agentrun-kernel";
+import { evidenceOf, recoveredReceipt, type AwaitingCharge } from "@parcha/agentrun-kernel";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
 import type { Claim } from "./loop-contract.js";
@@ -39,11 +39,11 @@ export const reportDigest = (observed: string, usd: number) => digest(JSON.strin
 type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
-type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number };
-type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } };
+type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; endpoint?: string; reported?: number };
+type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: AwaitingCharge };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
-const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
+const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown; endpoint?: unknown } | undefined) => evidenceOf(receipt) ?? {};
 type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** Provider dollars before the cap's rate. A settled total includes other steps and
@@ -136,7 +136,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       if (step.hold) continue;
       settled += step.usd;
       const { receipt, ...amount } = step;
-      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...evidenceFields(receipt) };
+      // A receipt beside an unknown figure, as before; one with a ceiling only when it is a priced fal MCP job's own
+      // (recoveredReceipt) and that ceiling is the hold the step is counted at, which its report may then lower once.
+      // Any other receipt with a ceiling is not kept: the step stays at its hold.
+      const ceiling = receipt?.ceilingUsd;
+      const kept = receipt && (ceiling === undefined || (recoveredReceipt(receipt, ceiling) && micro(step.rate === undefined ? ceiling : ceiling * step.rate) === step.usd));
+      if (receipt && kept) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) };
     }
     const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };

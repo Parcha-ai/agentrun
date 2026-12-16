@@ -23,6 +23,7 @@
 import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
+import type { ChargeEvidence } from "@parcha/agentrun-kernel";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
 import { jsonKey, shownJson } from "./fal-shown.js";
@@ -2880,6 +2881,35 @@ export function fractionalFalCost(model: string | undefined, said: string | unde
   return { usd: Math.round((charged * billed) / quoted) / 1e6 };
 }
 
+/** Why a priced fal MCP job a later claim recovered (recoveredFalCost) stays at its hold: its receipt keeps no evidence,
+ *  its answer names another endpoint than the one it was priced for, or its units are none, 0, above the units quoted or
+ *  a fraction on a model fal bills in whole units. */
+export type FalRecoveredKept = "no_evidence" | "endpoint" | "units";
+
+/** What a priced fal MCP job an earlier claim left open costs, judged by its answer `entry` and only by what its receipt
+ *  kept at its submit (`ceilingUsd`, the hold it was charged; `evidence`, the price read then and the endpoint it was for):
+ *  whole units at the charge over the units quoted (deliveredFalCost), Turbo v2.5's fractional ones by fractionalFalCost.
+ *  Nothing is read or priced again. None when its answer is not a completed result or bills what it was charged. */
+export function recoveredFalCost(entry: Record<string, unknown>, ceilingUsd: number, evidence?: ChargeEvidence): { usd: number } | { kept: FalRecoveredKept | FalFractionKept } | undefined {
+  if (entry.status !== "completed" || entry.submission_replayed === true) return;
+  if (!evidence) return { kept: "no_evidence" };
+  if (evidence.endpoint === undefined || entry.endpoint_id !== evidence.endpoint) return { kept: "endpoint" };
+  const stated = entry.billable_units ?? (isObject(entry.result) ? entry.result.billable_units : undefined);
+  if (typeof stated !== "number") return { kept: "units" };
+  const said = falFractionSaid(stated);
+  if (said !== undefined) return fractionalFalCost(evidence.endpoint, said, ceilingUsd, evidence) ?? { kept: "units" };
+  const quoted = evidence.quotedUnits;
+  if (!Number.isSafeInteger(quoted) || quoted < 1 || !Number.isSafeInteger(stated) || stated < 1 || stated > quoted) return { kept: "units" };
+  if (stated === quoted) return;
+  const usd = deliveredFalCost(stated, ceilingUsd / quoted, ceilingUsd);
+  return usd === undefined ? { kept: "units" } : { usd };
+}
+
+/** One counted line for a recovered priced fal MCP job (recoveredFalCost) kept at its hold, and why. */
+export function logFalRecoveredKept(run: string | undefined, reason: FalRecoveredKept): void {
+  errLine(logLine("fal_mcp_receipt_kept", { run: run ?? "unknown", reason }), "info", run);
+}
+
 /** One counted line for a FAL_FRACTION_ENDPOINT job whose fractional units left its charge as it was, and why. Never
  *  its input, its figures or anything fal said. */
 export function logFalFractionKept(run: string | undefined, route: "gateway" | "direct" | "mcp", reason: FalFractionKept): void {
@@ -3659,10 +3689,14 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       };
       const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
         if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept) };
+        const priced = "holdUsd" in quote && !quote.admissionOnly;
+        const units = priced ? pinnedUnits(quote) : undefined;
         return {
           requestId: item.request_id as string,
-          atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null,
+          atHoldUsd: priced ? quote.holdUsd : null,
           chargeOf: (entry) => chargeOfJob(quote, entry, kept),
+          // What a later claim judges the job by if this one ends before it does (recoveredFalCost): read here, at its submit.
+          ...(priced && quote.job.endpoint ? { custody: { endpoint: quote.job.endpoint, ceilingUsd: quote.holdUsd, ...(quote.listedUsd === undefined || units === undefined ? {} : { listedUsd: quote.listedUsd, listedUnit: quote.unit, quotedUnits: units }) } } : {}),
         };
       };
       return {

@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, pricedReceipt, recoveredReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -1049,9 +1049,14 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (pending.length) {
       await book(pending.map((turn) => {
         const receipt = receipts.get(turn);
+        // A priced fal MCP job's receipt (recoveredReceipt) stays beside its hold, as a step settled at a known charge keeps
+        // one: its report can lower it once (reportedTurns). Its turn has no bookedUsd, which every reader would read
+        // before the lowered figure.
         const data: SessionRecord["data"] = estimates.has(turn)
           ? { turn, usd: null, ...(receipt ? { awaitingCharge: receipt } : {}) }
-          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD };
+          : recoveredReceipt(receipt, held.get(turn))
+            ? { turn, usd: held.get(turn)!, rule: PENDING_AT_HOLD, awaitingCharge: receipt! }
+            : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD };
         return { kind: RUNNER_RECORDS.turn, data };
       }));
       for (const turn of pending) {
