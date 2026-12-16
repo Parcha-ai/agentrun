@@ -6,6 +6,11 @@ import { bookedIn, type PaidBooking } from "../paid-calls.js";
 import type { FalAnswer, FalJobDeps } from "../fal-gateway.js";
 
 export const FAL_DELIVERY = "agentrun.fal.delivery";
+/** How the time a computer kept through a delivery park spends between the run's claims is metered, named in this one
+ *  place. "absorbed": as at every park, booked by no claim (compute-cost.ts: time no claim holds is on the usage read,
+ *  unheld, and in no cap), so keeping the computer adds no charge; each claim books the time it holds the computer, as
+ *  before. The gap is bounded by the delivery's own wait: 600 s from the first pending answer while a computer is held. */
+export const FAL_KEPT_GAPS = "absorbed" as const;
 const BACKOFF = 10_000;
 type Pending = {
   run: string;

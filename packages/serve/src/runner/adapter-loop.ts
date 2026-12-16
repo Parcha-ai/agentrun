@@ -408,6 +408,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   cap: "a raise of its cap",
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
+  delivery: "a fal job's output",
 };
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -3583,12 +3584,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (wakeAt !== undefined) {
             await releaseHost(harness);
             await drainParkAdmissions(bookingPass);
+            const keeping = await keepsThroughDelivery();
             const summary = "Collecting fal output";
             // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
             const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
             parked.catch(() => undefined);
             await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
             await parked;
+            // Kept only once the run reads parked: a commit or an expect that failed threw above, and the release lets the
+            // computer go as at the run's end, its row with it.
+            if (keeping) parkedNow = "delivery";
             gate.seal(new Parked());
             return { state: "parked", wakeAt, again: true };
           }
@@ -3990,6 +3995,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const keep = specNow?.keep;
     if (keep && !(await keep().catch(() => false))) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);
+  }
+
+  /** At a park to collect a fal job's output (FalDelivery.finish answered a wake): whether the run's computer is kept for
+   *  that wake, as a park for a person keeps it (keepAtPark), so each wake takes the same one back instead of making it
+   *  again. Only a computer the pass keeps (`keptWords`: a desktop, a phone or a sandbox already made; a lazy sandbox not
+   *  made yet keeps nothing, and none is made for it), its row written under the claim's fence (`keep`: a lost claim's
+   *  write is refused, another runner's row is never written over). No words of its own on the timeline: the run's
+   *  "Collecting fal output" stands, every wake. The kept time between claims is metered as FAL_KEPT_GAPS says. */
+  async function keepsThroughDelivery(): Promise<boolean> {
+    const spec = specNow;
+    if (!spec?.keptWords?.()) return false;
+    const keep = spec.keep;
+    return !keep || (await keep().catch(() => false));
   }
 
   /** The run's pause at its cap: its agentrun.budget entry, in one commit with the run parked in the cap's words. */
