@@ -717,7 +717,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
-  | `HEAVEN_API_KEY`, `HEAVEN_SSH_KEY`, `HEAVEN_POOL` | Heaven's `apiKey` (the name Heaven's own CLI reads), `sshKey` (the contents of a private key registered on the account) and `pool`, all required |
+  | `HEAVEN_API_KEY`, `HEAVEN_SSH_KEY`, `HEAVEN_POOL` | Legacy Heaven Pools only. Requires an account `apiKey`, a registered private `sshKey` (contents) and a `pool`. Project keys are rejected. |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3652,6 +3652,10 @@ root making a network namespace.
 
 ## Heaven
 
+**Legacy Pools only.** Leave `heaven` out of `AGENTRUN_BOXES` for new projects. This provider rejects
+[Heaven Runtime](https://heaven.dev/docs/getting-started) project keys before connecting. Pools closes on
+December 23, 2026. [Export your work](https://pools.heaven.dev/docs/snapshots#export) before then.
+
 ```ts
 import { providerFor } from "@parcha/agentrun-computer";
 
@@ -3660,8 +3664,8 @@ const heaven = await providerFor("heaven", { apiKey, sshKey, pool: "agents" });
 const image = await heaven.prepareImage(); // the box image's public registry tag
 ```
 
-A Heaven computer is a [Heaven](https://heaven.dev/docs) Computer: a persistent KVM virtual machine with root, in one
-pool of the key's account, whose CPUs and memory the account buys by the pool, not by the minute. It starts from the
+The provider needs an existing [Pools](https://pools.heaven.dev/docs) account key, a private SSH key registered on
+that account and a pool name or ID. Each Computer is a persistent KVM virtual machine with root. It starts from the
 box image's public registry tag, which Heaven pulls (`prepareImage()` answers it with no call), or any `linux/amd64`
 registry reference or image of Heaven's. It is a sandbox, or a desktop (`kind: "desktop"`) on the box image's Xvfb and
 xfwm4; no Archil mount. Heaven runs on the shared machine-host adapter ([PROVIDERS.md](PROVIDERS.md)): `src/heaven.ts`
@@ -3674,7 +3678,7 @@ shared REST client, and over SSH with the host's `ssh2` package, as Agent37 and 
 | `get` | `GET /v1/computer/?computer=<name>`: creating, preparing_image, starting and the states Heaven is bringing a Computer back from are starting, running is running, stopping, stopped, paused, held, failed and image_failed are stopped (the last three with Heaven's words), deleting is gone; a 404 is none |
 | `list` | `GET /v1/computer/?pool=<pool>&tag=agentrun`, every page, then each Computer read by `get`, a few at a time, since the listing answers no comment; a listing by name reads that one alone |
 | `delete` | `POST /v1/computer/delete` of the name under a fresh `Idempotency-Key`, a 404 done; then the Computer's SSH connections end |
-| `exec` | SSH through Heaven's gateway (`heaven.dev:22`) with `SshExec`, as the Computer's name with the account's key, landing as root; the gateway's host key pinned to the one [Heaven publishes](https://heaven.dev/docs/ssh#verify-the-host-key), and the pin required; a login refused in a Computer's first minute is tried again (`deniedUntil`) |
+| `exec` | SSH through Heaven's gateway (`heaven.dev:22`) with `SshExec`, as the Computer's name with the account's key, landing as root; the gateway's host key pinned to the one [Heaven publishes](https://pools.heaven.dev/docs/ssh#verify-the-host-key), and the pin required; a login refused in a Computer's first minute is tried again (`deniedUntil`) |
 
 No `upload` (the daemon goes through exec's stdin) and no `extend` (Heaven never ends a Computer by itself, so the
 janitor ends each at its deadline label; the lifetime cap is a day). `check()` takes a registry reference or an image of
@@ -3682,7 +3686,7 @@ Heaven's, whole vCPUs and whole MiB, up to the pool's, which Heaven holds a crea
 `rate_limited` and `access_list_full` are a `limit`; `unauthenticated` and `denied` are `denied`. A deleted Computer's
 name stays the account's for 12 hours.
 
-Measured on heaven.dev: a create from the box image's tag runs in under 20 s; a create sent again under its
+In the December 2026 Pools tests, a create from the box image's tag runs in under 20 s; a create sent again under its
 `Idempotency-Key` answers the first's operation; a taken name answers 409; a deleted Computer reads deleting, then 404
 within seconds; SSH by the name lands as root on amd64, where root makes a network namespace, the one TCP listener is
 the platform's sshd on port 22, and an exec silent for 75 s runs to its end.

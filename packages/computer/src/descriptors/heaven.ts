@@ -7,7 +7,7 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 
 export const HEAVEN = defineProvider({
 	id: "heaven",
-	label: "Heaven",
+	label: "Heaven (legacy Pools)",
 	keys: [
 		{ name: "HEAVEN_API_KEY", option: "apiKey", required: true },
 		// The contents of the private key, never a path: its public half registered on the account, or on a key limited to

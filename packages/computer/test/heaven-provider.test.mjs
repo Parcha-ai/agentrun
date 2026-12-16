@@ -113,7 +113,7 @@ const refusal = (status, kind, message = "no") => new Response(JSON.stringify({ 
 
 test("the descriptor: a sandbox or a desktop under HEAVEN_API_KEY, HEAVEN_SSH_KEY and HEAVEN_POOL, every network form through init, no mount, unmetered, the box image prepared; the host a janitor's VM reached as a child over SSH", () => {
 	assert.equal(HEAVEN.id, "heaven");
-	assert.equal(HEAVEN.label, "Heaven");
+	assert.equal(HEAVEN.label, "Heaven (legacy Pools)");
 	assert.deepEqual(
 		HEAVEN.keys.map(({ name, option, required }) => [name, option, required]),
 		[
@@ -137,6 +137,18 @@ test("prepareImage answers the box image's public registry tag with no call", as
 	assert.deepEqual(rest.calls, []);
 });
 
+test("a project key cannot open the legacy Pools provider or its sweep host", async () => {
+	const apiKey = "hprj_example";
+	const rest = fakeRest();
+	const transport = { ssh2: { Client: class {} }, fetch: rest.fetch };
+	const refused = (error) => /legacy Pools/.test(error.message) && /project key/.test(error.message) && !error.message.includes(apiKey);
+	await assert.rejects(registry.providerFor("heaven", { apiKey: `  ${apiKey}  `, sshKey: ACCOUNT.private, pool: POOL, ...transport }), refused);
+	assert.throws(() => new HeavenProvider({ apiKey, ...transport }), refused);
+	const env = { [ENV.key]: apiKey, [ENV.sshKey]: ACCOUNT.private, [ENV.pool]: POOL };
+	await assert.rejects(conformanceModule.createHost({ env, ...transport }), refused);
+	assert.deepEqual(rest.calls, []);
+});
+
 test("the provider takes the keys and the pool as options, checks the SSH key, ssh2, fetch, the API URL and the gateway, and never echoes a key", async () => {
 	const ssh2Slice = { Client: class {} };
 	const base = { apiKey: KEY, sshKey: ACCOUNT.private, pool: POOL, ssh2: ssh2Slice };
@@ -149,7 +161,7 @@ test("the provider takes the keys and the pool as options, checks the SSH key, s
 	assert.throws(() => new HeavenProvider({ ...base, apiUrl: "http://heaven.dev" }), /https/);
 	assert.throws(() => new HeavenProvider({ ...base, ssh: { host: "127.0.0.1", port: 0 } }), /options\.ssh/);
 	assert.throws(() => new HeavenProvider({ ...base, hostKey: "ssh-ed25519 AAAA" }), /options\.hostKey/);
-	// heaven.dev's gateway's host key, as https://heaven.dev/docs/ssh publishes it.
+	// heaven.dev's gateway's host key, as https://pools.heaven.dev/docs/ssh publishes it.
 	assert.equal(HEAVEN_HOST_KEY, "SHA256:Fn7e9Zl5/ECAnFgRbuP5FImqXidjTsfu4Ydsc9i1Gfw");
 	assert.ok(new HeavenProvider(base));
 	for (const bad of [{ ...base, ssh2: {} }, { ...base, sshKey: KEY }]) {

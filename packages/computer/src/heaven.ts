@@ -1,12 +1,12 @@
-// The Heaven host: a Linux sandbox or desktop on a Heaven Computer, a persistent KVM virtual machine with root, in one
+// The legacy Heaven Pools host: a Linux sandbox or desktop on a Heaven Computer, a persistent KVM virtual machine with root, in one
 // pool of the key's account, over Heaven's REST API (https://heaven.dev/v1, the key as a bearer token). Sources: A = the
-// API reference (https://heaven.dev/docs/reference), C = Computers (https://heaven.dev/docs/computers), M = managing
-// Computers (https://heaven.dev/docs/managing-computers), I = images (https://heaven.dev/docs/images). A Computer is made
+// API reference (https://pools.heaven.dev/docs/reference), C = Computers (https://pools.heaven.dev/docs/computers), M = managing
+// Computers (https://pools.heaven.dev/docs/managing-computers), I = images (https://pools.heaven.dev/docs/images). A Computer is made
 // from the box image's public registry tag (I: container images), under an Idempotency-Key, read and deleted by its name,
 // and listed by the tag agentrun in the pool. Every command (the daemon's upload, its install, init's start, the stdio
 // bridge) goes over SSH through the shared SshExec (./hosted/ssh-exec.ts) to Heaven's SSH gateway, port 22 of the API's
 // host, as the Computer's name with the account's SSH key (C: NAME@heaven.dev), the gateway's host key pinned to the
-// one Heaven publishes (https://heaven.dev/docs/ssh, verify the host key). The box image names no login user, so
+// one Heaven publishes (https://pools.heaven.dev/docs/ssh, verify the host key). The box image names no login user, so
 // the login is root (I: root unless the image's heaven.dev/login-user label names another). The API's exec (A: POST
 // /v1/computer/exec) takes its stdin whole or as the request's body and ends a streamed command after an hour, so it is
 // not used.
@@ -60,7 +60,7 @@ interface HeavenRead {
 
 /** The Heaven provider's options: the keys and ssh2, then the shared adapter's (HostedOptions). */
 export interface HeavenProviderOptions extends HostedOptions {
-	/** The account's API key. The caller passes it; this provider never reads it from the environment. */
+	/** The legacy Pools account key. The caller passes it. Runtime project keys are rejected. */
 	apiKey: string;
 	/** The private half of an SSH key registered on the account, its contents (-----BEGIN ... PRIVATE KEY-----), never a path. */
 	sshKey: string;
@@ -84,7 +84,7 @@ export interface HeavenOptions extends Omit<HeavenProviderOptions, "ssh2"> {
 }
 
 export const DEFAULT_API_URL = "https://heaven.dev";
-/** heaven.dev's SSH gateway's host key (https://heaven.dev/docs/ssh, verify the host key): a gateway with another ends the handshake before the login. */
+/** heaven.dev's SSH gateway's host key (https://pools.heaven.dev/docs/ssh, verify the host key): a gateway with another ends the handshake before the login. */
 export const HEAVEN_HOST_KEY = "SHA256:Fn7e9Zl5/ECAnFgRbuP5FImqXidjTsfu4Ydsc9i1Gfw";
 const SSH_PORT = 22;
 const DAY_MS = 24 * 60 * 60_000;
@@ -475,7 +475,8 @@ export class HeavenProvider extends HostedProvider {
 
 	constructor(options: HeavenProviderOptions) {
 		const { apiKey, sshKey, pool, ssh2, fetch: fetcher, apiUrl = DEFAULT_API_URL, ssh, hostKey = HEAVEN_HOST_KEY, ...rest } = options ?? ({} as HeavenProviderOptions);
-		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the Heaven API key, is required: the provider reads no environment, so the caller passes it");
+		if (typeof apiKey !== "string" || apiKey.trim() === "") throw new Error("options.apiKey, the Heaven API key, is required: the provider reads no environment, so the caller passes it");
+		if (apiKey.trimStart().startsWith("hprj_")) throw new Error("The heaven provider requires a legacy Pools account key. A Heaven Runtime project key cannot access Computers.");
 		const privateKey = typeof sshKey === "string" ? pemOf(sshKey) : undefined;
 		if (privateKey === undefined) throw new Error("options.sshKey, the private half of an SSH key registered on the Heaven account, is required: its contents (-----BEGIN ... PRIVATE KEY-----), never a path");
 		if (typeof pool !== "string" || pool.trim() === "") throw new Error("options.pool, the name or id of the Heaven pool the Computers are made in, is required");

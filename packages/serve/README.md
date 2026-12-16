@@ -1244,7 +1244,8 @@ key each restart, the old one left on the workspace), `MORPH_API_KEY`, `ORGO_API
 `packages/computer/relays/cloudflare`), `FLY_API_TOKEN` and `FLY_APP`, `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
 and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TOKEN` with
 `NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token), `MARITIME_API_KEY`,
-`FREESTYLE_API_KEY`, and `HEAVEN_API_KEY` with `HEAVEN_SSH_KEY` and `HEAVEN_POOL`; Docker takes none.
+`FREESTYLE_API_KEY`, and, for legacy Heaven Pools only, `HEAVEN_API_KEY` with `HEAVEN_SSH_KEY` and `HEAVEN_POOL`.
+Docker takes none. For new Heaven projects, omit `heaven` from `AGENTRUN_BOXES`. It rejects Runtime project keys.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
 `starting`, `ready` or `taken_over` while its owner drives it, and a held run's hold. The runs list carries no
