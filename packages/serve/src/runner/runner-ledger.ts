@@ -39,7 +39,7 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
 type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
-type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
+type Open = { readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
 type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** Provider dollars before the cap's rate. A settled total includes other steps and
@@ -53,7 +53,7 @@ export async function chargeMismatches(store: Pick<Store, "settings">, runId: st
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
    *  first, then on `child`; each settle recorded here, then on `child`. */
-  over(child: PaidBooking | undefined): PaidBooking;
+  over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
 }
@@ -149,7 +149,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -163,13 +163,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     // On a run with rates, the host's dollars one of its provider's dollars counts at against the cap.
     const rate = rateOf?.(request.chargedBy);
     const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
+    // A trusted admission supplies its exact incremental rating separately from the
+    // child's request. A floor or sponsored split cannot be reconstructed from a rate.
+    const bookedMicros = ratedMicros ?? micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
     if (!owed) {
       const cap = await capNow();
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
         const spent = spentOf(at);
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
-        if (micro(counted(askedUsd)) > room) {
+        if (bookedMicros > room) {
           const least = request.least?.usd;
           if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(counted(least)) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
@@ -179,8 +182,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         }
       }
     }
-    const usd = micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
+    const usd = Object.is(held, askedUsd) ? bookedMicros : micro(counted(held));
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -215,7 +218,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(step.rate === undefined ? usd : usd * step.rate) : step.usd;
+    // An unchanged provider amount keeps the host's exact increment, including
+    // per-call floors and coverage. Only a different actual needs a new figure.
+    const charge = options?.givenBack ? 0
+      : usd === step.admittedUsd || usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
+      : micro(step.rate === undefined ? usd : usd * step.rate);
     const { [id]: _closed, ...open } = at.open;
     // A receipt beside an unknown figure, or beside a known charge it names as its ceiling (lowered once at most).
     const given = options?.givenBack ? undefined : options?.awaitingCharge;
@@ -231,7 +238,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   });
 
   return {
-    over(child) {
+    over(child, rated) {
       return {
         // Remember the runner's own receipt on the open step. Only a successor
         // converts it to an awaiting charge. This claim can still settle normally.
@@ -312,7 +319,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };
           // The runner's own admission first, at the price the runner knows: never at what the process answers, and
           // never waiting on the process to hold or record it.
-          const held = await take(request, request.holdUsd);
+          const held = await take(request, request.holdUsd, rated?.get(request.id));
           let answer: unknown;
           try {
             answer = child ? await child.admit(request) : undefined;
