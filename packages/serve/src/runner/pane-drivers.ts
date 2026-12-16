@@ -6,6 +6,7 @@
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import type { PaneGithub } from "./pane-bridge.js";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
@@ -70,6 +71,8 @@ export type PaneCommon = {
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;

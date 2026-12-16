@@ -41,6 +41,9 @@ type Held = {
   /** The CLI's files on this machine for this claim (its private folder in the run's scratch), swept once the rest is let
    *  go: every claim lays its own again, the harness's state coming back from the run's journal. */
   readonly scratch?: { sweep(): Promise<void> } | undefined;
+  /** The claim's GitHub tokens from its operator (operator-github.ts): revoked at every release, a park's too (a later
+   *  claim asks for its own). */
+  readonly github?: { release(): Promise<void> } | undefined;
   /** What the spec hands the loop, which lets it go itself (the claim's MCP): let go here only when the build throws. */
   readonly passed?: { release(): void } | undefined;
 };
@@ -137,7 +140,10 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
-    const { computer, archil, ws, scratch, keys } = this.#held;
+    const { computer, archil, ws, scratch, keys, github } = this.#held;
+    // Nothing more asked of the operator, and every token it gave revoked, best effort, not waited on: a token lapses
+    // within the hour either way, and GitHub's answer never holds the release up.
+    void github?.release().catch((error: unknown) => log(`the run's GitHub tokens could not be revoked: ${words(error)}`));
     const log = this.#log;
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
     const parkedHere = parked !== undefined && keepable && computer?.park
