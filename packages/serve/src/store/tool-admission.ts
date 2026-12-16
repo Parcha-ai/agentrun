@@ -293,12 +293,21 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         }
         const saved = await latest(tx, r);
         await fence(tx, r.run_id, r.claim_epoch);
+        // The ledger may have missed cleanup for any earlier generation.
+        // Read the complete group under the same lock as the replacement.
+        const unusedAllows: string[] = [];
         if (saved) {
+          const rows = await tx.all<{ decision_id: string; decision: string }>(
+            `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+              AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
+          for (const row of rows) {
+            if (JSON.parse(row.decision).decision === "allow") unusedAllows.push(row.decision_id);
+          }
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
             requireThat(!saved.retired, "decision retired");
-            return { ...saved, replayed: true };
+            return { ...saved, replayed: true, unusedAllows };
           }
           requireThat(saved.state === "unsent" && (saved.retired || saved.decision),
             "unsent proof required");
@@ -329,7 +338,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const sourceExpiry = cut.validUntil;
         await tx.run(`INSERT INTO tool_decisions (run_id, turn_id, group_id, generation, decision_id, candidate, state)
           VALUES (?, ?, ?, ?, ?, ?, 'unsent')`, ...key(r), group(r), generation, candidate.decision_id, JSON.stringify({ ...candidate, sourceExpiry }));
-        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, sourceExpiry };
+        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, sourceExpiry, unusedAllows };
       });
     },
 

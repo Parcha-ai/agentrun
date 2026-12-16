@@ -135,13 +135,12 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
   const owner = !saved.replayed;
   if (owner) owners.add(c.decision_id);
   try {
-    // A crash can separate proof of non-dispatch from local cleanup. Retry
-    // cleanup on replay and on an authorized replacement of that generation.
+    // A crash can separate replacement from cleanup. Releasing an already
+    // closed step is a no-op, even across multiple interrupted replacements.
     const releaseUnused = async (id: string) => {
       for (const i of itemsOf(c).keys()) await options.runner.releaseUnusedTool?.(id + ":" + i);
     };
-    if (owner && replace) await releaseUnused(replace);
-    if (saved.state === "unsent" && saved.decision?.decision === "allow") await releaseUnused(c.decision_id);
+    for (const id of saved.unusedAllows) await releaseUnused(id);
     const recover = async (decision: ToolDecision) => {
       if (c.claim_epoch === input.claim_epoch && owners.has(c.decision_id)) return { decision: { ...decision, replayed: true } };
       const checked = await journal.claim(c, read, () => options.roomRevision(), { epoch: input.claim_epoch });
