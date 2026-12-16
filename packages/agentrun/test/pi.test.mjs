@@ -522,6 +522,34 @@ test("a raise the server refuses for funds with no link of its own names the ser
   assert.match(plain(screen.chat.render(110)), /Cap raised to \$3\.00; the run goes on\./);
 });
 
+test("a raise of a working run's cap says the server's note, never that the run is paused", async () => {
+  const note = "The $2.00 cap holds from the run's next step; a step already under way keeps the $1.00 cap it was admitted at.";
+  let answer = { answer: { run_id: "run-1", max_cost_usd: 2, resumed: false, note } };
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1", raiseCap: async () => answer });
+  screen.setLink("attached");
+  screen.runRead({ run_id: "run-1", status: "running", pending: null });
+  screen.submit("/raise-cap 2", false);
+  await new Promise((resolve) => setImmediate(resolve));
+  let chat = plain(screen.chat.render(110));
+  assert.match(chat, /Cap raised to \$2\.00\. The \$2\.00 cap holds from the run's next step/);
+  assert.doesNotMatch(chat, /still paused/);
+
+  // Hosted answers a working run's raise with its status and no note.
+  answer = { answer: { run_id: "run-1", max_cost_usd: 3, resumed: false, status: "running", state: "working" } };
+  screen.submit("/raise-cap 3", false);
+  await new Promise((resolve) => setImmediate(resolve));
+  chat = plain(screen.chat.render(110));
+  assert.match(chat, /Cap raised to \$3\.00\./);
+  assert.doesNotMatch(chat, /still paused/);
+});
+
+test("a read of the run that changes nothing leaves the status line's own notice (a compaction, a retry) alone", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.line({ type: "compaction_start" });
+  screen.runRead({ run_id: "run-1", status: "running", pending: null });
+  assert.match(plain(screen.status.render(110)), /Compacting/, "a running read keeps the compaction notice");
+});
+
 test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
   t.gw = await gateway(t);
   const { dir } = scratch("pi-tui");

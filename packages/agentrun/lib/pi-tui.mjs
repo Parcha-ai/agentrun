@@ -447,9 +447,12 @@ export class PiScreen {
   runRead(run) {
     const waiting = run?.status === "input_required";
     const paused = fundsPaused(run) ? "balance" : waiting && run.pending?.kind === "budget" ? "budget" : undefined;
-    // The cap a raise asks for follows every read: a raised run can reach its new cap before the next one.
+    // The cap a raise asks for follows every read: a raised run can reach its new cap before the next one. The status line
+    // is drawn again only when what it says of the pause changes, so a read never covers a compaction's or a retry's notice.
+    const suggested = (pending) => capPause(this.runId, pending).suggested;
+    const moved = paused === "budget" && suggested(run.pending) !== suggested(this.cap);
     this.cap = paused === "budget" ? run.pending : undefined;
-    if (paused === this.paused) return this.drawStatus();
+    if (paused === this.paused) return void (moved && this.drawStatus());
     const was = this.paused;
     this.paused = paused;
     this.notice = undefined;
@@ -478,10 +481,15 @@ export class PiScreen {
       const refused = raised?.refused;
       if (refused) return this.say(fundsLine(refused, this.consoleUrl, "then raise the cap again") ?? `The cap was not raised: ${refused.code}: ${refused.message}`, "error");
       if (!raised?.answer) return this.say("The cap was not raised: the server did not answer.", "error");
-      // The answer says whether the run goes on: a raise already taken, or one its turn cannot fund, leaves it paused.
-      const { resumed } = raised.answer;
-      if (resumed === false) return this.say(`Cap raised to ${dollars(usd)}, but the run is still paused at it: /raise-cap a higher cap for it to go on.`, "warning");
-      this.say(resumed === true ? `Cap raised to ${dollars(usd)}; the run goes on.` : `Cap raised to ${dollars(usd)}.`);
+      // The answer says whether a paused run goes on. A working run's raise answers resumed false too (it holds from the
+      // run's next step, which the server's note says): only a run paused at its cap that stays paused is told to raise it
+      // again (a raise already taken, or one its turn cannot fund).
+      const { resumed, note, status } = raised.answer;
+      const said = typeof note === "string" && note.trim() ? ` ${note.trim()}` : "";
+      if (resumed === true) return this.say(`Cap raised to ${dollars(usd)}; the run goes on.${said}`);
+      const stillPaused = resumed === false && !said && (status === "input_required" || (status === undefined && this.paused === "budget"));
+      if (stillPaused) return this.say(`Cap raised to ${dollars(usd)}, but the run is still paused at it: /raise-cap a higher cap for it to go on.`, "warning");
+      this.say(`Cap raised to ${dollars(usd)}.${said}`);
     }, (error) => this.say(`The cap was not raised: ${error.message}`, "error"));
   }
 
