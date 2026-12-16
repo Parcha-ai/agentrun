@@ -125,3 +125,20 @@ test("a logging failure cannot release a gated page or interrupt shadow delivery
     else assert.match(reply.show(text), /PAGE-A/);
   }
 });
+
+test("web_search result moderation judges the selected hits and withholds their unsifted copy", async () => {
+  const calls = [];
+  const web = fakeWeb({
+    judge: { decider: deciderFrom(scoringProvider().provider, { price: { requestUsd: 0.0002 } }),
+      resultGuard: "gate", async checkResult(read) { calls.push(read); return { withheld: "LINE-A" }; } },
+  });
+  const { answer, receipt } = await web.search({ objective: "Notes", queries: ["Sample"], n: 3 });
+  assert.equal(answer.error, "LINE-A");
+  assert.equal(answer.results, undefined);
+  assert.equal(receipt.unsifted, undefined);
+  assert.equal(receipt.provider, "parallel");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].tool, "web_search");
+  assert.match(calls[0].text, /registry.example/);
+  assert.doesNotMatch(calls[0].text, /Notes/);
+});

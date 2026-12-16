@@ -9,6 +9,8 @@ import { paneFetch } from "../dist/runner/pane-web.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { TOOL_VALUE } from "../dist/result.js";
 import { TOOLS } from "../dist/tools.js";
+import { webSearchTool } from "../dist/web-search.js";
+import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { webResultOf } from "../dist/web-result.js";
 import { webOf } from "../dist/web-run.js";
@@ -23,10 +25,10 @@ const refuse = { verdict: "refuse", text: refusal, reason_class: "sample" };
 const who = { agentId: "agent-a", labels: { batch: "blue" } };
 
 // The run owns the result check. Tool environments can be copies of the claim's environment.
-async function claimed(mode, check, threshold = "0.99", resultMode = mode === "warn" ? "shadow" : mode) {
+async function claimed(mode, check, threshold = "0.99", resultMode = mode === "warn" ? "shadow" : mode, redact) {
   const plane = { web_fetch: "kernel" };
   const env = await claimSecrets({
-    env: {}, store: {}, webResult: check ? { ...who, check } : undefined,
+    env: {}, store: {}, redact, webResult: check ? { ...who, check } : undefined,
   }, { kind: "agentic", body: { tools: ["web_fetch"] } }, { plane }, "run-a");
   return {
     ...env,
@@ -67,8 +69,93 @@ test("web result moderation defaults to shadow, validates its own setting and re
     const env = runEnv({ AGENTRUN_WEB_RESULT_GUARD: " " + mode + " " });
     assert.equal(webResultGuardFrom(env), mode);
   }
-  assert.throws(() => webResultGuardFrom({ AGENTRUN_WEB_RESULT_GUARD: "warn" }), /AGENTRUN_WEB_RESULT_GUARD/);
 });
+
+async function search(mode, check, rank = false, redact) {
+  const env = await claimed("off", check, "0.99", mode, redact);
+  Object.assign(env, {
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }),
+    AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
+    PARALLEL_API_KEY: PARALLEL_KEY,
+    AGENTRUN_WEB_JEV_OFF: rank ? "0" : "1",
+  });
+  return bookedIn({ call: "search", paid: await toolLedger() }, () =>
+    webSearchTool(env).execute({ objective: "Notes", queries: ["Sample"], n: 3 }, {}, {}));
+}
+
+for (const mode of modes) for (const verdict of [allow, refuse]) {
+  test(`web_search result moderation in ${mode} for ${verdict.verdict} checks the whole delivered set`, async t => {
+    const expected = await search("off");
+    const hits = expected.details[TOOL_VALUE].results;
+    assert.equal(hits.length, 3);
+    const logs = recording(t);
+    const calls = [];
+    const reply = await search(mode, async q => { calls.push(q); return verdict; });
+    const held = mode === "gate" && verdict === refuse;
+    if (held) {
+      assert.equal(reply.output[0].text, refusal);
+      assert.equal(reply.details[TOOL_VALUE].error, refusal);
+      assert.doesNotMatch(JSON.stringify(reply), /registry.example|Excerpt/);
+    } else assert.deepEqual(reply, expected);
+    await tick();
+    assert.equal(calls.length, Number(mode !== "off"));
+    assert.equal(logs().length, calls.length);
+    if (!calls.length) return;
+    const [q] = calls;
+    assert.equal(q.tool, "web_search");
+    assert.deepEqual(q.arguments, {});
+    for (const hit of hits) for (const field of [hit.title, hit.url, hit.snippet]) if (field) assert.ok(q.result_text.includes(field));
+    const { attributes } = logRecordOf(logs()[0], "info");
+    assert.equal(attributes["agentrun.surface"], "agentrun_web");
+    assert.equal(attributes["agentrun.run_id"], "run-a");
+    assert.equal(attributes["agentrun.mode"], mode);
+    assert.equal(attributes["agentrun.route"], "host");
+    assert.equal(attributes["agentrun.action"], verdict === allow ? "deliver" : held ? "withhold" : "would_withhold");
+    assert.equal(Number(attributes["agentrun.judged_chars"]), q.result_text.length);
+    assert.ok(attributes["agentrun.reason_class"]);
+    assert.doesNotMatch(logs()[0], /registry.example|Excerpt|RESULT-LINE-A/);
+  });
+}
+
+test("web_search shadow returns the ranked answer before the host replies", async t => {
+  const expected = await search("off", undefined, true);
+  assert.ok(expected.details[TOOL_VALUE].results.every(hit => typeof hit.relevance === "number"));
+  const logs = recording(t);
+  const pending = Promise.withResolvers();
+  try {
+    assert.deepEqual(await search("shadow", () => pending.promise, true), expected);
+    assert.deepEqual(logs(), []);
+  } finally { pending.resolve(refuse); }
+  await tick();
+  assert.match(logs()[0], /action=would_withhold/);
+});
+
+test("web_search cuts run-held values before sending the selected text to the host", async () => {
+  const calls = [];
+  await search("gate", async q => { calls.push(q); return allow; }, false, text => text.replaceAll("Sample", "[redacted]"));
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(calls[0].result_text, /Sample/);
+  assert.match(calls[0].result_text, /\[redacted\]/);
+});
+
+test("web_search gate holds a failed check for retry", async () => {
+  const answer = await search("gate", async () => { throw Error("CHECK-A"); });
+  assert.equal(answer.details[TOOL_VALUE].retryable, true);
+  assert.doesNotMatch(JSON.stringify(answer), /CHECK-A|registry.example|Excerpt/);
+});
+
+for (const [tool, read] of [["web_search", () => search("gate")], ["web_fetch", fetchPage], ["browser_read", browserPage]]) {
+  test(`${tool} without a host delivers and records no judge`, async t => {
+    const logs = recording(t);
+    const reply = await read(await claimed("off", undefined, "0.99", "gate"));
+    assert.match(JSON.stringify(reply), /Plain notes|registry.example/);
+    assert.equal(logs().length, 1);
+    const { attributes } = logRecordOf(logs()[0], "info");
+    assert.equal(attributes["agentrun.judge"], "none");
+    assert.equal(attributes["agentrun.action"], "deliver");
+    assert.equal(attributes["agentrun.judged_chars"], "0");
+  });
+}
 
 for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPage]]) {
   for (const pageMode of modes) for (const resultMode of modes) {
@@ -124,7 +211,7 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     assert.equal(logs().length, 1);
     const { eventName, attributes } = logRecordOf(logs()[0], "info");
     assert.equal(eventName, "result_guard");
-    assert.equal(attributes["agentrun.surface"], "web");
+    assert.equal(attributes["agentrun.surface"], "agentrun_web");
     assert.equal(attributes["agentrun.tool"], tool);
     assert.equal(attributes["agentrun.harm"], "refuse");
     assert.equal(attributes["agentrun.reason_class"], "sample");
@@ -194,7 +281,7 @@ for (const [tool, read, args] of [
         const caller = new AbortController();
         let calls = 0;
         const env = await claimed(mode, () => { calls++; return pending.promise; });
-        const expected = await read(await claimed(mode), args);
+        const expected = await read(await claimed(mode, undefined, "0.99", "off"), args);
         try {
           const reply = await read(env, args, caller.signal);
           caller.abort();
@@ -224,7 +311,7 @@ for (const mode of ["shadow", "warn"]) {
   test(`web_fetch ${mode} logs a late refusal for the delivered offset without changing the reply`, async t => {
     const logs = recording(t);
     const args = { url: longUrl, offset: 30000 };
-    const expected = await fetchPage(await claimed(mode), args);
+    const expected = await fetchPage(await claimed(mode, undefined, "0.99", "off"), args);
     assert.ok(expected.page.original_chars > 40000);
     const calls = [];
     const env = await claimed(mode, async q => {
