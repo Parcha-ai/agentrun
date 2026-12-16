@@ -180,3 +180,56 @@ test("a Mode 2 claim handed back before its inputs releases the early disk read"
   assert.equal(await runDiskKept(store, RUN), undefined, "the abandoned read wrote no run binding");
   assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
 });
+
+test("a runner that closes while a Mode 2 run's first disk is still being made hands the run back, never fails it", { timeout: 60_000 }, async (t) => {
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-claim-close-"));
+  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await store.close().catch(() => {});
+    rmSync(data, { recursive: true, force: true });
+  });
+  // The agent has no disk yet: its run's inputs make one at Archil, then poll it while it reads `creating`.
+  await store.agents.create({ id: AGENT, name: "Early" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: [] } });
+  await putSealedKey(store, SEAL_KEY, "ANTHROPIC_API_KEY", "fake-test-key-archil-close-model");
+  await saveArchilSettings(store, DISK);
+  await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-archil-claim-close"));
+  await store.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+
+  const control = archilControlFetch({ region: DISK.region, strict: false, disks: [] });
+  // The made disk's first availability poll is held: the disk still reads `creating` when the runner closes.
+  const polled = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  let held = false;
+  const fetch = async (input, init = {}) => {
+    const { pathname } = new URL(input);
+    if (!held && (init.method ?? "GET") === "GET" && /^\/api\/disks\/[^/]+$/.test(pathname)) {
+      held = true;
+      polled.resolve();
+      await released.promise;
+    }
+    return control.fetch(input, init);
+  };
+  const lines = [];
+  const deps = {
+    data, store, sealKey: SEAL_KEY, env: { AGENTRUN_TELEMETRY: "0", PATH: process.env.PATH }, routeOf,
+    computerForClaim: async () => { throw new Error("the computer must not start"); },
+    mountControl: { baseUrl: control.baseUrl, fetch },
+    makeArchilDisk: (options) => Object.assign(new FakeArchilDisk(), { id: options.disk }),
+  };
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), subreaper: false, argv: [process.execPath, "-e", ""] });
+  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 2_000, createLoop });
+  await polled.promise;
+  // The runner's close (its SIGTERM's drain) lands while the disk is still being made.
+  const closing = runner.close();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  released.resolve();
+  await closing;
+  runner = undefined;
+
+  const row = await store.runs.get(RUN);
+  assert.notEqual(row.state, "failed", `a closing runner hands the run back: ${JSON.stringify(row)}\n${lines.slice(-20).join("\n")}`);
+  assert.equal(row.runner, null, "the run is no runner's: another may claim it");
+  assert.equal(await runDiskKept(store, RUN), undefined, "the handed-back claim bound no disk to the run");
+});

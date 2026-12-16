@@ -2269,7 +2269,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // server's alone), then given to the slot with its folders. Its wait for the Archil claim begun above, and its
           // workspace open, are in it (heldFor); claim.archil and workspace.open are their own steps.
           at = stepNow();
-          const placed = await heldSide.inputs();
+          let placed: Awaited<ReturnType<typeof heldSide.inputs>>;
+          try {
+            placed = await heldSide.inputs();
+          } catch (error) {
+            // A claim let go while its inputs wait (its runner closing, or the claim lost), its first disk perhaps still
+            // being made at Archil: the inputs' throw is the let-go's, not the disk's, so the run is handed back as one let
+            // go before its inputs is, never failed.
+            if (startLetGo(loopDeps.signal, claim.runId, "its inputs were placed", log)) return settled({ state: "interrupted" });
+            throw error;
+          }
           mark("runner.inputs", at, placed);
           if (isolation.kind === "uid" && slot !== undefined) {
             at = stepNow();
