@@ -89,15 +89,21 @@ test("no cost header, or one that is not a cost: settled at the hold", async () 
   }
 });
 
-test("an operator price list that names the model is used as before: no read of fal's price", async () => {
+test("an operator price list that names the model: held at the larger of its price and fal's quote, read through the gateway before admission", async () => {
   const base = baseOf();
-  const gw = gateway(taken(base));
+  const gw = gateway({ [`GET ${pricing(base)}`]: priceList(), ...taken(base) });
   const book = ledger();
   const answer = await job(book, base, gw.fetch, { prices: { prices: new Map([[MODEL, 0.003]]) } });
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.ok(!gw.calls.some((call) => call.url.includes(FAL_PRICING_PATH)), "fal's price is not read");
-  assert.equal(book.admits[0].holdUsd, 0.003);
+  assert.equal(`${gw.calls[0].method} ${gw.calls[0].url}`, `GET ${pricing(base)}`, "fal's price is read first, through the gateway");
+  assert.equal(gw.calls.filter((call) => call.url.includes(FAL_PRICING_PATH)).length, 1, "once");
+  assert.ok(near(book.admits[0].holdUsd, 0.006), `two square_hd images at fal's quote, above one flat job: ${book.admits[0].holdUsd}`);
   assert.match(book.admits[0].basis, /AGENT_FAL_PRICES/);
+  const other = baseOf();
+  const quiet = gateway(taken(other));
+  const flat = ledger();
+  assert.equal((await job(flat, other, quiet.fetch, { prices: { prices: new Map([[MODEL, 0.003]]) } })).ok, true);
+  assert.equal(flat.admits[0].holdUsd, 0.003, "no quote: the operator's price, as before");
 });
 
 test("an operator price list that does not name the model: held at fal's live price", async () => {

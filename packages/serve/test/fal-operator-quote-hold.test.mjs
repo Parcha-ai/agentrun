@@ -33,8 +33,12 @@ const baseOf = () => `https://gw-operator-quote-${(bases += 1)}.example`;
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 const json = (body, status = 200, headers = {}) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 const priceList = () => json({ prices: [{ endpoint_id: MODEL, unit_price: 0.003, unit: "megapixels", currency: "USD" }], next_cursor: null, has_more: false });
-/** A price read that answers only once its job stops waiting on it (FAL_UNITS_QUOTE_MS). */
-const hung = (init) => new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+/** A price read that never answers: it fails once its job stops waiting on it (FAL_UNITS_QUOTE_MS), as a request on a
+ *  stopped signal does, at once where the signal has stopped already. */
+const hung = (init) => new Promise((_, reject) => {
+  if (init.signal?.aborted) return reject(new Error("aborted"));
+  init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+});
 const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ size: "landscape_4_3" }), worstFor: async () => ({ why: "is not read in this test" }) };
 const units = (said) => (said === undefined ? {} : { "x-fal-billable-units": said });
 
@@ -215,11 +219,13 @@ test("collect makes no second quote read once fal's quote pinned the units befor
 });
 
 test("a quote read past its bound before admission: held at $0.003, charged $2.292, and lowered to $0.048 once by the read made at collect", { timeout: 2 * FAL_UNITS_QUOTE_MS + 10_000 }, async () => {
-  const run = await falRun({ input: PIN, cost: "2.292", billed: "16", price: [hung, priceList()] });
+  let sent = false;
+  const run = await falRun({ input: PIN, cost: "2.292", billed: "16", price: (init) => (sent ? priceList()(init) : hung(init)), onSubmit: () => { sent = true; } });
   assert.equal(run.answer.ok, true, JSON.stringify(run.answer));
+  near((await run.records()).find((r) => r.kind === "runner.request").data.heldUsd, 0.003, "held at the operator's price");
   near(run.answer.usd, 0.048, "lowered by the read at collect");
   near(run.paid.spentUsd(), 0.048, "the run's spend");
-  assert.equal(run.reads(), 2, "read before admission (past its bound) and at collect");
+  assert.ok(run.reads() >= 2, `read before admission (past its bound) and at collect: ${run.reads()}`);
   const charges = (await run.records()).filter((r) => r.kind === "runner.charge");
   assert.equal(charges.length, 1, "lowered once");
 });

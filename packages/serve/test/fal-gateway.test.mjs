@@ -44,17 +44,20 @@ function network(answers) {
 const png = () => network({ [CDN]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }) });
 
 /** A recording gateway: each request's method, URL, key, redirect mode and body; each route answered from `routes`. */
+/** The gateway's answers by route. `calls`: every request but fal's price, which a job priced by the operator's flat
+ *  entry reads before admission (fal-operator-quote-hold.test.mjs), kept apart in `reads`. */
 function gateway(routes) {
   const calls = [];
+  const reads = [];
   const fetch = async (input, init = {}) => {
     const url = String(input);
     const headers = new Headers(init.headers ?? {});
-    calls.push({ method: init.method ?? "GET", url, auth: headers.get("authorization"), redirect: init.redirect, body: init.body === undefined ? undefined : String(init.body) });
+    (url.startsWith(`${BASE}/fal-pricing?`) ? reads : calls).push({ method: init.method ?? "GET", url, auth: headers.get("authorization"), redirect: init.redirect, body: init.body === undefined ? undefined : String(init.body) });
     const answer = routes[`${init.method ?? "GET"} ${url}`];
     if (!answer) return new Response(JSON.stringify({ detail: "no such route" }), { status: 404, headers: { "content-type": "application/json" } });
     return answer();
   };
-  return { calls, fetch };
+  return { calls, reads, fetch };
 }
 const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 /** fal's answers for a job that completes with one image; its submit names URLs on another host, which are never used. */

@@ -19,14 +19,17 @@ const REQ = "4b9c1d2e-0f3a-4c5b-9d6e-7f8a9b0c1d2e";
 const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const notFound = json({ detail: "Not Found" }, 404);
 
+/** The gateway's answers by route. `calls`: every route asked but fal's price, which an operator-priced job reads
+ *  before admission (fal-operator-quote-hold.test.mjs), kept apart in `reads`. */
 function gateway(routes) {
   const calls = [];
+  const reads = [];
   const fetch = async (input, init = {}) => {
     const line = `${init.method ?? "GET"} ${String(input)}`;
-    calls.push(line);
+    (line.startsWith(`GET ${BASE}/fal-pricing?`) ? reads : calls).push(line);
     return (routes[line] ?? notFound)();
   };
-  return { calls, fetch };
+  return { calls, reads, fetch };
 }
 /** fal's answers on `prefix`: a submit whose URLs name fal's own queue (never used), a completed status, a result. */
 const job = (prefix, submitPrefix = prefix) => ({
