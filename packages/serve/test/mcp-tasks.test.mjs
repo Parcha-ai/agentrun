@@ -142,7 +142,7 @@ test("a run's question: input_required with a form for its answer to a caller th
   assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
 });
 
-test("an answer reaches only its question: two tasks/update at once send one answer, and the other is acknowledged and dropped", { timeout: 120_000 }, async (t) => {
+test("an answer reaches only its question: two tasks/update at once send one answer, and report the closed question to the other caller", { timeout: 120_000 }, async (t) => {
   // Each answer is held at its door (beforeSubmit) until `release`, so the second update reads the question still
   // outstanding and sends its answer behind the first.
   const submits = [];
@@ -159,15 +159,14 @@ test("an answer reaches only its question: two tasks/update at once send one ans
   const second = update("us");
   await new Promise((resolve) => setTimeout(resolve, 300));
   release();
-  for (const res of await Promise.all([first, second])) {
-    assert.deepEqual([res.status, res.body.error], [200, undefined], res.text);
-    holds("UpdateTaskResult", res.body.result);
-  }
+  const [winner, loser] = await Promise.all([first, second]);
+  holds("UpdateTaskResult", winner.body.result);
+  assert.equal(loser.body.error.data.status, 412);
   assert.deepEqual(submits, ["eu"], "one answer sent, never the other as a steer or a follow-up");
   const done = await mcp.until(taskId, ["completed"]);
   assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
-  // The question answered: its key is no longer outstanding, so a late response is ignored too.
-  holds("UpdateTaskResult", (await update("us")).body.result);
+  holds("UpdateTaskResult", (await update("eu")).body.result);
+  assert.equal((await update("us")).body.error.data.status, 412);
   assert.deepEqual(submits, ["eu"]);
 });
 
@@ -249,7 +248,7 @@ test("a workflow run a person paused is working, saying it is paused and how it 
   assert.deepEqual([resumed.status, resumed.statusMessage], ["working", undefined]);
 });
 
-test("tasks/update sends its answer as the answer to its question alone, ignores the route's refusal of a question no longer pending, and returns every other refusal", async () => {
+test("tasks/update sends its answer as the answer to its question alone, returns the route's refusal of a closed question and every other refusal", async () => {
   const pending = { kind: "question", question: "Which region?", asked_at: "2026-12-06T00:00:05.000Z" };
   const key = `question:${pending.asked_at}`;
   const accept = { [key]: { action: "accept", content: { answer: "eu" } } };
@@ -260,10 +259,12 @@ test("tasks/update sends its answer as the answer to its question alone, ignores
   };
   const sent = await update();
   assert.deepEqual(sent.answered, { result: {} });
-  assert.deepEqual(sent.calls, [{ method: "POST", path: "/runs/run-1/messages", body: { content: "eu", question_asked_at: pending.asked_at } }]);
-  // Answered meanwhile (another update, or a person on the page): the key is not outstanding, so it is ignored.
-  assert.deepEqual((await update(refused(412, { code: "precondition_failed", details: { reason: "question_not_pending", question_asked_at: null } }))).answered, { result: {} });
+  assert.equal(sent.calls.length, 1);
+  assert.match(sent.calls[0].headers["idempotency-key"], /^mcp-answer-[a-f0-9]{64}$/);
+  assert.deepEqual(sent.calls[0].body, { content: "eu", question_asked_at: pending.asked_at });
+  assert.deepEqual((await update()).calls, sent.calls);
   const cases = [
+    [refused(412, { code: "precondition_failed", details: { reason: "question_not_pending" } }), -32602, 412, "precondition_failed"],
     [refused(409, { code: "budget_reached", message: "The run is paused at its $1.00 cap: raise the cap first." }), -32602, 409, "budget_reached"],
     [refused(412, { code: "precondition_failed", details: { reason: "something_else" } }), -32602, 412, "precondition_failed"],
     [refused(503, { code: "unavailable" }), -32603, 503, "unavailable"],

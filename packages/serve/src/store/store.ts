@@ -496,6 +496,8 @@ export interface LaunchSealedWrite {
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  /** The run view version read before checking the pending question. */
+  readonly questionMark?: number;
   readonly receipt?: CommandReceipt;
   readonly after?: { readonly kind: string; readonly id: number };
 }

@@ -238,10 +238,11 @@ export function createIdempotency({
     const path = `/runs/${runId}/messages`;
     const key = keyOf(req);
     const { resolve_only: resolveOnly, ...input } = body;
-    const guarded = body.expect_mode === "steer" || body.follow_up_after !== undefined;
+    const answer = (body.expect_mode === undefined || body.expect_mode === "answer") && body.question_asked_at !== undefined;
+    const guarded = answer || body.expect_mode === "steer" || body.follow_up_after !== undefined;
     if (body.follow_up_after !== undefined && !key) throw new ApiError("bad_request", "follow_up_after requires an Idempotency-Key");
     if (resolveOnly !== undefined && (!key || resolveOnly !== true || !guarded)) {
-      throw new ApiError("bad_request", "resolve_only requires a keyed steer or guarded follow-up and must be true when supplied");
+      throw new ApiError("bad_request", "resolve_only requires a keyed steer, conditional answer or guarded follow-up and must be true when supplied");
     }
     if (!key) return write();
     const identity: MutationKey = {
@@ -250,7 +251,7 @@ export function createIdempotency({
       fingerprint: "v1:" + fingerprintOf(stable(input)),
       lifetimeMs: (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
-    const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: "mode_not_expected" } });
+    const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: answer ? "question_not_pending" : "mode_not_expected" } });
     const replay = (saved: MutationResult) => {
       if (saved.fingerprint !== identity.fingerprint) throw mismatch();
       if (saved.commandId === null) throw refused();
@@ -281,7 +282,7 @@ export function createIdempotency({
       } catch (error) {
         if (error instanceof AlreadyCommitted) return replay(error.result);
         // The other request may have finished the turn before this one checked its mode.
-        const raced = guarded && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
+        const raced = guarded && error instanceof ApiError && (error.extra.details?.reason === "mode_not_expected" || (answer && error.extra.details?.reason === "question_not_pending"))
           ? await store.fenceMessage(runId, identity)
           : await store.mutationReceipt(identity);
         if (raced) return replay(raced);

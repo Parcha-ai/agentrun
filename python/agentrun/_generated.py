@@ -11037,6 +11037,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool
     said: bool

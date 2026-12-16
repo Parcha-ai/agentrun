@@ -3927,10 +3927,17 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt }: CommandWrite = {}): Promise<Command> {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, questionMark }: CommandWrite = {}): Promise<Command> {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (receipt) await reserveReceipt(tx, receipt, this.#now);
+      if (questionMark !== undefined) {
+        // Journal commits, claims, cancellation and every command move list_mark in their
+        // own transaction. Lock the version through insert, including across API processes.
+        await tx.dialect.lockRow(tx, "runs", "id", runId);
+        const row = await tx.get<{ list_mark: number | string }>("SELECT list_mark FROM runs WHERE id = ? AND purged_at IS NULL", runId);
+        if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
+      }
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       if (after) {
         // Number: Postgres answers a bigint as text.
@@ -3940,7 +3947,7 @@ class SqliteStore implements Store, LeaseStore {
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt && questionMark === undefined ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
         params: [kind, json(body), this.#now(), runId],
         expect: { kind: "final", runId },
       });

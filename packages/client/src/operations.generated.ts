@@ -1731,6 +1731,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;
     said?: boolean;

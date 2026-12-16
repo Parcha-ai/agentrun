@@ -181,6 +181,7 @@ test("an API-only server serves a run's routes with the token", async (t) => {
   assert.equal(capabilities.body.features.mcp_client.composio_per_run, true, "the per-run Composio binding is said");
   // A message's said (messagesaid/1), which the backend in front reads here before it sends one.
   assert.equal(capabilities.body.features.messages.durable_follow_up, true);
+  assert.equal(capabilities.body.features.messages.durable_answer, true);
   assert.equal(capabilities.body.features.messages.durable_steer, true, "seven-day steering recovery");
   assert.equal(capabilities.body.features.messages.said, true, "a message's said is offered");
   // A message's learn: false (messagelearn/1), for a host that cannot send said.
