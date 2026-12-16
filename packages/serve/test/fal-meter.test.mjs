@@ -1503,10 +1503,13 @@ test("fal receipt endpoints must match the submitted endpoint even on later poll
 
 test("fal receipts use the endpoint of each sent job after a budget split", async t => {
   const questions = [];
-  const pending = { index: 1, request_id: receiptId(1), status: "submitted", endpoint_id: unknownJob.endpoint_id };
-  const wrong = { ...pending, index: 2, request_id: receiptId(2), endpoint_id: smallJob.endpoint_id };
-  const run = await setup(t, { capUsd: 0.04, resultGuard: receiptGuard(questions), run: () => asText({ results: [wrong, pending] }) });
-  const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
+  const pending = { index: 2, request_id: receiptId(2), status: "submitted", endpoint_id: unknownJob.endpoint_id };
+  const wrong = { ...pending, index: 1, request_id: receiptId(1), endpoint_id: smallJob.endpoint_id };
+  const requests = [smallJob, unknownJob, unknownJob];
+  // The budget skips job 0. The server sees jobs 1 and 2 at positions 0 and 1 and returns them in reverse order.
+  const run = await setup(t, { capUsd: 0.04, resultGuard: receiptGuard(questions),
+    run: () => asText({ results: [{ ...pending, index: 1 }, { ...wrong, index: 0 }] }),
+  });
   const answer = await run.call("submit_jobs", { requests });
   assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
   assert.deepEqual(JSON.parse(questions[0]).results.at(-1), wrong);
