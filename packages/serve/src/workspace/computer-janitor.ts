@@ -57,7 +57,7 @@ import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
 import type { keeperImporter } from "../store/lease-import.js";
-import { deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
+import { agentLease, deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
 import { archilApiKey } from "./archil-key.js";
 import { removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
@@ -648,25 +648,64 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
         }
       }
     })());
-  const store: JanitorDeps["store"] & { importKeptLeases?: ReturnType<typeof keeperImporter> } = deps.store;
-  let after = "", lastCounts = "";
-  // Compare complete scans. A bad row on one page followed by a clean page
-  // should not be reported again every time the cursor wraps.
-  let invalid = 0, conflict = 0, failed = 0;
+  const store: JanitorDeps["store"] & {
+    importAgentLeases?: ReturnType<typeof import("../store/lease-import.js").agentImporter>;
+    importKeptLeases?: ReturnType<typeof keeperImporter>;
+  } = deps.store;
+  let agents = { hold: "", record: "" }, after = "", lastCounts = "";
+  type Failures = { invalid: number; conflict: number; failed: number };
+  // Each range can wrap at a different rate. Keep its last complete scan
+  // while the slower ones finish, without pausing any of the copies.
+  function scan() {
+    let invalid = 0, conflict = 0, failed = 0;
+    let complete: Failures | undefined;
+    return {
+      add(counts: Failures, after: string) {
+        invalid += counts.invalid;
+        conflict += counts.conflict;
+        failed += counts.failed;
+        if (!after) {
+          complete = { invalid, conflict, failed };
+          invalid = conflict = failed = 0;
+        }
+      },
+      get complete() { return complete; },
+      reset() { complete = undefined; },
+    };
+  }
+  const holds = scan(), records = scan(), runs = scan();
+  const scans = [...(store.importAgentLeases ? [holds, records] : []), ...(store.importKeptLeases ? [runs] : [])];
+  const error = { invalid: 0, conflict: 0, failed: 1 };
   const importKeepers = async () => {
-    if (!store.importKeptLeases || cut.signal.aborted) return;
-    try {
-      const page = await store.importKeptLeases(after, cut.signal, SERVER_ID_KEY, keptOf);
-      after = page.after;
-      invalid += page.invalid;
-      conflict += page.conflict;
-      failed += page.failed;
-      if (after) return;
-    } catch {
-      failed++;
+    if (cut.signal.aborted) return;
+    // The agent ranges progress independently. Finish with the run page so
+    // its read remains the last store operation before the janitor is free.
+    if (store.importAgentLeases) {
+      try {
+        const page = await store.importAgentLeases(agents, cut.signal, SERVER_ID_KEY, agentLease);
+        agents = page.after;
+        holds.add(page.hold, agents.hold);
+        records.add(page.record, agents.record);
+      } catch {
+        holds.add(error, "");
+        records.add({ ...error, failed: 0 }, "");
+      }
     }
+    if (cut.signal.aborted) return;
+    if (store.importKeptLeases) {
+      try {
+        const page = await store.importKeptLeases(after, cut.signal, SERVER_ID_KEY, keptOf);
+        after = page.after;
+        runs.add(page, after);
+      } catch {
+        runs.add(error, "");
+      }
+    }
+    if (cut.signal.aborted || scans.some(s => !s.complete)) return;
+    const total = (key: keyof Failures) => scans.reduce((n, s) => n + s.complete![key], 0);
+    const invalid = total("invalid"), conflict = total("conflict"), failed = total("failed");
+    for (const s of scans) s.reset();
     const counts = invalid || conflict || failed ? `invalid=${invalid} conflict=${conflict} failed=${failed}` : "";
-    invalid = conflict = failed = 0;
     if (counts && counts !== lastCounts) deps.log(`the computer janitor could not copy all kept leases: ${counts}`);
     lastCounts = counts;
   };
