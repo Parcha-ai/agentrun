@@ -97,8 +97,18 @@ function answeredAs(answer: Answered, names: Readonly<Record<string, string>>): 
   const body = json(answer);
   const error = body.error;
   if (!isObject(error) || !Array.isArray(error.fields)) return resultOf(answer);
-  const fields = error.fields.map((one) => (isObject(one) && typeof one.field === "string" && names[one.field] !== undefined ? { ...one, field: names[one.field]! } : one));
+  const fields = error.fields.map((one) => {
+    const field = isObject(one) && typeof one.field === "string" ? toolField(one.field, names) : undefined;
+    return field === undefined ? one : { ...one, field };
+  });
   return ownResult({ ...body, error: { ...error, fields } }, true);
+}
+
+/** A route's field as the tool names it: an exact name, or a part of one (`needs.gpu[1].count` is `gpu[1].count`). */
+function toolField(field: string, names: Readonly<Record<string, string>>): string | undefined {
+  if (names[field] !== undefined) return names[field];
+  const prefix = Object.keys(names).filter((name) => field.startsWith(name + "[") || field.startsWith(name + ".")).sort((a, b) => b.length - a.length)[0];
+  return prefix === undefined ? undefined : names[prefix] + field.slice(prefix.length);
 }
 
 /** The providers whose required keys this server has not saved (GET /v2/computers: a provider's `required` secrets, each
@@ -150,7 +160,7 @@ export function providersCall(args: Json): Call {
 /** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its max_seconds
  *  as `limits.max_seconds`, its idempotency_key as the Idempotency-Key. It waits until the computer is up. */
 export function startCall(args: Json): Call {
-  const gpu = gpuOf(args);
+  const gpu = Array.isArray(args.gpu) ? args.gpu.map((one) => gpuOf({ gpu: one })) : gpuOf(args);
   const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS, "volumes"]) };
   const headers = keyHeader(args, MAX_KEY);
   return {
@@ -736,6 +746,7 @@ function routeTools(download: Download): Tool[] {
           kind: KIND,
           provider: { type: "string", description: "auto (default): the best provider here for what is needed; or a provider's id from computers_providers." },
           ...NEEDS,
+          gpu: { oneOf: [GPU, { type: "array", minItems: 1, items: GPU }], description: "One GPU request or a nonempty list of {type, count} choices, in preference order. Tries providers for each choice before moving to the next." },
           image: START_IMAGE,
           volumes: VOLUMES,
           prefer: PREFER,
