@@ -7294,8 +7294,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
 - For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
   serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
   figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:
-  the split's room is the cap less `cost.usd`. Which of these a host bills depends on how it meters the run: no single
-  read decides every bill.
+  the split's room is the cap, divided by the run's highest rate on a run with `limits.rates`, less `cost.usd`, never
+  below 0. A $10 cap at rate 2 with a $3 job leaves $2 for learning. Which of these a host bills depends on how it
+  meters the run: no single read decides every bill.
 - Learning is not on the lines. A learning run's end-of-run turn is this server's work for the agent, not the run's
   task, and `cost.usd` leaves it out too; its spend is `learning_usd` on the run read.
 - When the lines can change: only while the run works. A follow-up opens an ended run again (a trigger's often does),
