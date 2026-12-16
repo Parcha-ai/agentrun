@@ -138,8 +138,14 @@ test("a rise in get_pricing's rate raises the hold; a fall never lowers it under
   const { falQuote } = await load();
   const input = { image_url: IMAGE, audio_url: VOICE };
   const media = readers(9.4);
-  atLeast(await falQuote(OMNIHUMAN, input, { unit: "seconds", unitPrice: 0.28 }, { media }), 10 * 0.28, "doubled");
-  atLeast(await falQuote(OMNIHUMAN, input, { unit: "seconds", unitPrice: 0.07 }, { media }), 10 * 0.14, "halved");
+  const doubled = await falQuote(OMNIHUMAN, input, { unit: "seconds", unitPrice: 0.28 }, { media });
+  const halved = await falQuote(OMNIHUMAN, input, { unit: "seconds", unitPrice: 0.07 }, { media });
+  atLeast(doubled, 10 * 0.28, "doubled");
+  atLeast(halved, 10 * 0.14, "halved");
+  // The units' rate is the bound's base either way, never get_pricing's: a fall leaves it at $0.14, a rise scales it.
+  assert.match(halved.words, /: 10 units at \$0\.14 \(its bound's base rate per second\) at most /, halved.words);
+  assert.match(doubled.words, /: 10 units at \$0\.14 \(its bound's base rate per second\) × 2 \(get_pricing states \$0\.28, over the \$0\.14 /, doubled.words);
+  for (const quote of [halved, doubled]) assert.doesNotMatch(quote.words, /get_pricing's rate/, quote.words);
   assert.match((await falQuote(OMNIHUMAN, input, { unit: "minutes", unitPrice: 8.4 }, { media })).unpriceable ?? "", /decided per second/);
 });
 
@@ -177,7 +183,7 @@ test("a measured 900 s audio and an unread one hold the same figures; only the u
   assert.ok(unread.words.startsWith("estimated: "), unread.words);
   assert.ok(!measured.words.startsWith("estimated:"), measured.words);
   for (const quote of [measured, unread]) {
-    assert.match(quote.words, /: 3459\.84 units at \$0\.05 \(get_pricing's rate per second\) at most \(\$0\.16 a second /, quote.words);
+    assert.match(quote.words, /: 3459\.84 units at \$0\.05 \(its bound's base rate per second\) at most \(\$0\.16 a second /, quote.words);
     assert.doesNotMatch(quote.words, /per second × 3459\.84/, quote.words);
   }
 });

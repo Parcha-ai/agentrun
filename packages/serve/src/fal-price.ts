@@ -3336,7 +3336,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   // Units that count the base rate are named so, never read as fal's unit (3459.84 units at $0.05, not 3459.84 seconds).
-  const counted = held.inBaseUnits ? `${shown(held.units)} units at $${held.rate}${raised} (get_pricing's rate per ${oneOf(bound.unit)})` : `$${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)}`;
+  const counted = held.inBaseUnits ? `${shown(held.units)} units at $${held.rate} (its bound's base rate per ${oneOf(bound.unit)})${raised}` : `$${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)}`;
   const words = `${held.estimated ? "estimated: " : ""}fal's model page for ${endpoint}: ${counted} at most (${held.words})`;
   const { book } = held;
   return {
