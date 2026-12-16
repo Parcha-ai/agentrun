@@ -19,7 +19,8 @@ import { commitReceipt, messageScope, type MutationKey, readReceipt, reserveRece
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { AGENT_ATTACHES, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { usageSnapshots } from "../usage-snapshots.js";
+import { AGENT_ATTACHES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
@@ -822,6 +823,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         ...COMPUTER_LEASES.map((sql) => ({ sql })),
         // Nor any claim's turn and attempt (schema.ts RUN_ATTEMPTS): a claim made before it has no row.
         { sql: RUN_ATTEMPTS },
+        { sql: USAGE_CUTS },
         // Nor any learning ledger (schema.ts LEARNING_LEDGER, LEARNING_SPEND; version 15's, with each row's `epoch`, is
         // repaired and its epoch dropped by ledgerUpgrade below). Nor the mark that every ended run has its row
         // (STORE_META_LEDGER_BACKFILLED), nor the by-hand index (LEARNING_LEDGER_BY_HAND). Nor, before 18, the mark that
@@ -1121,6 +1123,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly usageSnapshots: Store["usageSnapshots"];
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
@@ -1846,6 +1849,7 @@ class SqliteStore implements Store, LeaseStore {
       await tx.run("UPDATE triggers SET last_run_id = ?, failures_in_a_row = 0, updated_at = ? WHERE id = ?", last, at, triggerId);
     };
 
+    this.usageSnapshots = usageSnapshots(db);
     this.runs = {
       create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace, pane, fetchGroup }, launch, initialSetting) => {
         // sign_in_handed is not written here: the runner writes it at its claim (runs.update under the epoch fence).
