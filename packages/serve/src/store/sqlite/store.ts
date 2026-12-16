@@ -2340,7 +2340,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing, turn } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2358,7 +2358,15 @@ class SqliteStore implements Store, LeaseStore {
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
           const head = await readUsageHead(tx, runId);
-          if (head?.turnBudgetV1 || turn) {
+          // Only the grading service supplies feedbackEpoch. Its steer continues the
+          // graded turn, including its spend. A command body cannot opt into this path.
+          if (feedbackEpoch !== undefined) {
+            if (kind !== "steer" || !body || typeof body !== "object" || !("feedback" in body) ||
+                endedAt === undefined || epoch !== undefined || launchSealed || receipt || firing || turn ||
+                !await tx.get("SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND ended_at = ?", runId, feedbackEpoch, endedAt)) {
+              throw new RunFinal(runId);
+            }
+          } else if (head?.turnBudgetV1 || turn) {
             if (!head?.turnBudgetV1 || head.turnId !== turn?.expectedTurnId || !receipt ||
                 receipt.scope !== turnScope(runId) || receipt.lifetimeMs !== null || firing ||
                 kind !== "steer" || epoch === undefined || endedAt === undefined) throw new TurnConflict();
