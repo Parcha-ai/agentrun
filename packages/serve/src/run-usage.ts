@@ -44,7 +44,7 @@ import type { LedgerCharge, UsageCutLine, UsageSourceSample, UsageTurnBoundary }
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
-import { chargeMismatches, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
+import { chargeMismatches, journalBookings, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
@@ -600,7 +600,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
           if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn || typeof data.usd !== "number") continue;
           const providerMicros = Math.min(left, actualMicros(data.usd) ?? 0);
-          if (providerMicros > 0) options.ledgerCharges.push({ id, turnId, provider: group.name, providerMicros });
+          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: group.name, providerMicros });
           left -= providerMicros;
         }
       }
@@ -1053,7 +1053,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       });
     }
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
-      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(ledgerCharges.length && { ledgerCharges }) };
+      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...await journalBookings(snapshot, runId, ledgerCharges) };
   });
 }
 

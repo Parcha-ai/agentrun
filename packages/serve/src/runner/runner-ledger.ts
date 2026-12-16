@@ -22,6 +22,7 @@ import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@pa
 import { evidenceOf } from "@parcha/agentrun-kernel";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
+import type { LedgerCharge, LedgerProof } from "../store/usage-snapshots.js";
 import type { Claim } from "./loop-contract.js";
 
 /** The store row of the runner's ledger of run `runId`. */
@@ -45,7 +46,60 @@ type Open = { readonly ledgerId?: string; readonly usd: number; readonly hold?: 
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
 type Charges = Record<string, { turnId: string; micros: number }>;
-type Row = { readonly charges?: Charges; readonly turn?: { id: string; settled: number }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+type Folded = { count: number; hash: string; run: number; turn: number; turnId: string };
+type Row = { readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+
+const proofHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** Journal replacement can correct earlier prices. Omit an acknowledged prefix
+ * only when the same billed entries, attribution and amounts are still there.
+ * The order is journal order, independent of how lines were grouped. */
+export async function journalBookings(store: Pick<Store, "settings">, runId: string, entries: LedgerCharge[]) {
+  if (!entries.length) return {};
+  const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
+  const folded = row?.folded;
+  const ordered = entries.toSorted((a, b) => a.entry - b.entry);
+  const hash = proofHash(ordered);
+  const prefix = folded && folded.count <= ordered.length &&
+    (folded.count === ordered.length ? hash : proofHash(ordered.slice(0, folded.count))) === folded.hash ? folded : undefined;
+  const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(prefix && { after: prefix.hash }) };
+  const ledgerCharges = ordered.slice(prefix?.count ?? 0);
+  return { ledgerProof, ...(ledgerCharges.length && { ledgerCharges }) };
+}
+
+type Budget = Awaited<ReturnType<Store["runs"]["turnBudget"]>>;
+
+/** Fold only overlap proved by booking identity on the pinned journal.
+ * A replacement with a different prefix cannot spend the old credit. */
+function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
+  const { turnId, ledgerCharges, ledgerProof: proof } = budget;
+  const prior = at.folded;
+  if (guard && at.charges && at.turn?.id !== turnId) {
+    at = { ...at, charges: Object.fromEntries(Object.entries(at.charges).filter(([, charge]) => charge.turnId === turnId)) };
+  }
+  if (prior && proof?.hash === prior.hash) {
+    return { row: at, included: guard ? (prior.turnId === turnId ? prior.turn : 0) : prior.run };
+  }
+  const extendsPrior = prior && proof?.after === prior.hash;
+  let run = extendsPrior ? prior.run : 0;
+  let turn = extendsPrior && prior.turnId === turnId ? prior.turn : 0;
+  const charges = { ...at.charges };
+  for (const [id, charge] of Object.entries(charges)) {
+    const billed = ledgerCharges?.[id];
+    if (billed?.turnId !== charge.turnId) continue;
+    const credit = Math.min(charge.micros, billed.micros);
+    run += credit;
+    if (charge.turnId === turnId) turn += credit;
+    delete charges[id];
+  }
+  const included = guard ? turn : run;
+  // A concurrent sample may still carry the previous prefix. Keep the
+  // checkpoint until the sampler catches up. Amendable steps must stay keyed.
+  if (!proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
+      Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, included };
+  const folded = { count: proof.count, hash: proof.hash, run, turn, turnId };
+  return { row: { ...at, charges, folded }, included };
+}
 
 /** Provider dollars before the cap's rate. A settled total includes other steps and
  * cannot reconstruct these amounts for older runs. */
@@ -143,7 +197,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       const { receipt, ...amount } = step;
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...evidenceFields(receipt) };
     }
-    const fresh: Row = { ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh: Row = { ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -174,8 +228,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
     if (!owed) {
       const turn = await turnBudget?.();
-      if (turn && at.turn?.id !== turn.turnId) at = { ...at, turn: { id: turn.turnId, settled: at.turn ? 0 : at.settled } };
       const explicit = await capNow();
+      const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
+      at = compact;
+      if (turn && at.turn?.id !== turn.turnId) {
+        // Only the initial turn can inherit an untagged run total.
+        const settled = at.turn || turn.baselineSequence > 0 ? 0 : at.settled;
+        at = { ...at, turn: { id: turn.turnId, settled } };
+      }
       const cap = explicit ?? turn?.guardUsd;
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
@@ -184,17 +244,6 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         const own = turn && explicit === undefined ? at.turn!.settled : at.settled;
         const measured = turn ? micro(turn.spentUsd + (explicit === undefined ? 0 : turn.earlierUsd)) : 0;
         const heldElsewhere = turn ? micro(turn.heldUsd + (explicit === undefined ? 0 : turn.earlierHeldUsd)) : 0;
-        // Only the same runner booking in this pinned journal can be
-        // subtracted. A newer unrelated source or an equal amount cannot.
-        let included = 0;
-        if (turn?.ledgerCharges && at.charges) {
-          for (const [id, charge] of Object.entries(at.charges)) {
-            const saved = turn.ledgerCharges[id];
-            if (saved?.turnId === charge.turnId && (explicit !== undefined || charge.turnId === turn.turnId)) {
-              included += Math.min(charge.micros, saved.micros);
-            }
-          }
-        }
         const settled = measured + own - Math.min(included, own, measured);
         const spent = settled + (spentOf(at) - at.settled) + heldElsewhere;
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
@@ -357,7 +406,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           // never waiting on the process to hold or record it.
           // Step names can repeat across claims. Mint the correlation here,
           // before either side books the charge, only for protected runs.
-          const booking = turnBudget && child ? { ...request, ledgerId: randomUUID() } : request;
+          const booking = turnBudget && child && !request.owed ? { ...request, ledgerId: randomUUID() } : request;
           const held = await take(booking, request.holdUsd);
           let answer: unknown;
           try {
@@ -368,10 +417,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             throw error;
           }
           const given = (answer ?? {}) as { booked?: unknown; fitUsd?: unknown } & Record<string, unknown>;
-          // A ref the run's ledger says it booked (on an earlier claim): nothing is sent for it, and the runner counts it
-          // once, at what it held.
+          // A replay of a booked ref opens no new step. The earlier claim
+          // already settled it or the reclaim above counted its open hold.
           if (given.booked === true && request.ref !== undefined) {
-            await close(request.id, held);
+            await close(request.id, turnBudget ? 0 : held);
             return answer;
           }
           // A `booked` the run's ledger said of a step with no ref names nothing. Its `fitUsd` is taken only to send a
