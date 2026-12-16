@@ -36,6 +36,39 @@ async function read(web, tool) {
   return { message: reply.withheld ?? reply.show(text), retryable: reply.retryable };
 }
 
+for (const tool of ["web_fetch", "browser_read"]) for (const ms of [50, undefined]) {
+  test(`${tool} holds a stalled gate check at the ${ms ?? "default"} bound and allows a retry`, async t => {
+    watchRejections(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const started = Promise.withResolvers(), events = [];
+    let calls = 0;
+    const web = fakeWeb({
+      judge: { decider: decider(), pageGuard: "off", resultGuard: "gate", async checkResult({ signal }) {
+        if (++calls === 1) {
+          started.resolve(signal);
+          return new Promise(() => {});
+        }
+      } },
+      send: { parallel: pagesOf(text) }, bounds: { decideMs: ms },
+      log(event, fields) { if (event === "result_guard") events.push(fields); },
+    });
+    const pending = read(web, tool);
+    const signal = await started.promise;
+    t.mock.timers.tick((ms ?? 30_000) - 1);
+    assert.equal(await Promise.race([pending, tick()]), undefined);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    const refusal = await Promise.race([pending, tick()]);
+    assert.equal(refusal?.retryable, true);
+    assert.match(refusal.message, new RegExp(`page guard is unavailable.*Retry the read.*${tool}`));
+    assert.doesNotMatch(refusal.message, /PAGE-A/);
+    assert.equal(signal.aborted, true);
+    assert.match((await read(web, tool)).message, /PAGE-A/);
+    assert.equal(calls, 2);
+    assert.deepEqual(events, [{ mode: "gate", surface: "web", tool, harm: "unjudged", action: "withhold" }]);
+  });
+}
+
 for (const tool of ["web_fetch", "browser_read", "web_search"]) for (const ms of [50, undefined]) {
   test(`${tool} delivers before a stalled shadow check and aborts at the ${ms ?? "default"} bound`, async t => {
     watchRejections(t);
@@ -61,6 +94,32 @@ for (const tool of ["web_fetch", "browser_read", "web_search"]) for (const ms of
     assert.deepEqual(events, [{ mode: "shadow", surface: "web", tool, harm: "unjudged", action: "would_withhold" }]);
   });
 }
+
+test("a shared browser gate check gives each reader its full deadline and aborts only after both expire", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signals = [];
+  const web = fakeWeb({
+    judge: { decider: decider(), pageGuard: "off", resultGuard: "gate", checkResult({ signal }) {
+      signals.push(signal);
+      return new Promise(() => {});
+    } },
+    bounds: { decideMs: 50 },
+  });
+  const first = read(web, "browser_read");
+  await tick();
+  t.mock.timers.tick(20);
+  const second = read(web, "browser_read");
+  await tick();
+  assert.equal(signals.length, 1);
+  t.mock.timers.tick(30);
+  assert.equal((await Promise.race([first, tick()]))?.retryable, true);
+  assert.equal(signals[0].aborted, false);
+  t.mock.timers.tick(19);
+  assert.equal(await Promise.race([second, tick()]), undefined);
+  t.mock.timers.tick(1);
+  assert.equal((await Promise.race([second, tick()]))?.retryable, true);
+  assert.equal(signals[0].aborted, true);
+});
 
 test("a late shadow refusal logs once without the text, even when logging rejects", async t => {
   watchRejections(t);
