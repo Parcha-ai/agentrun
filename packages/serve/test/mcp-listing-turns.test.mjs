@@ -354,20 +354,28 @@ test("a listing estimated just within INLINE_CHECK_MS against eight short values
   assert.ok(gap < control + 100, `the loop's longest wait ${gap.toFixed(0)} ms, ${control.toFixed(0)} ms without them`);
 });
 
-test("a check stops at LISTING_CHECK_MS whatever its listing: refused in words with no value, its worker let go and the next check answered; granting a named tool checks only that one", async () => {
-  // Strings of every escape the matcher reads through, 1 MiB over 8 tools, against eight long header values: a check of
-  // many times the ceiling on any host.
+test("a check stops at the ceiling in force (LISTING_CHECK_MS, 3 s) whatever its listing: refused in words with no value, its worker let go and the next check answered; granting a named tool checks only that one", async (t) => {
+  // The ceiling in force is LISTING_CHECK_MS unless a test sets another.
+  assert.equal(LISTING_CHECK_MS, 3_000);
+  assert.equal(listingCheck.ms, LISTING_CHECK_MS);
+  // Strings of every escape the matcher reads through, 1 MiB over 8 tools, against eight long header values, checked
+  // under a ceiling of 200 ms: a host under heavy load checks it in about 11 s and a fast one in under 3 s, so it is past
+  // this ceiling on any host.
   const big = escapedListing(2 ** 20, 8);
   const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
-  assert.ok(checkEstimateOf(big, long) > 10 * LISTING_CHECK_MS);
-  listingCheck.ms = LISTING_CHECK_MS;
+  const ceiling = 200;
+  assert.ok(checkEstimateOf(big, long) > 100 * ceiling);
+  listingCheck.ms = ceiling;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const started = performance.now();
   const error = await inWorkspace("ws-big", () => unechoedOff(big, long, undefined, LEFT)).then(() => undefined, (failed) => failed);
   const ms = performance.now() - started;
-  assert.equal(error?.code, "upstream_failed");
-  assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+  t.diagnostic(`estimated ${(checkEstimateOf(big, long) / 1000).toFixed(1)} s; stopped at ${ms.toFixed(0)} ms`);
+  listingCheck.ms = LISTING_CHECK_MS;
+  assert.equal(error?.code, "upstream_failed", `refused at the ceiling, not answered: ${ms.toFixed(0)} ms`);
+  assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${ceiling} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
   assert.equal(holdsToken(`${error.message} ${error.stack}`), false);
-  assert.ok(ms < LISTING_CHECK_MS + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
+  assert.ok(ms < ceiling + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
   // Its worker was terminated, not left to run on: its thread is gone within a second, though its check had many times the
   // ceiling still to run. The next check is answered in a worker made anew, the only one.
   if (workerThreads() !== undefined) {
