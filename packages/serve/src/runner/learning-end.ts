@@ -689,14 +689,21 @@ const compiledOf = (kept: LearningProposal | undefined) => (kept?.proposal as { 
 /** Whether hold `held` was asked its one revise since `from` (the hold's time, or the stop a restart counts from): a run
  *  whose kept learning since names the held digest as the one it revised, whatever came of it. A draft that failed since,
  *  not stopped (only a revise of a connected agent's hold on give-backs: reviseAttemptOf), asks once more: counted from
- *  it, its own run's kept learning (written after its record, at the run's end) not counted. Undefined when the agent's
+ *  it, its own run's kept learning (written after its record, at the run's end) not counted. Likewise, when restarting
+ *  from a failed-draft stop (`from === stop.at`), that stop run's own kept learning (written milliseconds after its stop
+ *  record, at the run's end) is excluded so it never deadlocks the restart with `revise_asked`. Undefined when the agent's
  *  kept learning can't be read. */
 async function reviseAskedOf(store: Pick<Store, "learning">, agentId: string, records: readonly PromotionRecord[], held: PromotionRecord, from: string): Promise<boolean | undefined> {
   const failed = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && !one.check?.stopped && !(one.at < from));
+  const stopped = records.findLast((one) => one.workflow === held.workflow && draftFailedOf(one) && Boolean(one.check?.stopped) && one.at === from);
   const since = Date.parse(failed?.at ?? from);
   const kept = await store.learning.proposals(agentId, { limit: HELD_ASKED_READ }).catch(() => undefined);
   if (!kept) return undefined;
-  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && draftFailedDigest(one.runId) !== failed?.digest);
+  const ignore = new Set<string>([
+    ...(failed ? [failed.digest] : []),
+    ...(stopped ? [stopped.digest] : []),
+  ]);
+  return kept.some((one) => !(one.createdAt < since) && compiledOf(one)?.workflow === held.workflow && compiledOf(one)?.held === held.digest && !ignore.has(draftFailedDigest(one.runId)));
 }
 
 /** The revision of main a revise is asked of for a run of this job (compileAskOf): of `active` (main's active workflows

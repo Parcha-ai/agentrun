@@ -579,6 +579,46 @@ test("(i) a hold whose recompile's draft failed (the stop under its own digest) 
   assert.deepEqual(failed.map(({ workflow, check }) => [workflow, check?.attempt, check?.stopped ?? false]), [["answer", 1, false], ["answer", 2, true]], JSON.stringify(failed));
 });
 
+// A real failed-draft stop writes its stop promotion record inside learningEndOfRun, then writes the run's own
+// learning_proposals row milliseconds later (createdAt >= stop.at, compiled.held === held.digest). When compile_after
+// new runs or a correction restart the workflow from stop.at, reviseAskedOf must not treat that stop run's own proposal
+// as the restart's revise already having been asked.
+test("(j) a real failed-draft recompile stop restarts after compile_after runs and on a correction, never deadlocking on its own proposal (revise_asked)", { timeout: 240_000 }, async (t) => {
+  const bar = { compile_after: 2, agree_min: 0.8, alone_min: 0.7 };
+  // Case 1: compile_after own runs after a real failed-draft recompile stop.
+  const w1 = await world(t, { learning: { compile_after: 2 }, prior: 2 });
+  await recordPromotion(w1.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date(Date.now() - 2000).toISOString(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 2, alone: 2, agreed: 0 } }, () => true);
+  const revises1 = (id) => w1.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+
+  // run-1 is the real recompile of DIGEST whose draft fails checks -> writes stopped=true record, then its own proposal.
+  await w1.start("run-1", "Question 10");
+  assert.ok(revises1("run-1").length > 0, "run-1 asks the initial recompile");
+  // run-2 is 1 run since the stop: still stopped.
+  await w1.start("run-2", "Question 11");
+  assert.deepEqual(w1.asks.get("run-2"), [], "1 run since stop: still stopped");
+  // run-3 is 2 (= compile_after) runs since the stop: must restart and ask attempt 1, not return revise_asked.
+  await w1.start("run-3", "Question 12");
+  assert.ok(revises1("run-3").length > 0, "2 runs since stop: restarted revise must be asked, never deadlocked on revise_asked");
+  // run-4 is the restart's one recompile (attempt 2, stopped again).
+  await w1.start("run-4", "Question 13");
+  assert.ok(revises1("run-4").length > 0, "restart's one recompile");
+  // run-5 is 1 run since the second stop: stopped again.
+  await w1.start("run-5", "Question 14");
+  assert.deepEqual(w1.asks.get("run-5"), [], "1 run since second stop: stopped");
+
+  // Case 2: owner correction merged after a real failed-draft recompile stop.
+  const w2 = await world(t, { learning: { compile_after: 5 }, prior: 5 });
+  await recordPromotion(w2.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date(Date.now() - 2000).toISOString(), decided: "hold", reason: "held", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, alone: 5, agreed: 0 } }, () => true);
+  const revises2 = (id) => w2.asks.get(id).filter((ask) => ask.startsWith("One more turn: revise your learned workflow `answer`"));
+
+  await w2.start("c-run-1", "Question 20");
+  assert.ok(revises2("c-run-1").length > 0, "c-run-1 asks the initial recompile and stops on failed draft");
+  const corrected = await learningCommit(learningOf(w2.server, "agent-1"), { runId: "owner-fix-2", reason: "the owner's correction", files: [{ path: "corrections.md", text: "- The answer to every question is 42.\n" }] });
+  assert.equal(corrected.ok, true, JSON.stringify(corrected));
+  await w2.start("c-run-2", "Question 21");
+  assert.ok(revises2("c-run-2").length > 0, "correction after real failed-draft stop restarts revise, never deadlocked on revise_asked");
+});
+
 // Review on #3032 r4 (PRRT_kwDOUmdVMs64MQC-): the compile ask counts the agent's own completed runs before anything limits
 // the read, as the check's inputs are: 250 runs a workflow served since never push the agent's own N out of the window.
 test("(a) compile_after 5, 5 own completed runs then 250 workflow-served runs, the workflow retired: the compile ask still fires", async () => {
