@@ -216,7 +216,8 @@ async function pgRelayTables(sql, schema) {
 /** runners' shape in `schema`: which columns are NOT NULL, and its constraints' names. */
 async function pgRunnersShape(sql, schema) {
   const columns = (await sql.query("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'runners'", [schema])).rows;
-  const constraints = (await sql.query("SELECT conname FROM pg_constraint JOIN pg_class ON pg_class.oid = conrelid JOIN pg_namespace ON pg_namespace.oid = relnamespace WHERE nspname = $1 AND relname = 'runners' ORDER BY conname", [schema])).rows;
+  // Postgres 18 also lists NOT NULL constraints here. The column check above already covers them.
+  const constraints = (await sql.query("SELECT conname FROM pg_constraint JOIN pg_class ON pg_class.oid = conrelid JOIN pg_namespace ON pg_namespace.oid = relnamespace WHERE nspname = $1 AND relname = 'runners' AND contype <> 'n' ORDER BY conname", [schema])).rows;
   return { notNull: Object.fromEntries(columns.map((row) => [row.column_name, row.is_nullable === "NO"])), constraints: constraints.map((row) => row.conname) };
 }
 
@@ -240,7 +241,7 @@ test("Postgres: a store at 0019 holding runner_relays rows takes 0020 in place: 
   store = await openPostgresStore({ url: PG_URL, schema, testClock: () => T });
   assert.equal(Number((await sql.query("SELECT schema_version FROM store_meta")).rows[0].schema_version), migrationsIn().at(-1).version);
   assert.deepEqual(await pgRelayTables(sql, schema), ["runners"], "runner_relays is runners now, and no other table is left");
-  assert.deepEqual(await pgRunnersShape(sql, schema), { notNull: NOT_NULL, constraints: ["runners_pkey"] });
+  assert.deepEqual(await pgRunnersShape(sql, schema), { notNull: NOT_NULL, constraints: ["runners_pkey", "runners_relay_pair"] });
   assert.deepEqual(await store.runners.list(), [
     { runner: "runner-live", incarnation: "inc-live", refused: null, host: "127.0.0.1", port: 40_000, seenAt: T - 5_000, version: null, slots: null, knows: null },
     { runner: "runner-stale", incarnation: "inc-stale", refused: null, host: "runner-stale.example", port: 40_001, seenAt: T - 60_000, version: null, slots: null, knows: null },
@@ -266,6 +267,6 @@ test("Postgres: a fresh store runs every migration and ends with runners and no 
     }
   });
   assert.deepEqual(await pgRelayTables(sql, schema), ["runners"]);
-  assert.deepEqual(await pgRunnersShape(sql, schema), { notNull: NOT_NULL, constraints: ["runners_pkey"] });
+  assert.deepEqual(await pgRunnersShape(sql, schema), { notNull: NOT_NULL, constraints: ["runners_pkey", "runners_relay_pair"] });
   assert.deepEqual(await store.runners.list(), []);
 });

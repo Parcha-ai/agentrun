@@ -111,14 +111,14 @@ export const modelKeyRequired = (message: boolean, env?: NodeJS.ProcessEnv): Api
   new ApiError("model_key_required", `This server holds no model key for this run's model (AGENT_MODEL_API_KEY is not set and none is saved in Settings → Model keys), so each run's caller brings its own: send model_key with ${message ? "a message that starts a turn" : "the run"}, a key for the model gateway at AGENT_MODEL_BASE_URL (such as a LiteLLM virtual key) minted for ${message ? "that turn" : "this run"}.${env ? gatewayMove(env) : ""}`, { fields: [{ field: "model_key", reason: "missing", message: "model_key is required here: the server holds no model key for this run's model." }] });
 
 /** What of a run says where its model requests go: its kind and its launch's pinned model. */
-export type ModelKeyTarget = { readonly kind: "agentic" | "workflow" | string; readonly model?: { readonly provider: string; readonly modelId: string } | undefined; readonly native?: boolean };
+export type ModelKeyTarget = { readonly kind: "agentic" | "workflow" | string; readonly model?: { readonly provider: string; readonly modelId: string } | undefined; readonly native?: boolean; readonly mediaOnly?: true };
 
 /** A created run's ModelKeyTarget: its revision's kind and its launch's pinned model. A held run its model kept from
  *  running (run-launch.ts hold.refused) pins none and makes no model call: no key is required for it, and one handed
  *  with it is refused as never used (modelKeyMisfit). So its create asks no key (serverKeyMissing is false for it): a
  *  change that lets such a hold become an agent turn must check the run's model key at that turn. */
-export function keyTargetOf(launch: Pick<RunLaunch, "model" | "native">, revision: { readonly kind: string }): ModelKeyTarget {
-  return { kind: revision.kind, ...(launch.model ? { model: launch.model } : {}), native: Boolean(launch.native) };
+export function keyTargetOf(launch: Pick<RunLaunch, "model" | "native" | "mediaProgram">, revision: { readonly kind: string }): ModelKeyTarget {
+  return { kind: revision.kind, ...(launch.model ? { model: launch.model } : launch.mediaProgram ? { mediaOnly: true } : {}), native: Boolean(launch.native) };
 }
 
 /** The variables a run's model route reads its key from when that route goes to the model gateway (a workflow's model
@@ -127,7 +127,7 @@ export function keyTargetOf(launch: Pick<RunLaunch, "model" | "native">, revisio
 export function gatewayKeyNames(env: NodeJS.ProcessEnv, run: ModelKeyTarget): string[] | undefined {
   const origin = runModelOrigin(env);
   if (!origin || run.native || env[FAUX_ENV]) return undefined;
-  if (run.kind === "workflow" || run.model?.provider === MODEL_PROVIDER) return [GATEWAY_KEY_ENV];
+  if (run.mediaOnly || run.kind === "workflow" || run.model?.provider === MODEL_PROVIDER) return [GATEWAY_KEY_ENV];
   if (run.model?.provider === "anthropic" && anthropicOnGateway(env, origin)) return ["ANTHROPIC_API_KEY"];
   return undefined;
 }
@@ -159,7 +159,7 @@ export function modelKeyMisfit(env: NodeJS.ProcessEnv, run: ModelKeyTarget): str
   const origin = runModelOrigin(env);
   if (!origin) return "This server sends no model through a gateway (AGENT_MODEL_BASE_URL is not set), so a run's model key has nowhere to go.";
   if (run.native) return "A native run's model runs on its own machine, never through this server's gateway, so a model key would never be used.";
-  if (run.kind === "workflow") return undefined;
+  if (run.mediaOnly || run.kind === "workflow") return undefined;
   if (run.model?.provider === MODEL_PROVIDER) return undefined;
   if (run.model?.provider === "anthropic" && anthropicOnGateway(env, origin)) return undefined;
   const named = run.model ? `${run.model.provider}/${run.model.modelId}` : "its harness's own model";

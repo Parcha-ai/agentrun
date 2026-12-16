@@ -17,7 +17,8 @@
 // lets through what the runner refuses, nor shrinks what the runner holds of a step sent at its price. An honest run's cap counts
 // everything the runner counts and more (its model requests, what was spent beside it), so it refuses first and what
 // it books is unchanged.
-import { FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { createHash } from "node:crypto";
+import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
 import type { Claim } from "./loop-contract.js";
@@ -29,7 +30,22 @@ export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId
  *  hold-only step (`hold`: a computer's next stretch) is given back on a lost claim; any other open step is counted at its
  *  hold, as the run's own cap counts a step a crash cut. On a run with rates, its figures are the host's dollars (each
  *  step's at its provider's `rate`, kept on it while it is open), as its cap is. */
-type Row = { readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, { readonly usd: number; readonly hold?: true; readonly rate?: number }>> };
+const digest = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
+export { digest as receiptDigest };
+// When both fields differ, identify the misdirected acknowledgement without
+// storing the child's number as a second charge.
+export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
+type Mismatch = { intended: string; observed: string; usd: number; report?: string };
+type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; reported?: number };
+type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
+type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
+
+/** Provider dollars before the cap's rate. A settled total includes other steps and
+ * cannot reconstruct these amounts for older runs. */
+export async function chargeMismatches(store: Pick<Store, "settings">, runId: string): Promise<readonly Mismatch[]> {
+  const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
+  return row?.mismatches ?? [];
+}
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
@@ -107,8 +123,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
     stored = was;
     let settled = was?.settled ?? 0;
-    for (const step of Object.values(was?.open ?? {})) if (!step.hold) settled += step.usd;
-    const fresh: Row = { epoch: claim.epoch, settled, open: {} };
+    const awaiting = { ...was?.awaiting };
+    for (const [id, step] of Object.entries(was?.open ?? {})) {
+      if (step.hold) continue;
+      settled += step.usd;
+      const { receipt, ...amount } = step;
+      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
+    }
+    const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
@@ -184,13 +207,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]): Promise<void> => inTurn(async () => {
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
     const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(step.rate === undefined ? usd : usd * step.rate) : step.usd;
     const { [id]: _closed, ...open } = at.open;
-    const next: Row = { ...at, settled: at.settled + charge, open };
+    const receipt = usd === null && !options?.givenBack ? options?.awaitingCharge : undefined;
+    const next: Row = { ...at, settled: at.settled + charge, open,
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: step.usd, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) } } } : {}),
+    };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
     // cost more than it held, which the next write of this claim carries.
@@ -200,6 +226,62 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   return {
     over(child) {
       return {
+        // Remember the runner's own receipt on the open step. Only a successor
+        // converts it to an awaiting charge. This claim can still settle normally.
+        async rememberCharge(id, receipt) {
+          await inTurn(async () => {
+            const at = row;
+            const step = at?.open[id];
+            if (!at || !step || step.hold || step.receipt) return;
+            const next = { ...at, open: { ...at.open, [id]: { ...step, receipt } } };
+            await persist(next);
+            row = next;
+          });
+          await child?.rememberCharge?.(id, receipt);
+        },
+        // Only a receipt kept by this runner and a price read by this runner
+        // can change its spend. Ignore any rate supplied by the child.
+        amend: (key, price) => inTurn(async () => {
+          if (typeof child?.amend !== "function") return;
+          const at = row ?? await load();
+          const held = at.awaiting?.[key];
+          if (!held) return;
+          let live = true;
+          let matched: string | undefined;
+          let usd: number | undefined;
+          let writing: Promise<void> | undefined;
+          try {
+            const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
+              if (!live || matched !== undefined) return;
+              matched = typeof receipt === "string" ? receipt : key;
+              // Commit before delivery. If the acknowledgement is lost, the
+              // next claim can deliver this same amount without another delta.
+              if (held.reported !== undefined) return (usd = held.reported);
+              const amount = await price(held.unitUsd);
+              if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
+              const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
+              const next = { ...at, awaiting, settled: at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
+              writing = persist(next).then(() => { row = next; });
+              await writing;
+              if (live) return (usd = amount);
+            }));
+            if (usd === undefined || accepted === undefined || !row?.awaiting) return;
+            const observed = digest(matched ?? key);
+            const mismatch = usd !== accepted || matched !== key
+              ? { intended: digest(key), observed, usd,
+                ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
+              : undefined;
+            const { [key]: _done, ...awaiting } = row.awaiting;
+            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            await persist(next);
+            row = next;
+            if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
+            return usd;
+          } finally {
+            live = false;
+            await writing;
+          }
+        }),
         async admit(request) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };

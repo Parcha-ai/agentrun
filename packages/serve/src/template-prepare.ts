@@ -1,3 +1,4 @@
+import { defaultToolsAt } from "./agent-edits.js";
 import type { AgentEntry } from "./agents-store.js";
 import { apiOnlyTriggerSkipped } from "./api-only.js";
 import { RUN_KEYS_ENV } from "./env-switch.js";
@@ -22,6 +23,10 @@ import type { Source } from "./trigger-adapter.js";
 import type { TriggerClock } from "./triggers.js";
 import { isObject, type Json } from "./validate.js";
 import { workspaceNow } from "./workspace-scope.js";
+
+/** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
+export const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
+  unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
 
 /** Compare the package's triggers with the agent's before any write. */
 type ReconcileTriggers = (input: {
@@ -52,7 +57,6 @@ interface PrepareDeps {
   pickModel(model: Package["model"], harness: string): ReturnType<typeof packageModel>;
   pickTiers(model: Package["model"], harness: string, own?: string): ReturnType<typeof packageTiers>;
   fallbackPlace(kind: "agentic", tools: readonly string[]): Promise<unknown>;
-  defaultToolsAt(place: unknown): readonly string[] | undefined;
   readonly settings: Pick<ToolSettingsOverStore, "get">;
   hasApprovers(): Promise<boolean>;
   readonly templateDeps: TemplatesDeps;
@@ -72,7 +76,7 @@ interface PrepareDeps {
 /** Both dry runs and commits prepare the package against the current host settings. */
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
-  shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, defaultToolsAt, settings, hasApprovers,
+  shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, settings, hasApprovers,
   templateDeps, options, hasLaunchHook, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
   const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {

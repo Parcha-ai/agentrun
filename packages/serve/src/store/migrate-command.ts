@@ -91,6 +91,10 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
     for (const migration of top === null ? [] : pending) {
       if (migration.check === undefined) continue;
       const file = checkFile(migration);
+      // Before 0020 there is no runners table. The only possible relay rows are
+      // 0019's runner_relays, where both fields are NOT NULL. Apply always
+      // runs the check after the rename, even when upgrading from those builds.
+      if (top !== null && top < 20 && file === "0046_runner_relay_pair.check.sql") continue;
       await client.query("SAVEPOINT agentrun_plan_check");
       let rows: { refusal?: unknown }[];
       try {

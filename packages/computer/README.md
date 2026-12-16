@@ -788,8 +788,8 @@ setting:
 
 A proxy isn't read from the environment either. E2B's SDK and Morph's SSH gateway, the two clients Node's own proxy
 doesn't reach, follow the one the process installed into Node (`--use-env-proxy`, `NODE_USE_ENV_PROXY` or
-`http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
-`https.globalAgent`. A process that installed none has them go direct.
+`http.setGlobalProxyFromEnv`, which serve calls at start), routed as serve routes `fetch`: `src/env-proxy.ts` reads it
+from Node's `https.globalAgent`. A process that installed none has them go direct.
 
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,
@@ -3926,13 +3926,23 @@ over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
 
 | MachineHost | Archil |
 | --- | --- |
-| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete for a run's computer or pause for an agent's own, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
 | `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` (paused ones marked `parked`) or `gone`, with the vCPUs and memory it runs at; a 404 or a deleted sandbox is none |
 | `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
 | `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
 | `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill. Archil ends what an exec started when the exec exits attached, so the command marks its exit and the host detaches first: a daemon it started outlives it |
 | `upload` | gzip, then base64 through exec's stdin, decoded and unpacked by root: about a third of the daemon's bytes |
 | `pause`, `resume` | the sandbox's own: `facts.parks` is `"pause"`, so release `stop` (a run's park) pauses it and attach resumes it |
+
+For an agent's own sandbox, give `spec.owner` and leave out `lifetimeMs` and `mount`. A run's folder belongs to
+that run alone. `release(ref, "detach")` pauses the sandbox. A later `attach({ id }, { claim })` resumes it with
+its files and processes and resets Archil's pause timer with `setTimeout`. A failed attach that woke it tries
+to pause it again. The janitor applies `owner.idleTtlMs` from detach.
+
+Archil's packed labels hold the owner and the first claim. The current claim and detach time are in the
+`ledger` option, the same ledger Orgo takes. Share one across provider instances as serve does. The default
+lives in one instance's memory. Without its entry the sandbox still lists by owner, but attach, detach and
+delete under a claim are refused. An unconditional delete remains available.
 
 The run's folder is the shared `archil` mount kind: the box image's root helper mounts the run's folder with the run's
 own minted token, given on its stdin. Archil's native mount is never used: its client's token, readable by root in the

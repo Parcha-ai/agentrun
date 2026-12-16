@@ -313,7 +313,7 @@ export function mediaAssets(deps: Dependencies) {
 
     async collect(answer: Extract<FalAnswer, { ok: true }>) {
       signal.throwIfAborted();
-      if (answer.unsaved?.length) throw new Error("Some media outputs could not be saved.");
+      if (answer.unsaved?.length) throw new MediaProblem({ kind: "output_unsaved" });
       const files: MediaAsset[] = [];
       for (const file of answer.files) {
         const pin = await limited(async () => {

@@ -202,6 +202,7 @@ for (const [name, open] of Object.entries(LOOK_BACKS)) {
     const w = await world(t);
     const { job, above, held } = await open(w, "run-read");
     const mid = await w.get("run-read");
+    assert.equal(mid.completed_turn, undefined, "the learning claim cannot be reopened");
     assert.deepEqual([mid.status, mid.state], ["completed", "idle"], `read completed while it looks back: ${JSON.stringify({ status: mid.status, state: mid.state, ended_at: mid.ended_at })}`);
     assert.ok(mid.ended_at, "with its end time");
     assert.equal(mid.result?.final_answer, AGENT_SAYS, `with its answer: ${JSON.stringify(mid.result)}`);
@@ -216,6 +217,7 @@ for (const [name, open] of Object.entries(LOOK_BACKS)) {
     held.release();
     await w.endedPast("run-read", above);
     const after = await w.get("run-read");
+    assert.ok(after.completed_turn, "the settled run exposes the turn a message can reopen");
     assert.deepEqual([after.status, after.ended_at, after.result], ["completed", mid.ended_at, mid.result], "its end stands as it was read while it looked back");
     assert.equal(after.poll_after_ms, 0);
     assert.equal((await w.timeline("run-read")).final, true);

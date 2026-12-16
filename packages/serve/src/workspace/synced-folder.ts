@@ -430,5 +430,42 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
   };
 }
 
+/** A synced folder's syncs (`sync`, syncOf's) with its final one (`final`, made once, before the release: the run's end
+ *  or park, runner/final-sync.ts). Once the final one is made, any sync asked before it answers fails at once instead of
+ *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left
+ *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
+ *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
+ *  run. `made`: whether the final one was made, so the release after it makes none. */
+export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
+  let made: Promise<Result<void>> | undefined;
+  let answered = false;
+  return {
+    sync: async (asked) => (made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked)),
+    final: () => (made ??= sync().finally(() => void (answered = true))),
+    made: () => made !== undefined,
+  };
+}
+
+/** How long the final sync has before the run's end or park goes on without it (runner/final-sync.ts): well inside the
+ *  release's bound (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked,
+ *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
+ *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
+export const FINAL_SYNC_MS = 15_000;
+
+/** Whether `sync` landed within `ms`: false when it failed or had not answered by then. A sync still running then is
+ *  left; its caller goes on without it (a park's keep keeps nothing, and the release lets the computer go). */
+export async function syncedWithin(sync: () => Promise<Result<void>>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([sync().then((synced) => synced.ok, () => false), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A failed final sync at release, in archilRelease's words. */
 export const finalSyncWords = (why: string): string => `the run's folder was not let go cleanly: the final sync failed (${why}), so writes since the last sync may be lost`;

@@ -376,6 +376,12 @@ export interface AttachRoutesOptions {
 /** A request's Bearer token, or undefined. */
 export const bearerOf = (authorization: string | undefined): string | undefined => /^Bearer (\S+)$/.exec(String(authorization ?? ""))?.[1];
 
+/** Write the same HTTP refusal on the server and the runner's attach listener. */
+export const denyAttach = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {
+  const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
+};
+
 /** A close code one side of a relay may send the other: its own, or 1001 for one a peer may not send (1005, 1006). */
 const sendable = (code: number): number => ((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999) ? code : ATTACH_CLOSE.going);
 

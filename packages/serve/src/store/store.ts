@@ -8,6 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import type { CommandReceipt, MutationKey, MutationResult } from "./mutation-receipt.js";
 import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
@@ -495,6 +496,7 @@ export interface LaunchSealedWrite {
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  readonly receipt?: CommandReceipt;
   readonly after?: { readonly kind: string; readonly id: number };
 }
 
@@ -1134,6 +1136,14 @@ export class TriggersLeft extends Error {
   }
 }
 
+/** A scoped inline start named a reference held outside its workspace. Nothing was written. */
+export class ExternalWorkspaceConflict extends Error {
+  override name = "ExternalWorkspaceConflict";
+  constructor() {
+    super("no agent for this external reference in this workspace");
+  }
+}
+
 /** An inline-agent run whose body differs from the one already stored for its external reference and version: refused,
  *  nothing written (Runs.createInline). A version's body is immutable; a changed body needs a new version. */
 export class ExternalBodyConflict extends Error {
@@ -1358,11 +1368,12 @@ export interface Runs {
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
    *  the run, its origin and its launch. Idempotent — a later run under the same (`ref`, `version`) reuses that revision and
    *  changes nothing; a different body under an existing version is refused (ExternalBodyConflict), nothing written. The
-   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `run.workspace`: the
-   *  run's own workspace (a computer held with no agent, started in one: runs-over-store.ts StartOptions.workspace),
-   *  written with it; absent, none, and the run is its agent's. */
+   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `agent.workspace`
+   *  stamps a new agent and requires an existing one to be in that workspace, null in none (ExternalWorkspaceConflict
+   *  otherwise).
+   *  `run.workspace` is written on the run itself. A computer held with no agent gives only the run's workspace. */
   createInline(input: {
-    agent: { id: string; name: string; description?: string | null; ref: string };
+    agent: { id: string; name: string; description?: string | null; ref: string; workspace?: string | null };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
     run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string; workspace?: string };
     launch: RunLaunchInput;
@@ -1545,7 +1556,7 @@ export interface Runs {
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring }): Promise<Command>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -1567,7 +1578,9 @@ export interface Runs {
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
    *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that
-   *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. */
+   *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. So is a run
+   *  handed back for its runner's drain, to a claimer of that claim's build, while a runner of another build is there
+   *  (DRAIN_HAND_BACK_HELD_MS). */
   claimable(options?: { limit?: number; runner?: string }): Promise<string[]>;
   /** The epoch a runner's claim holds run `runId` at now, judged by the store's own clock (the one claims are stamped
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
@@ -2169,6 +2182,14 @@ export const RUNNER_ROWS_KEPT_MS = 24 * 60 * 60_000;
  *  included. */
 export const RUNNER_STALE_MS = 30_000;
 
+/** How long a run its runner handed back for its drain (run_attempts.cut 'drain') waits for a runner of another build,
+ *  on the store's clock from the hand-back. In a roll the runners of the build being replaced drain one at a time, and one
+ *  not yet told to drain would take the run and be drained in turn: while a runner of another build is there (its row
+ *  live, claiming), a runner of the drained claim's own build (run_attempts.version) leaves the run to it, until this
+ *  passes. With no runner of another build there (one build, a scale-down, a restart), or once this passes, any runner
+ *  takes it as before; a run with an untaken stop or cancel is never held. */
+export const DRAIN_HAND_BACK_HELD_MS = 120_000;
+
 /** The settings key prefix of the computers kept at a run's park, one row per run (workspace/computer-kept.ts). A row
  *  whose computer is pinned to the runner that kept it (its `runner` and `incarnation`) holds the run for that runner in
  *  the claim rule, while that runner is there under that incarnation and the keep lasts.
@@ -2577,6 +2598,8 @@ export interface Store {
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
+  fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
+  mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id

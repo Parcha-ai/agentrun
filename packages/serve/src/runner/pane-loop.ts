@@ -705,7 +705,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const keyOf = (e: { kind: string; data?: unknown }) => (e.kind === KINDS.sessionKey ? (e.data as { key?: unknown; conversation?: unknown } | undefined) : undefined);
             const earlierPaid = booked.find((e) => keyOf(e)?.key === TOOL_SESSION);
             let paidConversation: string | undefined = earlierPaid ? String(keyOf(earlierPaid)?.conversation) : undefined;
-            const recordsIn = (conversation: string) => booked.filter((e) => String(e.conversationId) === conversation && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
+            const recordsIn = (conversation: string) => booked.filter((e) => String(e.conversationId) === conversation && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn || e.kind === "runner.charge")).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
             const paneSessions: RunSessions = {
               keys: () => (paidConversation === undefined ? [PANE_SESSION] : [PANE_SESSION, TOOL_SESSION]),
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
@@ -716,7 +716,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number>();
             // What each request is booked at, at most, if it ends with no usage reported (Admission.noUsageUsd: a raised
             // gateway model's input and its base ceiling's output), by its turn: below its hold, else absent.
             const noUsages = new Map<number, number>();
@@ -753,6 +753,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               throw error;
             }));
             panePaid = {
+              rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
+              amend: async (key, price) => (await openTools()).amend?.(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it

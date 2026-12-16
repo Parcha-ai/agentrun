@@ -95,8 +95,8 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 266);
-  assert.equal(digest(JSON.stringify(routes)), "b774517911712aef089548692d5f82ea030cd801ce4d46550e6c9e78371dc944");
+  assert.equal(routes.length, 267);
+  assert.equal(digest(JSON.stringify(routes)), "a2085ba882e94074b6f301b80d7f5114fa40a8a25817a694f7268d9741d54ad0");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -264,13 +264,21 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_016_282);
-  assert.equal(digest(document), "dac776cc15018d8c4871d7f6f4b196d0a8eea4f198e0880343135798f6edb9da");
+  assert.equal(document.length, 2_041_279);
+  assert.equal(digest(document), "4c51b52c3cdc97627dcf4163dd377fa0e7ce7d86525850e97b1882fd9718c6d8");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");
+  assert.equal(schemas.Features.properties.inline_media_program.type, "boolean");
+  assert.equal(schemas.RunCreateMedia.additionalProperties, false);
+  assert.equal(schemas.RunCreateMedia.properties.definition, undefined);
+  assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
+  assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
+  assert.equal(schemas.Run.properties.completed_turn.type, "string");
+  assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);
   assert.equal(schemas.RunCreate.properties.operator_system.type, "string");
   assert.equal(schemas.RunCreateInline.properties.operator_system.type, "string");
   assert.equal(securitySchemes.ownerSession.name, "agentrun-7340-session");

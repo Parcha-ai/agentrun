@@ -1,21 +1,26 @@
 import type { IncomingMessage } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
-import { cutHanded, handedSecretValues } from "../handed-values.js";
-import { agentlessCall } from "../in-process.js";
+import { runRevision } from "../default-tools.js";
+import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
+import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
+import { agentlessCall, inlinePath, MEDIA_SOURCE, SERVER_SOURCES } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { idempotencyMismatch as mismatch, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
 import type { NewRevision, RevisionRow, Store } from "../store/index.js";
+import { permissionFrom } from "../tool-gate.js";
+import type { ToolSettingsOverStore } from "../tool-settings-store.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { checkDefinitionBody, definitionBodyIssues, isObject, type Json } from "../validate.js";
+import { checkDefinitionBody, inlineDefinitionIssues, isObject, type Json } from "../validate.js";
 import { externalIssues } from "./run-input.js";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -55,17 +60,45 @@ interface RunCreateDeps<Handed> {
   scopeOf(): { workspace?: string };
   linkOrigin(req: IncomingMessage): string;
   viewDepsFor(origin: string): ViewDeps;
-  withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View>;
-  inputAsSent(view: View, runId: string, sent: unknown): Promise<View>;
+  readonly settings: Pick<ToolSettingsOverStore, "get">;
+  toolGateFor(body: { harness?: string } | undefined): string | undefined;
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   byServerToken,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
-  linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+  linkOrigin, viewDepsFor, settings, toolGateFor,
   learning, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
+  /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
+   *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
+   *  cut of the values the server hands) is that input unchanged, and null otherwise, so no value the server hands goes
+   *  back: it holds nothing the caller did not send. The run's reads, which other readers and later sessions see (its
+   *  view, Run again), serve its input whole or not at all by their own rule (store-view.ts viewOfRun). */
+  async function inputAsSent(view: View, runId: string, sent: unknown): Promise<View> {
+    if (!view) return view;
+    const launch = await launchOf(store, runId);
+    return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
+  }
+
+  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
+   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
+   *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
+  async function withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View> {
+    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
+    const row = await store.runs.get(runId);
+    const stored = row ? await store.agents.revision(row.revisionId) : undefined;
+    // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
+    const revision = stored ? runRevision(stored, await launchOf(store, runId)) : undefined;
+    const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
+    // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
+    const server = settings.get() as Parameters<typeof permissionFrom>[1];
+    const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
+    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
+    return { ...view, warnings: [unreadFilesWarning()] };
+  }
+
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
   }
@@ -156,15 +189,16 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
     if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
     const { external, definition, skills, note, revision: pinned, ...run } = body;
+    const scope = scopeOf();
+    // A scoped POST /runs is served only for an agent given inline by its external reference.
+    if (scope.workspace !== undefined && external === undefined) throw new ApiError("forbidden", "A workspace starts an inline run with an external reference.", { details: { reason: "not_scoped" } });
     const given = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
     const issues: InputIssue[] = [
       ...externalIssues(external),
       ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
       // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
       ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
-      ...definitionBodyIssues(given, { harnesses }),
-      // The agent's id is this server's, one per external reference, and its version is the reference's.
-      ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+      ...inlineDefinitionIssues(given, harnesses),
     ];
     if (issues.length) throw invalid(issues);
     const checked = checkDefinitionBody(given, { harnesses });
@@ -175,10 +209,21 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
     // still lacks for either is the run's own refusal (prepareLaunch's runnable).
     const ref = external as { source: string; kind: string; id: string; version: string | number };
-    const mapped = await store.agents.byExternal(externalKey(ref));
+    // A server-built start uses an agent in no workspace. Only its run belongs to the workspace.
+    const agentless = agentlessCall(req);
+    // A server source's reference is the server's own: a workspace that took it first would own every such start's agent.
+    if (!agentless && scope.workspace !== undefined && SERVER_SOURCES.has(ref.source)) throw new ApiError("forbidden", `A workspace can't start an inline run with external.source "${ref.source}": it is this server's own.`, { details: { reason: "reserved" } });
+    // Even an unscoped caller cannot supply the server's media definition.
+    const media = agentless !== undefined && "media" in agentless;
+    if ((ref.source === MEDIA_SOURCE) !== media) throw new ApiError("forbidden", "The media source belongs to the server's own media starts.");
+    // null: the shared agent must be in no workspace.
+    const workspace = agentless ? null : scope.workspace;
+    const mapped = await inlineAgentOf(store, externalKey(ref), workspace);
     const stored = mapped ? await store.agents.externalRevision(mapped.id, String(ref.version)) : undefined;
     const current = !stored && mapped?.currentRevision ? await store.agents.revision(mapped.currentRevision) : undefined;
-    const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: mapped ? (await store.agents.workspace(mapped.id)) ?? null : null })).stamp };
+    // An unscoped start of an existing agent still saves in that agent's workspace.
+    const saveIn = !stored && mapped && workspace === undefined ? await store.agents.workspace(mapped.id) : workspace;
+    const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: saveIn ?? null })).stamp };
     const inline = {
       external: { source: ref.source, kind: ref.kind, id: ref.id, version: String(ref.version) },
       name: checked.definition.name as string,
@@ -186,7 +231,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       revision,
       ...(stored ? { stored } : {}),
     };
-    return idempotent(req, "/runs", body, async (origin) => {
+    return idempotent(req, inlinePath(req), body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -199,9 +244,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
-      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);

@@ -59,18 +59,19 @@ test("workflow issues precede host checks and host warnings stay separate from l
   };
   const unbound = {
     path: "", code: "NOT_RUNNABLE_HERE",
-    message: "A workflow's model node names read, which the runner does not bind for a model node yet (it needs the run's workspace or computer); a workflow's model nodes take web_fetch, web_search here.",
+    message: "A workflow's model node names write, which the runner does not bind for a model node yet (it needs the run's workspace or computer); a workflow's model nodes take read, web_fetch, web_search here.",
   };
-  const warning = "The tool web_search does not run here on pi: parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts).";
+  const warning = "The tool web_search does not run here on pi: parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts). A run starts, and when node answer calls it, the call answers that it does not run here.";
   await expect(answerFlow(), []);
-  const broken = agentFlow(["read"]);
+  await expect(agentFlow(["read"]), []);
+  const broken = agentFlow(["write"]);
   broken.output.schemaId = "Unknown";
   await expect(broken, [{ path: "", code: "WORKFLOW_FIELD_INVALID", message: "workflow.output.schemaId must name a schema" }]);
-  await expect(agentFlow(["read"]), [unbound]);
+  await expect(agentFlow(["write"]), [unbound]);
 
   // The same workflow is checked on the same server throughout. Only its host's
   // picked provider and the presence of a synthetic key change.
-  const workflow = agentFlow(["web_search", "read"]);
+  const workflow = agentFlow(["web_search", "write"]);
   const pick = async (provider) => {
     assert.equal((await api("PUT", "/settings/tools", { web_search: { provider } })).status, 200);
   };

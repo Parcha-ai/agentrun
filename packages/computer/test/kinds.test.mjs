@@ -29,6 +29,8 @@ import {
 } from "../dist/index.js";
 import * as computer from "../dist/index.js";
 import { Agent37Provider } from "../dist/agent37.js";
+import { ArchilProvider } from "../dist/archil.js";
+import { fakeArchil, KEY as ARCHIL_KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { MorphProvider } from "../dist/morph.js";
 import { BoxdProvider } from "../dist/boxd.js";
 import { GroundboxProvider } from "../dist/groundbox.js";
@@ -114,7 +116,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	for (const id of ["docker", "local-chrome"]) assert.deepEqual(PROVIDERS.filter((one) => one.id === id).map(({ keys, metered }) => [keys, metered]), [[[], false]], id);
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "orgo").keys.find((key) => key.name === "ORGO_WORKSPACE_ID"), { name: "ORGO_WORKSPACE_ID", option: "workspaceId", required: false, picked: true });
 	// What is no key: Modal's app (default the server's own), Docker's image made before the first create on this host, and
-	// the ledgers the server keeps: the phone harness's sessions, and Orgo's agents' computers.
+	// the ledgers the server keeps: the phone harness's sessions, and agents' computers on Orgo and Archil.
 	const extra = Object.fromEntries(PROVIDERS.map(({ id, settings, prepareImage, imageEnv, local, ledger, hostEnv, parked }) => [id, { settings, prepareImage, imageEnv, local, ledger, hostEnv, parked }]));
 	assert.deepEqual(extra.modal.settings, [
 		{ name: "modalApp", option: "app", default: "agentrun" },
@@ -157,7 +159,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	// Docker's computers run on this machine's engine; every other provider's are remote.
 	assert.deepEqual(declaring("local"), ["docker"]);
 	assert.equal(extra.docker.local, true);
-	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness"]);
+	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness", "archil"]);
 	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "local-chrome"]);
 	assert.deepEqual(declaring("parked"), ["orgo"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
@@ -375,6 +377,7 @@ const BUILT = {
 	maritime: [() => new MaritimeProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	freestyle: [() => new FreestyleProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	tensorlake: [() => new TensorlakeProvider({ apiKey: "fake-test-key", ssh2: AGENT37_SSH2, fetch: async () => new Response(null, { status: 500 }) })],
+	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
 	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),

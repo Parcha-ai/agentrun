@@ -1,14 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { CalendarRouteDeps } from "../calendar/routes.js";
-import { ApiError } from "../errors.js";
+import { ApiError, invalid } from "../errors.js";
 import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "../local-model.js";
 import type { McpServersOverStore } from "../mcp-servers-store.js";
 import { ollamaForget, ollamaModels } from "../ollama-provider.js";
+import type { secretGrantsRoute } from "../onepassword/grants.js";
+import { logLine } from "../print.js";
+import { settingsIssues, type ToolSettingsMap, type ToolSettingsRead, withDefaults } from "../tool-plane.js";
+import type { ToolSettingsOverStore } from "../tool-settings-store.js";
 import type { Json } from "../validate.js";
 
 type SettingsHttp = {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string>): void;
   stopping: Pick<AbortController, "signal">;
 };
 
@@ -21,7 +25,7 @@ type LocalModels = SettingsHttp & {
   ollamaNow(): Promise<void>;
 };
 
-export function localModelRoutes({ env, notOwn, machine, pullStallMs, log, ollamaNow, stopping, bodyOf, send }: LocalModels) {
+export function localModelRoutes({ env, notOwn, machine, pullStallMs, log, ollamaNow, stopping, bodyOf }: LocalModels) {
   /** How many times a pull's end reads the Ollama listing for its tag before it fails (ollamaPulled). */
   const PULL_LISTED_TRIES = 6;
   /** After a pull of `tag` here ends (local-model.ts): the kept listing dropped and read again at once until it lists
@@ -58,6 +62,12 @@ export function localModelRoutes({ env, notOwn, machine, pullStallMs, log, ollam
 
 type SavedSettings = SettingsHttp & {
   mcpServers: Pick<McpServersOverStore, "outboundReach">;
+  settings: Pick<ToolSettingsOverStore, "get" | "put">;
+  recompose(): void;
+  readTools(): Promise<ToolSettingsRead>;
+  wake(read: ToolSettingsRead, before: ToolSettingsMap): Promise<string[]>;
+  log: ((line: string) => void) | undefined;
+  grants(request: Parameters<typeof secretGrantsRoute>[1]): ReturnType<typeof secretGrantsRoute>;
   heldEmailPassword(): Promise<void>;
   heldCalendar(): Promise<void>;
   email(name: string, body: Json | undefined): Promise<unknown>;
@@ -65,7 +75,10 @@ type SavedSettings = SettingsHttp & {
   gateway(name: string, body: Json | undefined): Promise<unknown>;
 };
 
-export function savedSettingsRoutes({ bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar, email, calendar, gateway }: SavedSettings) {
+export function savedSettingsRoutes({
+  bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar, email, calendar, gateway,
+  settings, recompose, readTools, wake, log, grants,
+}: SavedSettings) {
   function accountAnswer(res: ServerResponse, answer: unknown) {
     if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
     return send(res, 200, answer, { "cache-control": "no-store" });
@@ -103,5 +116,34 @@ export function savedSettingsRoutes({ bodyOf, send, stopping, mcpServers, heldEm
     return send(res, 200, answer, { "cache-control": "no-store" });
   }
 
-  return { emailAccount, calendarAccount, modelGateway };
+  async function getSecretGrants(res: ServerResponse) {
+    return send(res, 200, await grants({ method: "GET" }), { "cache-control": "no-store" });
+  }
+
+  async function putSecretGrants(req: IncomingMessage, res: ServerResponse) {
+    return send(res, 200, await grants({ method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
+  }
+
+  function getToolSettings(res: ServerResponse) {
+    return send(res, 200, withDefaults(settings.get()));
+  }
+
+  async function putToolSettings(req: IncomingMessage, res: ServerResponse) {
+    // Replaces the settings: a capability the body leaves out takes its default. Runs launched from now on resolve
+    // on them, and capabilities say so at once.
+    const body = await bodyOf(req);
+    const issues = settingsIssues(body);
+    if (issues.length) throw invalid(issues);
+    const before = settings.get();
+    await settings.put(body as ToolSettingsMap);
+    // A setting changes what the web tools resolve to, never env or what a harness offers: capabilities again.
+    recompose();
+    // A run parked on a call whose tool reads allow now, on its pinned revision: woken, so its next claim's gate answers
+    // the ask by the setting (settings-wake.ts), before this answer. The settings as the runner's gate reads them.
+    const woken = await wake(await readTools(), before);
+    if (woken.length) log?.(logLine("tool_settings", { condition: "runs_woken", runs: woken.join(",") }));
+    return getToolSettings(res);
+  }
+
+  return { emailAccount, calendarAccount, modelGateway, getSecretGrants, putSecretGrants, getToolSettings, putToolSettings };
 }

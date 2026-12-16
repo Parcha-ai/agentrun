@@ -82,15 +82,15 @@ test("a default given as a width and height is named as one", async () => {
   assert.deepEqual(gw.submits()[0].body.image_size, { width: 768, height: 768 });
 });
 
-test("no default stated: refused as before, nothing sent", async () => {
+test("no default stated: the job goes unpriced with no invented size", async () => {
   const base = baseOf();
   const gw = gateway(base, "megapixels");
   const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }).rules, { prompt: "a cat" });
   const answer = await pending;
-  assert.equal(answer.ok, false);
-  assert.match(answer.refused, /names no image_size/);
-  assert.equal(gw.submits().length, 0);
-  assert.equal(book.admits.length, 0);
+  assert.ok(answer.ok);
+  assert.match(book.admits[0].basis, /names no image_size/);
+  assert.equal(gw.submits().length, 1);
+  assert.equal(answer.usd, undefined);
 });
 
 test("with estimates on, a job its default size prices is priced at that size, never estimated", async () => {

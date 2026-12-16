@@ -105,6 +105,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
+  // Esc in the JSON: the next Tab leaves it instead of indenting, as in a code editor, so the keyboard is never held there.
+  const leaving = useRef(false);
   const [cursor, setCursor] = useState(0);
   const parsed = useMemo(() => parseWithSpans(text), [text]);
   const [codeShown, setCodeShown] = useState(defaultShowCode);
@@ -274,74 +276,22 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     return () => ro.disconnect();
   }, []);
 
+  // Why the server's check failed, in words a person reads without a pointer to hover: its own words, else its status.
+  const failedWhy = server.mode === "failed" ? server.failed.trim().replace(/\.+$/, "") : "";
+
   return (
     // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
     // automatic least width) would grow to them and push the page past the view. They are cut short instead.
-    <div className={cn("grid min-h-0 grid-cols-1 border", showCode && "xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]")}>
-      {/* The JSON: hidden until the graph's header asks for it, and kept mounted, so the text keeps its cursor and the
-          selection it shows. */}
-      <div id={codeId} data-code="" className={cn("flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r", !showCode && "hidden")}>
-        {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
-            cut short with the whole in their title, and the counts keep their place on a phone's width. */}
-        <div className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
-          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
-          <span className="flex-1" />
-          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
-          {server.mode === "failed" && parsed.ok
-            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
-            : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
-          {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
-          <span className="inline-flex shrink-0 items-center gap-1.5">
-            {errors ? <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</span>
-              : <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"><CircleCheck className="size-3.5" aria-hidden />Valid</span>}
-            {warnings > 0 && <>
-              <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
-              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
-            </>}
-          </span>
-          </>}
-        </div>
-        <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
-          <div ref={gutter} aria-hidden className="w-12 shrink-0 select-none overflow-hidden border-r bg-card py-3 text-right font-mono text-label text-muted-foreground" style={{ lineHeight: `${LINE_PX}px` }}>
-            {Array.from({ length: lines }, (_, k) => (
-              <div key={k} className={cn("pr-2", bad.get(k + 1) === "error" && "bg-destructive/15 text-destructive-text", bad.get(k + 1) === "warning" && "bg-warning/15 text-warning-text")}>{k + 1}</div>
-            ))}
-          </div>
-          <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label="Workflow JSON"
-            onChange={(e) => { if (!readOnly) { typed.current = e.target.value; onText(e.target.value); } setCursor(e.target.selectionStart); }}
-            onFocus={() => setPicked(null)}
-            onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
-            onScroll={(e) => { if (gutter.current) gutter.current.scrollTop = (e.target as HTMLTextAreaElement).scrollTop; }}
-            onKeyDown={(e) => {
-              if (e.key !== "Tab" || readOnly) return;
-              e.preventDefault();
-              const t = e.currentTarget, a = t.selectionStart, b = t.selectionEnd;
-              typed.current = `${text.slice(0, a)}  ${text.slice(b)}`;
-              onText(typed.current);
-              requestAnimationFrame(() => t.setSelectionRange(a + 2, a + 2));
-            }}
-            className="flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
-            style={{ lineHeight: `${LINE_PX}px`, tabSize: 2 }} />
-        </div>
-        {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label="Problems">
-          {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? "No problems: the server's validator takes this workflow as it is." : "No problems the console can see. The server checks the workflow again when you save."}</li>}
-          {rows.map((r, k) => (
-            <li key={k}>
-              <button type="button" onClick={() => jump(r.offset)} className="flex w-full items-start gap-2.5 border-b px-4 py-2 text-left hover:bg-accent">
-                {r.severity === "error" ? <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-destructive-text" aria-hidden /> : <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning-text" aria-hidden />}
-                <span className="w-16 shrink-0 tabular-nums text-muted-foreground">{r.line ? `L${r.line}:${r.col}` : "—"}</span>
-                <span className="min-w-0 flex-1 break-words">{r.message}</span>
-              </button>
-            </li>
-          ))}
-        </ul>}
-      </div>
-      <div className="flex min-h-0 min-w-0 flex-col">
+    // The graph's header, with Code, comes first in the page, then the code, then the graph: under xl, where they stack in
+    // one column, Code stays at the top on a phone, never under the file, and the keyboard meets them in the order they
+    // show. At xl with the code shown, grid lines put the code in the first column across both rows, and the header and
+    // the graph in the second.
+    <div className={cn("grid min-h-0 grid-cols-1 border", showCode && "xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)] xl:grid-rows-[auto_1fr]")}>
+      <div data-graph-top="" className={cn("min-w-0", showCode && "xl:col-start-2 xl:row-start-1")}>
         {/* One row, so the actions stay on it: on the left what the graph is and how it changed, in quiet words that give
             way first, cut short with the whole in their title; on the right the check's result, as a status and not a
             button unless it has problems to show, then the actions in groups. The pane is named only beside the code. */}
-        <div ref={header} className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+        <div ref={header} data-graph-header="" className="flex h-12 min-w-0 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
           {showCode && <span className="caps shrink-0 text-label font-semibold">Graph</span>}
           <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={diff ? `${nodesWord(drawnNodeCount(graph))}, ${summary ? `${summary} since ${against}` : `same as ${against}`}` : undefined}>
             {nodesWord(drawnNodeCount(graph))}
@@ -383,6 +333,9 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             </span>
           </>}
         </div>
+        {!readOnly && server.mode === "failed" && parsed.ok && <p role="status" data-check-failed-why="" className="min-w-0 break-words border-b px-4 py-2 font-mono text-label text-warning-text">
+          The server's check failed: {failedWhy || "no reason given"}. {!errors ? "The console's own checks find no problem." : serverIssues?.length ? "The problems listed are the console's own checks and those the server gave for the last save." : "The problems listed are the console's own checks."} Retry asks again; a save is checked again.
+        </p>}
         {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">Not changed: {refusal}</p>}
         {editable && unrewritten?.text === text && <p role="status" data-unrewritten="" className="border-b px-4 py-2 font-mono text-label text-warning-text">
           Check this code: it still names a key the edit renamed, and no edit rewrites code.{" "}
@@ -391,7 +344,79 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => pick(path)}>{label ?? path}</Button></Fragment>;
           })}
         </p>}
-        <div className="flex min-h-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
+      </div>
+      {/* The JSON: hidden until the graph's header asks for it, and kept mounted, so the text keeps its cursor and the
+          selection it shows. */}
+      <div id={codeId} data-code="" className={cn("flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r", showCode ? "xl:col-start-1 xl:row-span-2 xl:row-start-1" : "hidden")}>
+        {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
+            cut short with the whole in their title, and the counts keep their place on a phone's width. */}
+        <div className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
+          <span className="flex-1" />
+          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
+          {server.mode === "failed" && parsed.ok
+            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
+            : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
+          {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            {errors ? <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</span>
+              : <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"><CircleCheck className="size-3.5" aria-hidden />Valid</span>}
+            {warnings > 0 && <>
+              <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+            </>}
+          </span>
+          </>}
+        </div>
+        <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
+          <div ref={gutter} aria-hidden className="w-12 shrink-0 select-none overflow-hidden border-r bg-card py-3 text-right font-mono text-label text-muted-foreground" style={{ lineHeight: `${LINE_PX}px` }}>
+            {Array.from({ length: lines }, (_, k) => (
+              <div key={k} className={cn("pr-2", bad.get(k + 1) === "error" && "bg-destructive/15 text-destructive-text", bad.get(k + 1) === "warning" && "bg-warning/15 text-warning-text")}>{k + 1}</div>
+            ))}
+          </div>
+          <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label="Workflow JSON"
+            aria-describedby={readOnly ? undefined : `${codeId}-keys`}
+            onChange={(e) => { if (!readOnly) { typed.current = e.target.value; onText(e.target.value); } setCursor(e.target.selectionStart); }}
+            onFocus={() => setPicked(null)}
+            onBlur={() => { leaving.current = false; }}
+            onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
+            onScroll={(e) => { if (gutter.current) gutter.current.scrollTop = (e.target as HTMLTextAreaElement).scrollTop; }}
+            onKeyDown={(e) => {
+              if (readOnly) return;
+              if (e.key === "Escape") { leaving.current = true; return; }
+              if (e.key !== "Tab") { if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) leaving.current = false; return; }
+              // Shift+Tab, a modified Tab and the Tab after Esc move the focus as the browser does.
+              if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || leaving.current) { leaving.current = false; return; }
+              e.preventDefault();
+              const t = e.currentTarget, a = t.selectionStart, b = t.selectionEnd;
+              typed.current = `${text.slice(0, a)}  ${text.slice(b)}`;
+              onText(typed.current);
+              requestAnimationFrame(() => t.setSelectionRange(a + 2, a + 2));
+            }}
+            className="flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            style={{ lineHeight: `${LINE_PX}px`, tabSize: 2 }} />
+        </div>
+        {/* A line of its own under the JSON, so it never covers the text or the caret. */}
+        {!readOnly && <p id={`${codeId}-keys`} className="border-t px-4 py-1.5 font-mono text-label text-muted-foreground">
+          Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.</p>}
+        {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label="Problems">
+          {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? "No problems: the server's validator takes this workflow as it is."
+            : server.mode === "failed" ? "No problems the console can see. The server's check failed, so its own are not listed here; it checks again when you save."
+            : "No problems the console can see. The server checks the workflow again when you save."}</li>}
+          {rows.map((r, k) => (
+            <li key={k}>
+              <button type="button" onClick={() => jump(r.offset)} className="flex w-full items-start gap-2.5 border-b px-4 py-2 text-left hover:bg-accent">
+                {r.severity === "error" ? <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-destructive-text" aria-hidden /> : <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning-text" aria-hidden />}
+                <span className="w-16 shrink-0 tabular-nums text-muted-foreground">{r.line ? `L${r.line}:${r.col}` : "—"}</span>
+                <span className="min-w-0 flex-1 break-words">{r.message}</span>
+              </button>
+            </li>
+          ))}
+        </ul>}
+      </div>
+      <div data-graph-pane="" className={cn("flex min-h-0 min-w-0 flex-col", showCode && "xl:col-start-2 xl:row-start-2")}>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
         <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? "The workflow's canvas" : undefined}
           className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px] 2xl:h-auto", !parsed.ok && "opacity-60")}
           onKeyDown={(e) => {
@@ -434,7 +459,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           </div>
         </Dialog>}
         </div>
-        <div className="border-t px-4 py-2"><GraphLegend /></div>
+        <div className="min-w-0 border-t px-4 py-2"><GraphLegend /></div>
       </div>
     </div>
   );

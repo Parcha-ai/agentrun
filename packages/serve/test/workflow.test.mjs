@@ -54,7 +54,8 @@ test("a workflow run takes no message (501), and a cancel ends it cancelled and 
   assert.deepEqual([message.status, message.body.error.capability], [501, "messages.steer_workflow_runs"]);
   const cancel = await api("POST", `/runs/${started.run_id}/cancel`);
   assert.deepEqual([cancel.status, cancel.body.cancel_requested], [202, true]);
-  const { last } = await follow(api, started.run_id, ["cancelled"]);
+  const { last, rows } = await follow(api, started.run_id, ["cancelled"]);
+  assert.equal(rows.filter((row) => row.kind === "phase" && row.summary === "Run cancelled").length, 1);
   assert.equal(last.final, true);
   assert.deepEqual([storeRun(data, started.run_id).state, storeRun(data, started.run_id).summary], ["stopped", "cancelled"]);
 });

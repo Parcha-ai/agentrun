@@ -1124,3 +1124,99 @@ test("a statement sent at once after a pause past the idle-in-transaction timeou
   assert.ok(second instanceof StoreDeadline, `the statement that met the ended session answered StoreDeadline: ${second}`);
   assert.equal(await connection.transaction(async (tx) => (await tx.get("SELECT key FROM held")).key, { read: true }), "kept", "the calls after it go on");
 });
+
+for (const operation of ["steer", "follow_up"]) test(`two processes share one ${operation} receipt across crashes on either side of commit`, { ...ONLY, timeout: 30_000 }, async (t) => {
+  const { fork } = await import("node:child_process");
+  const { once } = await import("node:events");
+  const schema = await freshSchema();
+  const store = await openPostgresStore({ url: PG_URL, schema });
+  const control = await client(schema);
+  const children = [];
+  const writer = async () => {
+    const child = fork(new URL("./fixtures/steer-writer.mjs", import.meta.url), [schema], { env: { AGENTRUN_TEST_PG_URL: PG_URL } });
+    children.push(child);
+    assert.equal((await once(child, "message"))[0], "ready");
+    return child;
+  };
+  const crash = async (child) => {
+    const done = once(child, "exit");
+    child.kill("SIGKILL");
+    await done;
+  };
+  t.after(async () => {
+    for (const child of children) if (!child.signalCode && child.exitCode === null) await crash(child);
+    await control.end();
+    await store.close();
+    await dropSchema(schema);
+  });
+  await queued(store, "same");
+  if (operation === "follow_up") await sql(schema, "UPDATE runs SET state = 'ended', epoch = 4, ended_at = 12345 WHERE id = 'same'");
+  await queued(store, "other");
+  const [first, second] = await Promise.all([writer(), writer()]);
+  // Block the first process inside its transaction after INSERT commands, before INSERT idempotency.
+  await control.query(`CREATE FUNCTION hold_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 42); RETURN NEW; END $$;
+    CREATE TRIGGER hold BEFORE INSERT ON idempotency FOR EACH ROW EXECUTE FUNCTION hold_receipt();
+    SELECT pg_advisory_lock(hashtext(current_schema()), 42)`);
+  const receipt = (id) => ({ scope: "messages.same", key: "shared", fingerprint: "v1:same", lifetimeMs: 86400000,
+    answer: { status: 202, body: { message_id: id, mode: operation } } });
+  first.send(receipt("uncommitted"));
+  while (!(await control.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=hashtext(current_schema())::oid AND objid=42 AND NOT granted")).rowCount) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await store.command("other", { kind: "steer", body: { message_id: "independent" } });
+  const reply = once(second, "message");
+  second.send(receipt("winner"));
+  await crash(first);
+  // A blocked PG backend can outlive its disconnected client. Abort that transaction
+  // before releasing the trigger so the test always exercises the rollback side.
+  await control.query("SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE locktype='advisory' AND classid=hashtext(current_schema())::oid AND objid=42 AND NOT granted");
+  await control.query("SELECT pg_advisory_unlock(hashtext(current_schema()), 42)");
+  assert.equal((await reply)[0], "winner");
+  await crash(second);
+  if (operation === "follow_up") {
+    assert.equal((await store.runs.get("same")).state, "running");
+    await sql(schema, "UPDATE runs SET state = 'ended', epoch = 5, ended_at = 12345 WHERE id = 'same'");
+    await assert.rejects(store.runs.reopen("same", { kind: "steer" }, { epoch: 4, endedAt: 12345, receipt: { ...receipt("other"), key: "other" } }), { name: "RunFinal" });
+  }
+  const replacement = await writer();
+  const replay = once(replacement, "message");
+  replacement.send(receipt("duplicate"));
+  assert.equal((await replay)[0], "winner");
+  assert.deepEqual((await store.commands("same", 0)).map(c => c.body.message_id), ["winner"]);
+  assert.equal((await store.commands("other", 0)).length, 1);
+  const slot = receipt("unused");
+  await sql(schema, "UPDATE idempotency SET at = at - 86400001 WHERE scope = $1", slot.scope);
+  assert.equal(await store.mutationReceipt(slot), undefined);
+  const hosted = { ...slot, lifetimeMs: 7 * slot.lifetimeMs };
+  assert.equal((await store.mutationReceipt(hosted)).answer.body.message_id, "winner");
+  await sql(schema, "UPDATE idempotency SET at = at - 6 * 86400000 WHERE scope = $1", slot.scope);
+  assert.equal(await store.mutationReceipt(hosted), undefined);
+});
+
+test("a follow-up's reopen waits for the run's command lock before it moves the run, as every write of the run's commands does", { ...ONLY, timeout: 30_000 }, async (t) => {
+  const schema = await freshSchema();
+  const store = await openPostgresStore({ url: PG_URL, schema });
+  const control = await client(schema);
+  t.after(async () => {
+    await control.query("ROLLBACK").catch(() => {});
+    await control.end();
+    await store.close();
+    await dropSchema(schema);
+  });
+  await queued(store, "same");
+  await sql(schema, "UPDATE runs SET state = 'ended', epoch = 4, ended_at = 12345 WHERE id = 'same'");
+  // Another writer of the run's commands, holding their lock in its transaction (as a guarded message does while it
+  // reads the run's turn and writes its row).
+  await control.query("BEGIN");
+  await control.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [schema, "commands:same"]);
+  let reopened = false;
+  const reopening = store.runs.reopen("same", { kind: "steer", body: { message_id: "after" } }, { epoch: 4, endedAt: 12345 }).then((command) => ((reopened = true), command));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(reopened, false, "the reopen waits on the run's command lock");
+  assert.equal((await store.runs.get("same")).state, "ended", "and has not moved the run");
+  await control.query("COMMIT");
+  const command = await reopening;
+  assert.equal(command.kind, "steer");
+  assert.equal((await store.runs.get("same")).state, "running", "the reopen lands once the lock is let go");
+});

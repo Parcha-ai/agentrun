@@ -33,7 +33,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -441,6 +441,28 @@ export function planLimitOf(status: number, body: string): { message: string; co
   return named ? { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE } : undefined;
 }
 
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Responses count
+ * (`/v1/responses/input_tokens`, the request's own path with `/input_tokens`), for a request sent at a path ending in
+ * `/responses` or `/chat/completions`. The count takes the request's model, its input (a Chat Completions request's
+ * messages, which the Responses input admits as items), its instructions and its tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound.
+ */
+export const responsesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/(?:responses|chat\/completions)$/.exec(path);
+    return sent ? `${sent[1]}/responses/input_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    input: body.input ?? body.messages ?? [],
+    ...(typeof body.instructions === "string" ? { instructions: body.instructions } : {}),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
+
 export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
   const allowed = new Set(options.tools);
   const maxOutputTokens = options.maxOutputTokens ?? 32_000;
@@ -501,6 +523,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       inputAfter: responsesInputAfter,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
+      // A stop behind a LiteLLM gateway, whose stream gives its input only at its end: its input as the provider counts it.
+      countStoppedInput: responsesStoppedCounter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never

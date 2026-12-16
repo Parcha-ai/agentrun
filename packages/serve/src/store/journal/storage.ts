@@ -6,6 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { setTimeout as wait } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { apply } from "@earendil-works/chord/delta";
@@ -306,14 +307,22 @@ export class RunStorage implements Journal {
   readonly #onClose: (() => void) | undefined;
 
   /** The record column a scan of entries or tasks selects: as kept, or for a light reader as its bytes when it is long
-   *  enough to hold a string it cuts (#record). */
+   *  enough to hold a string it cuts (#records). */
   get #recordColumn(): string {
     return this.keep !== undefined ? `${this.#dialect.textOrBytesOver("record", lightMaxOf(this.keep))} AS record` : "record";
   }
 
-  /** A record #recordColumn selected, parsed: a light reader's with each long string of a call's input cut. */
-  #record<T>(value: SqliteValue | undefined): T {
-    return this.keep !== undefined ? (JSON.parse(lightRecord(value as string | Uint8Array, this.keep)) as T) : parseJson<T>(value!);
+  /** Decode a page in order. For a large read-only record, let timers and sockets run between the store's
+   *  UTF-8 decoding and JSON.parse. A 20 MB result can take tens of milliseconds in each phase. A claimed
+   *  journal (the runner) and ordinary pages never wait on a timer. */
+  async #records<T>(rows: Row[]): Promise<T[]> {
+    const records: T[] = [];
+    for (const { record } of rows) {
+      const text = this.keep === undefined ? String(record) : lightRecord(record as string | Uint8Array, this.keep);
+      if (this.#epoch === 0 && text.length >= 4 * 1024 * 1024) await wait(1);
+      records.push(JSON.parse(text) as T);
+    }
+    return records;
   }
 
   /** The journal of `claim`'s run on `db`, its id namespace read (and made on first use). */
@@ -412,8 +421,8 @@ export class RunStorage implements Journal {
     const staged = this.#staged;
     // The takes this commit writes: those whose effect a stored batch of it holds.
     const taking: number[] = [];
-    // Whether a stored batch of this commit writes the staged patch's effect: only then does the patch land.
-    let patching = false;
+    // The stored batch that writes the staged patch's effect: only then does the patch land.
+    let patching: readonly StorageWrite[] | undefined;
     // A commit of journal rows alone is lazy (TransactionOptions.lazy): the run's own at once, on the disk at the next
     // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
     // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
@@ -490,7 +499,7 @@ export class RunStorage implements Journal {
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         // A take whose effect this stored batch newly writes is this commit's, and so is the staged patch.
         for (const [command, { effect }] of this.#takes) if (fresh.has(effect) && !taking.includes(command)) taking.push(command);
-        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = true;
+        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = writes;
       }
       landedSeq = next;
       if (seqs.length > 0) {
@@ -514,7 +523,21 @@ export class RunStorage implements Journal {
         }
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
-        if (patching) await refuseLeftovers(tx, this.#runId, staged?.run?.state, now, this.#dialect, staged?.run?.keepsEnd === true, staged?.run?.census);
+        if (patching && staged?.run) {
+          const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census);
+          // Only here is the outcome settled: a cancel can win a normal end. A stopped turn can also be cancelled
+          // in place later. Mark only the fresh AgentRun end that landed this patch, before the transaction commits.
+          if (won === "cancelled" || staged.run.state === "stopped") {
+            const effect = patching.find((write) => writeId(write) === staged.effect);
+            if (effect?.type === "entry" && effect.value.kind === "agentrun.end") {
+              const { data } = effect.value;
+              if (data && typeof data === "object" && !Array.isArray(data)) {
+                const record = { ...effect.value, data: { ...data, cancelPhase: true } };
+                await tx.run(`UPDATE ${T.entries} SET record = ? WHERE run_id = ? AND id = ?`, encodeJson(record), this.#runId, effect.value.id);
+              }
+            }
+          }
+        }
         // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }
@@ -835,7 +858,7 @@ export class RunStorage implements Journal {
       if (upper !== undefined) (clauses.push("id <= ?"), params.push(upper));
       params.push(limit + 1 - values.length);
       const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
+      values.push(...await this.#records<EntryRecord>(rows));
       const parent: Parent | undefined = parentOf(conversation);
       if (values.length > limit || parent === undefined) break;
       const bound: number = upper === undefined ? parent.at : Math.min(upper, parent.at);
@@ -871,7 +894,7 @@ export class RunStorage implements Journal {
       if (segment.upper !== undefined) (clauses.push("id <= ?"), params.push(segment.upper));
       params.push(limit + 1 - values.length);
       const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
+      values.push(...await this.#records<EntryRecord>(rows));
       if (values.length > limit) break;
     }
     return page(values, limit, "ascending");
@@ -896,7 +919,7 @@ export class RunStorage implements Journal {
     if (query.background !== undefined) (clauses.push("background = ?"), params.push(query.background ? 1 : 0));
     params.push(limit + 1);
     const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.tasks} WHERE ${clauses.join(" AND ")} ORDER BY id ${scan.direction} LIMIT ?`, ...params);
-    return page(rows.map((row) => this.#record<StoredTask>(row.record)), limit, start.order);
+    return page(await this.#records<StoredTask>(rows), limit, start.order);
   }
 
   async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {

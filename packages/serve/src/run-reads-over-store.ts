@@ -6,7 +6,7 @@
 // the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { tookBuild } from "./kept-answers.js";
 import { graphFinished } from "@parcha/agentrun-dsl/graph";
-import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
+import { type InFlight, type TimelineBookings, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -19,9 +19,9 @@ import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
-import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
+import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
-import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -31,9 +31,6 @@ import { StoreLaunchMissing, type Store } from "./store/index.js";
 import { isUnavailable, type Plane, recheckPlane, whyUnavailable } from "./tool-plane.js";
 import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
-
-/** The most files a list answers with (server.ts FILE_LIST_CAP). */
-export const FILE_LIST_CAP = 2_000;
 
 /** The store slice these reads need. */
 export type RunReadsStore = Pick<Store, "runs" | "agents">;
@@ -95,15 +92,14 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
     return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
-  const listed = files.slice(0, FILE_LIST_CAP);
-  const truncated = deep || files.length > FILE_LIST_CAP;
-  if (cut === null) return { run_id: runId, files: listed, complete: true, truncated };
+  const { files: listed, complete, truncated } = fileListOf(files, deep);
+  if (cut === null) return { run_id: runId, files: listed, complete, truncated };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
   // that doesn't know `cut`).
   const named = await underCut(() => deps.cutValues(store, runId), async (held) => (held === "unreadable" ? undefined : held.censusDigest !== undefined ? listed : listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) }))));
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return { run_id: runId, files: named, complete: true, truncated };
+  return { run_id: runId, files: named, complete, truncated };
 }
 
 
@@ -115,10 +111,13 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
   const cut = url.searchParams.get("cut");
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  if (res.destroyed) return;
   const rel = checkedPath(decodedPath(rawPath), "the run's own, not a file it wrote");
   const recording = rel.startsWith(`${RECORDINGS}/`) ? rel.slice(RECORDINGS.length + 1) : undefined;
   return unlessPurged(store, runId, deps, async () => {
+    if (res.destroyed) return;
     const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
+    if (res.destroyed) return;
     if (!workspace) throw new ApiError("not_found", "no such file");
     if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
     return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
@@ -161,8 +160,9 @@ export const WITHHELD_UNCOUNTED = "This run was handed secrets of its own, and i
  *  whole file. */
 async function cutRunFile(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, req: IncomingMessage, res: ServerResponse, deps: RunReadsDeps): Promise<void> {
   const unreadable = () => new ApiError("system_file_forbidden", "This file was created private by a tool in the run's box: this server cannot read it.", { details: { reason: "unreadable" } });
-  const entry = await entryAt(workspace, rel);
-  if (entry?.kind !== "file") throw new ApiError("not_found", "no such file");
+  const entry = await fileEntry(workspace, rel);
+  if (res.destroyed) return;
+  if (!entry) throw new ApiError("not_found", "no such file");
   if (entry.unreadable) throw unreadable();
   const type = typeOf(rel);
   if (!cutsAsText(type)) throw new ApiError("unsupported_media_type", `a cut read answers text, and this file is ${type}`);
@@ -172,6 +172,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
     if (isWorkspaceError(error) && (error.code === "NOT_FOUND" || error.code === "ESCAPE")) throw new ApiError("not_found", "no such file");
     throw error;
   });
+  if (res.destroyed) return;
   let text: string;
   try {
     // A byte order mark is kept as the character it is: the text is the file's bytes, as the census counted them.
@@ -201,13 +202,17 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const late = new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(unmade(lateRead)), timeMs);
   });
-  const made = underCut(() => deps.cutValues(store, runId), async (cut): Promise<{ withheld: string } | { text: string }> => {
+  // Once the reader leaves, let underCut settle on a closed result without another store read.
+  const readCut = async (): Promise<RunCut> => res.destroyed ? "unreadable" : deps.cutValues(store, runId);
+  const made = underCut(readCut, async (cut): Promise<{ withheld: string } | { text: string } | undefined> => {
+    if (res.destroyed) return;
     if (cut === "unreadable") return { withheld: WITHHELD_SIGN_IN };
     if (cut.censusDigest === undefined) return { text: await cutText(cut.values) };
     // The run's end erased what its caller handed it: where those sat in this file is its census's to say. Read here, the
     // one read that cuts by it; the cut names it by digest, so a census written since withholds this answer and the cut
     // read again after it (underCut) builds it anew.
     const census = await store.runs.launch(runId).then((row) => row.census, () => null);
+    if (res.destroyed) return;
     if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
     const held = censusCut(census, rel, bytes, text, deps.sealKey);
     if (held === "unreadable") return { withheld: WITHHELD_UNCOUNTED };
@@ -215,6 +220,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   });
   // Whichever settles first. A read refused at its deadline leaves underCut to finish on its own, its answer dropped.
   const shown = await Promise.race([made, late]).finally(() => clearTimeout(deadline));
+  if (res.destroyed || shown === undefined) return;
   if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld);
   const body = Buffer.from(shown.text);
   res.writeHead(200, {
@@ -324,14 +330,14 @@ export interface TimelinePage {
 export interface TimelineDeps {
   readonly context: Context;
   /** The run's timeline rows over the store (store-reads/journal.ts runTimeline); `calls`, each call's whole (TimelineOptions.calls). */
-  timelineRows(store: Store, runId: string, context: Context, calls: boolean): Promise<TimelineEvent[]>;
+  timelineRows(store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]>;
   /** The run's view (viewOverStore), for its status, state, cost and whether it is final. */
   runView(store: Store, runId: string): Promise<Record<string, unknown> | undefined>;
   /** How often the store is re-read while a page waits (default 1000 ms, the old poll). */
   readonly pollMs?: number;
   /** The model requests a live run has in flight (in-flight.ts modelsInFlight over its journal); read only while it is
    *  not final. None: a page names its tool calls in flight alone. */
-  inFlight?(store: Store, runId: string, context: Context): Promise<InFlight[]>;
+  inFlight?(store: Store, runId: string, context: Context, bookings?: TimelineBookings): Promise<InFlight[]>;
   /** About how many characters of rows the runs' logs may keep between reads (default TIMELINE_LOGS_BUDGET). */
   readonly logsBudget?: number;
 }
@@ -380,14 +386,17 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   // long run's readers (a console following it, a caller that retries a read it gave up on) each building their own
   // held as many copies of it at once; now at most one is built and one waits per run.
   // A reader whose answer may be kept (kept-answers.ts) is told which build it took, and over which store (tookBuild).
-  type Build = { readonly from: number; readonly store: Store; readonly rows: Promise<TimelineEvent[]> };
+  type Build = { readonly from: number; readonly store: Store; readonly rows: Promise<Awaited<ReturnType<typeof RowLog.prepare>> & { bookings?: TimelineBookings }> };
   const builds = new Map<string, { current?: Build; next?: Promise<Build> }>();
   let ticks = 0;
   const begin = (key: string, flight: { current?: Build; next?: Promise<Build> }, store: Store, runId: string, calls: boolean): Build => {
+    let bookings: TimelineBookings | undefined;
     const build: Build = {
       from: ++ticks,
       store,
-      rows: deps.timelineRows(store, runId, deps.context, calls).finally(() => {
+      rows: deps.timelineRows(store, runId, deps.context, calls, (read) => { bookings = read; }).then(async (rows) => ({
+        ...await RowLog.prepare(rows, !logs.has(key)), bookings,
+      })).finally(() => {
         if (flight.current !== build) return;
         flight.current = undefined;
         if (!flight.next) builds.delete(key);
@@ -413,7 +422,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   };
   const pollMs = deps.pollMs ?? 1_000;
 
-  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage> {
+  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage | undefined> {
     // The view first, then the rows, never both at once: the journal only grows, so the rows read after the view hold
     // every entry its status was read from. Read together, a message committed between the two reads gave a page that
     // said working before the message row it works on (#2307), or a waiting status with its parked call's row still
@@ -422,14 +431,18 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
     const key = calls ? `${runId}\0calls` : runId;
     const build = await rowsOf(key, store, runId, calls, ++ticks);
-    const rows = await build.rows;
+    const { rows, apply, bookings } = await build.rows;
     await tookBuild(store, build.store);
+    // A follower closes a stretch at a question. If cancellation committed between the reads, letting the
+    // phase run ahead would consume it at that question. Retry both reads before advancing the cursor:
+    // the phase is visible only after the run has committed its irreversible cancellation.
+    if (view.status !== "cancelled" && rows.some((row) => row.id === CANCEL_PHASE_ID)) return undefined;
     const status = String(view.status);
     const state = String(view.state);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
     const final = view.poll_after_ms === 0;
     // What it waits on now, while it is live: a request sent or answered is a change, as a row is.
-    const waiting = final ? inFlightOf([], []) : inFlightOf(deps.inFlight ? await deps.inFlight(store, runId, deps.context) : [], toolsInFlight(rows));
+    const waiting = final ? inFlightOf([], []) : inFlightOf(deps.inFlight ? await deps.inFlight(store, runId, deps.context, build.store === store ? bookings : undefined) : [], toolsInFlight(rows));
     // A queued run reads queued whether a runner holds it or not (its first rows not shown yet), so whether one does (the
     // view's claim, true or false: never its renewal) is a change too: a long poll on a queued page ends when a claim
     // lapses or comes back, as a run read would tell. Only while queued, the one status that hides it: the pages of a run
@@ -439,7 +452,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // go meanwhile (bound, for another run) would page a log no later read finds.
     const log = logOf(key);
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
-    log.sync(rows);
+    apply(log);
     log.setState(`${status}:${state}${held}${waiting.key ? `:${waiting.key}` : ""}`);
     const page = log.page(after, limit);
     bound(key);
@@ -453,7 +466,8 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     async page(store, runId, after, waitMs, limit, calls = false) {
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const page = await once(store, runId, after, limit, calls);
+        const page = await once(store, runId, after, limit, calls) ?? await once(store, runId, after, limit, calls);
+        if (!page) throw new ApiError("unavailable", "The run's cancellation is still being recorded. Try again.");
         if (!page.unchanged || page.final || Date.now() >= deadline) return page;
         await sleep(Math.min(pollMs, deadline - Date.now()));
       }

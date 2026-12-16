@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
+import { decodeRouteParam } from "../http-request.js";
 import { learningOfAgentNow } from "../agent-run-learning.js";
 import type { AgentEntry } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
@@ -36,14 +38,13 @@ interface LearningReadDeps {
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   learningShown(id: string): Promise<Shown>;
   replayAskOf(entry: AgentEntry): ReplayAsk;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
-const replayParts = (pattern: RegExp, path: string) => pattern.exec(path)!.map((part) => decodeURIComponent(part));
+const replayParts = (pattern: RegExp, path: string, operation: string) => pattern.exec(path)!.map((part) => decodeRouteParam(part, operation));
 
 export function learningReadRoutes({
   store, needAgent, needRunnableAgent, bodyOf,
-  agentWrite, learningShown, replayAskOf, send,
+  agentWrite, learningShown, replayAskOf,
   getEnv, fallbackPlace, auditsOfAgent,
   needRun, readRunLearning, readRunDiff,
 }: LearningReadDeps) {
@@ -181,7 +182,7 @@ export function learningReadRoutes({
     if (inputs !== "held" && !(typeof inputs === "number" && Number.isInteger(inputs) && inputs >= 1 && inputs <= COMPILE_AFTER_MAX)) {
       throw new ApiError("bad_request", `inputs is "held" (the runs the revision was last checked on, the default) or a whole number from 1 to ${COMPILE_AFTER_MAX}: that many of the agent's newest completed runs.`);
     }
-    const [, , name, digest] = replayParts(pattern, path);
+    const [, , name, digest] = replayParts(pattern, path, "startLearnedWorkflowReplay");
     // Its replay runs are started by no caller, with no model key: none to spend on a server that holds none.
     const keyless = noServerKeyFor(getEnv(), "An owner's replay");
     if (keyless) throw new ApiError("not_continuable", keyless);
@@ -192,7 +193,7 @@ export function learningReadRoutes({
 
   async function getLearnedWorkflowReplay(res: ServerResponse, id: string, pattern: RegExp, path: string) {
     const entry = await needAgent(id);
-    const [, , name, digest, replayId] = replayParts(pattern, path);
+    const [, , name, digest, replayId] = replayParts(pattern, path, "getLearnedWorkflowReplay");
     const view = await replayAsked(() => replayView(replayAskOf(entry), name!, digest!, replayId!));
     // Its words cut as the promotions list cuts a record's (promotionsShown).
     const shown = await learningShown(id);

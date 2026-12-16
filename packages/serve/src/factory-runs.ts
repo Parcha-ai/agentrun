@@ -1,6 +1,7 @@
 // Read-only factory pages over the ordinary run store. Scope is selected in SQL before any journal is read; the
 // keyset cursor is bound to its filters so rows ending or new runs starting cannot shift an offset page.
 import { ApiError } from "./errors.js";
+import { limitOf } from "./http-list-params.js";
 import type { RunRow, Store } from "./store/store.js";
 import { ID } from "./validate.js";
 
@@ -37,9 +38,7 @@ export async function factoryRunsPage(
   if (url.searchParams.has("status") || url.searchParams.has("archived")) throw new ApiError("bad_request", "scope cannot be combined with status or archived: active includes archived executions; review lists terminal reviews separately");
   const { workspace, ...ids } = filter;
   for (const [key, value] of Object.entries(ids)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
-  const asked = url.searchParams.get("limit");
-  const limit = asked === null ? 50 : Number(asked);
-  if (asked !== null && (!/^\d+$/.test(asked) || limit < 1 || limit > 100)) throw new ApiError("bad_request", "limit is an integer from 1 to 100");
+  const limit = limitOf(url.searchParams.get("limit"), 50);
   const bound = { ...ids, scope } satisfies Filters;
   const before = cursorOf(url.searchParams.get("cursor"), bound);
   const observed_at = new Date(now()).toISOString();

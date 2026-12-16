@@ -1533,6 +1533,7 @@ __all__ = [
     "TimelineRowComputerCallsItemStepsItemOn",
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
+    "TimelineRowMediaJob",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -7311,6 +7312,7 @@ class _RunRequired(TypedDict):
 
 class Run(_RunRequired, total=False):
     effort: Effort
+    completed_turn: str
     existing: Literal[True]
     pane: Literal["codex", "pi", "claude", "agy"]
     sdk: RunSdk | RunSdk2
@@ -10156,6 +10158,8 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    follow_up_after: str
+    resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
@@ -10453,6 +10457,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     trigger: TimelineRowTrigger
     learned_nodes: list[TimelineRowLearnedNodesItem]
     computer_calls: list[TimelineRowComputerCallsItem]
+    media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
     tool_result_text: str | None
@@ -10530,6 +10535,19 @@ class _TimelineRowComputerCallsItemStepsItemOnRequired(TypedDict):
 
 class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemStepsItemOnRequired, total=False):
     name: str
+
+
+class _TimelineRowMediaJobRequired(TypedDict):
+    index: int
+    model: str
+    status: Literal["running", "completed", "refused", "failed", "stopped", "unknown"]
+    meter: Literal["metered", "pending", "unknown", "none"]
+
+
+class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
+    reason: str
+    outputs: int
+    runner_metered_usd: float | None
 
 
 class TimelineRowLearning(TypedDict):
@@ -10644,7 +10662,8 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race"]
+    absorbed: Literal["create_race", "cut_unpriced"]
+    held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
     unpriced: int
@@ -10969,6 +10988,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     operator_system: bool
     media_program: bool
+    inline_media_program: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -11017,6 +11037,8 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_follow_up: bool
+    durable_steer: bool
     said: bool
     learn: bool
     expect_mode: bool
@@ -11190,6 +11212,7 @@ class _LimitsRequired(TypedDict):
 
 
 class Limits(_LimitsRequired, total=False):
+    fal_quote_max_body_bytes: int
     free_model_requests: int
 
 

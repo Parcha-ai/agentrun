@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS } from '@parcha/agentrun-kernel';
 import type { ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -1064,7 +1064,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const stopSteering = steering();
           try {
             for (;;) {
-              const ended = await nextTurnEnd();
+              let ended: TurnEnd;
+              try {
+                ended = await nextTurnEnd();
+              } catch (error) {
+                // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
+                transcript.sayHeld();
+                throw error;
+              }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
               const end = capCut ? { ...ended, capCut } : ended;
               transcript.endTurn(end);
@@ -1125,8 +1132,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await store.flush();
         } finally {
           // A call still running (the CLI exited mid-call) finishes first; a
-          // stopped drive's calls stop with it (their signal), given a moment.
-          if (calls.size) await settled([...calls], ctx.signal, 5000);
+          // stopped drive's calls stop with it (their signal), given
+          // HOST_CALL_STOP_MS: a paid call reads back what it was charged.
+          if (calls.size) await settled([...calls], ctx.signal, HOST_CALL_STOP_MS);
           // A built-in the CLI never reported (it died mid-call): interrupted,
           // "may or may not have taken effect". A stopped drive's are left to
           // the kernel, which resolves them the same way.

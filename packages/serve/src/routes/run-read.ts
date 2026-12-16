@@ -1,5 +1,6 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
 import type { ServerResponse } from "node:http";
+import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
@@ -9,14 +10,11 @@ import { learningSpendOf } from "../learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "../learning-receipt.js";
 import { logLine } from "../print.js";
 import { ExportFailed, restoreIdsOf } from "../run-export.js";
-import { labelFilter } from "../run-labels.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
-import { isRunStatus, STATUSES } from "../run-status.js";
 import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
-import { utcOf } from "../stats.js";
-import type { ListedFilter, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID } from "../validate.js";
 
@@ -38,68 +36,11 @@ interface RunReadDeps {
   rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
   traceOf(id: string): Promise<RunTrace>;
   readonly log: ((line: string) => void) | undefined;
-  send(res: ServerResponse, status: number, body: unknown): void;
-  sendJson(res: ServerResponse, status: number, json: Buffer): void;
-}
-
-/** A list's `archived`: true lists only what is archived, false (the default) only what is not. */
-export function archivedParam(url: URL): boolean {
-  const value = url.searchParams.get("archived");
-  if (value !== null && value !== "true" && value !== "false") throw new ApiError("bad_request", "archived is true or false");
-  return value === "true";
-}
-
-/** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
-function sourceParam(url: URL): string | undefined {
-  const given = url.searchParams.getAll("source");
-  if (given.length === 0) return undefined;
-  if (given.length > 1 || !/^[a-z][a-z0-9-]{0,31}$/.test(given[0]!)) throw new ApiError("bad_request", "source is one source's name (claude-code, codex, ...), or live; once");
-  return given[0];
-}
-
-/** GET /runs' `from` and `to`, each once: ISO instants with a zone (the server reads no time zone of its own), the window
- *  [from, to) of the runs' starts, in ms. Either one alone; a `from` after `to` is 400, one equal to it an empty window. */
-function windowParams(url: URL): { startedFrom?: number; startedBefore?: number } {
-  const instant = (name: "from" | "to"): number | undefined => {
-    const given = url.searchParams.getAll(name);
-    if (given.length === 0) return undefined;
-    // As the analytics' bounds read (stats.ts utcOf): an RFC 3339 date-time that exists, to the ms.
-    const iso = given.length === 1 ? utcOf(given[0]!) : undefined;
-    if (iso === undefined) throw new ApiError("bad_request", `${name} is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once`);
-    return Date.parse(iso);
-  };
-  const from = instant("from"), to = instant("to");
-  if (from !== undefined && to !== undefined && from > to) throw new ApiError("bad_request", "from is at or before to: the window [from, to) of the runs' starts");
-  return { ...(from !== undefined ? { startedFrom: from } : {}), ...(to !== undefined ? { startedBefore: to } : {}) };
-}
-
-/** GET /runs' `model`, once: a model as a run's metrics name it, `provider/model`. */
-function modelParam(url: URL): string | undefined {
-  const given = url.searchParams.getAll("model");
-  if (given.length === 0) return undefined;
-  if (given.length > 1 || !/^[^\u0000-\u001f\u007f]{1,256}$/.test(given[0]!)) throw new ApiError("bad_request", "model is one model as a run's metrics name it (provider/model); once");
-  return given[0];
-}
-
-/** GET /runs' own filters: `source`, the window (`from`, `to`) and `model`. */
-export function runsOnly(url: URL): Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> {
-  const source = sourceParam(url), model = modelParam(url);
-  return { ...(source !== undefined ? { source } : {}), ...windowParams(url), ...(model !== undefined ? { model } : {}) };
-}
-
-export function runListFilters(url: URL, filter: { agent?: string; revision?: string }) {
-  const status = url.searchParams.get("status");
-  if (status !== null && !isRunStatus(status)) throw new ApiError("bad_request", `status is one of ${STATUSES.join(", ")}`);
-  for (const [key, value] of Object.entries(filter)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
-  const archived = archivedParam(url);
-  // `label=<key>:<value>`, once: only the runs holding it (run-labels.ts), filtered in the store.
-  const labels = labelFilter(url.searchParams.getAll("label"));
-  return { status, archived, labels };
 }
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log, send, sendJson,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -186,8 +127,12 @@ export function runReadRoutes({
     // or where its figure is not its booking's.
     // Names through the run's cut, and a withheld run refused (403), as its trace is.
     if (!ended) {
-      await needRun(id);
-      return send(res, 200, await usageOf(id));
+      // Routing already checked workspace and purge. Check existence before the cut (a missing run has
+      // no readable sign-ins). A live run has no end cost to heal, so it needs no view or timeline.
+      if (!ID.test(id) || !(await readSources.store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
+      const usage = await usageOf(id);
+      if (!usage) throw new ApiError("not_found", `no run ${id}`);
+      return send(res, 200, usage);
     }
     return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
       // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
@@ -215,8 +160,7 @@ export function runReadRoutes({
       res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
       return void res.end();
     }
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-length": String(Buffer.byteLength(bundle.body)) });
-    return void res.end(bundle.body);
+    return sendJson(res, 200, bundle.body, { "content-length": String(Buffer.byteLength(bundle.body)) });
   }
 
   async function listRollouts(res: ServerResponse, url: URL) {

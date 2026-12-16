@@ -440,7 +440,9 @@ test("a turn the guard ends whose failed write is not taken is never resumed: th
 
 test("a turn the guard ends keeps what its lost claims spent: the failed row stores their booking as its cost", async (t) => {
   // Each lost claim books two answered requests ($0.01 and $0.02) and nothing in flight: the run spent $0.09, a figure.
-  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, (store) => store, 0, { usd: [0.01, 0.02] });
+  // runner-d holds its claim on a lease no stall outlasts: on the short one, a loaded box could hold its renews past their
+  // deadline before its end lands, and it would take the run again as one more lost runner (4, not the 3 the test drives).
+  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, STEADY_LEASE, (store) => store, 0, { usd: [0.01, 0.02] });
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.09), false], "the runs list reads what it spent, never unknown");
