@@ -8,6 +8,9 @@ export type { CodexAdapterOptions, CodexProvider, CodexWebSearch } from "./adapt
 export type { ChildCommand, ConfineChild } from "./host/machine.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";
+/** A message as Codex's JSON-RPC reader can read it, every lone UTF-16 surrogate replaced by U+FFFD (app-server.ts): for a
+ *  host that writes to an app-server of its own (serve's attach). */
+export { wellFormed } from "./app-server.js";
 /** The shapes of a tool's schema Codex 0.164 drops or retypes (schema.ts): a host may refuse them sooner (an MCP grant, at its save). */
 export { codexSchemaProblems, codexToolSchemaProblems } from "./schema.js";
 /** Codex's state databases, made once by the host for its binary and copied into each session (state-seed.ts). */

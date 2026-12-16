@@ -126,7 +126,8 @@ anyone in your Sentry organization who can open the project can read every promp
 member while the organization's Open Membership is on (Sentry's default: any member can join any team), else the
 members of the teams that own the project, and always the organization's owners and managers
 ([Sentry: membership][sentry-membership]). The runner's redactor cuts
-the secrets the run holds; anything else your runs read or write (a customer's document, a file a tool opened, a value
+the secrets the run holds, and the text a tool call types into a page (a fill, type, press or select action's value, or
+a script that types or sets a value) is kept only as its length; anything else your runs read or write (a customer's document, a file a tool opened, a value
 the model wrote) is sent as it is. Leave it off unless your Sentry project may hold that data.
 
 ## Any other backend, through a Collector

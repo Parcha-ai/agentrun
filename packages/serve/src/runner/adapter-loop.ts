@@ -76,7 +76,8 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
@@ -117,6 +118,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions"> & {
    *  grew the key with it. Undefined: a run on no key of its own. */
   keyOf?(limits: RunLimits): number;
 };
+import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
@@ -440,6 +442,7 @@ export function hostLifecycle(): HostLifecycle & {
 
 /** What the loop lends the spec for one Session: the run's Harness (pi adds its turns to it). */
 export type AdapterRun = PiRun & {
+  readonly falDelivery?: FalDelivery;
   /** The run's one cap's handles, made before the spec is (so a tool host binds them at its bind): its decisions, its
    *  paid calls (a charge outside any call, a browser release's, books here too) and its proxied models by label (a
    *  learned workflow's model nodes). Read from the spec's runCap once the spec is known. */
@@ -609,6 +612,12 @@ const cutWhole = (text: string, max: number): string => {
 
 /** pi's answer entry: the timeline reads an error answer (stopReason "error") as the run's error row. */
 const PI_ASSISTANT = "pi.assistant";
+/** The model error pi's newest answer in `entries` ended on, if it ended on one: what the run read serves for a pi end
+ *  with no words of its own (store-view.ts endErrorOf), held for the end's trace alone (loop-trace.ts withModelError). */
+const piModelError = (entries: readonly unknown[]): string | undefined => {
+  const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined).at(-1);
+  return answer?.stopReason === "error" && typeof answer.errorMessage === "string" ? answer.errorMessage : undefined;
+};
 
 /** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
  *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
@@ -1618,7 +1627,29 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const journalHost = harness;
+        const falDelivery = new FalDelivery({
+          run: claim.runId, epoch: claim.epoch, now,
+          signal: AbortSignal.any([deps.signal, stopAbort.signal, ...(deps.pastDeadline ? [deps.pastDeadline] : [])]),
+          current: async () => {
+            if (passGate.sealed || (deps.stillHolds && !await deps.stillHolds())) return false;
+            // The local lease may not have noticed a takeover yet. Even an empty commit checks the
+            // store's epoch and expiry. Deliver a cancel queued during the preceding GET before the next.
+            await passGate.journal.commit([], () => {}, context);
+            await deps.deliverNow?.();
+            return !passGate.sealed && !loopStop.snapshot.reason;
+          },
+          // The claim releases its slot and key. A computer kept or billed during the wait shortens it.
+          shortWait: () => !!(specNow?.computer || specNow?.scriptComputer || heldNow || specNow?.keptWords?.()),
+          write: async (receipt, summary) => {
+            await journalHost.commit(async (tx) => {
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FAL_DELIVERY, data: receipt });
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } });
+            }, context);
+            await deps.flush();
+          },
+        });
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2810,6 +2841,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
@@ -3259,6 +3291,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         let failedWith: string | undefined;
+        /** pi's model error its turn failed on, for the end's trace alone: pi's end says only that the run gave no
+         *  answer, its model error the journal's alone (loop-trace.ts withModelError). */
+        let modelError: string | undefined;
         /** The ask_person call the run parks on, its turn ended on it and no wait in the claim holding (parkOnAsk). */
         let parkOn: string | undefined;
         /** The ask_person call the run waits on in its claim, while it does. */
@@ -3266,7 +3301,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** When the job's end was, once it is kept (keepJobEnd; a grade's round's, by its steer's taking): the look-back
          *  after it never moves it, and its end is written at that time. */
         let keptAt: number | undefined;
-        if (alone && (lookingBack || feedbackNow)) ({ end: data, failedWith, endedAt: keptAt } = await jobEndKept(gate.journal, root.id, context));
+        if (alone && (lookingBack || feedbackNow)) {
+          ({ end: data, failedWith, endedAt: keptAt } = await jobEndKept(gate.journal, root.id, context));
+          // A kept pi end with no words of its own (a claim that kept it and stopped before the run's end): the model error
+          // its turn failed on, read from before the kept end as that claim read it, for the trace alone.
+          if (data.state === "failed" && spec.record !== "loop" && data.summary !== undefined && isNoAnswerEnd(data.summary)) {
+            const entries = await entriesOf(gate.journal, root.id, context);
+            modelError = piModelError(entries.slice(0, entries.findLastIndex((entry) => entry.kind === KINDS.jobEnd)));
+          }
+        }
         else if (alone) data = { state: "ended" };
         else for (;;) {
           let end = await Promise.race([turn.then((ended) => (ended === "lapsed" ? ("lapsed" as const) : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
@@ -3384,6 +3427,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // refusedForItsWindow). Neither limit asked a provider.
             const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
+            // pi's: the newest answer's error, the one the run read serves (store-view.ts endErrorOf), held for the trace.
+            if (!said && spec.record !== "loop") modelError = piModelError(settledEntries);
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -3497,6 +3542,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // No turn is sent after this one: a message from here on waits for the run's end (steer).
         turnsOver = true;
         if (parkOn !== undefined) return await parkOnAsk(harness, root, gate, parkOn);
+        const delivering = falDelivery.outstanding && data.state === "ended" && !lookingBack && !feedbackNow && !loopStop.snapshot.reason;
         // A person who holds the run's desktop or phone keeps it (#2134): the run's end, and its computer's release after
         // it, wait for the hand-back or the hold's idle bound, the Timeline saying why. A stop ends the run stopped at
         // once, and a lost claim or a closing runner leaves it for the next claim, as during the end-of-run step.
@@ -3504,7 +3550,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           // Until the run returns: a steer after the hand-back would start a turn its end then cuts, too.
           handingBack = true;
-          await computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const handBack = computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          if (delivering && spec.computer?.hold && spec.computer.hold.state() !== "agent") await falDelivery.duringHold(paidUnder, handBack);
+          else await handBack;
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -3516,7 +3564,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (heldNow) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           handingBack = true;
-          const waited = await heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const release = heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const waited = delivering && heldNow.state() !== "released" ? await falDelivery.duringHold(paidUnder, release) : await release;
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
@@ -3525,6 +3574,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // this end, which is the stop's own: with the turn's failure the end, its row would be handed on and never taken.
         const failingStop = data.state === "failed" ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
+        // The turn is complete. Leave its answer in place while this run collects outstanding files.
+        if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
+          const wakeAt = await falDelivery.finish(paidUnder);
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+          if (wakeAt !== undefined) {
+            await releaseHost(harness);
+            await drainParkAdmissions(bookingPass);
+            const summary = "Collecting fal output";
+            // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
+            parked.catch(() => undefined);
+            await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+            await parked;
+            gate.seal(new Parked());
+            return { state: "parked", wakeAt, again: true };
+          }
+        }
         // The end-of-run step, once, before the end: its rows ride in the end commit. A stop or a lost claim during it
         // writes no end of the job's (a person's stop ends the run stopped; a lost claim leaves it for the next claim).
         // The run's status is how its job's own turn ended (`data`), whatever the step spends after it: learning spend that
@@ -3538,9 +3606,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A stop or cancel the runner took during the step (one that raced the read refusing it, its row written while the
         // run still read as going on) cuts the look-back alone: the run ends on its job's end, the row taken by that end.
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
-        if (step.kind === "stopped") return await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt);
+        if (step.kind === "stopped") return withModelError(await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt), modelError);
         if (step.kind === "interrupted") return await interrupted(loopStop.snapshot.reason?.kind ?? "its claim's signal aborted");
-        return await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt);
+        return withModelError(await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt), modelError);
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
