@@ -393,6 +393,28 @@ test("a start or a message refused 402 for funds (insufficient_credits) prints t
   assert.ok(bodies.every((body) => !("max_cost_usd" in body)), `no cap sent: ${JSON.stringify(bodies)}`);
 });
 
+test("a 402 whose balance other open runs hold (details.reason held_by_other_runs, or held_elsewhere) says the server's answer and no add-funds line: it frees by itself", async (t) => {
+  const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
+  const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);
+  const refusals = {
+    "/agents/notes/runs": { error: { code: "insufficient_credits", message: "Run r0 holds this workspace's balance; it frees when that run ends.", details: { reason: "held_by_other_runs", top_up_url: "https://console.example.com/top-up" } } },
+    "/runs/r1/messages": { error: { code: "insufficient_credits", message: "Another run holds the balance.", details: { reason: "insufficient_credits", held_elsewhere: true, top_up_url: "https://console.example.com/top-up" } } },
+  };
+  const base = await loopback(t, async (req, res) => {
+    for await (const _ of req);
+    const path = new URL(req.url, "http://host").pathname.replace(/^\/v2/, "");
+    res.writeHead(402, { "content-type": "application/json" }).end(JSON.stringify(refusals[path] ?? { error: { code: "not_found", message: path } }));
+  });
+  const started = await cli(["runs", "start", "notes", "--body", '{"input":{"content":"hi"}}', "--base-url", base]);
+  assert.equal(started.code, 1, started.err);
+  assert.match(started.err, /holds this workspace's balance/);
+  assert.doesNotMatch(started.err, /add funds/);
+  const messaged = await cli(["runs", "message", "r1", "--content", "more", "--base-url", base]);
+  assert.equal(messaged.code, 1, messaged.err);
+  assert.match(messaged.err, /Another run holds the balance/);
+  assert.doesNotMatch(messaged.err, /add funds/);
+});
+
 test("a run a person stopped (pending kind stopped) is said to be stopped; one idle on nothing named (its harness ended its turn) is not", async (t) => {
   const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
   const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);

@@ -436,10 +436,11 @@ export function capPause(runId, pending) {
 /** The line said after a refusal for funds (a 402 insufficient_credits, `details.reason` balance_exhausted or
  *  insufficient_credits), from its error: where to add funds (its next_action URL, else its top_up_url, else
  *  `consoleUrl`) and `then`, what to do after. Undefined for any other refusal, a balance held by other runs going on
- *  (`details.held_elsewhere`, which frees by itself) among them. */
+ *  (`details.reason` held_by_other_runs, or `details.held_elsewhere`, which frees by itself) among them. */
 export function fundsLine(error, consoleUrl, then = "then run the command again") {
   const reason = error?.details?.reason;
-  if (!(error?.code === "insufficient_credits" || reason === "balance_exhausted" || reason === "insufficient_credits") || error.details?.held_elsewhere === true) return undefined;
+  if (!(error?.code === "insufficient_credits" || reason === "balance_exhausted" || reason === "insufficient_credits")) return undefined;
+  if (reason === "held_by_other_runs" || error.details?.held_elsewhere === true) return undefined;
   if (error.status !== undefined && error.status !== 402) return undefined;
   const next = error.next_action ?? error.details?.next_action;
   const url = linkOf(next?.url) ?? linkOf(error.top_up_url) ?? linkOf(error.details?.top_up_url);
