@@ -61,6 +61,7 @@ async function fixture(t) {
   const reopen = async () => {
     tools.key = { ...key, claim_epoch: await reclaim() };
     tools.journal = await restart();
+    tools.runner = runnerLedger(store, { runId: key.run_id, epoch: tools.key.claim_epoch, runner: "runner" }, undefined, undefined, () => 2);
     job.input = async () => { throw new Error("restaged"); };
   };
   return { run, job, tools, prior: () => prior, reopen, event, adapter, preflights, assessments, sends, delivered, settlements, bookings };
@@ -251,17 +252,11 @@ test("a lost submit accepts only the authorized proxy proof and a live recovery 
     assert.equal((await f.tools.journal.lookup(c)).state, "uncertain");
   }
   await f.reopen();
-  await assert.rejects(f.tools.journal.record(proof(c)), /fenced|proof/i);
+  await assert.rejects(f.tools.journal.record({ ...proof(c), sequence: undefined }), /fenced|proof/i);
   f.adapter.lookup = async () => [proof(c)];
   f.adapter.dispatchTool = dispatch;
-  f.job.input = async () => ({ size: 64 });
-  const later = "2026-01-01T00:05:00Z";
-  f.tools.read = async () => ({ ...await read(), validUntil: later });
-  const { preflight } = f.adapter;
-  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), valid_until: later });
-  const assess = f.tools.host.assessTool;
-  f.tools.host.assessTool = async c => ({ ...await assess(c), valid_until: later });
-  await f.run();
+  freshTerms(f);
+  await assert.doesNotReject(f.run());
   assert.deepEqual(f.delivered.map(e => e.outcome), ["uncertain", "unsent", "accepted"]);
   assert.notEqual(f.sends[1].decision_id, c.decision_id);
 });
@@ -343,4 +338,57 @@ test("a collection receipt outage parks the existing job for redelivery", async 
   assert.equal((await f.run()).state, "parked");
   assert.equal(f.sends.length, 1);
   assert.equal((await f.tools.journal.pending(f.tools.key)).length, 1);
+});
+
+function freshTerms(f) {
+  f.job.input = async () => ({ size: 64 });
+  const later = "2026-01-01T00:05:00Z";
+  f.tools.read = async () => ({ ...await read(), validUntil: later });
+  const { preflight } = f.adapter;
+  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), valid_until: later });
+  const assess = f.tools.host.assessTool;
+  f.tools.host.assessTool = async c => ({ ...await assess(c), valid_until: later });
+}
+
+for (const ready of [true, false]) test("a new claim recovers the interrupted generation, ready = " + ready, async t => {
+  const f = await fixture(t);
+  const { createHash } = await import("node:crypto");
+  const step = createHash("sha256").update(JSON.stringify([f.job.runId, 1])).digest("hex");
+  const call_id = "media-" + step;
+  const { candidate } = await f.tools.journal.begin({ ...call, call_id }, read);
+  if (ready) {
+    const { bookToolDecision } = await import("../dist/paid-calls.js");
+    const decision = { ...response("equality"), call_id, decision_id: candidate.decision_id };
+    await f.tools.journal.decide(candidate, decision);
+    await bookToolDecision(f.tools.runner, f.job.paid, candidate, decision);
+    assert.equal(await f.tools.runner.spentUsd(), 0.384);
+  }
+  await f.job.persist({ step, index: 1, model: call.operation, digest: f.job.digest,
+    turn_id: candidate.turn_id, decision_id: candidate.decision_id });
+  await f.reopen();
+  f.preflights.push(candidate);
+  freshTerms(f);
+  await assert.doesNotReject(f.run());
+  assert.deepEqual(f.delivered.map(e => e.outcome), ["unsent", "accepted"]);
+  assert.equal(f.sends.length, 1);
+  assert.notEqual(f.sends[0].decision_id, candidate.decision_id);
+  assert.equal(await f.tools.runner.spentUsd(), 2 * request("requote").provider_micros / 1e6);
+});
+
+test("a lost acknowledgment after acceptance asks the loop to park with the handle durable", async t => {
+  const f = await fixture(t);
+  f.tools.host.toolOutcome = async () => { throw new Error("temporary"); };
+  await assert.rejects(f.run(), { reason: "retry" });
+  assert.equal((await f.tools.journal.history(f.sends[0]))[0].provider_request_id, "provider-01");
+  assert.equal(f.sends.length, 1);
+});
+
+test("a timeout and its proxy observation share a single uncertainty sequence", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("timeout"); };
+  await assert.rejects(f.run(), { reason: "retry" });
+  f.adapter.lookup = async c => [{ ...f.event(c, "uncertain"), record_id: `fal:${c.decision_id}:uncertain`,
+    billable: true, actual_provider_micros: null }];
+  await assert.rejects(f.run(), /unknown/);
+  assert.equal(f.delivered.length, 1);
 });

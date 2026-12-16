@@ -32,6 +32,7 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  rememberDecision?: (id: string) => Promise<void>;
 }
 
 const micros = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
@@ -140,6 +141,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (saved.decision) return saved.state === "ready" ? await recover(saved.decision)
       : { decision: { ...saved.decision, dispatch_state: saved.state, replayed: true } };
     signal.throwIfAborted();
+    await options.rememberDecision?.(c.decision_id);
     const reply = await host.assessTool(c, signal);
     if (reply.coverage_status === "retired") {
       check(reply.replayed === true && reply.decision_id === c.decision_id);
@@ -167,10 +169,13 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
       return { decision, result: await send(c, booking, decision) };
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
-      for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
+      for (const { call_id, input_digest, quote_id, carrier, route } of itemsOf(c)) {
         await journal.record({
           host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
-          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain", record_id: randomUUID(),
+          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain",
+          ...(carrier === "fal" && route === "gateway"
+            ? { record_id: `fal:${decision_id}:uncertain`, billable: true, actual_provider_micros: null }
+            : { record_id: randomUUID() }),
         });
       }
       throw error;
@@ -195,7 +200,10 @@ export function cancelTool(journal: ToolAdmissions, request: Candidate) {
 // A failed delivery stays pending. The host deduplicates the call and its original sequence.
 export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal) {
   for (const event of await journal.pending(key)) {
-    const ack = await host.toolOutcome(event, signal);
+    const ack = await host.toolOutcome(event, signal).catch(async error => {
+      if (event.outcome === "unsent" && error?.status === 409) await journal.rejectRetirement(event);
+      throw error;
+    });
     if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
     await journal.ack(event);
   }

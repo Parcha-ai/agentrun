@@ -12,7 +12,7 @@ import { MediaProblem } from "./media-failure.js";
 /** `failures`: the job's result reads that failed and were made again, at most 5 in a row (a pending answer starts it
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
-type Intent = { step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
+type Intent = { turn_id?: string; decision_id?: string; step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
 export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
@@ -86,14 +86,16 @@ const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.m
 export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal" | "tools">, state: MediaJobState): Promise<MediaReceipt | undefined> {
   const records = await writer.read();
   const { answered } = sessionSpendOf(records);
-  const request = records.find((row) => row.kind === RUNNER_RECORDS.request &&
+  const request = records.findLast((row) => row.kind === RUNNER_RECORDS.request &&
     (row.data as { call?: unknown } | null)?.call === "media-" + state.step);
   const turn = (request?.data as { turn?: unknown } | undefined)?.turn;
   if (typeof turn !== "number" || answered.has(turn)) return;
-  const receipt = "request_id" in state ? receiptOf(state, state) : await reconcile(job, state);
+  // A paid runner.request may outlive an unused approval. Close its local
+  // turn at zero and let submitMedia retire the old generation before staging.
+  const receipt = "request_id" in state ? receiptOf(state, state) : job.tools ? undefined : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
-  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: job.tools ? 0 : receipt.usd,
-    ...(!job.tools && receipt.usd === null ? awaiting(receipt) : {}),
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: job.tools ? 0 : receipt!.usd,
+    ...(!job.tools && receipt && receipt.usd === null ? awaiting(receipt) : {}),
   }, { turn });
   await writer.sync();
   return receipt;
@@ -105,7 +107,9 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   if (!runId || !Number.isSafeInteger(index) || index < 1 || !digest) throw new Error("Invalid media step.");
   if (gateway.route !== "gateway" || !gateway.base || !gateway.key?.()) throw new Error("Media requires a model gateway and the run's own key.");
   const step = createHash("sha256").update(JSON.stringify([runId, index])).digest("hex");
-  const intent = { step, index, digest, model };
+  const intent: Intent = { step, index, digest, model, ...(job.tools ? { turn_id: job.tools.key.turn_id } : {}),
+    ...(prior?.decision_id ? { decision_id: prior.decision_id } : {}) };
+  if (prior && prior.turn_id !== intent.turn_id) throw new Error("Media turn binding changed.");
   if (prior && (prior.step !== step || prior.index !== index || prior.digest !== digest || prior.model !== model)) {
     throw new Error("Media replay diverged before a paid call.");
   }
@@ -116,8 +120,21 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     return { state: "parked", wakeAt };
   };
   if (job.tools && job.tools.key.run_id !== runId) throw new Error("Invalid media run binding.");
+  if (job.tools && prior?.decision_id) {
+    const saved = await job.tools.journal.lookup({ ...job.tools.key, call_id: "media-" + step });
+    if (!saved || saved.candidate.decision_id !== prior.decision_id) throw new Error("Media decision binding changed.");
+  }
   if (prior && "request_id" in prior) {
-    const receipt = job.tools ? await reconcile(job, intent) : receiptOf(intent, prior);
+    const refresh = async () => {
+      try { return await reconcile(job, intent); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof Error && error.message === "tool receipt conflict") throw error;
+        return undefined;
+      }
+    };
+    const receipt = job.tools ? await refresh() : receiptOf(intent, prior);
+    if (!receipt) return park(prior, prior.polls + 1);
     if (receipt.request_id !== prior.request_id) throw new Error("Media receipt changed.");
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
@@ -127,7 +144,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     signal.throwIfAborted();
     // The result read can itself publish metering. Reconcile that evidence
     // before moving past the step, using the original handle and decision.
-    if (job.tools && (answer.ok || !("pending" in answer))) await reconcile(job, intent);
+    if (job.tools && (answer.ok || !("pending" in answer)) && !await refresh()) return park(prior, prior.polls + 1);
     if (answer.ok) return { state: "complete", receipt, answer };
     // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
     if ("pending" in answer) return park({ ...receipt, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
@@ -142,7 +159,10 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   }
   if (job.tools) {
     if (!prior) await job.persist(intent);
-    const handle = await submitMedia(job.tools, model, step, job.input, job.paid, signal);
+    const handle = await submitMedia({ ...job.tools, rememberDecision: async id => {
+      intent.decision_id = id;
+      await job.persist({ ...intent });
+    } }, model, step, job.input, job.paid, signal);
     return park(receiptOf(intent, { ...intent, ...handle }), 0);
   }
   if (prior) return park(await reconcile(job, intent), 0);

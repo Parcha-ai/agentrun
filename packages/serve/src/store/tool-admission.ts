@@ -217,8 +217,8 @@ export async function dropToolContent(tx: Tx, runId: string, purge: boolean) {
   for (const row of rows) {
     const c: Candidate = JSON.parse(row.candidate);
     const { host_scope, run_id, turn_id, decision_id, claim_epoch } = c;
-    const items = itemsOf(c).map(({ call_id, input_digest, quote_id, provider_micros }) =>
-      ({ call_id, input_digest, quote_id, provider_micros }));
+    const items = itemsOf(c).map(({ call_id, input_digest, quote_id, provider_micros, carrier, route }) =>
+      ({ call_id, input_digest, quote_id, provider_micros, ...(carrier === "fal" && route === "gateway" ? { carrier, route } : {}) }));
     const binding = { host_scope, run_id, turn_id, decision_id, claim_epoch,
       ...("items" in c ? { batch_id: c.batch_id, items } : items[0]) };
     await tx.run("UPDATE tool_decisions SET decision = NULL, candidate = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
@@ -292,7 +292,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
             const prior = itemsOf(saved.candidate)[i]!;
             if (item.quote_id === prior.quote_id) requireThat(same(itemTerms(prior), itemTerms(item)));
             requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged = 0`, ...key(r), item.call_id), "proof pending");
+              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
           }
         } else {
           requireThat(!replace);
@@ -390,7 +390,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
-    record(event: Observation) {
+    record(event: Observation, proxyEpoch?: number) {
       return locked(event, async (tx) => {
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions
           WHERE run_id = ? AND turn_id = ? AND decision_id = ?`, ...key(event), event.decision_id);
@@ -405,21 +405,39 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
         if (prior) return append(tx, event);
         requireThat(!retired, "decision retired");
-        if (event.provider_request_id) {
-          const existing = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-            WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
-          for (const row of existing) {
-            const old: Receipt = JSON.parse(row.event);
-            if (old.decision_id === event.decision_id && old.provider_request_id) {
-              requireThat(old.provider_request_id === event.provider_request_id, "tool receipt conflict");
-            }
-          }
+        const rows = await tx.all<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
+          WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
+        requireThat(event.sequence === undefined || event.sequence === rows.length + 1, "idempotency_mismatch");
+        requireThat(!rows.some(r => r.acknowledged === -1), "retirement pending");
+        const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
+        if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
+          e.provider_request_id === event.provider_request_id), "tool receipt conflict");
+        if (item.carrier === "fal" && item.route === "gateway") {
+          const metered = history.find(e => e.outcome === "metered");
+          if (event.outcome === "metered") requireThat(!metered && event.provider_request_id && event.actual_provider_micros != null
+            && item.provider_micros !== null && event.actual_provider_micros <= item.provider_micros, "invalid metered receipt");
+          if (event.outcome === "credited") requireThat(metered && event.provider_request_id &&
+            history.reduce((n, e) => n + (e.credit_provider_micros ?? 0), event.credit_provider_micros!) <= metered.actual_provider_micros!,
+            "invalid credit receipt");
         }
-        // Only the trusted final sender may attest non-execution after consuming a claim.
         if (event.outcome === "unsent") {
-          await fence(tx, c.run_id, c.claim_epoch);
-          requireThat(!("items" in c) && (state === "ready" || state === "dispatching") && event.reason
-            && event.billable === false, "unsent proof required");
+          const proxy = proxyEpoch !== undefined && item.carrier === "fal" && item.route === "gateway";
+          await fence(tx, c.run_id, proxy ? proxyEpoch : c.claim_epoch);
+          requireThat(!("items" in c) && (state === "ready" || state === "dispatching" || (proxy && state === "uncertain"))
+            && event.reason && event.billable === false, "unsent proof required");
+          if (proxy) {
+            requireThat(event.record_id === `fal:${c.decision_id}:unsent` && !event.provider_request_id
+              && event.actual_provider_micros == null && event.credit_provider_micros == null
+              && (state === "dispatching" && proxyEpoch === c.claim_epoch ||
+                ["fal_refused", "decision_retired", "unavailable", "gateway_refused"].includes(event.reason)), "invalid proxy proof");
+            // -1 is a proposed retirement. Reserve its sequence until the host
+            // atomically confirms no send exists. It is not a receipt yet.
+            const proposal = await append(tx, event);
+            await setState(tx, c, "uncertain");
+            await tx.run(`UPDATE tool_outcomes SET acknowledged = -1
+              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...key(c), event.call_id, proposal.sequence);
+            return proposal;
+          }
           await setState(tx, c, "unsent");
         } else {
           requireThat(state !== "ready" && state !== "unsent", "dispatch missing");
@@ -435,7 +453,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     history(r: ToolKey & { call_id: string }) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? ORDER BY sequence`, ...key(r), r.call_id);
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged >= 0 ORDER BY sequence`, ...key(r), r.call_id);
         return rows.map((row): Receipt => JSON.parse(row.event));
       }, true);
     },
@@ -443,19 +461,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     pending(r: ToolKey) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND acknowledged = 0 ORDER BY call_id, sequence`, ...key(r));
+          WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 ORDER BY call_id, sequence`, ...key(r));
         return rows.map((row): Receipt => JSON.parse(row.event));
+      }, true);
+    },
+
+    // A definitive 409 means the host never committed this proposal. No
+    // later sequence can exist while the proposal occupies the next slot.
+    rejectRetirement(event: Receipt) {
+      return locked(event, async tx => {
+        await tx.run(`DELETE FROM tool_outcomes WHERE run_id = ? AND turn_id = ? AND call_id = ?
+          AND sequence = ? AND record_id = ? AND acknowledged = -1`, ...key(event), event.call_id, event.sequence, event.record_id);
       }, true);
     },
 
     ack(event: Receipt) {
       return locked(event, async (tx) => {
         const args = [...key(event), event.call_id, event.sequence];
-        const row = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
+        const row = await tx.get<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...args);
         requireThat(row && same(JSON.parse(row.event), event), "idempotency_mismatch");
         requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence < ? AND acknowledged = 0`, ...args), "gap");
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence < ? AND acknowledged <= 0`, ...args), "gap");
+        if (row.acknowledged === -1) await tx.run(`UPDATE tool_decisions SET state = 'unsent'
+          WHERE run_id = ? AND turn_id = ? AND decision_id = ? AND state = 'uncertain'`, ...key(event), event.decision_id);
         await tx.run(`UPDATE tool_outcomes SET acknowledged = 1
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...args);
       }, true);
