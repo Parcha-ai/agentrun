@@ -30,7 +30,7 @@ const { childLoop, childLoops } = await import("../dist/runner/run-child-host.js
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
-const { agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { agentDiskKey, agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 
 const RUN = "run-1";
@@ -178,7 +178,8 @@ test("a Mode 2 claim handed back before its inputs releases the early disk read"
   await aborted.promise;
   assert.deepEqual(control.requests.map((request) => request.method), ["GET"]);
   assert.equal(await runDiskKept(store, RUN), undefined, "the abandoned read wrote no run binding");
-  assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
+  assert.deepEqual(await store.settings.get(agentDiskKey(AGENT)), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
+  assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId, region: DISK.region, scope: { kind: "agent", id: AGENT } });
 });
 
 test("a runner that closes while a Mode 2 run's first disk is still being made hands the run back, never fails it", { timeout: 60_000 }, async (t) => {
