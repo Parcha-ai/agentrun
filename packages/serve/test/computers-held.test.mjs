@@ -1771,3 +1771,63 @@ test("network visibility never reads another workspace's launch even if a lookup
   const operator = await routes.route("getHeldComputer", { id: own.body.id });
   assert.deepEqual(operator.body.network, policy);
 });
+
+test("ordered GPU choices survive a retry on the same provider, and order belongs to the key", async () => {
+  const order = [{ type: "H100", count: 8 }, { type: "H100", count: 1 }];
+  const script = { modal: [FAILED] };
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], script });
+  const body = { kind: "sandbox", provider: "modal", needs: { gpu: order }, wait: false };
+  const key = "ordered";
+  const first = await routes.route("startHeldComputer", { key, body });
+  assert.equal(first.status, 202);
+  await assert.rejects(routes.route("startHeldComputer", { key, body: { ...body, needs: { gpu: order.toReversed() } } }), { code: "idempotency_mismatch" });
+  const next = await routes.route("startHeldComputer", { key, body });
+  assert.equal(next.status, 202);
+  assert.deepEqual(routes.bodies.map((b) => b.definition.computer.gpu), order);
+  script.modal = [UP];
+  const done = await routes.route("startHeldComputer", { key, body });
+  assert.deepEqual([done.body.id, done.body.gpu], [attemptId(first.body.id, 1), order[1]]);
+  assert.equal(routes.bodies.length, 2);
+});
+
+test("GPU priority comes before provider ranking and skips unsupported choices without creating them", async () => {
+  const gpu = [{ type: "unknown", count: 1 }, { type: "T4", count: 1 }, { type: "H100", count: 1 }];
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal", "daytona"], providers: async () => PROVIDERS, table: [], script: { modal: [FAILED], daytona: [UP] } });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { gpu } } });
+  assert.deepEqual(routes.bodies.map((b) => b.definition.computer.gpu), gpu.slice(1));
+  assert.deepEqual([got.body.provider, got.body.gpu], ["daytona", gpu[2]]);
+});
+
+test("ordered GPU exhaustion preserves the provider's actual capacity words, with no repeated launch for duplicates", async () => {
+  const gpu = { type: "H100", count: 8 };
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [],
+    script: { modal: [{ ...FAILED, error: { code: "run_failed", message: "1x T4 has capacity in west" } }] } });
+  const body = { kind: "sandbox", needs: { gpu: [gpu, gpu, { type: "H100", count: 4 }] } };
+  await assert.rejects(routes.route("startHeldComputer", { body }), (e) => {
+    assert.equal(e.code, "computer_unavailable");
+    assert.match(e.message, /1x T4 has capacity in west/);
+    return true;
+  });
+  assert.equal(routes.bodies.length, 2);
+});
+
+test("an empty or malformed GPU list makes no run, and the refusal names unsupported requests", async () => {
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const ask = (gpu) => routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { gpu } } });
+  for (const gpu of [[], [null], [[{ type: "H100", count: 1 }]], [{ type: "T4", count: 1 }, { type: "H100", count: 0 }]]) {
+    await assert.rejects(ask(gpu), { code: "input_invalid" });
+  }
+  await assert.rejects(ask([{ type: "other", count: 1 }, { type: "missing", count: 2 }]), /other.*missing/);
+  assert.equal(routes.bodies.length, 0);
+});
+
+test("a GPU order too large for a saved run label is refused before starting a run", async () => {
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const gpu = Array.from({ length: 64 }, (_, i) => ({ type: "H100", count: i + 1 }));
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false, needs: { gpu } } }), (e) => {
+    assert.equal(e.code, "input_invalid");
+    assert.match(e.message, /gpu/i);
+    return true;
+  });
+  assert.equal(routes.bodies.length, 0);
+});

@@ -4,7 +4,7 @@
 // the fake control plane (archil-control-fake.mjs, a fetch with no port) and the fake disk (fixtures/archil-fake.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { launchDiskHolder, saveArchilSettings, serverIdOf, workspaceOfDisk } from "../dist/archil-settings.js";
+import { agentDiskOf, launchDiskHolder, saveArchilSettings, serverIdOf, workspaceOfDisk } from "../dist/archil-settings.js";
 import { ArchilClaimRefused } from "../dist/workspace/archil-claim.js";
 import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilRoute, createArchilRoutes } from "../dist/archil-routes.js";
@@ -15,6 +15,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const API = "fake-archil-account-key-0002";
+const DEFAULT_KEY = "fake-default-account";
 const REGION = "aws-us-east-1";
 const SETTINGS = { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 
@@ -35,6 +36,229 @@ async function setup(t, fakeOptions = {}, { archil = true } = {}) {
 
 const text = (disk, key) => Buffer.from(disk.files.get(key)).toString("utf8");
 
+test("legacy disk rows read in the default region with the scope of their row, without a migration", async (t) => {
+  const { store } = await storeOn(t);
+  const region = "gcp-us-central1";
+  const diskId = "dsk-1234567890abcdef";
+  const agent = { diskId, pending: true, removing: true };
+  const workspace = { diskId, pending: true };
+  await store.settings.put("archil.agent.notes", agent);
+  await store.settings.put("archil.workspace-disk", workspace);
+  assert.deepEqual(await agentDiskOf(store, "notes", region), { ...agent, region, scope: { kind: "agent", id: "notes" } });
+  assert.deepEqual(await workspaceDiskOf(store, null, region), { ...workspace, region, scope: { kind: "workspace", id: null } });
+  assert.deepEqual(await store.settings.get("archil.agent.notes"), agent);
+  assert.deepEqual(await store.settings.get("archil.workspace-disk"), workspace);
+  await store.settings.put("archil.workspace-disk", { diskId, region, scope: { kind: "workspace", id: "other" } });
+  await assert.rejects(workspaceDiskOf(store, null, region, true), (error) =>
+    error instanceof ApiError && error.status === 503 && /archil\.workspace-disk/.test(error.message) && /different scope/.test(error.message));
+  await store.settings.put("archil.agent.notes", { diskId, region: "" });
+  await assert.rejects(agentDiskOf(store, "notes", region, true), (error) =>
+    error instanceof ApiError && error.status === 503 && /archil\.agent\.notes/.test(error.message) && /no usable region/.test(error.message));
+});
+
+test("placement creates the workspace disk in its own account, and retries and files keep using that account", async (t) => {
+  const { store } = await storeOn(t);
+  const env = {
+    AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API,
+  };
+  const fake = archilControlFetch({ region: REGION, strict: true });
+  const disk = new FakeArchilDisk();
+  const hosts = [], files = [];
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env, control: {
+    fetch: (url, init) => { hosts.push(new URL(url).host); return fake.fetch(url, init); },
+    makeDisk: (options) => { files.push([options.region, options.s3BaseUrl, options.key()]); return disk; },
+  } });
+  const first = await routes.ensureWorkspaceDisk("team-a", []);
+  const diskId = first.workspace_disk.disk_id;
+  assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
+  // The server can stop between publishing the disk and seeing it become available.
+  await store.settings.put("archil.workspace-disk.team-a", { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" }, pending: true });
+  delete env.AGENTRUN_ARCHIL_PLACEMENT;
+  const again = await routes.ensureWorkspaceDisk("team-a", []);
+  assert.equal(again.made, false);
+  assert.equal(again.workspace_disk.disk_id, diskId);
+  assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
+  env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
+  const region = await routes.checkLaunchDisk(diskId, { launch: { workspace: "team-a" } });
+  assert.equal(region, REGION, "a named workspace disk pins its region for the claim and cleanup");
+  const note = `${agentFolderKey("notes")}/learning/notes.md`;
+  await disk.putObject(note, Buffer.from("keep"));
+  await routes.removeRunFolder("notes", "run-a", { diskId, region });
+  assert.equal(text(disk, note), "keep", "the workspace's learning directory is user content");
+  const folder = (await routes.workspaceDiskFiles("team-a"))("desk");
+  assert.equal(Buffer.from(await folder.read("AGENTS.md")).toString(), DESK_SEED);
+  assert.deepEqual([...new Set(hosts)], ["control.green.us-east-1.aws.prod.archil.com"]);
+  assert.deepEqual([...new Set(fake.requests.map((request) => request.authorization))], [`Bearer ${API}`]);
+  assert.deepEqual(files, Array(4).fill([REGION, SETTINGS.s3Url, API]));
+  delete env.ARCHIL_API_KEY_AWS_US_EAST_1;
+  const before = hosts.length;
+  await assert.rejects(routes.ensureWorkspaceDisk("team-a", []), (error) => error.code === "unavailable" && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message));
+  assert.equal(hosts.length, before, "a missing regional key never sends the default key");
+});
+
+test("a concurrent first ensure in another region cannot replace the first workspace disk record", async (t) => {
+  const { store, control } = await setup(t);
+  const first = { diskId: "dsk-1234567890abcdef", region: "gcp-us-central1", scope: { kind: "workspace", id: "team-a" } };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") await store.settings.put(workspaceDiskKey("team-a"), first);
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store, workspace: "team-a", agents: [],
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.deepEqual(await workspaceDiskOf(store, "team-a"), first);
+  assert.equal(control.disks.size, 0, "the losing account gets its disk slot back");
+});
+
+for (const [status, same] of [[200, false], [409, false], [409, true]]) {
+  test(`a workspace ensure that loses placement after an interrupted create (${status}, ${same ? "matching" : "different"} id)`, async (t) => {
+    let winner;
+    const { store, control } = await setup(t, { answer: ({ method, path }) => {
+      if (!winner && method === "DELETE" && path.endsWith("/users/token")) return { status: 503, body: { error: "try later" } };
+      if (winner && method === "POST" && status === 409) return { status, body: {} };
+    } });
+    const fetch = async (url, init) => {
+      const response = await control.fetch(url, init);
+      if (winner && init.method === "POST") {
+        assert.equal(response.status, status);
+        await store.settings.put(workspaceDiskKey("team-a"), winner);
+      }
+      return response;
+    };
+    const ensure = () => ensureWorkspaceDisk({ placement: true, store, workspace: "team-a", agents: [], defaultRegion: REGION,
+      control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+    });
+    await assert.rejects(ensure(), /try later/);
+    const [id] = control.disks.keys();
+    assert.ok(id);
+    assert.equal(await workspaceDiskOf(store, "team-a"), undefined);
+    winner = { diskId: same ? id : "dsk-abcdef1234567890", region: "aws-us-west-2", scope: { kind: "workspace", id: "team-a" } };
+    await assert.rejects(ensure(), /another disk/);
+    assert.deepEqual(await workspaceDiskOf(store, "team-a"), winner);
+    assert.equal(control.disks.has(id), same);
+    assert.equal(control.requests.some(r => r.method === "DELETE" && r.path === `/api/disks/${id}`), !same);
+  });
+}
+
+test("a workspace ensure leaves a losing disk that another workspace has bound for launches", async t => {
+  const { store, control } = await setup(t);
+  let bound;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      bound = (await response.clone().json()).data.diskId;
+      assert.equal(await launchDiskHolder(store, bound, "team-b"), "yours");
+      await store.settings.put(workspaceDiskKey("team-a"), { diskId: "dsk-1234567890abcdef" });
+    }
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.ok(control.disks.has(bound));
+  assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
+});
+
+test("immediate cleanup reports an error if the workspace publishes the disk during its deletion", async t => {
+  const { store, control } = await setup(t);
+  const key = workspaceDiskKey("team-a");
+  const log = [];
+  t.mock.method(console, "error", line => log.push(line));
+  let id;
+  const fetch = async (url, init) => {
+    if (init.method === "DELETE" && url.endsWith(`/disks/${id}`)) await store.settings.put(key, { diskId: id, pending: true });
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      id = (await response.clone().json()).data.diskId;
+      await store.settings.put(key, { diskId: "dsk-1234567890abcdef" });
+    }
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.equal(control.disks.size, 0);
+  assert.deepEqual(await store.settings.get(key), { diskId: id, pending: true });
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_published_disk_deleted diskId=${id} region=${REGION} level=error`]);
+});
+
+test("when Archil refuses to remove a losing disk the store keeps its account and scope for cleanup", async (t) => {
+  const { store, control } = await setup(t, { answer: ({ method, path }) =>
+    method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });
+  const scope = { kind: "workspace", id: "team-a" };
+  const winner = { diskId: "dsk-1234567890abcdef", region: "aws-us-west-2", scope };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST") await store.settings.put(workspaceDiskKey(scope.id), winner);
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store, workspace: scope.id, agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /try later/);
+  assert.deepEqual(await workspaceDiskOf(store, scope.id), winner);
+  const [diskId] = control.disks.keys();
+  assert.ok(diskId);
+  assert.deepEqual(await store.settings.get(`archil.unused-disk.${REGION}.${diskId}`), { diskId, region: REGION, scope });
+});
+
+test("a failed cleanup record preserves the original Archil delete error", async (t) => {
+  const { store, control } = await setup(t, { answer: ({ method, path }) =>
+    method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });
+  const settings = { ...store.settings, putIfAbsent: async (name, value) => {
+    if (name.startsWith("archil.unused-disk.")) throw new Error("store offline");
+    if (name === workspaceDiskKey(null)) await store.settings.put(name, { diskId: "dsk-1234567890abcdef" });
+    return store.settings.putIfAbsent(name, value);
+  } };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store: { settings, runs: store.runs }, workspace: null, agents: [],
+    control: { region: REGION, key: () => API, fetch: control.fetch }, disk: () => new FakeArchilDisk(),
+  }), (error) => {
+    assert.match(error.message, /store offline/);
+    assert.equal(error.cause.cause?.status, 503);
+    assert.match(error.cause.cause.message, /try later/);
+    return true;
+  });
+});
+
+test("losing the reply to the workspace disk write leaves the published disk available for retry", async (t) => {
+  const { store, control, routes } = await setup(t);
+  const key = workspaceDiskKey("team-a");
+  const settings = { ...store.settings, putIfAbsent: async (name, value) => {
+    const result = await store.settings.putIfAbsent(name, value);
+    if (name === key) throw new Error("lost the reply");
+    return result;
+  } };
+  await assert.rejects(ensureWorkspaceDisk({ placement: true, store: { settings }, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch: control.fetch }, disk: () => new FakeArchilDisk(),
+  }), /lost the reply/);
+  const { diskId } = await store.settings.get(key);
+  assert.ok(control.disks.has(diskId));
+  assert.equal((await routes.ensureWorkspaceDisk("team-a", [])).workspace_disk.disk_id, diskId);
+});
+
+test("a concurrent legacy workspace writer can finish its published disk when the other writer has a different default region", async (t) => {
+  const { store, control, routes: original } = await setup(t);
+  const key = workspaceDiskKey(null);
+  let first;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      const { data } = await response.clone().json();
+      first = { diskId: data.diskId, pending: true };
+      await store.settings.put(key, first);
+    }
+    return response;
+  };
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), control: { fetch, makeDisk: () => new FakeArchilDisk() },
+    env: { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API } });
+  await assert.rejects(routes.ensureWorkspaceDisk(null, []), /another disk/);
+  assert.deepEqual(await store.settings.get(key), first);
+  assert.ok(control.disks.has(first.diskId), "the legacy writer already published this disk in its own default region");
+  assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.equal((await original.ensureWorkspaceDisk(null, [])).workspace_disk.disk_id, first.diskId);
+});
+
 test("a workspace's disk is none until it is asked for, then made once, named for the server and the workspace, and laid out", async (t) => {
   const env = await setup(t);
   assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: null });
@@ -52,7 +276,7 @@ test("a workspace's disk is none until it is asked for, then made once, named fo
     created: [DESK_INSTRUCTIONS, agentInstructionsKey("agent-a"), agentInstructionsKey("agent-b")],
   });
   assert.ok(!JSON.stringify(ensured).includes(API), "never a key");
-  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: made.id });
+  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: made.id, region: REGION, scope: { kind: "workspace", id: "team-a" } });
 
   const disk = env.disks.get(made.id);
   for (const folder of ["wt", "repos", "desk", "agents", agentFolderKey("agent-a"), agentFolderKey("agent-b")]) assert.ok(disk.dirs.has(folder), `${folder}/ is there`);
@@ -116,7 +340,7 @@ test("an ensure cut off while it waits for the disk leaves it stored as pending,
   const again = await ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk });
   assert.equal(again.diskId, stored.diskId);
   assert.equal(makes(), 1, "the stored disk is waited for, never made again");
-  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: stored.diskId }, "pending cleared once Archil reads it available");
+  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: stored.diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } }, "pending cleared once Archil reads it available");
 });
 
 test("a workspace's disk is its own: another workspace, or a request with none, that names it in archil_disk is refused at the launch check and the claim", async (t) => {

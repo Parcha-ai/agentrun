@@ -287,6 +287,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               return undefined;
             });
             if (misdirected) {
+              // Written under the claim's fence though nothing changed: a claim that lost the run gets its loss, as a
+              // commit would, and logs nothing.
+              const now = row ?? at;
+              await persist(now);
+              row = now;
               log(`level=error event=charge_misdirected step=${held.step} receipt=${digest(key)} child_receipt=${digest(matched!)}`);
               return undefined;
             }

@@ -208,7 +208,7 @@ node packages/serve/dist/cli.js
 
 Its log says `event=boxes available=docker`, and its banner's last line reads `Boxes: docker (on by default; set
 AGENTRUN_BOXES to change). docker boxes reach only pypi.org, files.pythonhosted.org, registry.npmjs.org, registry.yarnpkg.com,
-github.com, and codeload.github.com.` on Linux; elsewhere it says why the box has no
+github.com, codeload.github.com, and api.github.com.` on Linux; elsewhere it says why the box has no
 network ([Sandbox](#sandbox)). The first sandbox run builds [the box's image](#the-boxs-image) (python 3.12, git, curl, node, npm and rg,
 about 300 MB, a minute or two, the build alone on the network), with a row on its timeline saying so; a later run finds
 it built. In a second shell, export the two `AGENTRUN_` lines it printed (a later start prints
@@ -1197,9 +1197,9 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
   refused: the tool call fails, and no container is made. The data directory is resolved to its real path once, at start.
 - It has no network of Docker's (`--network none`). On Linux, with a Docker daemon of this machine's own, it reaches a
   list of hosts alone, on ports 80 and 443, through the run's egress proxy. The list, by default: `pypi.org`,
-  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com` and `codeload.github.com`.
+  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com` and `api.github.com`.
   `AGENTRUN_BOX_ALLOW` replaces it with a comma list of host names, such as
-  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,deb.debian.org`
+  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,deb.debian.org`
   to add one (`*.example.com` names the hosts below `example.com`); `AGENTRUN_BOX_ALLOW=none` is the box offline, as it
   was: no proxy, no network at all ([start-time switches](#start-time-switches)). `*`, an address or a CIDR refuses the start.
   - How: the run's process starts the proxy with the list on a Unix socket in a directory of its own under
@@ -1816,8 +1816,16 @@ agentrun computers release "$ID"
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
+  (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
+  tries eight first. Within each choice the usual provider ranking applies. Unsupported choices and
+  duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
+  Retry the same list in the same order with the same key. The order and matching providers must fit
+  the saved run labels (256 characters each). Each attempted run requests just one
+  shape. A refusal includes the capacity details the providers returned. The overall start deadline
+  and the computer's lifetime cap still apply across all choices.
 - **Start.** `POST /v2/computers/held` with `{kind, needs?: {gpu, image, isolation, size, cpus, memory_gb}, provider?, prefer?, region?,
-  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
+  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries up to three providers per GPU choice in order. A provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
@@ -2017,8 +2025,39 @@ region's control plane and S3 endpoint and the server's pinned exec image. Addit
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
+**Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
+region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
+`user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
+
+Placement is off by default. With neither a rule nor a regional key, new disk rows and run pins keep their
+original format, the janitor skips unused disk cleanup, and deleting a run that names a disk also removes
+its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
+removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
+
+Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
+disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
+
+With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
+Existing disks stay in place. Older records without a region use the default region, with no migration.
+If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
+This includes a disk found by name on retry after an interrupted creation.
+If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
+confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
+in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
+is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
+(even a purged run) cancels both immediate cleanup and janitor retries.
+If the owner row is missing, the janitor warns once per record and leaves the disk in place. When the
+cleanup record is seven days old and the owner row is missing, the janitor logs that it dropped the record.
+If the owner row names the disk when deletion finishes, Serve logs `archil_published_disk_deleted` at
+error level with the disk ID and region. If Serve cannot read the row after deletion it logs
+`archil_disk_delete_check_failed` with the same fields.
+Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
+use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
-it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
+it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
 SHA-256, so no agent's disk name is another's); making it is
 idempotent by that name, and `GET /v2/agents/{agent_id}/archil` says which disk it is. A run's mount credential is minted
@@ -6149,7 +6188,9 @@ A number argument that arrives as a string holding one (`"minutes": "5"`) is ref
 words that say the client's tool list is older than the server's (naming `whoami`'s `schema`) and to reconnect: a client
 that never read an argument's type sends it as a string.
 
-A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
+A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`computers_exec` or `process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A failed listing on a capped computer leaves the command pending until the next check.
+The computer can keep accruing charges until the result is known, you release it, or it reaches
+`max_seconds`. A hold without a cap still expires on a failed listing. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"
@@ -6467,6 +6508,12 @@ stays in every total.
   `DELETE` then waits for that, up to 30 seconds, and purges it.
 - A message, a trigger's message or a grade sent to the run while its `DELETE` runs waits for it, then is `410 purged`:
   nothing opens the run again or keeps a grade of it under its purge.
+- With Archil placement or a regional key enabled, Serve checks every agent that owns a disk named by
+  the launch. If any owner belongs to another workspace, deleting the run or its agent stops with
+  `403 forbidden`. Serve keeps the launch record and leaves the remote folder untouched. Ask the server
+  operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
+  An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
+  owner's record. A removed owner's record still identifies the account when no current owner remains.
 - `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
   `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
@@ -6546,6 +6593,10 @@ with a disk still stored on the agent: turn Archil on again first), or a run's f
 (Archil failed, a computer still holds the folder, or Archil is off), or a trigger that reached the agent after the
 delete removed its triggers (the next `DELETE` removes it, its registration upstream first). A delete stopped
 part way (a crash) is finished the same way: every step is safe to do again.
+
+With Archil placement or a regional key enabled, a launch disk owned by an agent in another workspace
+stops step 3 with `403 forbidden`. The agent stays closed to new runs and its launch record stays available
+for cleanup. Have the operator verify disk ownership and correct the workspace assignment before retrying.
 
 ## The console
 

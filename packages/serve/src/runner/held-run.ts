@@ -224,7 +224,14 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
             stop.abort();
             continue;
           }
-          // A probe that fails tells nothing: every one asked is let go of, none kept, none seen to end.
+          // An unreadable list is no evidence a background job ended. A capped hold can
+          // check again after its idle interval without outliving its absolute cap.
+          if (!first.ids && spec.cap) {
+            if (!isCut && states.includes(read.state) && !calls && read.until <= now() && now() < capAt) {
+              await move(read.state, { kept: owned.size }, "The computer is kept until the next check. Its process list could not be read.").catch(() => undefined);
+            }
+            continue;
+          }
           const still = first.ids;
           const ended = still ? asked.filter((one) => !still.includes(one)) : [];
           for (const one of still ? ended : asked) owned.delete(one);

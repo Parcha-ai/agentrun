@@ -8883,7 +8883,10 @@ export interface operations {
         gpu?: {
           type: string;
           count: number;
-        };
+        } | {
+          type: string;
+          count: number;
+        }[];
         image?: string | {
           from: string;
           build?: string[];
