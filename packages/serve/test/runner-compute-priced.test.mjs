@@ -343,9 +343,11 @@ test("the same run books the same seconds and the same money on the runner's own
 });
 
 /** run-1 on a priced faux desktop that captures a moved project at its end, on the test's meter clock: the capture moves
- *  the clock on `captureMs` (a capture that long, never waited for here), and `capUsd` caps the run when given. The
- *  ended row, its interval, the cap's pauses and whether a pause was kept pending on its root. */
-async function captureRun(t, { captureMs, capUsd }) {
+ *  the clock on `captureMs` (a capture that long, never waited for here), and `capUsd` caps the run when given.
+ *  `capture(signal)` stands in for that capture, under the project's `timeoutMs`, and `endCheckout` for the pull
+ *  request's checkout the end lets go after it. The ended row, its interval, the cap's pauses and whether a pause was
+ *  kept pending on its root. */
+async function captureRun(t, { captureMs = 0, capUsd, capture, timeoutMs = 10_000, endCheckout }) {
   const { KINDS } = await import("../dist/runner/journal-kinds.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-compute-capture-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -373,7 +375,12 @@ async function captureRun(t, { captureMs, capUsd }) {
   // The run's spec as the runner builds it, with a moved project's capture at its end: `captureMs` of the computer's time.
   const captured = async (claim, spec) => {
     const project = { version: 1, sourceId: "src-1", runId: claim.runId, epoch: claim.epoch };
-    return { ...spec, projectCheckpoint: { capture: async () => (clock.pass(captureMs), { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" }), uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }), timeoutMs: 10_000 } };
+    const discarded = () => ({ ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" });
+    return {
+      ...spec,
+      projectCheckpoint: { capture: capture ? (signal) => capture(signal).then(discarded) : async () => (clock.pass(captureMs), discarded()), uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }), timeoutMs },
+      ...(endCheckout ? { endCheckout } : {}),
+    };
   };
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
@@ -403,6 +410,29 @@ for (const captureMs of [5_000, 20_000]) {
     assert.ok(vcpu.unheld_quantity < 2, `under a second of 2 vCPUs unheld: ${JSON.stringify(vcpu)}`);
   });
 }
+
+test("a checkout that throws after the capture at the run's end leaves the computers' settle owed, and the release that follows books it: the capture's time is the run's, none of it unheld", { timeout: 120_000 }, async (t) => {
+  // The end's own settle comes after the checkout, so a throw there skips it. What the end left owed (releaseHost's
+  // `end`) is the next release's to settle, once.
+  let checkouts = 0;
+  const endCheckout = async () => {
+    if ((checkouts += 1) === 1) throw new Error("the checkout could not be let go");
+  };
+  const { interval } = await captureRun(t, { captureMs: 20_000, endCheckout });
+  assert.ok(checkouts >= 1, "the end reached the checkout");
+  assert.ok(interval.bookedMs >= 20_000, `the capture's 20000 ms booked by the owed settle: ${interval.bookedMs} ms`);
+  assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs < 1_000, `no capture time unheld: life ${interval.endedAt - interval.startedAt} ms, booked ${interval.bookedMs} ms`);
+});
+
+test("a capture at the run's end that ignores its abort holds the end no longer than its time and a margin: the end goes on with the project uncertain", { timeout: 120_000 }, async (t) => {
+  // The capture never settles and never reads its signal: a backend that cannot be cancelled. The end waits for it to its
+  // time (timeoutMs) and a margin for a capture that stops on the abort, then goes on without its answer.
+  let late;
+  const capture = () => new Promise((resolve) => (late = resolve));
+  t.after(() => late?.());
+  const { row } = await captureRun(t, { capture, timeoutMs: 1_000 });
+  assert.equal(row.state, "ended", `the run ended without the capture's answer: ${JSON.stringify(row)}`);
+});
 
 test("a stretch that passes during the capture at the run's end, with no room under the cap for the next: the run ends, never paused, the stretch booked", { timeout: 120_000 }, async (t) => {
   // A stretch is $7.20 (300 s at $0.024): the first is held under the $10 cap, and a second would be refused. The capture

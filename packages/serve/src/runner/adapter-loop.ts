@@ -571,6 +571,25 @@ export function pendingPauseOf(entries: readonly { readonly kind?: string; reado
  *  (ModelPort.noteReturned): this is only the backstop for a path that never does. A proxy's token count and admission
  *  take well under it. Once admitted, the request holds the note until it ends, however long it streams. */
 const WRAP_UP_OFFER_MS = 30_000;
+/** How long past its abort the run's end waits for a project capture to stop. A capture that reads its signal stops
+ *  within it; one whose backend ignores cancellation is left running and its answer dropped, so it never holds the end
+ *  (and the computer's metered time) past the capture's own time and this. */
+const CAPTURE_ABORT_MARGIN_MS = 5_000;
+/** `work`'s answer, or a rejection with `signal`'s reason once it has aborted and `marginMs` more have passed with no
+ *  answer. Its timer and listener go when either comes first. */
+function answeredByAbort<T>(work: Promise<T>, signal: AbortSignal, marginMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    onAbort = () => void (timer = setTimeout(() => reject(signal.reason), marginMs));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([work, gaveUp]).finally(() => {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
 /** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
  *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
 type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
@@ -4111,10 +4130,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       try {
         await projectWork.close(signal);
         // A channel call the end cut may still be writing on the computer: its outcome is unknown, so no snapshot.
-        // Abort asks the bounded backend operations to stop; it is not evidence that they stopped. Keep the actual
-        // capture promise through its cleanup before teardown/end. A capability that ignores cancellation leaves
-        // this claim unresolved, never a published candidate or a falsely completed release.
-        projectCheckpoint = cutCalls ? project.uncertain() : await project.capture(signal);
+        // Abort asks the bounded backend operations to stop; it is not evidence that they stopped. The capture is
+        // waited for through its cleanup up to its time and CAPTURE_ABORT_MARGIN_MS more; one whose backend ignores
+        // cancellation is left behind and the project is uncertain: its late answer is dropped, never a published
+        // candidate, and it never holds the end, the claim or the computer's metered time.
+        projectCheckpoint = cutCalls ? project.uncertain() : await answeredByAbort(project.capture(signal), signal, CAPTURE_ABORT_MARGIN_MS);
         signal.throwIfAborted();
       } catch { projectCheckpoint = project.uncertain(); }
     }
