@@ -260,3 +260,74 @@ test("reportedTurns folds only the first report below a priced charge, and drops
   const unpriced = { kind: "runner.turn", data: { turn: 1, usd: PIN.charge, awaitingCharge: { key: "r" } } };
   assert.equal(reportedTurns([unpriced, charge(0.048)])[0].data.usd, PIN.charge, "a receipt without a ceiling never lowers a known charge");
 });
+
+// A charge lowered on a provider with a rate: where the lowered amount times the rate is the charge itself (2: $2 to $1;
+// 1.5: $3 to $2; 1.25: $2.292 to $1.8336), a reader that folds again after rating must not take the report a second
+// time. Rates 1 and 0.5 never reach the ceiling, as controls.
+const RATED = [
+  { rate: 2, charge: 2, lowered: 1 },
+  { rate: 1.5, charge: 3, lowered: 2 },
+  { rate: 1.25, charge: 2.292, lowered: 1.8336 },
+  { rate: 1, charge: 2, lowered: 1 },
+  { rate: 0.5, charge: 2, lowered: 1 },
+];
+const ratedTurn = ({ charge, lowered }, usd = lowered) => [
+  { kind: "runner.request", data: { turn: 1, model: "paid:fal", paid: true, charged_by: "fal", heldUsd: charge } },
+  { kind: "runner.turn", data: { turn: 1, usd: charge, awaitingCharge: { key: "receipt", ceilingUsd: charge } } },
+  { kind: "runner.charge", data: { turn: 1, key: "receipt", usd } },
+];
+const near9 = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+
+for (const row of RATED) {
+  test(`at rate ${row.rate}, a report folded once stays folded once after the cap rates it`, async () => {
+    const { ratedRecords } = await import("@parcha/agentrun-kernel");
+    const records = ratedTurn(row);
+    const rateOf = (provider) => (provider === "fal" ? row.rate : 1);
+    near9(sessionSpendOf(records).chargedUsd, row.lowered, "the provider's dollars");
+    near9(sessionSpendOf(ratedRecords(records, rateOf)).chargedUsd, row.lowered * row.rate, "the cap's: lowered once, then rated");
+    const folded = reportedTurns(records);
+    assert.deepEqual(reportedTurns(folded), folded, "folding again changes nothing");
+  });
+}
+
+test("every reader's fold is idempotent: folded 1 to 5 times, before and after rating, at rates 3 and 0.5 with near-equal amounts", async () => {
+  const { ratedRecords } = await import("@parcha/agentrun-kernel");
+  const charge = 2.292;
+  for (const rate of [3, 0.5]) {
+    const rateOf = (provider) => (provider === "fal" ? rate : 1);
+    for (const lowered of [charge / rate, charge / rate - 1e-9, charge / rate + 1e-9, charge - 1e-9, charge / 2]) {
+      if (!(lowered > 0 && lowered < charge)) continue;
+      const records = ratedTurn({ charge }, lowered);
+      const once = reportedTurns(records);
+      const capOnce = sessionSpendOf(ratedRecords(records, rateOf)).chargedUsd;
+      near9(capOnce, lowered * rate, `rate ${rate}, lowered ${lowered}: the cap`);
+      let folded = once;
+      for (let times = 2; times <= 5; times++) {
+        folded = reportedTurns(folded);
+        assert.deepEqual(folded, once, `rate ${rate}, lowered ${lowered}: folded ${times} times`);
+        // A session read folds (sessions.ts, journal-reader.ts), ratedRecords folds again, then sessionSpendOf again.
+        near9(sessionSpendOf(ratedRecords(folded, rateOf)).chargedUsd, capOnce, `rate ${rate}, lowered ${lowered}: rated after ${times} folds`);
+        near9(sessionSpendOf(reportedTurns(ratedRecords(folded, rateOf))).chargedUsd, capOnce, `rate ${rate}, lowered ${lowered}: folded after rating`);
+        near9(sessionSpendOf(folded).chargedUsd, lowered, `rate ${rate}, lowered ${lowered}: the provider's dollars`);
+      }
+    }
+  }
+});
+
+for (const row of RATED) {
+  test(`at rate ${row.rate}, a lowered charge is counted once by this claim's cap and the next claim's`, async () => {
+    const sessions = memorySessionStore();
+    const open = async () => runCap({ sessions, capUsd: () => 10, modelOf: () => undefined, rateOf: (who) => who === "fal" ? row.rate : 1 }).tools(await sessions.open(TOOL_SESSION));
+    const paid = await open();
+    await paid.admit({ id: "job", name: "fal fal-ai/flux/schnell", holdUsd: row.charge, basis: "quote", chargedBy: "fal" });
+    await paid.settle("job", row.charge, { awaitingCharge: { key: "receipt", unitUsd: row.charge / 4, ceilingUsd: row.charge } });
+    near9(paid.capSpentUsd(), row.charge * row.rate, "at the charge");
+    assert.equal(await paid.amend("receipt", () => row.lowered), row.lowered);
+    near9(paid.capSpentUsd(), row.lowered * row.rate, "this claim");
+    const next = await open();
+    near9(next.spentUsd(), row.lowered, "the next claim: the provider's dollars");
+    near9(next.capSpentUsd(), row.lowered * row.rate, "the next claim's cap: lowered once, then rated, never folded again");
+    assert.equal(await next.amend("receipt", () => row.lowered / 2), undefined);
+    near9((await open()).capSpentUsd(), row.lowered * row.rate, "a third claim");
+  });
+}

@@ -68,6 +68,7 @@ async function falRun({ route = "gateway", billed, resultStatus = 200, cost = ro
 
 const ROWS = [
   ["16 units of 764: lowered to 16 × the rate charged", "16", 0.048],
+  ["16 with spaces around it: a header value never keeps them, so it is 16", " 16 ", 0.048],
   ["7 units: rounded to the micro-dollar", "7", 0.021],
   ["the units quoted: the charge", "764", CHARGE],
   ["more units than quoted: never above the charge", "900", CHARGE],
@@ -81,15 +82,15 @@ const ROWS = [
 ];
 
 for (const route of ["gateway", "direct"]) {
-  test(`${route}: a job charged at its quote is lowered once to the whole units fal billed, never raised`, async () => {
-    for (const [what, billed, expected] of ROWS) {
+  for (const [what, billed, expected] of ROWS) {
+    test(`${route}: ${what}`, async () => {
       const { answer, paid, charges } = await falRun({ route, billed });
       assert.equal(answer.ok, true, `${what}: ${JSON.stringify(answer)}`);
       near(answer.usd, expected, `${what}: the answer's charge`);
       near(paid.spentUsd(), expected, `${what}: the run's spend`);
       assert.equal((await charges()).length, expected < CHARGE ? 1 : 0, `${what}: reports written`);
-    }
-  });
+    });
+  }
 
   test(`${route}: a replay, a later collect or a reclaimed claim takes no second report, up or down`, async () => {
     const { answer, paid, open, collect, charges, calls } = await falRun({ route, billed: "16" });
