@@ -349,3 +349,43 @@ test("a local ledger failure after receipt does not downgrade or erase any meter
   assert.deepEqual(receipts.map(r => r.outcome), ["metered", "metered"]);
   assert.equal(sent.length, 1);
 });
+
+test("the last permission check receives the assessed candidate before the locked claim", async t => {
+  const { admitTool } = await import("../dist/tool-admission.js");
+  const { bridge, assessed, sent } = await setup(t, "unknown");
+  const beforeClaim = async candidate => {
+    assert.deepEqual(candidate, assessed[0]);
+    throw new Error("permission refused");
+  };
+  await assert.rejects(admitTool({ ...bridge, signal, beforeClaim }, request("unknown"), async c => sent.push(c)),
+    /permission refused/);
+  assert.deepEqual([assessed.length, sent.length], [1, 0]);
+  assert.equal((await bridge.journal.pending(key))[0].outcome, "unsent");
+});
+
+test("an isolated child can reach its runner's direct tools while an unbound process fails closed", async () => {
+  const { held, setHeld } = await import("../dist/runner/held.js");
+  const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
+  const previous = held();
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const claimRead = { run: { id: key.run_id }, revision: { kind: "agentic", body: { tools: ["web_search"] } } };
+  const resolve = (harness, deps = {}) => resolveRunnerLoop({ env: {}, claimRead, ...deps }, { keysCounted: true })(harness, launch, key.run_id);
+  try {
+    await assert.rejects(resolve("pi"), /direct tool route/);
+    setHeld({ webSearch: async () => assert.fail("the spec must not dispatch") });
+    for (const harness of ["pi", "claude-agent"]) assert.equal(typeof await resolve(harness), "function");
+    await assert.rejects(resolve("pi", { sealKey: Buffer.alloc(32), env: { AGENTRUN_MODEL_GATEWAY_SAVED: "1" } }), /direct tool route/);
+  } finally {
+    setHeld(previous);
+  }
+});
+
+test("the parent checks direct grants before handing a protected run to an isolated process", async () => {
+  const { checkProtectedRoutes } = await import("../dist/runner/harness-loops.js");
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const revision = { kind: "agentic", body: { tools: ["monid:search/*"] } };
+  const parent = { sealKey: Buffer.alloc(32) };
+  assert.equal(typeof checkProtectedRoutes, "function");
+  await assert.rejects(checkProtectedRoutes(parent, launch, revision), /direct tool route/);
+  await checkProtectedRoutes({ ...parent, directTools: () => assert.fail("no send while checking grants") }, launch, revision);
+});

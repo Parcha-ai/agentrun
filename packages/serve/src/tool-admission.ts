@@ -32,7 +32,7 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
-  beforeClaim?: () => Promise<void>;
+  beforeClaim?: (candidate: Candidate) => Promise<void>;
   rememberDecision?: (id: string) => Promise<void>;
 }
 
@@ -159,7 +159,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     // the final locked read. A refused or failed approval retires the group.
     let claim;
     try {
-      await options.beforeClaim?.();
+      await options.beforeClaim?.(structuredClone(c));
       claim = await journal.claim(c, read, () => options.roomRevision());
     } catch (error) {
       await booking.release();
