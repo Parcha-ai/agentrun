@@ -90,6 +90,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly settings?: readonly DescriptorSetting[];
 	/** The vendor bills by time; prices are the vendor's page, not ours. */
 	readonly metered: boolean;
+	/** Minimum start window for a slow boot, still bounded by the caller's cap. */
+	readonly startMs?: number;
 	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
 	readonly usdPerHour?: number;
 	/**

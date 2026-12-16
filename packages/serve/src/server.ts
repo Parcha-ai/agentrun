@@ -303,6 +303,7 @@ import { recordingsFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
+import { HOST_PHASE } from "./timeline/index.js";
 import { heldIn } from "./computer-held.js";
 import { mintViewerCredential, viewerCredentialFor, viewerCredentialKey } from "./viewer-credential.js";
 import { AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
@@ -4848,6 +4849,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return ready;
   }, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
+    startPhase: async (runId) => {
+      const phase = (await entriesOf(store, runId)).findLast((entry) => entry.kind === HOST_PHASE);
+      const summary = (phase?.data as { summary?: unknown } | undefined)?.summary;
+      return typeof summary === "string" ? summary : undefined;
+    },
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.

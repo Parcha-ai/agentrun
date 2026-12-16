@@ -323,7 +323,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ launchNetwork, script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
+function fakeRoutes({ launchNetwork, startPhase, script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -380,7 +380,7 @@ function fakeRoutes({ launchNetwork, script = {}, kind = "desktop", ready = ["fa
   };
   // runOver: the store's own read, no caller's scope (the sweep's): over once its status is terminal.
   const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
-  const deps = (timing) => ({ launchNetwork, providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  const deps = (timing) => ({ launchNetwork, startPhase, providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls, deps };
 }
@@ -390,12 +390,58 @@ const UP = { status: "queued", computer: { held: { state: "waiting", until: "202
 const FAILED = { status: "failed", error: { code: "run_failed", message: "Faux dial could not start a desktop computer" }, computer: { held: { state: "released" } } };
 const refusedWith = (code) => (error) => (assert.equal(error.code, code, `${error.code}: ${error.message}`), true);
 
+test("each pick gets its own start window, even past the usual walk deadline, and a timeout survives cancellation and replay", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const providers = async () => fauxComputers().kinds.PROVIDERS.map((entry) => entry.id === "faux-dial" ? { ...entry, startMs: 900_000 } : entry);
+  const routes = fakeRoutes({
+    providers, script: { "faux-dial": [{ ...STARTING, claim: null }], "faux-desktop": [{ ...STARTING, claim: {} }] },
+    startPhase: async (id) => routes.runs.get(id).cancelled ? "Released" : "Preparing the desktop image",
+  });
+  const request = { body: { kind: "desktop", wait: false }, key: "slow-first" };
+  const { id } = (await routes.route("startHeldComputer", request, {})).body;
+  const read = () => routes.route("getHeldComputer", { id }, {});
+  t.mock.timers.tick(899_999);
+  assert.equal((await read()).body.provider, "faux-dial");
+  assert.equal(routes.runs.get(id).cancelled, false);
+  t.mock.timers.tick(1);
+  assert.equal((await read()).body.provider, "faux-desktop");
+  assert.equal(routes.runs.get(id).cancelled, true);
+  t.mock.timers.tick(89_999);
+  assert.equal((await read()).status, 202);
+  t.mock.timers.tick(1);
+  const timedOut = (error) => {
+    assert.equal(error.code, "computer_unavailable");
+    assert.match(error.message, /not up within 900 s; let go.*waiting for a runner claim/);
+    assert.match(error.message, /not up within 90 s; let go.*Preparing the desktop image/);
+    assert.doesNotMatch(error.message, /cancelled/);
+    return true;
+  };
+  await assert.rejects(read(), timedOut);
+  await assert.rejects(read(), timedOut);
+  await assert.rejects(routes.route("startHeldComputer", request, {}), timedOut);
+  assert.deepEqual([...routes.runs.values()].map((run) => run.cancelled), [true, true]);
+});
+
+test("a slow fallback has its own window but cannot outlive the caller's cap", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const providers = async () => fauxComputers().kinds.PROVIDERS.map((entry) => entry.id === "faux-desktop" ? { ...entry, startMs: 900_000 } : entry);
+  const routes = fakeRoutes({ providers, script: { "faux-dial": [FAILED], "faux-desktop": [STARTING] } });
+  const { id } = (await routes.route("startHeldComputer", { body: { kind: "desktop", wait: false, limits: { max_seconds: 500 } } }, {})).body;
+  const read = () => routes.route("getHeldComputer", { id }, {});
+  assert.equal((await read()).body.provider, "faux-desktop");
+  t.mock.timers.tick(450_000);
+  assert.equal((await read()).status, 202);
+  t.mock.timers.tick(51_000);
+  await assert.rejects(read(), /limits.max_seconds of 500 s/);
+  assert.equal(routes.runs.get(attemptId(id, 1)).cancelled, true);
+});
+
 test("the walk: a provider whose computer is not up in time has its run cancelled, read until it ended, and the next is made", async () => {
   const routes = fakeRoutes({ script: { "faux-dial": [STARTING], "faux-desktop": [STARTING, UP] } });
   const got = await routes.route("startHeldComputer", { body: { kind: "desktop" } }, { pollMs: 5, startMs: 60 });
   assert.equal(got.status, 201, JSON.stringify(got.body));
   assert.equal(got.body.provider, "faux-desktop");
-  assert.deepEqual(got.body.tried.map((one) => [one.provider, one.outcome, one.left ?? null]), [["faux-dial", "its computer was not up within 0.06 s", "nothing"], ["faux-desktop", "up", null]]);
+  assert.deepEqual(got.body.tried.map((one) => [one.provider, one.outcome, one.left ?? null]), [["faux-dial", "its computer was not up within 0.06 s; let go (waiting for the runner to report the computer up)", "nothing"], ["faux-desktop", "up", null]]);
   const [first, second] = routes.bodies.map((one) => one.run_id);
   assert.equal(second, attemptId(first, 1));
   assert.ok(routes.calls.includes(`POST /runs/${first}/cancel`), "the first run was cancelled");
@@ -1025,7 +1071,7 @@ test("a step that stops between letting an attempt go and making the next (its s
   let up;
   for (let i = 0; i < 20 && up?.status !== 200; i++) up = await routes.route("getHeldComputer", { id: first }, timing);
   assert.equal(up.status, 200, JSON.stringify(up.body));
-  assert.deepEqual(up.body.tried.map((one) => [one.provider, one.outcome]), [["faux-dial", "its computer was not up within 0.04 s"], ["faux-desktop", "up"]]);
+  assert.deepEqual(up.body.tried.map((one) => [one.provider, one.outcome]), [["faux-dial", "its computer was not up within 0.04 s; let go (waiting for the runner to report the computer up)"], ["faux-desktop", "up"]]);
 });
 
 test("DELETE of a start still coming up lets its attempt go and ends the start: nothing more is tried, and a GET says it was let go", async () => {

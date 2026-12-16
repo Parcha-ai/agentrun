@@ -31,7 +31,7 @@
 // operator names here (E2B's AGENTRUN_E2B_TEMPLATE, Daytona's AGENTRUN_DAYTONA_SNAPSHOT) is one a caller may ask for.
 //
 // The walk: a start tries the picks in order, up to MAX_TRIES per choice, each one a run of its own (an attempt). An attempt whose
-// computer is not up within START_MS, or whose run failed, is let go (letGo) and the next is made; when its end is not
+// computer is not up within its provider's start window, or whose run failed, is let go (letGo) and the next is made; when its end is not
 // seen, the walk stops there (computer_cleanup_unconfirmed), since it may still bring a computer up. The walk is its
 // runs and one record: its first attempt's run id is the walk's (minted here), each next attempt's run id is made from
 // it (attemptId), and every attempt carries the walk in its labels (WALK: the first's id, the providers in turn, how they
@@ -120,6 +120,8 @@ export interface ComputersDeps {
   /** The owner of run `runId`'s named volumes (volume-owner.ts): its workspace, null for none (the store's runs.workspace),
    *  undefined for no such run. */
   readonly runOwner: (runId: string) => Promise<VolumeOwner | undefined>;
+  /** Last public runner phase, read only if a claimed attempt times out. */
+  readonly startPhase?: (runId: string) => Promise<string | undefined>;
   /** Whether run `runId` is over, read from the store with no caller's scope (sweepWalks): undefined for no such run. A
    *  caller's own read answers another workspace's run 404, which is not a run gone. */
   readonly runOver: (runId: string) => Promise<boolean | undefined>;
@@ -130,7 +132,7 @@ export interface ComputersDeps {
    *  null while none is) with its GPUs (the store's computer intervals): what gpu_seconds is read from. */
   readonly intervals: (runId: string) => Promise<readonly { readonly startedAt: number; readonly endedAt: number | null; readonly gpuCount: number | null }[]>;
   /** How often a start and a release read the run while they wait, how long an attempt has to come up, a release to
-   *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, walkMsOf): a test's. */
+   *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, windowsOf): a test's. */
   readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number; readonly execKeepMs?: number };
 }
 
@@ -141,7 +143,7 @@ export type HeldAnswer = { status: number; body: Json; headers?: Record<string, 
  *  not offered. The clock never enters it. */
 export const MAX_AGE_DAYS = 14;
 const DAY_MS = 86_400_000;
-/** How long one attempt has to bring its computer up, and how many providers a start tries. */
+/** How long a provider without a start window has to bring its computer up, and how many providers a start tries. */
 export const START_MS = 90_000;
 export const MAX_TRIES = 3;
 /** How long a release waits for the hold to read released and its run to end. */
@@ -157,10 +159,21 @@ export const IMAGE_START_MS = START_MS + 1_200_000;
 export const WALK_MS = MAX_TRIES * (START_MS + END_MS) + 60_000;
 /** A whole start's deadline where it asked an image (its first run's WALK.image label): IMAGE_START_MS each try. */
 export const IMAGE_WALK_MS = MAX_TRIES * (IMAGE_START_MS + END_MS) + 60_000;
-/** One attempt's deadline for a walk of `needs` (IMAGE_START_MS where it asked an image), a test's where it says one. */
-const startMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">): number => deps.timing?.startMs ?? (needs.image === undefined ? START_MS : IMAGE_START_MS);
-/** A whole walk's deadline for `needs`, as WALK_MS is of START_MS; a test's where it says one. */
-const walkMsOf = (deps: ComputersDeps, needs: Pick<Needs, "image">): number => deps.timing?.walkMs ?? MAX_TRIES * (startMsOf(deps, needs) + END_MS) + 60_000;
+/** A start keeps the windows it was offered. A fallback can skip a pick, so look up each window
+ *  by provider in the original plan. Asking for an image still allows at least the image window. */
+export function windowsOf(labels: Record<string, unknown> | undefined, timing?: ComputersDeps["timing"]) {
+  const plan = String(labels?.[WALK.plan] ?? "").split(" ");
+  const saved = String(labels?.[WALK.windows] ?? "").split(" ").map(Number);
+  const image = labels?.[WALK.image] !== undefined;
+  const window = (provider: string): number => {
+    const ms = saved[plan.indexOf(provider)] || START_MS;
+    return timing?.startMs ?? (image ? Math.max(ms, IMAGE_START_MS) : ms);
+  };
+  // Keep the ordinary walk budget, adding only a slower pick's extra time.
+  const base = timing?.startMs ?? (image ? IMAGE_START_MS : START_MS);
+  const extra = plan.reduce((sum, id) => sum + Math.max(0, window(id) - base), 0);
+  return { window, walkMs: timing?.walkMs ?? MAX_TRIES * (base + END_MS) + 60_000 + extra };
+}
 
 /** The label every held computer's run carries, which the list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
@@ -168,7 +181,7 @@ export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as cons
  *  cheap, or named), and the needs a run's own read does not say (the region asked, the least isolation, the image asked,
  *  which an exact type's pinned image takes the place of on its run, and the size asked, as sizeAskOf writes it). Each
  *  attempt carries one more of its own, `sized`: the size its provider gives it (sizeJson), where one is known. */
-export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation", image: "agentrun.computer.image", size: "agentrun.computer.size", sized: "agentrun.computer.sized" } as const;
+export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", windows: "agentrun.computer.windows", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation", image: "agentrun.computer.image", size: "agentrun.computer.size", sized: "agentrun.computer.sized" } as const;
 /** The labels a start's own words put on every attempt of its walk: the caller's name for the computer (GET
  *  /computers/held?name= finds it by it), and its lifetime cap in seconds. */
 export const JOB = { name: "agentrun.computer.name", maxSeconds: "agentrun.computer.max_seconds", defaultSeconds: "agentrun.computer.default_seconds" } as const;
@@ -215,6 +228,7 @@ const MAX_MEMORY_GB = 8192;
 export type RunRead = {
   run_id: string;
   status: string;
+  claim?: object | null;
   created_at?: string;
   ended_at?: string | null;
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
@@ -1050,11 +1064,23 @@ function differs(run: RunRead, ask: StartAsk): string | undefined {
   return same ? undefined : `${computerWords(String(had.kind), String(had.provider), needs)}${job}`;
 }
 
-/** What came of a walk's attempt that is not its last: the next was made, so it failed (its run's error) or was let go
- *  for not coming up in time, and nothing of it was left. */
-function triedOf(run: RunRead, provider: string, startMs: number): Json {
-  if (run.status === "failed") return { provider, run_id: run.run_id, outcome: errorWords(run), ...(run.error?.code ? { code: run.error.code } : {}), ...(run.error?.details?.reason ? { reason: run.error.details.reason } : {}), left: "nothing" };
-  return { provider, run_id: run.run_id, outcome: `its computer was not up within ${startMs / 1000} s`, left: "nothing" };
+// Preserve the phase before cancellation clears the claim or the runner reports cleanup. The first
+// reader wins for this attempt, including when a later request continues the walk after a restart.
+const START_TIMEOUT_PREFIX = "computers.start-timeout.";
+const timedOut = (ms: number) => `its computer was not up within ${ms / 1000} s; let go`;
+
+async function timeoutOf(deps: ComputersDeps, run: RunRead, ms: number): Promise<string> {
+  const phase = run.claim === null ? "waiting for a runner claim"
+    : (await deps.startPhase?.(run.run_id).catch(() => undefined))?.trim().slice(0, 240) || "waiting for the runner to report the computer up";
+  const outcome = `${timedOut(ms)} (${phase})`;
+  const saved = await deps.walks.putIfAbsent(START_TIMEOUT_PREFIX + run.run_id, { outcome });
+  return (saved as { outcome: string }).outcome;
+}
+
+async function triedOf(deps: ComputersDeps, run: RunRead, provider: string, ms: number): Promise<Json> {
+  const saved = await deps.walks.get(START_TIMEOUT_PREFIX + run.run_id) as { outcome: string } | undefined;
+  if (saved) return { provider, run_id: run.run_id, outcome: saved.outcome, left: "nothing" };
+  return letGoOf(run, provider, timedOut(ms), "nothing");
 }
 
 // A plan can now visit the same provider twice with different hardware. Keep the request
@@ -1156,9 +1182,10 @@ export const runOverIn = (runs: Pick<Runs, "get">) => async (runId: string): Pro
  *  of the starts of the last two deadlines. A size file's write kept (sizeFileOnce) as old goes once its run has ended,
  *  as does a push's files_hash (computers-push.ts). Whether a run has ended is the store's (deps.runOver), never the
  *  caller's scoped read: these rows are every workspace's, and another workspace's run reads to a caller as none. */
-async function sweepWalks(deps: ComputersDeps): Promise<void> {
-  // Twice the longest a walk has: one that asked an image (IMAGE_START_MS each try).
-  const keep = 2 * walkMsOf(deps, { image: "" });
+async function sweepWalks(deps: ComputersDeps, providers: readonly ProviderEntry[]): Promise<void> {
+  // The longest walk gets the larger of the image and provider windows on every attempt.
+  const longest = deps.timing?.startMs ?? Math.max(IMAGE_START_MS, ...providers.map((entry) => entry.startMs ?? 0));
+  const keep = 2 * (deps.timing?.walkMs ?? MAX_TRIES * (longest + END_MS) + 60_000);
   const now = Date.now();
   // A run gone or over; a read refused another way says nothing of the run: kept for the next sweep.
   const gone = async (runId: string): Promise<boolean> => (await deps.runOver(runId).catch(() => false)) !== false;
@@ -1179,17 +1206,20 @@ async function sweepWalks(deps: ComputersDeps): Promise<void> {
   // The image a held computer's run started from (image-builds.ts keepStartedImage) is its answer's `image` while the
   // computer reads ended, a day after its end (ENDED_LISTED_MS). The run's end time is not read here, so the first sweep
   // that finds the run over marks the row `over`, and the row goes a day after that mark.
-  const started = await deps.walks.all({ prefix: STARTED_IMAGE_PREFIX });
-  await Promise.all(
-    started.filter((row) => now - row.updatedAt > keep).map(async (row) => {
-      const over = isObject(row.value as Json) ? (row.value as { over?: unknown }).over : undefined;
-      if (typeof over === "number") {
-        if (now - over > ENDED_LISTED_MS) await deps.walks.removeIf(row.key, row.value);
-      } else if (await gone(row.key.slice(STARTED_IMAGE_PREFIX.length))) {
-        await deps.walks.replaceIf(row.key, row.value, { ...(row.value as Json), over: now });
-      }
-    }),
-  );
+  // Keep the timeout reason for the same lifetime as the listed image.
+  for (const prefix of [STARTED_IMAGE_PREFIX, START_TIMEOUT_PREFIX]) {
+    const started = await deps.walks.all({ prefix });
+    await Promise.all(
+      started.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+        const over = isObject(row.value as Json) ? (row.value as { over?: unknown }).over : undefined;
+        if (typeof over === "number") {
+          if (now - over > ENDED_LISTED_MS) await deps.walks.removeIf(row.key, row.value);
+        } else if (await gone(row.key.slice(prefix.length))) {
+          await deps.walks.replaceIf(row.key, row.value, { ...(row.value as Json), over: now });
+        }
+      }),
+    );
+  }
   // A command's kept end goes EXEC_KEEP_MS after it was kept; one never kept, past the same age as a size file's, once
   // its computer's run has ended (nothing is left to read it from).
   const execs = await deps.walks.all({ prefix: EXEC_PREFIX });
@@ -1215,9 +1245,9 @@ async function sweepWalks(deps: ComputersDeps): Promise<void> {
 /** Whether walk `walk`'s limits.max_seconds passed (capAtOf): no computer of it is to come up after. */
 const capPassed = (walk: Walk): boolean => Date.now() >= (capAtOf(walk.first.labels) ?? Number.POSITIVE_INFINITY);
 
-/** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create, longer where it asked an image),
+/** Whether walk `walk` is past its deadline (windowsOf from its first attempt's create, longer where it asked an image),
  *  or past its cap (capPassed). */
-const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps, needsOf(walk.first)) || capPassed(walk);
+const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > windowsOf(walk.first.labels, deps.timing).walkMs || capPassed(walk);
 
 /** What words a step's refusal has, for `replay` (a retry under the start's key) or not. */
 function overWords(walk: Walk, replay: boolean) {
@@ -1251,7 +1281,7 @@ const letGoOf = (run: RunRead, provider: string, outcome: string, left: string):
  *  `replay`: the words of a retry under the start's key. */
 async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay: boolean): Promise<Step> {
   let walk = await walkOf(call, first);
-  const startMs = startMsOf(deps, needsOf(walk.first));
+  const { window } = windowsOf(walk.first.labels, deps.timing);
   const record = await recordOf(deps, first);
   // A different reader may have made a fallback while the last picks were being skipped. The check must
   // use a snapshot taken after the closing record, even when this reader started before the other one.
@@ -1262,7 +1292,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   const ahead = record !== undefined && record.at > k;
   const run = walk.attempts[k]!;
   const provider = walk.plan[k]!;
-  const tried = walk.attempts.slice(0, k).map((one, i) => triedOf(one, walk.plan[i]!, startMs));
+  const tried = await Promise.all(walk.attempts.slice(0, k).map((one, i) => triedOf(deps, one, walk.plan[i]!, window(walk.plan[i]!))));
   if (!ahead && isUp(run)) {
     // Up: the runs say so without the record (a later read finds the attempt up, or let go after it was).
     // Removing this exact record and committing exhaustion compete for the same decision. A loser must
@@ -1285,9 +1315,15 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   }
   const age = Date.now() - Date.parse(run.created_at ?? "");
   // Still coming up; or released and its end on its way, read again next step.
-  if (!over && (run.computer?.held?.state === "released" || !(age >= startMs))) return { state: "starting", provider, tried, runId: run.run_id };
-  // Done for, its provider the last: let go, and the walk over. No record is needed: nothing comes after it.
-  if (k + 1 >= walk.plan.length) return moveOn(call, deps, walk, k + 1, replay, record);
+  if (!over && (run.computer?.held?.state === "released" || !(age >= window(provider)))) return { state: "starting", provider, tried, runId: run.run_id };
+  if (k + 1 >= walk.plan.length) {
+    if (over) return moveOn(call, deps, walk, k + 1, replay, record);
+    // Commit the reason before cancelling. As with exhausted fallbacks, a concurrent ready
+    // reader can win the closing check. Otherwise a retry sees the timeout, not our cancellation.
+    const closing = [...tried, { provider, run_id: run.run_id, outcome: await timeoutOf(deps, run, window(provider)), left: "nothing" }];
+    await recordSet(deps, first, record, { at: k, closing });
+    return stepOf(call, deps, first, replay);
+  }
   // Done for. The record moves on first, so the attempt's end (the cancel that lets it go) is never read as the walk's:
   // a reader after this one, here or on a server after this one stopped, makes the next attempt this step would have.
   const now = await recordSet(deps, first, record, { at: k + 1 });
@@ -1302,14 +1338,16 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
  *  provider (none left: over, keeping a refusal if the remaining picks were skipped). A DELETE that stopped the walk while it was made, or its deadline passed
  *  meanwhile, lets it go at once. */
 async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number, replay: boolean, record: WalkRecord | undefined): Promise<Step> {
-  const startMs = startMsOf(deps, needsOf(walk.first));
+  const { window } = windowsOf(walk.first.labels, deps.timing);
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const first = walk.first.run_id;
   const done = walk.attempts[n - 1]!;
   const provider = walk.plan[n - 1]!;
   const words = overWords(walk, replay);
+  if (!isTerminalStatus(done.status)) await timeoutOf(deps, done, window(provider));
   const left = await letGo(call, done.run_id, pollMs);
-  const all = [...walk.attempts.slice(0, n - 1).map((one, i) => triedOf(one, walk.plan[i]!, startMs)), letGoOf(done, provider, `its computer was not up within ${startMs / 1000} s`, left)];
+  const all = await Promise.all(walk.attempts.slice(0, n).map((one, i) => triedOf(deps, one, walk.plan[i]!, window(walk.plan[i]!))));
+  all[n - 1] = { ...all[n - 1], left };
   // Not seen to end: the record stays on the next attempt, so a later read lets this one go again and goes on.
   if (left !== "nothing") return words.unconfirmed(done, provider, left, all);
   if (n >= walk.plan.length) {
@@ -1366,9 +1404,8 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
  *  deadline or its cap (its record removed here; ended_by expired for the cap). Each attempt not ended is let go (a DELETE's
  *  own work, again where it was cut short). An exhausted plan also drains a concurrent create before replaying its refusal. */
 async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late" | "exhausted", record?: WalkRecord): Promise<Step> {
-  const startMs = startMsOf(deps, needsOf(walk.first));
+  const { window, walkMs } = windowsOf(walk.first.labels, deps.timing);
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
-  const walkMs = walkMsOf(deps, needsOf(walk.first));
   const seconds = why === "late" && capPassed(walk) ? maxSecondsOf(walk.first.labels) : undefined;
   const words = overWords(walk, replay);
   const all: Json[] = [];
@@ -1376,7 +1413,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
     const provider = walk.plan[i]!;
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
     const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
-    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, outcome, left));
+    all.push(i < walk.attempts.length - 1 && left === "nothing" ? await triedOf(deps, run, provider, window(provider)) : letGoOf(run, provider, outcome, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
   if (record?.ended) return words.unavailable(record.ended);
@@ -1489,7 +1526,8 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const ceiling = deps.maxSeconds ?? DEFAULT_SECONDS;
   const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
-  await sweepWalks(deps);
+  const providers = await deps.providers();
+  await sweepWalks(deps, providers);
 
   // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made, so the
   // server's limit now (lowered since, say) does not refuse it: the walk keeps the deadline it was made with.
@@ -1527,7 +1565,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // Named: check the offer, a known session limit and the same workspace readiness as discovery. In a workspace
     // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
     // any other name its run would resolve on the server's own, refused before anything is made.
-    const entry = (await deps.providers()).find((one) => one.id === named);
+    const entry = providers.find((one) => one.id === named);
     if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const refusals: string[] = [];
     for (const needs of distinct) {
@@ -1547,11 +1585,13 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   }
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
-  if (ask.order && [...plan.join(" ")].length > MAX_LABEL_VALUE) throw invalid([issue("needs.gpu", "not_an_option", "This gpu list has too many matching providers. Pass fewer choices or name a provider.")]);
+  const windows = plan.map((id) => providers.find((entry) => entry.id === id)?.startMs ?? START_MS);
+  if (ask.order && ([...plan.join(" ")].length > MAX_LABEL_VALUE || windows.join(" ").length > MAX_LABEL_VALUE)) throw invalid([issue("needs.gpu", "not_an_option", "This gpu list has too many matching providers. Pass fewer choices or name a provider.")]);
   const sizeAsk = sizeAskOf(ask.needs);
   const labels: Record<string, string> = {
     ...(ask.order ? { [GPU_PLAN]: gpuPlanLabel(ask.order, candidates.map((one) => variants.indexOf(one.needs))) } : {}),
     [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: named === "auto" ? ask.prefer : "named",
+    ...(windows.some((ms) => ms !== START_MS) ? { [WALK.windows]: windows.join(" ") } : {}),
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
     // A spec by its built name (its digest's): the label holds a line, and needsOf reads the spec back off the run.
     ...(ask.needs.image === undefined ? {} : { [WALK.image]: callerImageKey(ask.needs.image) }), ...(sizeAsk === undefined ? {} : { [WALK.size]: sizeAsk }),
@@ -1560,7 +1600,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   };
   // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
   // A named provider this server has none of starts what was asked, and its run refuses it in its words.
-  const entry = (await deps.providers()).find((one) => one.id === plan[0]);
+  const entry = providers.find((one) => one.id === plan[0]);
   const initial = candidates[0]!.needs;
   const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, initial) : undefined;
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });

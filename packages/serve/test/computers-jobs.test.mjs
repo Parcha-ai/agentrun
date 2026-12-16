@@ -352,7 +352,8 @@ test("computers_start sends name and max_seconds as the route's name and limits.
   assert.deepEqual([sent[0].path, sent[0].query], ["/computers/held", { name: "job" }]);
 });
 
-test("computers_list says a start on its way as it says a computer up: its name, limits, age_s from its start and gpu_seconds 0", async () => {
+test("computers_list says a start on its way as it says a computer up: its name, limits, age_s from its start and gpu_seconds 0", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const created = new Date(Date.now() - 42_000).toISOString();
   const first = uuidv7({ at: Date.parse(created) });
   const labels = { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "modal", [JOB.name]: "job", [JOB.maxSeconds]: "90" };
@@ -366,5 +367,13 @@ test("computers_list says a start on its way as it says a computer up: its name,
   const [one] = listed;
   assert.deepEqual([one.id, one.state, one.name, one.limits, one.gpu_seconds], [first, "starting", "job", { max_seconds: 90 }, 0], JSON.stringify(one));
   assert.equal(Date.parse(one.expires_at), Date.parse(created) + 90_000);
-  assert.ok(one.age_s >= 42 && one.age_s <= 44, `age_s: ${one.age_s}`);
+  assert.equal(one.age_s, 42);
+  // A slow provider's recorded window keeps the same start visible past the default walk deadline.
+  delete labels[JOB.maxSeconds];
+  labels["agentrun.computer.windows"] = "900000";
+  t.mock.timers.tick(500_000);
+  const list = async () => (await computerTools().find((one) => one.name === "computers_list").run({}, context)).structuredContent.computers;
+  assert.equal((await list())[0]?.id, first);
+  t.mock.timers.tick(900_000);
+  assert.deepEqual(await list(), []);
 });
