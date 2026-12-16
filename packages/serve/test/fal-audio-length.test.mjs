@@ -162,6 +162,26 @@ test("a job held at the longest its OpenAPI takes, as its audio could not be rea
   assert.ok(!relight.words.startsWith("estimated:"), relight.words);
 });
 
+test("a measured 900 s audio and an unread one hold the same figures; only the unread one is estimated, and both name their units at the base rate, not as seconds", async () => {
+  const { falQuote } = await load();
+  const media = readers(900);
+  const price = { unit: "seconds", unitPrice: 0.05 };
+  const job = { image_url: IMAGE, resolution: "1080P" };
+  const measured = await falQuote(H3_LIPSYNC, { ...job, audio_url: VOICE }, price, { media, lengths: NO_RULES });
+  const unread = await falQuote(H3_LIPSYNC, { ...job, audio_url: MP4 }, price, { media, lengths: NO_RULES });
+  // The same figure either way ($0.16 a second × 901 s × 1.2 past 15 s, in units of the $0.05 base): the words, not the
+  // figure, say which one is a worst case.
+  const figures = ({ words, ...rest }) => rest;
+  assert.deepEqual(figures(unread), figures(measured));
+  assert.deepEqual([measured.usd, measured.units, measured.unit], [172.992, 3459.84, "seconds"]);
+  assert.ok(unread.words.startsWith("estimated: "), unread.words);
+  assert.ok(!measured.words.startsWith("estimated:"), measured.words);
+  for (const quote of [measured, unread]) {
+    assert.match(quote.words, /: 3459\.84 units at \$0\.05 \(get_pricing's rate per second\) at most \(\$0\.16 a second /, quote.words);
+    assert.doesNotMatch(quote.words, /per second × 3459\.84/, quote.words);
+  }
+});
+
 test("an audio off fal's media is not read on a server's own fal key: held at the longest, or refused where none is stated", async () => {
   const { falQuote } = await load();
   const read = [];
