@@ -851,6 +851,14 @@ export const SHAPE_REACH = 8_192;
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
  *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
+/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
+ *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
+ *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
+ *  before: a cut finds a private key's block by its line breaks. */
+export function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
+}
+
 export function headCut(cut: Redact, text: string, keep: number): string {
   const values = cut.heldValues?.();
   if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
