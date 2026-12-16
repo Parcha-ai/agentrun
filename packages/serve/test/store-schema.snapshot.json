@@ -4322,5 +4322,51 @@
       }
     },
     "triggers": []
+  },
+  "usage_cuts": {
+    "columns": {
+      "body": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "sequence": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      }
+    },
+    "primaryKey": [
+      "run_id",
+      "sequence"
+    ],
+    "unique": [],
+    "foreignKeys": [
+      {
+        "columns": [
+          "run_id"
+        ],
+        "table": "runs",
+        "references": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE"
+      }
+    ],
+    "checks": [
+      "json_valid ( body )",
+      "sequence >= 0"
+    ],
+    "indexes": {},
+    "triggers": []
   }
 }

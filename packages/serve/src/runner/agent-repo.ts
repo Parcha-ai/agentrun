@@ -1,8 +1,10 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agent is the project. A pane mounts its agent's workspace
 // (workspace/paths.ts agentWorkspaceKey), the one folder every pane of the agent works in, and the agent's repository
 // lives at its root. This module is the server's half of that repository: its clone, made once, and every push out of
-// it. The agent never holds a GitHub token: both are the server's own git, reached through pr-checkout.ts's machinery
-// (GIT_CALLS, checkoutEnv, the header on stdin, the redactor's tail).
+// it. The agent holds no GitHub token of the server's: both are the server's own git, reached through pr-checkout.ts's
+// machinery (GIT_CALLS, checkoutEnv, the header on stdin, the redactor's tail). The one exception is a run whose operator
+// opted in (RunCreate `github: "operator"`, operator-github.ts): its own shell commands are handed the token its operator
+// mints for it, in each command's environment alone, never the App's.
 //
 // The clone (cloneAgentRepo), at a pane's claim, only when the workspace has no .git: a .git already there (the agent's
 // own, an earlier pane's clone) means nothing is done. Nor does it ever write over the workspace's own work: a path the

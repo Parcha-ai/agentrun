@@ -521,6 +521,14 @@ export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEX
  *  open to a table an earlier build of this version made; a runner of this build waits for the server that adds it. */
 export const RUN_ATTEMPTS_VERSION = "ALTER TABLE run_attempts ADD COLUMN version TEXT";
 
+/** Trusted cumulative usage only. A purge keeps these rows with the run tombstone. */
+export const USAGE_CUTS = `CREATE TABLE IF NOT EXISTS usage_cuts (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  body TEXT NOT NULL CHECK (json_valid(body)),
+  PRIMARY KEY (run_id, sequence)
+) STRICT`;
+
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the
  *  revision that ran it, why it was not served alone, the job's own $ and its rounds' look-back, and whether its cost is
@@ -1102,6 +1110,7 @@ export const STORE_DDL: readonly string[] = [
   COMPUTER_OWED,
   ...COMPUTER_LEASES,
   RUN_ATTEMPTS,
+  USAGE_CUTS,
   LEARNING_LEDGER,
   LEARNING_LEDGER_AGENT,
   LEARNING_LEDGER_BY_HAND,

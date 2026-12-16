@@ -14,9 +14,10 @@ import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
-import type { Store } from "../store/store.js";
+import { StoreLaunchMissing, type Store } from "../store/store.js";
+import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
-import { ID } from "../validate.js";
+import { ID, isObject } from "../validate.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
 
@@ -102,17 +103,30 @@ export function runReadRoutes({
     }
   };
 
-  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean) {
+  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
+    let host_scope: HostScope | undefined;
+    if (trusted) {
+      const row = await readSources.store.runs.launch(id).catch(error => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      if (isObject(row?.body) && row.body.host_scope !== undefined) {
+        host_scope = hostScopeOf(row.body.host_scope);
+        if (!host_scope) throw new ApiError("unavailable", "The stored host scope is invalid.", { details: { reason: "invalid_host_scope" } });
+      }
+    }
     if (ended) {
-      return sendJson(res, 200, await keptAnswers.read(id, `run ${origin}`, async (from) => {
+      const kept = await keptAnswers.read(id, `run ${origin}`, async (from) => {
         const run = await runRead(id, origin, from);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
         return { body: run, final: run.poll_after_ms === 0 };
-      }));
+      });
+      // The kept bytes are shared with delegated callers. Add scope only to this response.
+      return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
     }
     const run = await runRead(id, origin);
     if (!run) throw new ApiError("not_found", `no run ${id}`);
-    return send(res, 200, run);
+    return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 
   async function getRunGraph(res: ServerResponse, id: string) {
