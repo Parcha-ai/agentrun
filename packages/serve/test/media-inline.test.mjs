@@ -161,3 +161,23 @@ async function paidRun(t, withModel) {
   assert.equal(steps.length, routes.length);
   assert.equal(new Set(steps).size, routes.length);
 }
+
+test("the host can scope two media runs independently of their shared definition", async (t) => {
+  withEnv(t, { AGENTRUN_TOOL_ADMISSION_V1: "1" });
+  const { inFirst, store } = await ready(t);
+  const scope = { source: "example", kind: "session", id: "media-one", version: "1" };
+  const one = { ...make(), host_scope: scope };
+  const two = { ...make(), host_scope: { ...scope, id: "media-two" } };
+  await answered(inFirst("POST", path, one, { ...key, "agentrun-caller": "reader" }), 403);
+  const rewritten = { ...one, host_scope: { ...scope, id: one.model_key } };
+  const refused = await answered(inFirst("POST", path, rewritten, { "idempotency-key": "rewritten" }), 422);
+  assert.ok(refused.body.error.fields.some(({ field }) => field === "host_scope"));
+  const firstRun = await answered(inFirst("POST", path, one, key), 202);
+  const secondRun = await answered(inFirst("POST", path, two, { "idempotency-key": "second" }), 202);
+  assert.equal(firstRun.body.agent_id, secondRun.body.agent_id);
+  for (const body of [one, two]) {
+    assert.deepEqual((await store.runs.launch(body.run_id)).body.host_scope, body.host_scope);
+  }
+  await answered(inFirst("POST", path, { ...one, host_scope: two.host_scope }, key), 409);
+  assert.equal((await answered(inFirst("POST", path, {}, replay), 202)).body.run_id, one.run_id);
+});
