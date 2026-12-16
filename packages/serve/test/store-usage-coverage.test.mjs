@@ -6,8 +6,8 @@ import { liveUsageOverStore } from "../dist/run-usage.js";
 const iso = ms => new Date(ms).toISOString();
 const runId = "run-1";
 const hostScope = { source: "example", kind: "session", id: "a-01", version: "01" };
-async function fixture(t, ended = false) {
-  const { store, file } = await storeOn(t);
+async function fixture(t, ended = false, meters = []) {
+  const { store, file, clock } = await storeOn(t);
   await agentWithRevision(store);
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     input: {}, title: "Example", place: { mode: "runner" }, host_scope: hostScope, features: { live_usage_v1: true },
@@ -23,11 +23,72 @@ async function fixture(t, ended = false) {
   const proof = { ...base, hostScope, revision: 1, coveredIds: [], unmatched: [] };
   for (const [i, source] of ["journal", "browser_time", "compute_time"].entries()) {
     const sample = { ...base, revision: i + 1, source, lines: [] };
-    if (!i) await usage.recordSource({ ...sample, unmatched: [] });
+    if (!i) await usage.recordSource({ ...sample, lines: meters.map(m => measured(turnId, m)), unmatched: [] });
     else await usage.recordTimeSample(sample);
   }
-  return { store, file, usage, proof, read: (now = T0) => liveUsageOverStore(store, runId, now) };
+  return { store, file, clock, usage, proof, read: (now = T0) => liveUsageOverStore(store, runId, now) };
 }
+
+function measured(turnId, meter = "tools") {
+  return { sourceLineId: meter, turnId, meter, provider: "example", model: null, charged_by: "example",
+    unit: "call", quantity: "1", basis: "reported", billable: true, attempt: 1, providerMicros: 20 };
+}
+function booking(turnId, coveredId, journalRevision, meter = "tools") {
+  return { coveredId, journalRevision, sourceLineId: meter, turnId, providerMicros: 20 };
+}
+
+test("an adapter cannot cover a paid call ahead of the measured journal group", async t => {
+  const { usage, proof, read } = await fixture(t);
+  const { turnId } = proof;
+  const hold = { turnId, meter: "tools", callId: "one", provider: "example", charged_by: "example", reservedProviderMicros: 30 };
+  await usage.reportCoverage("gateway", proof);
+  await usage.reportCoverage("tools", { ...proof, unmatched: [hold] });
+  const paid = { ...proof, revision: 2, coveredIds: ["one"], bookings: [booking(turnId, "one", 1)] };
+  await assert.rejects(usage.reportCoverage("tools", paid), { name: "UsageCutUnavailable" });
+  assert.deepEqual((await read()).pending_call_ids, ["one"]);
+  assert.deepEqual((await read()).covered_call_ids, []);
+  await usage.recordSource({ ...proof, revision: 6, source: "journal", lines: [measured(turnId)] });
+  await assert.rejects(usage.reportCoverage("tools", paid));
+  const match = booking(turnId, "one", 6);
+  for (const bookings of [[], [{ ...match, providerMicros: 19 }], [{ ...match, coveredId: "other" }]]) {
+    await assert.rejects(usage.reportCoverage("tools", { ...paid, bookings }));
+  }
+  await usage.reportCoverage("tools", { ...paid, bookings: [match] });
+  const cut = await read();
+  assert.deepEqual(cut.covered_call_ids, ["one"]);
+  assert.deepEqual(cut.lines.map(l => l.provider_micros), [20]);
+});
+
+test("an adapter racing the end sample cannot make delivery retire a stale journal", async t => {
+  const { store, usage, clock, proof } = await fixture(t);
+  const { usageDelivery } = await import("../dist/usage-coverage.js");
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  clock.now += 1000;
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const write = usage.recordSource, wakes = [];
+  let attempts = 0;
+  usage.recordSource = async sample => {
+    if (++attempts === 1) await usage.reportCoverage("tools", { ...proof, claimEpoch: sample.claimEpoch,
+      observedThrough: sample.observedThrough });
+    return write(sample);
+  };
+  const delivery = usageDelivery(store, async notice => { wakes.push(notice.sequence); });
+  await delivery.scan(clock.now);
+  assert.equal(attempts, 2);
+  assert.deepEqual(wakes, [5]);
+  assert.equal((await usage.latest(runId, clock.now)).coverage.find(c => c.source === "journal").observed_through, iso(clock.now));
+});
+
+test("a same-millisecond adapter write cannot certify a pre-end journal", async t => {
+  const { store, usage, proof, read } = await fixture(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const claimEpoch = (await store.runs.get(runId)).epoch;
+  for (const owner of ["tools", "gateway"]) await usage.reportCoverage(owner, { ...proof, claimEpoch });
+  assert.equal((await read()).final, false);
+  await usage.recordSource({ ...proof, claimEpoch, source: "journal", revision: 6, lines: [] });
+  assert.equal((await read()).final, true);
+});
 
 test("only exact, scoped producer checkpoints cover operations, including a certified empty source", async t => {
   const { usage, proof, read } = await fixture(t);
@@ -44,12 +105,13 @@ test("only exact, scoped producer checkpoints cover operations, including a cert
   assert.deepEqual(zero.covered_call_ids, []);
   assert.deepEqual(zero.covered_gateway_request_ids, []);
   await assert.rejects(usage.reportCoverage("gateway", { ...proof, coveredIds: ["changed"] }), /conflict/);
-  const next = { ...proof, revision: 2, coveredIds: ["request"], validUntil: iso(T0 + 1000) };
+  await usage.recordSource({ ...proof, revision: 6, source: "journal", lines: [measured(proof.turnId, "tokens")] });
+  const next = { ...proof, revision: 2, bookings: [booking(proof.turnId, "request", 6, "tokens")], coveredIds: ["request"], validUntil: iso(T0 + 1000) };
   await usage.reportCoverage("gateway", next);
   assert.equal(await usage.reportCoverage("gateway", proof), "stale");
-  assert.equal(await usage.reportCoverage("gateway", { ...next, revision: 3, claimEpoch: 100 }), "stale");
+  assert.equal(await usage.reportCoverage("gateway", { ...next, revision: 3, bookings: [], claimEpoch: 100 }), "stale");
   assert.deepEqual((await read()).covered_gateway_request_ids, ["request"]);
-  assert.equal((await usage.cut(runId, 6)).validUntil, next.validUntil);
+  assert.equal((await usage.cut(runId, 7)).validUntil, next.validUntil);
   const stale = await read(T0 + 1000);
   assert.equal(stale.complete, false);
   assert.deepEqual(stale.missing_sources, ["gateway"]);
@@ -57,9 +119,9 @@ test("only exact, scoped producer checkpoints cover operations, including a cert
 });
 
 test("a gap retains the bound and an equal amount or unrelated ID cannot clear it", async t => {
-  const { usage, proof, read } = await fixture(t);
+  const { usage, proof, read } = await fixture(t, false, ["tokens", "tools"]);
   const hold = { turnId: proof.turnId, meter: "tools", callId: "one", provider: "example", charged_by: "example", reservedProviderMicros: 20 };
-  await usage.reportCoverage("gateway", { ...proof, coveredIds: ["one"] });
+  await usage.reportCoverage("gateway", { ...proof, coveredIds: ["one"], bookings: [booking(proof.turnId, "one", 1, "tokens")] });
   await usage.reportCoverage("tools", { ...proof, unmatched: [hold] });
   assert.deepEqual((await read()).pending_call_ids, ["one"]);
   await usage.reportCoverage("tools", { ...proof, revision: 2, complete: false });
@@ -71,7 +133,7 @@ test("a gap retains the bound and an equal amount or unrelated ID cannot clear i
   await assert.rejects(usage.reportCoverage("tools", update));
   await assert.rejects(usage.reportCoverage("tools", { ...update, unmatched: [{ ...hold, callId: "two" }] }));
   await assert.rejects(usage.reportCoverage("tools", { ...update, coveredIds: ["one", "one"] }));
-  await usage.reportCoverage("tools", { ...update, coveredIds: ["one"] });
+  await usage.reportCoverage("tools", { ...update, coveredIds: ["one"], bookings: [booking(proof.turnId, "one", 1)] });
   const complete = await read();
   assert.equal(complete.complete, true);
   assert.deepEqual(complete.pending_call_ids, []);
@@ -81,13 +143,14 @@ test("a gap retains the bound and an equal amount or unrelated ID cannot clear i
 });
 
 test("a closed checkpoint survives expiry, purge and a late correction without reopening execution", async t => {
-  const { usage, store, proof, read } = await fixture(t, true);
+  const { usage, store, proof, read } = await fixture(t, true, ["tokens"]);
   await usage.reportCoverage("tools", proof);
   await usage.reportCoverage("gateway", proof);
   const final = await read(T0 + 90000);
   assert.equal(final.final, true);
   await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
-  const correction = { ...proof, revision: 2, coveredIds: ["late"], observedThrough: iso(T0 + 90000) };
+  const correction = { ...proof, revision: 2, coveredIds: ["late"], observedThrough: iso(T0 + 90000),
+    bookings: [booking(proof.turnId, "late", 1, "tokens")] };
   await usage.reportCoverage("gateway", correction);
   const revised = await read(T0 + 120000);
   assert.equal(revised.final, true);
@@ -124,7 +187,8 @@ test("a receipt correction replaces one archived line without adding a second am
     charged_by: "example", unit: "call", quantity: "1", basis: "reported", billable: true, attempt: 1, providerMicros: 20 };
   const { hostScope: _, coveredIds: __, ...base } = proof;
   await usage.recordSource({ ...base, revision: 4, source: "journal", lines: [line] });
-  await usage.reportCoverage("tools", { ...proof, coveredIds: ["one"] });
+  await usage.reportCoverage("tools", { ...proof, coveredIds: ["one"],
+    bookings: [{ ...booking(proof.turnId, "one", 4), sourceLineId: "line" }] });
   await usage.reportCoverage("gateway", proof);
   const before = await read();
   assert.equal(before.final, true);

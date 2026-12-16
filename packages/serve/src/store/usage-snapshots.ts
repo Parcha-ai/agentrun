@@ -133,9 +133,13 @@ type Correction = Pick<UsageCutLine, "turnId" | "sourceLineId"> & {
 export type CoverageReport = Omit<UsageSourceSample, "source" | "lines"> & {
   readonly hostScope: HostScope;
   readonly coveredIds: readonly string[];
+  /** For each new ID, attest the exact journal revision and cumulative group total
+   * that includes its booking. A timestamp or a coincident amount alone is insufficient. */
+  readonly bookings?: readonly Booking[];
   readonly corrections?: readonly Correction[];
 };
-type Proof = { revision: number; digest: string; ids: readonly string[]; corrections: Correction[] };
+type Booking = Correction & { readonly journalRevision: number };
+type Proof = { bookings: Booking[]; revision: number; digest: string; ids: readonly string[]; corrections: Correction[] };
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
@@ -288,10 +292,13 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
       new Set(cut.unmatched.map(u => JSON.stringify([u.turnId, u.callId]))).size !== cut.unmatched.length) {
     throw new Error("Usage evidence has duplicate or unknown attribution.");
   }
-  value.completedTurn = run.ended_at === null ? undefined : run.epoch + "." + run.ended_at;
+  // Only a journal read taken after the end can certify its epoch, even if the
+  // last running sample has the same millisecond timestamp as the end.
+  if (run.ended_at === null) delete value.completedTurn;
+  else if (source === "journal") value.completedTurn = run.epoch + "." + run.ended_at;
   // A closed interval remains authoritative for later receipt corrections. Never renew the
   // individual deadlines or carry this exception into a new turn.
-  value.closed = run.ended_at !== null && cut.complete && Date.parse(cut.observedThrough) >= run.ended_at &&
+  value.closed = run.ended_at !== null && value.completedTurn === run.epoch + "." + run.ended_at && cut.complete && Date.parse(cut.observedThrough) >= run.ended_at &&
     !cut.unmatched.length && !cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null));
   await save(tx, value);
   return "stored";
@@ -364,18 +371,35 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
   // Measurements belong to the journal and time producers. An ID attests replacement
   // at the host and contributes no second amount. A gap cannot advance the covered set.
   const ids = complete ? coveredIds : prior?.proof?.ids ?? [];
+  const bookings = new Map(prior?.proof?.bookings?.map(b => [b.coveredId, b]));
+  const journal = value.evidence.journal;
+  const lines = new Map(journal?.lines.map(line => [identity(line), line]));
+  const holds = new Map(prior?.unmatched.map(item => [item.callId, item]));
+  for (const booking of report.bookings ?? []) {
+    const line = lines.get(identity(booking));
+    const hold = holds.get(booking.coveredId);
+    if (!complete || !covered.has(booking.coveredId) || bookings.has(booking.coveredId) ||
+        !journal?.complete || journal.revision !== booking.journalRevision ||
+        (!value.closed && Date.parse(journal.observedThrough) < Date.parse(observedThrough)) ||
+        !line?.billable || line.meter !== (owner === "tools" ? "tools" : "tokens") ||
+        line.providerMicros === null || line.providerMicros !== booking.providerMicros ||
+        (hold && hold.turnId !== line.turnId)) throw new UsageCutUnavailable(runId);
+    bookings.set(booking.coveredId, booking);
+  }
+  if (ids.some(id => !bookings.has(id))) throw new UsageCutUnavailable(runId);
   const corrections = new Map(prior?.proof?.corrections.map(c => [identity(c), c]));
   if (report.corrections?.length) {
     // Live corrections enter through the original journal. Once it is erased, only
     // authenticated receipts for an exact archived group can replace its figure.
     const row = await tx.get<{ purged_at: number | null }>("SELECT purged_at FROM runs WHERE id = ?", runId);
     if (!complete || row?.purged_at == null) throw new UsageCutUnavailable(runId);
-    const lines = new Map(value.evidence.journal?.lines.map(line => [identity(line), line]));
+
     const changed = new Set<string>();
     for (const correction of report.corrections) {
       const key = identity(correction);
       const line = lines.get(key);
-      if (changed.has(key) || !line?.billable || line.meter !== (owner === "tools" ? "tools" : "tokens") ||
+      const booking = bookings.get(correction.coveredId);
+      if (!booking || identity(booking) !== key || changed.has(key) || !line?.billable || line.meter !== (owner === "tools" ? "tools" : "tokens") ||
           !covered.has(correction.coveredId) || !prior?.proof?.ids.includes(correction.coveredId) ||
           correction.providerMicros == null || !amount(correction.providerMicros)) {
         throw new Error("Invalid archived usage correction.");
@@ -385,7 +409,7 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
     }
   }
   return recordSample(tx, { runId, turnId, claimEpoch, source: owner, revision: value.head.sequence + 1,
-    observedThrough, validUntil, complete, unmatched, lines: prior?.lines ?? [] }, { revision, digest, ids, corrections: [...corrections.values()] });
+    observedThrough, validUntil, complete, unmatched, lines: prior?.lines ?? [] }, { revision, digest, ids, bookings: [...bookings.values()], corrections: [...corrections.values()] });
 }
 
 export function usageSnapshots(db: StoreConnection) {

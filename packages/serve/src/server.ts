@@ -4212,6 +4212,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       authFailed(`/v2${path}`, req.headers.authorization === undefined ? "no_credential" : "wrong_token");
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
     }
+    // An authenticated person must get the same refusal for every run, before even the workspace lookup.
+    if (found.name === "getLiveRunUsage" && !byHost(req)) {
+      throw new ApiError("forbidden", "Live usage requires a server token without AgentRun-Caller.");
+    }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
     // A read past what the server can serve now is refused here, its credential checked and nothing of it read
     // (load-shed.ts). Every other method goes on.
@@ -4230,7 +4234,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // The live read uses the retained cut even after purge. Never share a cached answer.
     if (found.name === "getLiveRunUsage") {
-      if (!byHost(req)) throw new ApiError("forbidden", "Live usage requires a server token without AgentRun-Caller.");
       const usage = ID.test(id) && await servedLiveUsage({ serverSecrets, signIns, sealKey }, store, id);
       if (!usage) throw new ApiError("not_found", `no run ${id}`);
       res.setHeader("cache-control", "no-store");

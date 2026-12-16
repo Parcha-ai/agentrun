@@ -258,6 +258,20 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
 });
 
+test("delegated live usage is refused before looking up a run in any workspace", async t => {
+  const server = await scopedServer(t);
+  const { run } = await seedW1(server);
+  const headers = { "agentrun-caller": "reader", "x-request-id": "live-delegated" };
+  const get = (read, id) => read(server, "GET", `/v2/runs/${id}/usage/live`, { headers });
+  const missing = await get(inW2, missingLike(run));
+  assert.equal(missing.status, 403, missing.text);
+  for (const read of [inW1, inW2]) {
+    const actual = await get(read, run);
+    assert.equal(actual.status, 403, actual.text);
+    assert.equal(actual.text, missing.text);
+  }
+});
+
 test("a scoped request reads another workspace's row as a missing one, the same 404 to the byte, its lists hold its own rows alone, and its writes are its own", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   const w1 = { ...(await seedW1(server)), file: await reserved(inW1, server, "notes.md") };

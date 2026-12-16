@@ -454,6 +454,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       // signing out), and the server's own token 409 key_set_by_server, below.
       else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       else if (route.name === "createMediaRun") assert.equal(res.status, 403, "Only a backend in a workspace can start a media program.");
+      // Live usage is operator-only. Only the server token reaches the lookup for this missing run.
+      else if (route.name === "getLiveRunUsage") assert.equal(res.status, headers.cookie ? 403 : 404, res.text);
       // A fal job's price is the operator's (fal-quote.ts): the server's own token alone, never the console's session.
       else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // So is a script whose calls its backend answers (remote-script.ts): the server's own token alone.

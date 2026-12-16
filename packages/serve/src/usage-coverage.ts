@@ -45,21 +45,29 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
     const busy = active.get(id);
     if (busy) return busy;
     const done = (async () => {
-      const { live, coverage, completedTurn } = await store.usageSnapshots.latest(id, now);
-      if (signal.aborted) return;
-      if (!live) { idle.set(id, -1); return; }
-      const run = await store.runs.get(id);
-      if (!run) return;
-      const journal = coverage.find(part => part.source === "journal");
-      // A closed journal does not need a heartbeat. In particular, a retry of the wake
-      // must not increment the sequence or make an old measurement look fresh.
-      if (run.purgedAt === null && (!journal || run.endedAt === null ||
-          completedTurn !== run.epoch + "." + run.endedAt || Date.parse(journal.observed_through) < run.endedAt)) {
-        const sample = await usageJournalSample(store, id, now);
-        if (sample && !signal.aborted) await store.usageSnapshots.recordSource(sample);
+      // A racing adapter advances the sequence even when its checkpoint says
+      // nothing about the journal. Observe again before sending or retiring the run.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { live, coverage, completedTurn } = await store.usageSnapshots.latest(id, now);
+        if (signal.aborted) return;
+        if (!live) { idle.set(id, -1); return; }
+        const run = await store.runs.get(id);
+        if (!run) return;
+        const journal = coverage.find(part => part.source === "journal");
+        const closed = run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt &&
+          journal && Date.parse(journal.observed_through) >= run.endedAt;
+        let measured = false;
+        if (run.purgedAt === null && !closed) {
+          const sample = await usageJournalSample(store, id, now);
+          if (!sample || signal.aborted) return;
+          if (await store.usageSnapshots.recordSource(sample) === "stale") continue;
+          measured = sample.complete && run.endedAt !== null && Date.parse(sample.observedThrough) >= run.endedAt;
+        }
+        await deliver(id, now);
+        if ((closed || measured || run.purgedAt !== null) && sent.has(id)) idle.set(id, sent.get(id)!);
+        return;
       }
-      await deliver(id, now);
-      if (run.endedAt !== null && sent.has(id)) idle.set(id, sent.get(id)!);
+      throw new Error("Journal refresh lost the usage revision. Retry on the next scan.");
     })().finally(() => active.delete(id));
     active.set(id, done);
     return done;
@@ -84,10 +92,15 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
 
 export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal: AbortSignal, failed: () => void) {
   const delivery = usageDelivery(store, adapters.usageChanged, signal);
+  const notify = async (id: string) => {
+    const run = await store.runs.get(id);
+    if (run?.endedAt != null) await delivery.refresh(id, Date.now());
+    else await delivery.deliver(id, Date.now());
+  };
   const receive = (owner: CoverageOwner): Receive => async report => {
     signal.throwIfAborted();
     const result = await store.usageSnapshots.reportCoverage(owner, report);
-    if (result === "stored") void delivery.deliver(report.runId, Date.now()).catch(failed);
+    if (result === "stored") void notify(report.runId).catch(failed);
     return result;
   };
   adapters.tools(receive("tools"), signal);
@@ -101,7 +114,7 @@ export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal
   };
   const unwatch = watchUsage(store.where, (id, journal) => {
     if (journal) changed(id);
-    else void delivery.deliver(id, Date.now()).catch(failed);
+    else void notify(id).catch(failed);
   });
   const timer = setInterval(tick, 5000);
   timer.unref();

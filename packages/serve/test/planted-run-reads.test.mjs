@@ -160,6 +160,26 @@ async function handed(data, runId, agentId, pointer, sealKey) {
   }
 }
 
+test("a negotiated live usage read cuts planted values from the measured lines it serves", async t => {
+  const plant = plantedValue("live");
+  withEnv(t, { OPENAI_API_KEY: plant }, ["OPENAI_API_KEY"]);
+  const { store, port, token } = await serve(t, { runner: false });
+  const id = "measured";
+  await store.agents.create({ id: "a", name: "Example" }, { id: "v", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id, agentId: "a", revisionId: "v" }, { body: { input: {}, title: "Example", place: { mode: "runner" },
+    host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features: { live_usage_v1: true } } });
+  const { turnId } = await store.usageSnapshots.head(id);
+  await store.usageSnapshots.recordSource({ runId: id, turnId, claimEpoch: 0, revision: 1, source: "journal",
+    observedThrough: new Date().toISOString(), complete: true, unmatched: [], lines: [{ turnId, sourceLineId: "example",
+      meter: "tools", model: plant, charged_by: plant, provider: plant, quantity: "1", unit: "call", attempt: 1,
+      basis: "reported", providerMicros: 20, billable: true }] });
+  const [path] = RUN_READS.getLiveRunUsage({ id });
+  const shown = await get(port, token, path);
+  assert.equal(shown.status, 200);
+  assert.deepEqual(JSON.parse(shown.body).lines.map(line => line.provider_micros), [20]);
+  assert.deepEqual(findPlanted([{ where: path, text: shown.text }], [plant]), []);
+});
+
 test("a scoped CLI run read serves learning with planted secrets cut, and refuses an unreadable sign-in", { timeout: 120_000 }, async (t) => {
   const fixture = await nativeFixture(t), seal = randomBytes(32);
   withEnv(t, { ...Object.fromEntries(["PATH", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NATIVE_TEST_LOG"].map((key) => [key, fixture.env[key]])), AGENTRUN_SEAL_KEY: seal.toString("base64") });
