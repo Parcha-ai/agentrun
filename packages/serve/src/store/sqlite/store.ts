@@ -15,7 +15,10 @@ import { commandMove, remoteCommandOf } from "../../native/remote-command-state.
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
-import { commitReceipt, messageScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
+import { randomUUID } from "node:crypto";
+import { consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
+import { TurnConflict } from "../store.js";
+import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1058,7 +1061,7 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM idempotency WHERE scope = ?", messageScope(runId));
+  await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
@@ -2337,7 +2340,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing, turn } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2353,19 +2356,37 @@ class SqliteStore implements Store, LeaseStore {
           // legacy callers that can race a guarded send during a rolling deploy.
           await lockCommandsOf(tx, runId);
           if (receipt) await reserveReceipt(tx, receipt, now);
+          await d.lockRow(tx, "runs", "id", runId, "update");
+          const head = await readUsageHead(tx, runId);
+          if (head?.turnBudgetV1 || turn) {
+            if (!head?.turnBudgetV1 || head.turnId !== turn?.expectedTurnId || !receipt ||
+                receipt.scope !== turnScope(runId) || receipt.lifetimeMs !== null || firing ||
+                kind !== "steer" || epoch === undefined || endedAt === undefined) throw new TurnConflict();
+          }
+          let acknowledgement;
+          if (turn && epoch !== undefined && endedAt !== undefined) {
+            if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended' AND epoch = ? AND ended_at = ? AND purged_at IS NULL", runId, epoch, endedAt)) {
+              throw new TurnConflict();
+            }
+            const advanced = await consumeUsageEndCut(tx, {
+              runId, turnId: turn.expectedTurnId, completedTurn: `${epoch}.${endedAt}`, nextTurnId: randomUUID(),
+            });
+            const cut = await readUsageCut(tx, runId, advanced.sequence);
+            acknowledgement = turn.acknowledge(cut);
+          }
           const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
-          if (receipt) await commitReceipt(tx, receipt, Number(row!.id), now);
+          if (receipt) await commitReceipt(tx, acknowledgement ? { ...receipt, answer: acknowledgement } : receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
             await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
-          return commandOf(row!);
+          return { ...commandOf(row!), ...(acknowledgement ? { acknowledgement } : {}) };
         }, { full: true });
         wakeCommands(this.where, { runId, what: "written" });
         return command;

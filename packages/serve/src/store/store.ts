@@ -493,6 +493,12 @@ export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Ar
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
 }
+export interface TurnReopen {
+  readonly expectedTurnId: string;
+  readonly acknowledge: (cut: import("./usage-snapshots.js").PinnedUsageCut) => CommandReceipt["answer"];
+}
+export class TurnConflict extends Error {}
+
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
@@ -1556,7 +1562,7 @@ export interface Runs {
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring }): Promise<Command>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a

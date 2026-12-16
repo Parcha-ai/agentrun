@@ -15,6 +15,8 @@ import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
+import { UsageCutUnavailable } from "../store/usage-snapshots.js";
+import { turnBudget, usageUnavailable } from "../turn-budget.js";
 import { hostScopeOf } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
@@ -113,9 +115,22 @@ export function runReadRoutes({
         const host_scope = hostScopeOf(row.body.host_scope);
         if (!host_scope) throw new ApiError("unavailable", "The stored host scope is invalid.", { details: { reason: "invalid_host_scope" } });
         // Kept answers are shared with delegated callers. Attach the reference only to this response.
-        const run = await runRead(id, origin);
-        if (!run) throw new ApiError("not_found", `no run ${id}`);
-        return send(res, 200, { ...run, host_scope });
+        const usage = readSources.store.usageSnapshots;
+        try {
+          const head = await usage.head(id);
+          const run = await runRead(id, origin);
+          if (!run) throw new ApiError("not_found", `no run ${id}`);
+          if (!head?.turnBudgetV1) return send(res, 200, { ...run, host_scope });
+          const cut = await usage.cut(id, head.sequence);
+          const cost = run.cost as { cap_usd: number | null; limits?: unknown };
+          const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+          const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
+          if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
+          return send(res, 200, { ...run, ...budget });
+        } catch (error) {
+          if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+          throw error;
+        }
       }
     }
     if (ended) {

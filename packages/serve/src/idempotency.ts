@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
-import { AlreadyCommitted, messageScope, type MutationKey, type MutationResult } from "./store/mutation-receipt.js";
+import { AlreadyCommitted, messageScope, turnScope, type MutationKey, type MutationResult } from "./store/mutation-receipt.js";
 import type { RunOrigin } from "./agent-rows.js";
 import { ApiError } from "./errors.js";
 import { idempotencyMismatch as mismatch, RUN_ID_RESERVATION_STALE_MS } from "./runs-over-store.js";
@@ -234,10 +234,12 @@ export function createIdempotency({
   async function keyedMessage(
     store: Pick<Store, "mutationReceipt" | "fenceMessage">, req: IncomingMessage, runId: string, body: Json, hosted: boolean,
     write: (key?: MutationKey) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>,
+    turnAction?: "message" | "raise" | "resume",
   ) {
     const path = `/runs/${runId}/messages`;
     const key = keyOf(req);
     const { resolve_only: resolveOnly, ...input } = body;
+    if (turnAction && !key) throw new ApiError("bad_request", "A turn command requires an Idempotency-Key.");
     const guarded = body.expect_mode === "steer" || body.follow_up_after !== undefined;
     if (body.follow_up_after !== undefined && !key) throw new ApiError("bad_request", "follow_up_after requires an Idempotency-Key");
     if (resolveOnly !== undefined && (!key || resolveOnly !== true || !guarded)) {
@@ -245,10 +247,10 @@ export function createIdempotency({
     }
     if (!key) return write();
     const identity: MutationKey = {
-      scope: messageScope(runId),
+      scope: turnAction ? turnScope(runId) : messageScope(runId),
       key: sha256Hex(scopedSlot(slotOf(path, key))),
-      fingerprint: "v1:" + fingerprintOf(stable(input)),
-      lifetimeMs: (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
+      fingerprint: "v1:" + fingerprintOf(stable(turnAction ? { action: turnAction, input } : input)),
+      lifetimeMs: turnAction ? null : (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
     const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: "mode_not_expected" } });
     const replay = (saved: MutationResult) => {
@@ -257,7 +259,7 @@ export function createIdempotency({
       return { ...saved.answer, headers: { "idempotent-replayed": "true" } };
     };
     // Old answers may only exist in the file. Never fence a key that the old server accepted.
-    const prior = idempotency.get(scopedSlot(slotOf(path, key)));
+    const prior = turnAction ? undefined : idempotency.get(scopedSlot(slotOf(path, key)));
     if (prior?.answer && Date.now() - prior.at <= IDEMPOTENCY_TTL_S * 1000) {
       if (prior.fingerprint !== fingerprintOf(stable(input))) throw mismatch();
       return { ...prior.answer, headers: { ...prior.answer.headers, "idempotent-replayed": "true" } };
@@ -276,7 +278,7 @@ export function createIdempotency({
       if (saved) return replay(saved);
       try {
         // A guarded message is entirely store-backed. The local file remains only for unconverted modes.
-        if (guarded) return await write(identity);
+        if (guarded || turnAction) return await write(identity);
         return await idempotent(req, path, body, () => write());
       } catch (error) {
         if (error instanceof AlreadyCommitted) return replay(error.result);
