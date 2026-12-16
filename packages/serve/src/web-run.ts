@@ -264,7 +264,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
           }
           const sent = await send(fee.usd);
           const billed = "billed" in sent && sent.billed;
-          const stated = billed ? sent.providerUsd ?? (fee.unpriced ? undefined : sent.cost?.usd ?? fee.usd) : 0;
+          const stated = billed ? sent.providerUsd : 0;
           const actual = stated !== undefined && Number.isFinite(stated) && stated >= 0 ? Math.round(stated * 1e6) : null;
           if (actual === null || !Number.isSafeInteger(actual)) {
             // Preserve the answer and the hold until provider evidence resolves the charge.

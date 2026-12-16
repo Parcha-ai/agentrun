@@ -24,10 +24,10 @@ export type Keyed = { who: string; live(): boolean; post(path: string, body: unk
  *  `billedOf`, for a provider whose answer says what it billed in dollars (Exa's costDollars, Firecrawl's credits at the
  *  key's plan price): that figure, separate from the local charge (twice the bill on an unpriced request)
  *  (unpricedCost); undefined where the answer says none. A request on the run owner's own key has none: its provider
- *  bills that account. Set billedPaths when only some endpoints report bills. */
-export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined; billedPaths?: readonly string[]; billedOf?: (path: string, json: unknown) => number | undefined };
+ *  bills that account. Set unpricedBilledPaths when only some endpoints can report a bill without a known price. */
+export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined; unpricedBilledPaths?: readonly string[]; billedOf?: (path: string, json: unknown, fee: Fee) => number | undefined };
 
-export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf, billedPaths, billedOf: readBill }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
+export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf, unpricedBilledPaths, billedOf: readBill }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
   let refused = false;
   const root = base.replace(/\/+$/, "");
   const on = (fees: FeeLedger | undefined): Keyed => ({
@@ -35,8 +35,8 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
     live: () => !refused,
     async post(path, body, signal) {
       // Pay can require billing evidence before admitting an unpriced request.
-      const billedOf = !billedPaths || billedPaths.includes(path) ? readBill : undefined;
       const fee: Fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's`, unpriced: true };
+      const billedOf = !fee.unpriced || !unpricedBilledPaths || unpricedBilledPaths.includes(path) ? readBill : undefined;
       // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
       let answer: Response | undefined;
       let tooLittle: string | undefined;
@@ -73,7 +73,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
           const json = bytes === undefined ? undefined : parsed(bytes);
           answer = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
           readAhead.set(answer, json);
-          const providerUsd = json === undefined ? undefined : billedOf?.(path, json);
+          const providerUsd = json === undefined ? undefined : billedOf?.(path, json, sent.fee);
           return { billed, ...(providerUsd === undefined ? {} : { providerUsd }), cost: unpricedCost(who, path, sent.body, providerUsd) };
         }
         if ((!chargeOf && !billedOf) || !billed) {
@@ -88,7 +88,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         const json = bytes === undefined ? undefined : parsed(bytes);
         // What it reports it cost, read from its body before the cap settles; never above the fee it was sent at.
         const charge = chargeOf?.(sent.fee, path, json, response.status);
-        const providerUsd = billedOf?.(path, json) ?? charge?.usd;
+        const providerUsd = billedOf?.(path, json, sent.fee);
         answer = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
         readAhead.set(answer, json);
         return { billed, ...(providerUsd === undefined ? {} : { providerUsd }),

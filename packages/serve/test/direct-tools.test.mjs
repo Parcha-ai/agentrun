@@ -234,7 +234,14 @@ test("outcome denial keeps the original evidence, blocks its successors and leav
   assert.deepEqual(delivered, ["other"]);
 });
 
-test("pane search and its paid ranking use separate slots, and workflow fetch binds the extract", async t => {
+for (const reported of [false, true]) test(`pane search and ranking use separate slots, workflow fetch binds the extract, reported ranking cost ${reported}`, async t => {
+  const previous = process.env.AGENTRUN_TEST_FAUX_JEV_COST;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENTRUN_TEST_FAUX_JEV_COST;
+    else process.env.AGENTRUN_TEST_FAUX_JEV_COST = previous;
+  });
+  if (reported) process.env.AGENTRUN_TEST_FAUX_JEV_COST = "0.00003";
+  else delete process.env.AGENTRUN_TEST_FAUX_JEV_COST;
   const { bookedWeb } = await import("../dist/runner/pane-loop.js");
   const { TOOLS } = await import("../dist/tools.js");
   const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
@@ -254,7 +261,8 @@ test("pane search and its paid ranking use separate slots, and workflow fetch bi
   assert.notEqual(assessed[0].call_id, assessed[1].call_id);
   await TOOLS.web_fetch.effect({ url: "http://public.example/" }, { env: web, ledger: { call: "fetch", paid } });
   assert.ok(assessed.some(c => c.operation === "/v1/extract"));
-  assert.ok(events.length >= 3 && events.every(e => e.outcome === "metered"));
+  assert.deepEqual(events.map(e => e.outcome), ["metered", reported ? "metered" : "uncertain", "metered"]);
+  assert.equal(events[1].actual_provider_micros, reported ? 30 : undefined);
 });
 
 test("a denied web assessment does not send or assess again", async t => {
@@ -356,6 +364,25 @@ test("a protected unpriced web reply missing its expected bill remains uncertain
   const reply = await bookedIn({ call: "missing", paid }, () => client.post("/unknown", {}));
   assert.deepEqual(await reply.json(), { result: "saved" });
   assert.deepEqual(events.map(e => e.outcome), ["uncertain"]);
+  assert.equal(booked.some(b => b.amount !== undefined), false);
+});
+
+test("priced web holds and local charge fallbacks cannot stand in for a provider bill", async t => {
+  const { direct, paid, events, booked } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const { parallelExtract, PARALLEL_SEARCH_URL, PARALLEL_EXTRACT_URL } = await import("../../web/dist/providers/parallel.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  const pay = webPay(web, false);
+  const parallel = parallelExtract("example", async () => Response.json({ results: [] }), pay);
+  for (const [url, input] of [[PARALLEL_EXTRACT_URL, { urls: ["https://example.org"] }], [PARALLEL_SEARCH_URL, { mode: "fast" }]]) {
+    const reply = await bookedIn({ call: url, paid }, () => parallel.post(url, input));
+    assert.deepEqual(await reply.json(), { results: [] });
+  }
+  await bookedIn({ call: "priced", paid }, () => pay({ by: "example", name: "priced", usd: 0.03, basis: "catalog" },
+    async () => ({ billed: true, cost: { usd: 0.02, basis: "estimate" } }), { path: "/priced", body: {} }));
+  assert.deepEqual(events.map(e => e.outcome), ["uncertain", "uncertain", "uncertain"]);
+  assert.ok(events.every(e => e.actual_provider_micros === undefined));
   assert.equal(booked.some(b => b.amount !== undefined), false);
 });
 
