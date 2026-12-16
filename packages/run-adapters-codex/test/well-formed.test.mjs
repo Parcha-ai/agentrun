@@ -44,10 +44,20 @@ test('every string the adapter sends Codex is well formed: a lone surrogate beco
   const answer = { id: 7, result: { contentItems: [{ type: 'inputText', text: CUT }, { type: 'inputText', text: 'clean' }], success: false } };
   const sent = wellFormed(answer);
   assert.equal(sent.result.contentItems[0].text, `${'x'.repeat(98)}�`);
-  assert.equal(sent.result.contentItems[1], answer.result.contentItems[1], 'an unchanged part is kept as it is');
+  assert.deepEqual(sent.result.contentItems[1], answer.result.contentItems[1], 'an unchanged part is unchanged');
   assert.equal(answer.result.contentItems[0].text, CUT, 'the value given is not changed');
   assert.deepEqual(wellFormed({ [`k${HIGH}`]: 1 }), { 'k�': 1 }, 'a key too');
   assert.ok(JSON.stringify(sent).match(/\\ud[89a-f]/i) === null, 'no surrogate escape goes on the wire');
+  // What JSON.stringify serializes, not the object's own properties: a schema's toJSON, and a Date's.
+  const schema = { type: 'object', toJSON: () => ({ type: 'object', description: `Reads ${CUT}` }) };
+  assert.equal(wellFormed({ id: 2, method: 'thread/start', params: { dynamicTools: [{ name: 'read', inputSchema: schema }] } }).params.dynamicTools[0].inputSchema.description, `Reads ${'x'.repeat(98)}\ufffd`, 'text a toJSON returns');
+  const at = new Date(0);
+  const dated = { at, note: 'ok' };
+  assert.equal(wellFormed(dated), dated, 'a toJSON that returns well-formed text leaves the message as it is');
+  // Text that spells an escape (a backslash, then "ud83d") is text, not a surrogate: it goes out as written.
+  const spelled = { text: `\\ud83d and \\\\ud83d` };
+  assert.equal(wellFormed(spelled), spelled);
+  assert.deepEqual(wellFormed({ text: `\\${HIGH}` }), { text: '\\\ufffd' }, 'a backslash before a lone half: the half is replaced, the backslash kept');
   const clean = { id: 1, method: 'turn/start', params: { input: [{ type: 'text', text: `ok ${EMOJI}` }], n: 3, on: true, none: null } };
   assert.equal(wellFormed(clean), clean, 'a message with nothing to replace is sent as it is');
 });
@@ -122,7 +132,7 @@ const sse = (n, items) => [
 /** One turn: the model calls `read`, whose answer is `answer`, then says "done". How it ended, how many requests Codex
  *  sent, the text Codex gave the model for the call, and the prompt as Codex sent it. Fails at `within` ms when Codex
  *  sends nothing more (the turn would wait for good). */
-async function turn({ prompt = 'Read the file.', answer, isError = false, within = 20_000 }) {
+async function turn({ prompt = 'Read the file.', answer, isError = false, within = 20_000, description = 'Read a file.' }) {
   let n = 0;
   let told;
   let asked;
@@ -135,7 +145,7 @@ async function turn({ prompt = 'Read the file.', answer, isError = false, within
     const items = n === 1 ? [{ type: 'function_call', name: 'read', arguments: '{"path":"a.js"}', call_id: 'call_1' }] : [{ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] }];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const read = { name: 'read', description: 'Read a file.', inputSchema: { type: 'object', properties: { path: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: answer, isError }) };
+  const read = { name: 'read', description, inputSchema: { type: 'object', properties: { path: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: answer, isError }) };
   const adapter = codexAdapter({ model: 'gpt-6.3-astra', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary });
   const spec = { key: 'step:well-formed', label: 'well-formed', system: [], tools: [read], context: 'fresh' };
   const store = memorySessionStore();
@@ -170,4 +180,10 @@ test('control: a tool answer with whole emoji reaches the model unchanged', { sk
   const r = await turn({ answer: `a.js:1 ${EMOJI} ${EMOJI}` });
   assert.equal(r.end?.status, 'completed', `the turn: ${r.end?.status} ${r.end?.error ?? ''}`);
   assert.ok(r.told.includes(`a.js:1 ${EMOJI} ${EMOJI}`), `Codex told the model: ${JSON.stringify(r.told)}`);
+});
+
+test('a tool whose description holds a lone surrogate is offered with U+FFFD in its place, and the thread starts', { skip, timeout: 60_000 }, async () => {
+  const r = await turn({ description: `Reads a file. ${CUT}`, answer: 'ok' });
+  assert.notEqual(r.end, undefined, `Codex sent ${r.requests} request(s): the thread never started`);
+  assert.equal(r.end.status, 'completed', `the turn: ${r.end.status} ${r.end.error ?? ''}`);
 });

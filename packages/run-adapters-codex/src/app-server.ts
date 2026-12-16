@@ -35,39 +35,29 @@ export class RpcError extends Error {
   }
 }
 
-/** A lone UTF-16 surrogate: a high one with no low one after it, or a low one with no high one before it. */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+/** A `\udXXX` escape in JSON.stringify's output, after an even run of backslashes (a real escape, not an escaped backslash
+ *  and text): JSON.stringify writes a whole surrogate pair as its character, so an escaped surrogate is always a lone one. */
+const LONE_SURROGATE_ESCAPE = /(?<!\\)((?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
 
 /**
- * `value` as Codex can read it: every string in it well formed, a lone UTF-16 surrogate replaced by U+FFFD. Text cut by
- * UTF-16 index (a script's `line.slice(0, 99)` on a line with an emoji) can end in half a character, and JSON.stringify
- * writes that half as a `\udXXX` escape, which Codex's reader refuses: it drops the whole message ("Failed to deserialize
- * JSONRPCMessage: unexpected end of hex escape") and never says so, so a call answered that way stays unanswered and its
- * turn waits for good. Unchanged parts are kept as they are; a value with nothing to replace is returned itself.
+ * `value` as Codex can read it: its JSON form with every lone UTF-16 surrogate replaced by U+FFFD. Text cut by UTF-16 index
+ * (a script's `line.slice(0, 99)` on a line with an emoji) can end in half a character, and JSON.stringify writes that half
+ * as a `\udXXX` escape, which Codex's reader refuses: it drops the whole message ("Failed to deserialize JSONRPCMessage:
+ * unexpected end of hex escape") and never says so, so a call answered that way stays unanswered and its turn waits for
+ * good. The JSON form is what is repaired, so a key, and text a `toJSON` returns, are too. A value whose JSON holds no lone
+ * surrogate is returned itself; one that cannot be serialized is returned as given, for the channel to refuse as before.
  */
 export function wellFormed<T>(value: T): T {
-  if (typeof value === 'string') return (/[\uD800-\uDFFF]/.test(value) ? value.replace(LONE_SURROGATE, '\uFFFD') : value) as T;
-  if (Array.isArray(value)) {
-    let out: unknown[] | undefined;
-    value.forEach((v, i) => {
-      const w = wellFormed(v);
-      if (w !== v) (out ??= [...value])[i] = w;
-    });
-    return (out ?? value) as T;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    return value;
   }
-  if (value !== null && typeof value === 'object') {
-    let out: Record<string, unknown> | undefined;
-    for (const [k, v] of Object.entries(value)) {
-      const key = wellFormed(k);
-      const w = wellFormed(v);
-      if (w === v && key === k) continue;
-      out ??= { ...(value as Record<string, unknown>) };
-      if (key !== k) delete out[k];
-      out[key] = w;
-    }
-    return (out ?? value) as T;
-  }
-  return value;
+  if (text === undefined) return value;
+  LONE_SURROGATE_ESCAPE.lastIndex = 0;
+  if (!LONE_SURROGATE_ESCAPE.test(text)) return value;
+  return JSON.parse(text.replace(LONE_SURROGATE_ESCAPE, '$1\\ufffd')) as T;
 }
 
 export interface AppServerOptions {
