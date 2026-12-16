@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
+import { raw } from "./store-target.mjs";
+
+const scope = { source: "example", kind: "session", id: "cafe\u0301:02", version: "001" };
+const runId = "run-1";
+const iso = (ms) => new Date(ms).toISOString();
+
+async function started(t) {
+  const fixture = await storeOn(t);
+  const { store } = fixture;
+  await agentWithRevision(store);
+  const run = { id: runId, agentId: "agent-1", revisionId: "rev-1" };
+  await store.runs.create({ ...run, id: "ordinary" }, { body: {} });
+  await store.runs.create(run, { body: { input: {}, title: "Example", place: { mode: "runner" },
+    host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
+  const launch = await store.runs.launch(runId);
+  assert.ok(launch.body.turn_id);
+  return { ...fixture, usage: store.usageSnapshots, turnId: launch.body.turn_id };
+}
+
+function time(turnId, revision, claimEpoch = 0) {
+  return { runId, turnId, revision, claimEpoch, source: "compute_time", observedThrough: iso(T0), complete: true,
+    lines: [{ sourceLineId: "cpu", provider: "example", unit: "vcpu_second", quantity: "2.0", providerMicros: 10,
+      turnId, attempt: 1, billable: true, resource: "vcpu", basis: "estimate" }] };
+}
+
+test("launch and snapshots keep scope across restart, stale publishers and competing revisions", async (t) => {
+  const { store, file, usage, turnId } = await started(t);
+  assert.equal(await usage.head("ordinary"), undefined);
+  const head = await usage.head(runId);
+  assert.deepEqual(head, { runId, turnId, initialTurnId: turnId, turnBudgetV1: true, sequence: 0, baselineSequence: 0 });
+  const other = (await storeOn(t, { file, role: "runner" })).store.usageSnapshots;
+  const sample = time(turnId, 1);
+  const answers = await Promise.all([usage.recordTimeSample(sample), other.recordTimeSample(sample)]);
+  assert.deepEqual(answers.sort(), ["duplicate", "stored"]);
+  await assert.rejects(other.recordTimeSample({ ...sample, lines: [] }), /conflict/);
+  const before = await other.cut(runId, 1);
+  assert.deepEqual(before.hostScope, scope);
+  assert.equal(before.complete, false);
+  assert.equal(before.lines[0].providerMicros, 10);
+  assert.equal(await other.recordTimeSample({ ...sample, revision: 2, complete: false, lines: [] }), "stored");
+  assert.deepEqual((await usage.cut(runId, 2)).lines, before.lines);
+  assert.equal(await usage.recordTimeSample({ ...sample, revision: 3 }), "stored");
+  assert.equal((await other.head(runId)).sequence, 3);
+  assert.equal(await usage.recordTimeSample({ ...sample, revision: 5 }), "stale");
+  await assert.rejects(usage.cut(runId, 5), { name: "UsageCutUnavailable" });
+  const claim = await store.claim(runId, "example", { leaseMs: 20000 });
+  assert.equal(await usage.recordTimeSample(time(turnId, 4)), "stale");
+  const correction = time(turnId, 4, claim.epoch);
+  correction.lines[0].providerMicros = 7;
+  assert.equal(await other.recordTimeSample(correction), "stored");
+  assert.deepEqual((await usage.cut(runId, 4)).lines.map(x => x.providerMicros), [7]);
+  assert.deepEqual(await other.cut(runId, 1), before);
+});
+
+test("a control pins spend and expiry, and only a complete end cut can advance the turn", async (t) => {
+  const { store, file, usage, turnId } = await started(t);
+  const { consumeUsageEndCut, advanceUsageControl } = await import("../dist/store/usage-snapshots.js");
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", summary: "Done.", costUsd: 0 });
+  const end = await store.runs.get(runId);
+  const request = { runId, turnId, completedTurn: end.epoch + "." + end.endedAt, nextTurnId: "second" };
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  await usage.recordTimeSample(time(turnId, 1, end.epoch));
+  await assert.rejects(consumeUsageEndCut(tx, request), { name: "UsageCutUnavailable" });
+  for (const source of ["browser_time", "tools", "journal", "gateway"]) {
+    const revision = (await usage.head(runId)).sequence + 1;
+    const sample = { ...time(turnId, revision, end.epoch), source, lines: [] };
+    if (source === "browser_time") await usage.recordTimeSample(sample);
+    else await usage.recordSource({ ...sample, unmatched: [], ...(source === "gateway" ? { validUntil: iso(T0 + 5000) } : {}) });
+  }
+  const previous = await usage.cut(runId, 5);
+  assert.equal(previous.complete, true);
+  assert.equal(previous.validUntil, iso(T0 + 5000));
+  await tx.exec("BEGIN");
+  const raised = await advanceUsageControl(tx, runId, turnId);
+  const resumed = await advanceUsageControl(tx, runId, turnId);
+  assert.deepEqual(raised, { ...previous, sequence: 6 });
+  assert.deepEqual(resumed, { ...previous, sequence: 7 });
+  await tx.exec("COMMIT");
+  await tx.exec("BEGIN");
+  const opened = await consumeUsageEndCut(tx, request);
+  assert.equal(opened.baselineSequence, 7);
+  assert.equal(opened.sequence, 8);
+  await tx.exec("ROLLBACK");
+  assert.equal((await usage.head(runId)).sequence, 7);
+  await tx.exec("BEGIN");
+  await consumeUsageEndCut(tx, request);
+  await tx.exec("COMMIT");
+  assert.deepEqual(await usage.turns(runId), [{ turnId, afterEpoch: 0 }, { turnId: "second", afterEpoch: claim.epoch }]);
+  assert.equal((await usage.cut(runId, 8)).lines[0].turnId, turnId);
+  await assert.rejects(consumeUsageEndCut(tx, request));
+  assert.equal(await usage.recordTimeSample(time(turnId, 9, end.epoch)), "stale");
+});
+
+test("the trusted live projection retains exact scope and evidence after DELETE", async (t) => {
+  const { store, usage, turnId, file } = await started(t);
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const epoch = (await store.runs.get(runId)).epoch;
+  await usage.recordTimeSample(time(turnId, 1, epoch));
+  const before = await liveUsageOverStore(store, runId);
+  assert.deepEqual(before.host_scope, scope);
+  assert.equal(before.sequence, 1);
+  await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+  await store.close();
+  const reopened = await storeOn(t, { file });
+  const after = await liveUsageOverStore(reopened.store, runId);
+  assert.deepEqual(after, { ...before, purged_at: iso(T0) });
+  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 2, epoch)), "stale");
+  const correction = { ...time(turnId, 2, epoch), source: "gateway", lines: [], unmatched: [] };
+  const snapshots = reopened.store.usageSnapshots;
+  assert.equal(await snapshots.recordSource(correction), "stored");
+  assert.equal(await snapshots.recordSource(correction), "duplicate");
+  assert.deepEqual((await snapshots.cut(runId, 1)).hostScope, scope);
+  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 2);
+});
+
+test("a journal observation uses the same snapshot for the turn, attempt and sequence", async (t) => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  assert.equal(await usageJournalSample(store, "ordinary", T0), undefined);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(sample, {
+    runId, turnId, source: "journal", revision: 1, claimEpoch: 0, observedThrough: iso(T0),
+    complete: true, lines: [], unmatched: [],
+  });
+  assert.equal(await usage.recordSource(sample), "stored");
+  const fresh = await liveUsageOverStore(store, runId, T0);
+  assert.equal(fresh.complete, false);
+  assert.equal(fresh.observed_through, null);
+  assert.deepEqual(fresh.missing_sources, ["tools", "gateway", "compute_time", "browser_time"]);
+  const expired = await liveUsageOverStore(store, runId, T0 + 15000);
+  assert.ok(expired.missing_sources.includes("journal"));
+  const hold = { turnId, callId: "call", meter: "tools", charged_by: "example", provider: "example", reservedProviderMicros: 9 };
+  await usage.recordSource({ ...sample, source: "tools", revision: 2, unmatched: [hold] });
+  assert.deepEqual((await usage.cut(runId, 2)).unmatched, [hold]);
+  await assert.rejects(usage.recordSource({ ...sample, source: "gateway", revision: 3, unmatched: [hold] }), /duplicate/);
+  assert.equal((await usage.head(runId)).sequence, 2);
+  await usage.recordSource({ ...sample, source: "tools", revision: 3, unmatched: [] });
+  assert.deepEqual((await usage.cut(runId, 3)).unmatched, []);
+  assert.deepEqual((await usage.cut(runId, 2)).unmatched, [hold]);
+});
+
+test("a running GPU stays visible in the pinned and trusted time lines", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const sample = time(turnId, 1);
+  Object.assign(sample.lines[0], { resource: "gpu", unit: "gpu_second", gpuType: "example", openComputers: 1 });
+  await usage.recordTimeSample(sample);
+  const [line] = (await usage.cut(runId, 1)).lines;
+  assert.equal(line.open_computers, 1);
+  assert.equal(line.gpu_type, "example");
+  const [wire] = (await liveUsageOverStore(store, runId, T0)).lines;
+  assert.equal(wire.open_computers, 1);
+  assert.equal(wire.gpu_type, "example");
+  assert.equal("gpuType" in wire || "openComputers" in wire, false);
+});
+
+test("a running journal reports the booked model amount once and leaves local flights to the runner", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry(1, "agentrun.session.key", { key: "harness", conversation }),
+    await entry(conversation, "runner.request", { turn: 1, model: "example/model", heldUsd: 0.04 }),
+  ], BACKGROUND_CONTEXT);
+  const flight = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(flight.unmatched, []);
+  assert.ok(flight.lines.every(line => line.providerMicros === null));
+  await commitWrites(journal, [
+    await entry(conversation, "runner.turn", { turn: 1, usd: 0.02, bookedUsd: 0.02, rule: "answered" }),
+  ], BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.claimEpoch, claim.epoch);
+  assert.deepEqual(sample.lines.map(l => [l.turnId, l.providerMicros]), [[turnId, 20000]]);
+  await usage.recordSource(sample);
+  const next = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(next.lines, sample.lines);
+  await usage.recordSource(next);
+  assert.equal((await usage.cut(runId, 2)).lines.length, 1);
+});
