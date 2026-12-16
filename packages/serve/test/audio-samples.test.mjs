@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -37,6 +37,7 @@ test("a missing, failed, noisy, cancelled or stalled audio reader leaves duratio
     'console.log("unknown")',
     'console.log("2.000000"); process.exitCode = 3',
     'console.log("0.000000")',
+    'console.log("180.000001")',
     'console.log("1801.000000")',
     'console.log("1.000000\\n2.000000")',
     'console.log("9".repeat(1000))',
@@ -50,7 +51,6 @@ test("a missing, failed, noisy, cancelled or stalled audio reader leaves duratio
 });
 
 test("the decoder build adds no protocols or audio encoder and checks the final binary", async () => {
-  const { readFile } = await import("node:fs/promises");
   const text = await readFile(new URL("../docker/Dockerfile", import.meta.url), "utf8");
   const section = text.slice(text.indexOf("mkdir /tmp/audio"), text.indexOf("COPY packages/serve/docker/audio-samples.c"));
   assert.match(section, /--disable-protocols/);
@@ -80,4 +80,73 @@ test("two active readers leave a third file unread until completion or cancellat
     await Promise.all([one, two]);
   }
   assert.deepEqual(await Promise.all([read(), read()]), [1.5, 1.5]);
+});
+
+test("aborting an active decode stops its process before the deadline", async (t) => {
+  const { audioSamples } = await import("../dist/audio-samples.js");
+  const { setTimeout: wait } = await import("node:timers/promises");
+  const binary = await reader(t, `
+    require("node:fs").writeFileSync(__filename + ".ready", String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  const controller = new AbortController();
+  const pending = audioSamples(input, controller.signal, { binary, timeout: 15000 });
+  try {
+    const until = Date.now() + 5000;
+    let pid;
+    while (!pid && Date.now() < until) {
+      pid = Number(await readFile(binary + ".ready", "utf8").catch(() => ""));
+      if (!pid) await wait(10);
+    }
+    assert.ok(pid > 0, "the reader started");
+    controller.abort();
+    const gone = Date.now() + 2000;
+    while (Date.now() < gone) {
+      try { process.kill(pid, 0); } catch (error) {
+        assert.equal(error.code, "ESRCH");
+        assert.equal(await pending, undefined);
+        return;
+      }
+      await wait(10);
+    }
+    assert.fail("the cancelled reader was still running");
+  } finally {
+    controller.abort();
+  }
+});
+
+test("only clean audio asks for decoded M4A samples and keeps uncertain lengths estimated", async (t) => {
+  const { default: childProcess } = await import("node:child_process");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { falQuote, falMeter } = await import("../dist/fal-price.js");
+  const exec = childProcess.execFile;
+  let runs = 0;
+  let binary;
+  const spy = t.mock.method(childProcess, "execFile", (name, ...args) => {
+    assert.equal(name, "/usr/local/bin/agentrun-audio-samples");
+    runs++;
+    return exec(binary, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  const model = "veed/clean-audio";
+  const job = { audio_url: "https://v3b.fal.media/files/b/x/song.m4a" };
+  const rate = { unit: "minutes", unitPrice: 0.0125 };
+  let reads = 0;
+  const media = async () => { reads++; return input; };
+  for (const [report, want] of [["60.250000", 1], ["119.900000", 2], ["120.400000", 2], ["122.000000", 3], ["180.000000", 3], ["180.100000", null], ["unknown", null]]) {
+    binary = await reader(t, `console.log("${report}")`);
+    const quote = await falQuote(model, job, rate, { media });
+    assert.equal(quote.words.startsWith("estimated:"), want === null, report);
+    assert.equal(quote.units, want ?? 30);
+    assert.equal(quote.usd, want === null ? 0.375 : Number((want * 0.0125).toFixed(6)));
+  }
+  assert.equal(reads, 7);
+  assert.equal(runs, 7);
+  binary = await reader(t, 'console.log("122.000000")');
+  const price = async () => ({ structuredContent: { prices: [{ endpoint_id: model, unit: "minutes", unit_price: 0.0125, currency: "USD" }] } });
+  const quote = await falMeter({ media }).quote("run_model", { endpoint_id: model, input: job }, price, new AbortController().signal);
+  assert.equal(quote.holdUsd, 0.0375);
+  await falQuote("fal-ai/elevenlabs/speech-to-text", job, { unit: "minutes", unitPrice: 0.03 }, { media });
+  assert.equal(runs, 8, "no decoder for other models");
 });

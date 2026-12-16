@@ -1,0 +1,35 @@
+name: Native audio reader
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/audio-reader.yml
+      - packages/serve/docker/Dockerfile
+      - packages/serve/docker/audio-samples*
+      - packages/serve/src/audio-samples.ts
+      - scripts/check-audio-reader.py
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the server image's native reader
+        run: |
+          docker build --target ffmpeg -f packages/serve/docker/Dockerfile -t audio-reader:ci .
+          docker run --rm --network none audio-reader:ci cat /opt/ffmpeg/bin/agentrun-audio-samples > "$RUNNER_TEMP/reader"
+          chmod +x "$RUNNER_TEMP/reader"
+      - name: Verify decoded samples and report CPU time
+        run: |
+          node packages/serve/docker/audio-samples-check.mjs "$RUNNER_TEMP/reader"
+          python3 scripts/check-audio-reader.py "$RUNNER_TEMP/reader"

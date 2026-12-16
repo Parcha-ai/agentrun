@@ -26,6 +26,7 @@ import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } fr
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
 import { jsonKey, shownJson } from "./fal-shown.js";
+import { audioSamples } from "./audio-samples.js";
 import { voiceSeconds } from "./media-duration.js";
 import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
@@ -1908,6 +1909,8 @@ const SUBTITLES: Bound = {
   },
 };
 
+const CLEAN_AUDIO = "veed/clean-audio";
+
 /** A rate for a job's settings, in USD per `per` seconds of its media (1 by default: a rate a second), and the most
  *  seconds its OpenAPI lets that media run at them (`longest`; none stated, an audio whose length can't be read is
  *  refused). `over`: the rate is `times` higher for media billed past `seconds`. */
@@ -1916,7 +1919,7 @@ type MediaRate = { rate: number; words: string; longest?: number; over?: { secon
  *  (`per`'s by default: a rate a minute bills whole minutes where the page states no finer step), `least` seconds at
  *  the least. `video`: its output is a video whose length follows the media, held at the next whole second past the
  *  media's length (pastEnd) before it is rounded to its step. */
-type MediaSteps = { per?: number; step?: number; least?: number; video?: boolean };
+type MediaSteps = { secondsFirst?: boolean; per?: number; step?: number; least?: number; video?: boolean };
 /** An endpoint fal bills by the length of the media it is given (or of an output as long as that media), in `unit` at
  *  `base` USD each (its pricing API's unit and rate: "units" unless named), at `at`'s rate for the job's settings,
  *  rounded as `steps` says. With `heard`, its audio: held at that audio's length as it plays (Bound.heard), or, where
@@ -1939,7 +1942,8 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
       // Rounded to the microsecond first, so a length a float leaves a hair over a whole step is that step.
       const media = read ?? rate.longest!;
       const played = video ? pastEnd(media) : Math.round(media * 1e6) / 1e6;
-      const seconds = Math.max(least, Math.ceil(played / step) * step);
+      // Clean audio rounds the measured seconds first, then bills each minute begun.
+      const seconds = Math.max(least, Math.ceil((steps.secondsFirst ? Math.round(played) : played) / step) * step);
       const times = rate.over && seconds > rate.over.seconds ? rate.over.times : 1;
       const how = !heard
         ? "the longest source its OpenAPI takes, as a video's length is not read (its only length is its header's)"
@@ -2020,7 +2024,7 @@ const AUDIO_LENGTH: ReadonlyMap<string, Bound> = new Map<string, Bound>([
     byMediaLength({ unit: "seconds", base: 0.05, at: mediaRate("resolution", { "480P": { rate: 0.05 }, "768P": { rate: 0.08 }, "1080P": { rate: 0.16 }, "2K": { rate: 0.32 } }, "768P", { longest: 900, over: { seconds: 15, times: 1.2 } }), heard: "audio_url", steps: VIDEO }),
   ],
   ["pixverse/music-video/vibemv", byMediaLength({ unit: "seconds", base: 0.06, at: mediaRate("resolution", { "720p": { rate: 0.06 }, "1080p": { rate: 0.09 } }, "720p", { longest: 360 }), heard: "audio_url", steps: { least: 10 } })],
-  ["veed/clean-audio", byMediaLength({ unit: "minutes", base: 0.0125, at: oneRate(0.0125, 1800), heard: "audio_url", steps: { per: 60, least: 60 } })],
+  [CLEAN_AUDIO, byMediaLength({ unit: "minutes", base: 0.0125, at: oneRate(0.0125, 1800), heard: "audio_url", steps: { per: 60, least: 60, secondsFirst: true } })],
   ["kotoba-technologies/kotoba-stt/v1/speech-to-text", byMediaLength({ unit: "seconds", base: 0.0000694444, at: oneRate(0.25, 120), heard: "audio_url", steps: { per: 3600, step: 1 } })],
   ["fal-ai/elevenlabs/speech-to-text/scribe-v2", byMediaLength({ unit: "minutes", base: 0.008, at: scribeRate, heard: "audio_url", steps: { per: 60 } })],
   ["fal-ai/elevenlabs/forced-alignment", byMediaLength({ unit: "units", base: 0.22, at: oneRate(0.22, 36_000), heard: "audio_url", steps: { per: 3600 } })],
@@ -2995,7 +2999,7 @@ type Copies = Map<string, Promise<{ url: string } | { why: string }>>;
 /** How a file is measured for a job's price: read through the MediaReader with `onFal` when it is on fal's own media
  *  (a file elsewhere is read whole, COPIED_MEDIA_READ, as its bytes are copied), and measured from those bytes by `of`
  *  (none: unread). */
-type Measure<T> = { onFal: MediaRead; of: (bytes: Uint8Array) => T | undefined };
+type Measure<T> = { onFal: MediaRead; of: (bytes: Uint8Array) => T | undefined | Promise<T | undefined> };
 /** What `measured` reads of a job's media: each file's measure by its URL, and the copies made on fal's storage; else
  *  the URL that could not be read or measured, or the one whose copy failed. */
 type Measured<T> = { read: Map<string, T>; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string };
@@ -3008,7 +3012,7 @@ async function measured<T>(urls: readonly string[], measure: Measure<T>, { media
     const onFal = onFalMedia(url) !== undefined;
     try {
       const bytes = media ? await media(url, signal, onFal ? measure.onFal : COPIED_MEDIA_READ) : undefined;
-      const value = bytes && measure.of(bytes);
+      const value = bytes && (await measure.of(bytes));
       return bytes && value !== undefined ? { url, onFal, bytes, value } : { unread: url };
     } catch {
       return { unread: url };
@@ -3033,8 +3037,11 @@ async function measured<T>(urls: readonly string[], measure: Measure<T>, { media
 }
 
 /** The longest the media at `urls` play (voiceSeconds: never a length a header states), measured (measured). */
-async function played(urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
-  const read = await measured(urls, { onFal: FAL_MEDIA_READ, of: (bytes) => voiceSeconds(bytes) || undefined }, context, signal);
+async function played(urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal, m4a = false): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+  const read = await measured<number>(urls, {
+    onFal: FAL_MEDIA_READ,
+    of: (bytes) => voiceSeconds(bytes) || (m4a ? audioSamples(bytes, signal) : undefined),
+  }, context, signal);
   return "read" in read ? { seconds: Math.max(...read.read.values()), copies: read.copies } : read;
 }
 
@@ -3048,7 +3055,7 @@ const seenImages = (urls: readonly string[], context: Parameters<typeof measured
  *  OpenAPI gives an endpoint billed per second that no rule here names (derivesLength); `onlyFalMedia`, every such file
  *  must be on fal's own media, and nothing is copied. */
 type JobReads = {
-  played: (urls: readonly string[]) => ReturnType<typeof played>;
+  played: (urls: readonly string[], m4a?: boolean) => ReturnType<typeof played>;
   /** Each input image's width and height, as its header states them (seenImages). */
   seen: (urls: readonly string[]) => ReturnType<typeof seenImages>;
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
@@ -3306,7 +3313,7 @@ function imageUrls(input: Record<string, unknown>, fields: readonly string[]): {
  *  fal's storage, and the call leaves naming the copy (`copies`). What could not be read is handed on as `unread`, for
  *  `of` to hold the longest its OpenAPI takes or to refuse; an image stating no pixels, or more than IMAGE_SIDE_MAX a
  *  side, is refused as absurd. Else `why` the job's settings leave it unpriceable. */
-async function heardOf(bound: Bound, wanted: NonNullable<Bound["heard"]>, input: Record<string, unknown>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> } | { why: string }> {
+async function heardOf(endpoint: string, bound: Bound, wanted: NonNullable<Bound["heard"]>, input: Record<string, unknown>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> } | { why: string }> {
   const audio = wanted === "audio_url";
   let urls: string[];
   let images: Record<string, string[]> = {};
@@ -3330,9 +3337,11 @@ async function heardOf(bound: Bound, wanted: NonNullable<Bound["heard"]>, input:
   const sets = audio ? "length" : "size";
   const elsewhere = reads.onlyFalMedia ? urls.find((url) => onFalMedia(url) === undefined) : undefined;
   if (elsewhere !== undefined) return { heard: { unread: `names ${noun} ${elsewhere.slice(0, 200)}, whose ${sets} sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its ${sets} is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
-  const read = audio ? await reads.played(urls) : await reads.seen(urls);
+  const read = audio ? await reads.played(urls, endpoint === CLEAN_AUDIO) : await reads.seen(urls);
   if ("unread" in read) {
-    const how = audio ? "the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)" : "its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)";
+    const how = audio && endpoint === CLEAN_AUDIO
+      ? "the length it plays could not be verified from its audio samples"
+      : audio ? "the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)" : "its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)";
     return { heard: { unread: `names ${noun} ${read.unread.slice(0, 200)}, whose ${sets} sets the job's, and ${how}` } };
   }
   if ("uncopied" in read) return { heard: { unread: `names ${noun} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
@@ -3358,7 +3367,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   let heard: Heard | undefined;
   let copies: ReadonlyMap<string, string> | undefined;
   if (bound.heard) {
-    const read = await heardOf(bound, bound.heard, job.input, reads);
+    const read = await heardOf(endpoint, bound, bound.heard, job.input, reads);
     if ("why" in read) return refused(read.why);
     ({ heard, copies } = read);
   }
@@ -3401,7 +3410,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
   const live = signal ?? new AbortController().signal;
   const reads: JobReads = {
     // Every file on fal's own media (onlyFalMedia), so none is copied and no fal call is made.
-    played: (urls) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
+    played: (urls, m4a) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live, m4a),
     seen: (urls) => seenImages(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
@@ -3425,7 +3434,7 @@ function errorWordsOf(answer: Record<string, unknown>): string | undefined {
 
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
  *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. A job fal bills by its input
- *  media's length is priced at the length each file plays (voiceSeconds: an MP3's frames or a PCM WAV's samples), never
+ *  media's length is priced at the length each file plays (voiceSeconds: an MP3's frames or a PCM WAV's samples, or decoded AAC in M4A for clean audio), never
  *  one its header states, as a talking head's voice is: whoever sends the job made the file, so an mp4, whose only length
  *  is its header's, is unpriceable. A file on fal's own media (onFalMedia) is read with FAL_MEDIA_READ and sent as it is.
  *  A file on another host is read once (COPIED_MEDIA_READ), and those same bytes are measured and uploaded to fal's
@@ -3506,7 +3515,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     const price = await unitPrice(job.endpoint, ask, signal);
     if ("why" in price) return { job, why: price.why };
     const quoted = await pricedJob(job, job.endpoint, price, {
-      played: (urls) => played(urls, { media, upload, copied, ask }, signal),
+      played: (urls, m4a) => played(urls, { media, upload, copied, ask }, signal, m4a),
       seen: (urls) => seenImages(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
