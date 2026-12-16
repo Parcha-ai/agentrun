@@ -38,7 +38,7 @@ import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SAND
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
-import { codeMode, type SilenceClock } from './code-mode.js';
+import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type TomlValue, toToml } from './config.js';
@@ -160,6 +160,11 @@ export interface CodexHarnessOptions {
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on. Default the real one. */
   clock?: SilenceClock;
+  /** For tests: the clock Codex's own quiet (`idleMs`) is timed on, apart from `clock`, so a test that moves one clock to
+   *  the host's silence never moves the other. Default the real one. */
+  idleClock?: SilenceClock;
+  /** How long Codex may go quiet in an open turn, with nothing out (CODEX_IDLE_MS), before the turn fails. Default CODEX_IDLE_MS. */
+  idleMs?: number;
   /**
    * The session's VM (internal: durable-harness's `codex()` resolves
    * `workspace: sandbox()` into it). Without it, or with an acquire that
@@ -269,6 +274,19 @@ const DEFAULT_INVOCATION_MS = 10 * 60_000;
 /** How long a request app-server failed without an answer waits for its `closed` (which waits up to 1 s for the exit),
  *  to tell its death from another failure, ms. */
 const APP_SERVER_GONE_MS = 2_000;
+/** How long Codex may go quiet in an open turn before the turn fails: no notification, no request of its own to the
+ *  harness, no rollout line, while it has nothing out: no model request at the proxy, no tool call, nested call or command
+ *  running, no script with the code-mode host (whose silence HOST_SILENCE_MS bounds). A Codex that holds every answer and
+ *  asks nothing has stopped: it once held a turn open, an `exec`'s output in hand and no request made, until the caller
+ *  gave up on the run 30 minutes later. Ten minutes is far past any pause of Codex's own between two steps (a retry's
+ *  backoff says so in a notification), and short of a caller's own bound on a run that shows no progress. */
+export const CODEX_IDLE_MS = 10 * 60_000;
+/** How long a turn Codex went quiet in waits for Codex to end it on the interrupt, before the harness ends it itself. */
+export const CODEX_IDLE_GRACE_MS = 30_000;
+/** The item types that are work out of Codex's hands while they are open: its silence is not Codex's then. */
+const OUT_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall']);
+/** How many of Codex's last notifications a quiet turn's line names (their methods and times only). */
+const IDLE_RECENT = 8;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
 /** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
@@ -342,6 +360,8 @@ interface ActiveTurn {
   cut?: { outputTokens?: number; capCut?: CapCut };
   /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
   hostFailed?: string;
+  /** Codex went quiet in the turn with nothing out (CODEX_IDLE_MS): the turn fails with what is said here. */
+  idleFailed?: string;
   /** app-server's stderr tail as the turn began: what the host says on it after this is the turn's (stderrSince). */
   stderrAt?: string;
   /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
@@ -890,6 +910,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (!machine.signal.aborted) broken(err);
           return;
         }
+        if (fresh.some(Boolean)) heard('rollout line');
         for (const line of fresh) {
           if (!line) continue;
           journal.append(stream, line);
@@ -926,6 +947,66 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
         },
       });
+      // Codex's own silence in an open turn (CODEX_IDLE_MS): when it last said or asked anything, or wrote a line, and what
+      // it has out. Nothing out and nothing heard for the bound: Codex has stopped, and the turn fails naming it.
+      const idleClock = options.idleClock ?? REAL_CLOCK;
+      const idleMs = options.idleMs ?? CODEX_IDLE_MS;
+      let lastHeard = idleClock.now();
+      /** Codex's last few notifications and requests (methods and times only), for the line a quiet turn writes. */
+      const recent: { method: string; at: number }[] = [];
+      let requestsOut = 0;
+      let modelOut = 0;
+      const itemsOut = new Map<string, string>();
+      let idleTimer: unknown;
+      const heard = (method: string) => {
+        lastHeard = idleClock.now();
+        recent.push({ method, at: lastHeard });
+        if (recent.length > IDLE_RECENT) recent.shift();
+      };
+      const workOut = () => requestsOut > 0 || modelOut > 0 || itemsOut.size > 0 || code.withHost();
+      const idleStop = () => {
+        if (idleTimer !== undefined) idleClock.clearTimeout(idleTimer);
+        idleTimer = undefined;
+      };
+      const idleArm = (t: ActiveTurn, ms: number) => {
+        idleStop();
+        idleTimer = idleClock.setTimeout(() => {
+          idleTimer = undefined;
+          idleCheck(t);
+        }, ms);
+      };
+      const idleCheck = (t: ActiveTurn) => {
+        if (active !== t || t.idleFailed !== undefined || t.hostFailed !== undefined || t.cut || t.stopped) return;
+        const quiet = idleClock.now() - lastHeard;
+        // Work out (its own bounds time it), or Codex heard from since: looked at again a whole bound after it last was.
+        if (workOut() || quiet < idleMs) return idleArm(t, workOut() ? idleMs : idleMs - quiet);
+        const last = recent.at(-1);
+        const said = `Codex stopped working: it went ${quiet >= 60_000 ? `${Math.round(quiet / 60_000)} min` : `${Math.round(quiet / 1000)} s`} with no model request, tool call or command out and nothing said, asked or logged${last ? ` (its last: ${last.method} at ${new Date(last.at).toISOString()})` : ''}. The turn was stopped; run it again.`;
+        log('codex: Codex went quiet in an open turn with nothing out: the turn fails', { quietMs: quiet, recent: recent.map((r) => `${r.method}@${new Date(r.at).toISOString()}`) });
+        t.idleFailed = said;
+        if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the quiet turn could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        // A Codex that answers nothing ends no turn on the interrupt either: past the grace, the harness ends it.
+        idleTimer = idleClock.setTimeout(() => {
+          idleTimer = undefined;
+          if (active === t) {
+            log('codex: Codex did not end the quiet turn on its interrupt: the harness ends it');
+            t.done({ status: 'failed', error: { message: said } });
+          }
+        }, CODEX_IDLE_GRACE_MS);
+      };
+      /** What a notification says of Codex's silence: Codex said something, and an item of work out started or ended. */
+      const heardNote = (n: RpcNotification) => {
+        heard(n.method);
+        const item = n.params?.item;
+        if (!item || typeof item.id !== 'string' || !OUT_ITEMS.has(String(item.type))) return;
+        if (n.method === 'item/started') itemsOut.set(item.id, String(item.type));
+        else if (n.method === 'item/completed') itemsOut.delete(item.id);
+      };
+      machine.onModelInflight?.((open) => {
+        heard(open > modelOut ? 'model request' : 'model answer end');
+        modelOut = open;
+      });
+
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
@@ -1365,9 +1446,23 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
       };
 
+      const answer = code.request(onRequest);
       const handlers: AppServerOptions = {
-        onNotification,
-        onRequest: code.request(onRequest),
+        onNotification: (n) => {
+          heardNote(n);
+          onNotification(n);
+        },
+        // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
+        onRequest: async (r) => {
+          requestsOut++;
+          heard(r.method);
+          try {
+            return await answer(r);
+          } finally {
+            requestsOut--;
+            heard(`${r.method} answered`);
+          }
+        },
         onNoise: (line) => log('codex: stdout noise', { line: line.slice(0, 200) }),
       };
       // An early start's app-server is handed this drive's handlers: what it said before them (its start's notes) comes first.
@@ -1452,6 +1547,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
         const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), done, completed, stderrAt: proc?.stderrTail() ?? '' };
         active = t;
+        itemsOut.clear();
+        heard('turn/start');
+        idleArm(t, idleMs);
         const endsBefore = turnEnds;
         const started = await guard(
           rpc.request('turn/start', {
@@ -1470,6 +1568,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         try {
           result = await guard(completed);
         } finally {
+          idleStop();
           await steering.stop();
         }
         // The outcomes of the turn's built-ins first: a turn never ends before them.
@@ -1482,8 +1581,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
+        idleStop();
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
         if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc ? stderrSince(t.stderrAt ?? '', proc.stderrTail()) : undefined);
+        // Codex went quiet with nothing out: the turn was stopped for it, and fails saying so.
+        if (t.idleFailed !== undefined) return { status: 'failed', error: t.idleFailed.slice(0, 500) };
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';

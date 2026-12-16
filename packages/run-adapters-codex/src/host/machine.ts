@@ -450,6 +450,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
     const answerListeners: ((exec?: string) => void)[] = [];
     const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
+    const inflightListeners: ((open: number) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
     // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
@@ -494,6 +495,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
+        onInflight: (open) => {
+          for (const listener of inflightListeners) listener(open);
+        },
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
         ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
         // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
@@ -544,6 +548,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onCut: (listener) => void cutListeners.push(listener),
       onAnswer: (listener) => void answerListeners.push(listener),
       onAnswered: (listener) => void answeredListeners.push(listener),
+      onModelInflight: (listener) => void inflightListeners.push(listener),
       openTurn: () => proxy.openTurn(),
       ...(search || catalog ? {
         configure: (config: Record<string, TomlValue>) => {

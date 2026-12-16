@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-harness-codex, @parcha/agentrun-kernel, @parcha/agentrun-serve
+kind: fix
+---
+A Codex turn that goes quiet with nothing out now fails after 10 minutes, saying so, instead of holding the run until its caller gives up. Nothing out means no model request at the session's proxy, no tool call or command running, and no script with the code-mode host; quiet means no notification, request or rollout line from Codex. The turn is interrupted, and a Codex that does not end it on the interrupt has it ended by the harness 30 seconds later. The run fails with "Codex stopped working: it went 10 min with no model request, tool call or command out and nothing said, asked or logged (its last: <what Codex last did> at <time>). The turn was stopped; run it again.", and the host log names Codex's last messages. A long tool call or a slow model request is work out and is never cut. The model proxy's new `onInflight` option tells the host how many of its requests are open, and the Codex adapter's new `idleMs` option sets the bound (default 10 minutes).

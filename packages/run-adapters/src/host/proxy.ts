@@ -896,6 +896,10 @@ export interface ModelProxyOptions {
   /** The price of a response, or null when it is unknown. */
   price?: (model: string, usage: ProxyUsage) => number | null;
   log?: (message: string, detail?: Record<string, unknown>) => void;
+  /** Told how many requests this proxy has forwarded and not yet finished, each time that changes (one leaves for its
+   *  provider, or its answer ends, read whole or cut): a harness that bounds its client's silence counts a request the
+   *  model is still on as work, not silence. A throw is dropped. */
+  onInflight?: (open: number) => void;
   /** Told each forwarded request's route and the provider's status once it answers: what a route does on this
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
@@ -2199,6 +2203,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const inflight = new Set<AbortController>();
+  /** The host's count of the requests on their way (onInflight), which must never break a request. */
+  const tellInflight = () => {
+    try { options.onInflight?.(inflight.size); } catch { /* the host's count failed; the request goes on */ }
+  };
   /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
    *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
@@ -2674,6 +2682,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     }
     const controller = new AbortController();
     inflight.add(controller);
+    tellInflight();
     const downstream = downstreamOf(res, stallMs, (reason) => controller.abort(reason));
     let eventStream = false;
     /** The input the host's route said its provider reported at its answer's start (ProviderInputRead). */
@@ -3036,6 +3045,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       downstream.holdStall();
       downstream.stopKeepAlive();
       inflight.delete(controller);
+      tellInflight();
       try { watchEnd?.(); } catch {}
     }
     // Every paid request the proxy forwarded is booked exactly once, after the client has its answer (or lost it):

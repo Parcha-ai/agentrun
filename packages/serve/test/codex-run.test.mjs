@@ -3,14 +3,14 @@
 // catalog, and the stand-in, Codex's own process, runs under the run's confinement: setpriv's no_new_privs, as pi's
 // commands do, under the same user.
 import assert from "node:assert/strict";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fileURLToPath } from "node:url";
-import { agent, follow, scratch, scratchDir, serve, serverLog } from "./support.mjs";
+import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
@@ -56,7 +56,7 @@ const field = (status, name) => new RegExp(`^${name}:\\s+(.*)$`, "m").exec(statu
 /** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`; `standInEnv`
  *  the stand-in's own (fake-app-server.mjs's FAKE_CODEX_* settings); with `childLog`, each run a process of its own (as the
  *  CLI's start runs them), its lines (its step marks among them) on `childLog`. */
-async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog } = {}) {
+async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog, idleMs } = {}) {
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -67,7 +67,7 @@ async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {
   });
   Object.assign(process.env, {
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv } }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, ...(idleMs ? { idleMs } : {}) }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: model,
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
@@ -239,4 +239,49 @@ test("a codex run's app-server starts with its session, and the run's first mess
   for (const f of received.filter((one) => ["thread/start", "turn/start"].includes(one.frame.method))) assert.ok(f.at >= markAt, `${f.frame.method} came before the loop.user_message mark`);
   assert.equal(received.filter((f) => f.frame.method === "initialize").length, 1, "one app-server start for the run's turn");
   assert.equal(new Set(received.map((f) => f.pid)).size, 1, "one process");
+});
+
+test("a codex run whose Codex goes quiet mid-turn with nothing out fails in words at the harness's bound: its one request held and booked once, nothing left held", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  gw.release();
+  // The stand-in says its first words (one request through the proxy), then sends nothing more and asks nothing: the turn
+  // stays open with nothing out, as a Codex that dropped a message does.
+  const script = join(await scratch(t), "script.json");
+  await writeFile(script, JSON.stringify(["idle"]));
+  const { api, data } = await codexServe(t, gw, "gpt-test", {}, { standInEnv: { FAKE_CODEX_SCRIPT: script }, idleMs: 1_500 });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Do the thing." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { rows } = await follow(api, run.body.run_id, ["failed"], { deadlineMs: 60_000 });
+  const failed = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error.message, /Codex stopped working: it went \d+ s with no model request, tool call or command out and nothing said, asked or logged \(its last: .+\)\. The turn was stopped; run it again\.$/, failed.error.message);
+  assert.equal(failed.error.details.reason, "harness_error");
+  assert.equal(gw.seen.length, 1, "one request reached the gateway: the first words, nothing after");
+  assert.deepEqual(rows.findLast((r) => r.kind === "usage")?.usage, { usd: failed.cost.usd, requests: 1 }, "the run's cost is that one request's");
+  const records = journalOf(data, run.body.run_id);
+  const requests = records.filter((r) => r.kind === "runner.request");
+  const turns = records.filter((r) => r.kind === "runner.turn");
+  assert.deepEqual(requests.map((r) => r.data.turn), [1], "one request held");
+  assert.deepEqual(turns.map((r) => r.data.turn), [1], "booked once: no second settle of it, no request left held");
+  assert.ok(Math.abs(turns[0].data.usd - failed.cost.usd) < 1e-9, `booked at the run's cost: ${turns[0].data.usd} vs ${failed.cost.usd}`);
+  const end = records.findLast((r) => r.kind === "agentrun.end")?.data;
+  assert.equal(end?.state, "failed");
+  assert.equal(end.cause, "harness_error");
+  assert.match(end.summary, /Codex stopped working/);
+  assert.equal(end.metrics.requests, 1);
+});
+
+test("control: a codex run whose model request runs past the harness's quiet bound is not cut: the request is work out, and the run completes", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  const { api } = await codexServe(t, gw, "gpt-test", {}, { idleMs: 1_500 });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Do the thing." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  // The gateway holds its answer three times the bound, then lets it go.
+  await new Promise((resolve) => setTimeout(resolve, 4_500));
+  assert.equal((await api("GET", `/runs/${run.body.run_id}`)).body.status, "working", "still working while its request is out");
+  gw.release();
+  await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
+  const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.equal(done.status, "completed", JSON.stringify(done.error));
+  assert.equal(done.error, null);
 });
