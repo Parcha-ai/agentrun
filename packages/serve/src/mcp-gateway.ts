@@ -33,7 +33,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, reportedJobCost, falAdmission, type FalMeterName, logEstimatedUnitsUnpriced, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -89,8 +89,11 @@ export type McpQuote = {
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
   /** Jobs held at a length no one read (an unread audio, a video's length, or one the model picks): their holds are the
-   *  cap's alone, and each is booked at $0 unless a cost is reported (or, for one the model picked, a length is stated). */
+   *  cap's alone, and each is booked at a cost reported, a length stated (one the model picked), or units fal billed
+   *  priced within `limits` (estimatedUnitsUsd); else its charge is unknown, absorbed at the run's end. */
   estimatedLengths?: number;
+  /** One job held at an estimated length: what its billed units are priced within, carried on its receipt. */
+  limits?: EstimatedLimits;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
@@ -367,6 +370,9 @@ export interface McpGatewayOptions {
   /** For tests: where a fal meter reads the length rules fal's OpenAPI gives (fal-length-rule.ts). None: fal's own
    *  OpenAPI, the readings every meter shares. */
   falLengths?: FalLengthRules;
+  /** For tests: the fal endpoints whose billed units an estimated job is priced by (fal-price.ts FAL_VERIFIED_UNITS, the
+   *  default). */
+  falVerifiedUnits?: ReadonlySet<string>;
   /** The run's id: what a meter scopes a server's keys to (McpMeter.keys). None: no key is scoped. */
   run?: string;
   /** The file setting of a server's tool, read from the agent's own tool settings (filed-tool.ts filedBy): each answer
@@ -444,7 +450,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  another account connects again, so no session made as one account carries another's calls. */
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
-  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}) })] as const));
+  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}), ...(options.falVerifiedUnits ? { verifiedUnits: options.falVerifiedUnits } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
    *  before it sent its own request (its connect). (An address refusal is never kept here: it is read from each call's
@@ -819,7 +825,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
         if (entry.status === "completed" && entry.submission_replayed !== true) {
-          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
+          // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
+          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, _ceiling, limits) =>
+            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimatedUnitsUnpriced(options.run, "mcp", why)) : reportedJobCost(entry, unit));
         }
         continue;
       }
@@ -987,17 +995,17 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         async book(id, item, reply) {
           const request = reply?.request_id;
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
-            ? { key: receiptKey(server, request), ...(item.unitUsd === undefined ? {} : { unitUsd: item.unitUsd }) }
+            ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd) }
             : undefined;
           await keepOpen(server, id, metered, [item.result(reply)], awaiting);
         },
       });
       return "refused" in result ? said(result.refused, true) : result;
     }
-    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown || quote.estimatedLengths ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
-      if (request) receipt = { key: receiptKey(server, request), ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }) };
+      if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });

@@ -74,7 +74,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -145,6 +145,7 @@ async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { me
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
     now,
+    ...(verifiedUnits ? { falVerifiedUnits: verifiedUnits } : {}),
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
     falLengths: worstFor ? { worstFor, ruleFor: async () => ({ why: "no rule" }) } : falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
@@ -1737,3 +1738,75 @@ test("a fal job whose input carries a field fal never reads nested 5,000 levels 
   assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
   assert.equal(run.spent(), 0);
 });
+
+// ---- A job held at a duration left to the model (LTX 2.5 fast, 20 s at 1080p: $2.60, Priced.estimated): its hold is never
+// its charge, on a lost claim too, and a later answer's units are priced within its receipt's limits alone.
+const LTX_AUTO = { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } };
+const ltxPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.01, unit: "units", currency: "USD" }], next_cursor: null, has_more: false });
+const ltxEntry = (id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: LTX_AUTO.endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
+
+for (const cost of [null, 0, 0.4]) {
+  test(`lost claim after submit_job of a job left to the model: never its hold; a later answer books ${cost === null ? "nothing (unknown, absorbed)" : `its stated $${cost}`}, once`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    near(first.admits[0].holdUsd, 2.6, "held at its longest");
+    assert.equal(first.admits[0].pendingEstimate, true, "an estimate: a cut keeps it unknown");
+    const ends = () => waitedReply(ltxEntry("ltx-1", cost === null ? {} : { result: { usage: { cost } } }));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    assert.equal(turn.usd, null, "cut on the lost claim: unknown, never its hold");
+    assert.deepEqual({ limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit > 0, unitUsd: turn.awaitingCharge.unitUsd }, { limitUsd: 2.6, unitLimit: true, unitUsd: undefined }, "its receipt names its limits, no verified rate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), cost === null ? [] : [cost], "one correction at most");
+  });
+}
+
+test("lost claim after submit_jobs of jobs left to the model: each is never its hold", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: submittedBatch });
+  await first.call("submit_jobs", { requests: [LTX_AUTO, LTX_AUTO] });
+  assert.ok(first.admits.slice(1).every((item) => item.pending && item.pendingEstimate), JSON.stringify(first.admits));
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ltxEntry(id))));
+  await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  const turns = (await run.records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
+  assert.ok(turns.length > 0 && turns.every((usd) => usd === null || usd === 0), `never a hold: ${JSON.stringify(turns)}`);
+  assert.equal((await run.records()).filter((r) => r.kind === "runner.charge").length, 0);
+});
+
+test("a batch reply that leaves out a job left to the model: unknown, never that job's hold", async (t) => {
+  const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ results: [{ index: 0, ...ltxEntry("r-0", { result: { video: { url: "https://v3.fal.media/r-0.mp4" }, usage: { cost: 0.4 } } }) }] }) });
+  await run.call("submit_jobs", { requests: [{ index: 0, ...LTX_AUTO }, { index: 1, ...LTX_AUTO }] });
+  await run.settleOpen();
+  const turns = await run.turns();
+  assert.deepEqual(turns, [0.4, null], "the job answered at its stated cost; the one left out unknown, never its hold");
+});
+
+for (const [rejection, what] of [[{ status: "rejected", rejection: "content_policy" }, "rejected on fal's content policy"], [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "a content policy field error"]]) {
+  test(`a job left to the model ${what}: unknown, never $0 nor its hold`, async (t) => {
+    const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ request_id: "r-1", endpoint_id: LTX_AUTO.endpoint_id, terminal: true, ...rejection }) });
+    await run.call("run_model", LTX_AUTO);
+    assert.deepEqual(await run.turns(), [null]);
+  });
+}
+
+for (const [billed, booked] of [["past", null], ["at", "limit"], ["under", "units"]]) {
+  test(`lost claim, a job left to the model whose units are verified: a later answer of units ${billed} its bound books ${booked ?? "nothing"}`, async (t) => {
+    const verifiedUnits = new Set([LTX_AUTO.endpoint_id]);
+    const { falMeter } = await import("../dist/fal-price.js");
+    const { limits } = await falMeter({ verifiedUnits }).quote("run_model", LTX_AUTO, async (_tool, args) => ltxPricing(args), new AbortController().signal);
+    const units = billed === "past" ? limits.unitLimit * 2 : billed === "at" ? limits.unitLimit : limits.unitLimit / 4;
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, verifiedUnits, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { billable_units: units })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    assert.equal(turn.usd, null);
+    assert.deepEqual({ limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit, unitUsd: turn.awaitingCharge.unitUsd }, limits, "its receipt: its quote's limits and verified rate");
+    const charges = rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+    if (booked === null) assert.deepEqual(charges, [], "past the bound: no charge, never capped to its hold");
+    else if (booked === "limit") near(charges[0], limits.limitUsd, "at the bound: the reserved dollars");
+    else near(charges[0], Math.round(units * limits.unitUsd * 1e6) / 1e6, "its units at its rate");
+  });
+}

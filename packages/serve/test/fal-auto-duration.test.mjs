@@ -116,7 +116,7 @@ const tokens = [
   ["bytedance/seedance-2.5/us/reference-to-video", 0.0214, {}, seedance(720, 30, 0.0214)],
 ];
 for (const [endpoint, unitPrice, input, want] of tokens) {
-  test(`${endpoint} ${JSON.stringify(input)}, its duration left to the model, is held at the longest it takes, $${want}, estimated, and booked at $0`, async () => {
+  test(`${endpoint} ${JSON.stringify(input)}, its duration left to the model, is held at the longest it takes, $${want}, estimated, and its charge unknown with no cost stated`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, { unit: "1000 tokens", unitPrice });
     assert.ok("usd" in quote, JSON.stringify(quote));
@@ -124,25 +124,27 @@ for (const [endpoint, unitPrice, input, want] of tokens) {
     assert.ok(quote.words.startsWith("estimated: "), quote.words);
     const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, "1000 tokens"), signal);
     assert.equal(metered.holdUsd, want);
-    // fal reports no usage, and a video's stated length is never read as its tokens: its hold is an estimate, booked at $0.
-    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, seed: 1 })), 0, "fal reports no usage: booked at $0");
+    // fal reports no usage, and a video's stated length is never read as its tokens: its hold is an estimate, never its
+    // charge, which is unknown (absorbed at the run's end).
+    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, seed: 1 })), null, "fal reports no usage: unknown");
     assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, usage: { cost: 0.42 } })), 0.42, "a cost fal states wins");
+    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, usage: { cost: 0 } })), 0, "a $0 fal states, as stated");
   });
 }
 
-test("a job whose length the model picked is booked at the length its output states, up to its hold, and at $0 when it states none", async () => {
+test("a job whose length the model picked is booked at the length its output states, up to its hold, and unknown when it states none", async () => {
   const { falMeter } = await load();
   // LTX 2.5 fast at 1080p, "auto": held at 20 s ($2.60); its output states an 8.04 s video, booked at 9 whole seconds.
   const ltx = await falMeter().quote("run_model", { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } }, pricing(0.01, "units"), signal);
   assert.ok(near(ltx.holdUsd, 2.6), String(ltx.holdUsd));
   assert.ok(near(ltx.chargeOf(done({ video: { url: V, duration: 8.04, fps: 25, num_frames: 201 } })), 9 * 0.13));
-  assert.equal(ltx.chargeOf(done({ video: { url: V } })), 0, "no length stated: its hold is an estimate, booked at $0");
+  assert.equal(ltx.chargeOf(done({ video: { url: V } })), null, "no length stated: its hold is an estimate, its charge unknown");
   assert.ok(near(ltx.chargeOf(done({ video: { url: V, duration: 40 } })), 2.6), "never over its hold");
   // FLUX 3 at 720p, left out: held at 20 s at $0.17; an output stating 6 s is booked at 6 s.
   const flux = await falMeter().quote("run_model", { endpoint_id: "blackforestlabs/flux-3/text-to-video", input: { prompt: "a fox" } }, pricing(0.085, "seconds"), signal);
   assert.ok(near(flux.holdUsd, 3.4), String(flux.holdUsd));
   assert.ok(near(flux.chargeOf(done({ video: { url: V, duration: 6 } })), 6 * 0.17));
-  assert.equal(flux.chargeOf(done({ video: { url: V } })), 0);
+  assert.equal(flux.chargeOf(done({ video: { url: V } })), null);
   // A length the job names is exact and booked at its hold, whatever its output states.
   const named = await falMeter().quote("run_model", { endpoint_id: "blackforestlabs/flux-3/text-to-video", input: { prompt: "a fox", duration: 10 } }, pricing(0.085, "seconds"), signal);
   assert.ok(near(named.holdUsd, 1.7), String(named.holdUsd));

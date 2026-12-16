@@ -1,9 +1,18 @@
 /** A provider can report the cost of a paid job after its submit answered. Keep only a
  *  run-local receipt digest and, when known, the dollar rate of a reported unit. A step
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
- *  report can lower it once, never raise it (delivered below what was charged). */
-export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number };
-export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+ *  report can lower it once, never raise it (delivered below what was charged). A step settled at an unknown figure may
+ *  name the limits its report is priced within (ReceiptLimits), never a ceiling: its report books once into the unknown. */
+export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number } & ReceiptLimits;
+/** On an unknown receipt alone: `limitUsd`, the provider dollars the step was reserved at, which its report is never
+ *  priced above; `unitLimit`, the most units of its provider's own its report may count (units past it are no report).
+ *  Each is kept apart from the other: a smaller reservation is not a smaller unit bound. */
+export type ReceiptLimits = { limitUsd?: number; unitLimit?: number };
+export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, limits?: ReceiptLimits) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
+/** The limits `receipt` names (ReceiptLimits), or undefined for one that names none. */
+export const limitsOf = (receipt: ReceiptLimits | undefined): ReceiptLimits | undefined =>
+  receipt?.limitUsd === undefined && receipt?.unitLimit === undefined ? undefined
+    : { ...(receipt.limitUsd === undefined ? {} : { limitUsd: receipt.limitUsd }), ...(receipt.unitLimit === undefined ? {} : { unitLimit: receipt.unitLimit }) };
 
 /** Whether `receipt` is one a step settled at the known charge `usd` may keep: its ceiling is that charge. */
 export const pricedReceipt = (receipt: AwaitingCharge | undefined, usd: number | null | undefined): boolean =>

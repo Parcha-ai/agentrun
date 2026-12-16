@@ -1,9 +1,10 @@
 // A fal job held at the most its OpenAPI lets its audio run, because that audio's length could not be read (fal-price.ts
 // Priced.estimated: its quote's words start "estimated:"), is never charged that hold. Its hold still limits admission on
-// the run's cap, as before, and it is booked at $0 unless fal or the gateway states what it cost, which wins as before.
-// A job whose audio was read at the same length is held at the same figure and booked at it, as before. Both the fal MCP
-// meter (falMeter) and the built-in fal tool (falJob: the gateway, with or without its cost header, and fal's own queue)
-// book it so. get_pricing and the gateway are fakes; no live fal call.
+// the run's cap, as before. A cost fal or the gateway states wins, $0 included; with none its charge is unknown, absorbed
+// at the run's end, except on the model gateway, whose key's meter bills it: there it is a known $0. A job whose audio
+// was read at the same length is held at the same figure and booked at it, as before. Both the fal MCP meter (falMeter)
+// and the built-in fal tool (falJob: the gateway, with or without its cost header, and fal's own queue) book it so.
+// get_pricing and the gateway are fakes; no live fal call.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,11 +53,12 @@ const media = async (url) => {
   if (url === MP4) return MP4_BYTES;
   throw new Error("no such file");
 };
-const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+const near = (actual, expected, what) => (expected === null ? assert.equal(actual, null, what) : assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`));
+const as$ = (usd) => (usd === null ? "unknown" : `$${usd}`);
 const JOBS = [
-  // [what, audio, booked when nothing says what it cost]
+  // [what, audio, booked when nothing says what it cost (null: unknown)]
   ["read at 900 s", VOICE, HOLD],
-  ["unread, held at its longest (900 s)", MP4, 0],
+  ["unread, held at its longest (900 s)", MP4, null],
 ];
 
 // ---- The fal MCP meter.
@@ -69,23 +71,24 @@ const quoteOf = (tool, audio) => falMeter({ media, lengths: NO_RULES }).quote(to
 const entry = (body) => ({ request_id: REQ, ...body });
 
 for (const [what, audio, booked] of JOBS) {
-  test(`fal MCP, an audio ${what}: held at $${HOLD} on the cap either way, and booked at $${booked} wherever nothing says what it cost`, async () => {
+  test(`fal MCP, an audio ${what}: held at $${HOLD} on the cap either way, and booked at ${as$(booked)} wherever nothing says what it cost`, async () => {
     const quote = await quoteOf("run_model", audio);
     near(quote.holdUsd, HOLD, "the cap's hold is the same either way");
     assert.equal(quote.unpriceable, undefined);
     assert.equal(quote.estimates, undefined, "not a settings estimate: worstJob's path is not this one");
-    assert.equal(quote.estimatedLengths, booked === 0 ? 1 : undefined);
+    assert.equal(quote.estimatedLengths, booked === null ? 1 : undefined);
     near(quote.chargeOf(text(entry({ status: "completed", result: { video: { url: "https://v3b.fal.media/files/b/x/out.mp4" } } }))), booked, "completed, no cost stated");
     near(quote.chargeOf(undefined), booked, "its reply lost after the call left");
     near(quote.chargeOf(text(entry({ status: "failed", error: { type: "internal_error" } }))), booked, "failed, not on its input");
     near(quote.chargeOf(text(entry({ status: "failed", rejection: "content_policy" }))), booked, "refused on fal's content policy");
     assert.equal(quote.chargeOf(text(entry({ status: "failed", error: { type: "validation_error" } }))), 0, "its input refused: nothing, either way");
     assert.equal(quote.chargeOf(text(entry({ status: "completed", submission_replayed: true }))), 0, "a replay: nothing, either way");
-    // A cost fal states wins, either way (a token-billed usage cost here).
+    // A cost fal states wins, either way (a token-billed usage cost here), $0 too.
     near(quote.chargeOf(text(entry({ status: "completed", result: { usage: { cost: 1.25 } } }))), 1.25, "fal's own cost");
+    near(quote.chargeOf(text(entry({ status: "completed", result: { usage: { cost: 0 } } }))), 0, "fal's own $0");
   });
 
-  test(`fal MCP submit_job, an audio ${what}: an open job is booked at $${booked} when its claim lets the run go, and at $${booked} when it ends with no cost stated`, async () => {
+  test(`fal MCP submit_job, an audio ${what}: an open job is booked at ${as$(booked)} when its claim lets the run go, and at ${as$(booked)} when it ends with no cost stated`, async () => {
     const quote = await quoteOf("submit_job", audio);
     const [open] = quote.openOf(text({ status: "submitted", request_id: REQ }));
     assert.equal(open.requestId, REQ);
@@ -144,12 +147,12 @@ function falTool(book, audio, deps) {
 
 for (const [what, audio, booked] of JOBS) {
   for (const [route, headers, expected] of [
-    ["the gateway, no cost header", {}, booked],
+    ["the gateway, no cost header (the key's meter bills it)", {}, booked ?? 0],
     ["the gateway, a $0 cost header", { [FAL_COST_HEADER]: "0" }, 0],
     ["the gateway, a $1.50 cost header", { [FAL_COST_HEADER]: "1.5" }, 1.5],
     ["fal's own queue (direct: no charge stated)", undefined, booked],
   ]) {
-    test(`built-in fal tool on ${route}, an audio ${what}: admitted at $${HOLD}, never refused, booked at $${expected}`, async () => {
+    test(`built-in fal tool on ${route}, an audio ${what}: admitted at $${HOLD}, never refused, booked at ${as$(expected)}`, async () => {
       const book = ledger();
       const base = baseOf();
       const direct = headers === undefined;

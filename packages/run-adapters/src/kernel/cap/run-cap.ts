@@ -328,9 +328,9 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     // runner is returning its price over the channel.
     async amend(key, price) {
       if (options.stopped?.aborted) return;
-      return reports.track(() => steps.amend(key, async (unitUsd, _receipt, ceilingUsd) => {
+      return reports.track(() => steps.amend(key, async (unitUsd, _receipt, ceilingUsd, limits) => {
         if (options.stopped?.aborted) return;
-        const amount = await chargeWithin(Promise.resolve(price(unitUsd, key, ceilingUsd)));
+        const amount = await chargeWithin(Promise.resolve(price(unitUsd, key, ceilingUsd, limits)));
         return options.stopped?.aborted ? undefined : amount;
       }));
     },
