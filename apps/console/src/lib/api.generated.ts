@@ -1415,6 +1415,12 @@ export interface components {
       draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
+    host_scope?: {
+      source: string;
+      kind: string;
+      id: string;
+      version: string;
+    };
   };
   RunCreate: {
     input: Record<string, unknown>;
