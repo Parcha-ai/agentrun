@@ -371,6 +371,22 @@ UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`,
   assert.equal(await read(), undefined);
 });
 
+test("a reviewed expansion with a SELECT that changes a sequence applies without proving rollback", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  await validateChecks(sql, schema);
+  await sql.query(`CREATE SEQUENCE ${schema}.probe`);
+  const file = migration(KNOWN + 1, "run_note", `-- rollback: compatible
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS note TEXT COLLATE "C";
+UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`,
+    "SELECT 'failed' AS refusal WHERE setval('probe', 2) IS NULL");
+  await migrate(sql, schema, at, [...SHIPPED, file]);
+  assert.equal((await sql.query(`SELECT last_value FROM ${schema}.probe`)).rows[0].last_value, 2);
+  const plan = await planMigrations(sql, schema, SHIPPED);
+  assert.equal(plan.version, file.version);
+  assert.equal(plan.rollback, undefined);
+});
+
 test("an expansion on either side of a contract cannot authorize crossing it", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
   const first = later();
@@ -396,6 +412,8 @@ test("an explicit review only covers registered constraints, never arbitrary SQL
     return rollbackEvidence(file, [...SHIPPED, file], VALIDATED_AT_OPEN);
   };
   assert.ok(evidence(header + check));
+  assert.ok(evidence(header + check, SHIPPED.find(m => m.version === 46).check));
+  assert.equal(evidence(header + check, "SELECT 'missing' AS refusal FROM runs WHERE setval('probe', 2) IS NULL LIMIT 1"), null);
   assert.equal(evidence(check), null);
   assert.equal(evidence(header + check.replaceAll("runners_relay_pair", "other")), null);
   assert.equal(evidence(header + check.replace("END IF", "DELETE FROM runs; END IF")), null);

@@ -26,6 +26,17 @@ function guardedCheck(body: string, checks: readonly Check[]): boolean {
     ["check", "foreign"].includes(ddl[6]) && ddl.slice(-2).join(" ") === "not valid" && alterTable(ddl).actions.length === 1;
 }
 
+// Apply runs preflights in a writable transaction. Even SELECT can call a mutating function.
+// Accept only a literal refusal for a missing value or a mismatched NULL pair (0046).
+function nullPreflight(sql: string): boolean {
+  const queries = statements(sql);
+  if (queries.length !== 1) return false;
+  const query = queries[0].words.join(" ").toLowerCase();
+  const match = /^select '' as refusal from [a-z_]\w* where (.+) limit 1$/.exec(query);
+  return !!match && (/^[a-z_]\w* is null$/.test(match[1]) ||
+    /^\( [a-z_]\w* is null \) < > \( [a-z_]\w* is null \)$/.test(match[1]));
+}
+
 // Passing the forward migration policy alone is insufficient: it allows retiring objects and bounded rewrites.
 // Recognize only additions and the exact bookkeeping update. A review can cover a registered constraint's
 // effect on older writes, never an arbitrary statement or procedural body.
@@ -34,11 +45,7 @@ function expansion(m: Migration, checks: readonly Check[]): boolean {
   const reviewed = header === "-- rollback: compatible";
   if (/^\s*--\s*contract:/im.test(m.sql)) return false;
   if ((m.sql.match(/^\s*--\s*rollback:/gim)?.length ?? 0) !== (reviewed ? 1 : 0)) return false;
-  if (m.check !== undefined) {
-    const preflight = statements(m.check);
-    if (!reviewed || preflight.length !== 1 || preflight[0].words[0].toLowerCase() !== "select") return false;
-    if (preflight[0].words.some(word => word.toLowerCase() === "into")) return false;
-  }
+  if (m.check !== undefined && (!reviewed || !nullPreflight(m.check))) return false;
   const sql = statements(m.sql);
   return sql.length > 0 && sql.every(statement => {
     if (breakingIn(statement).length) return false;

@@ -62,9 +62,11 @@ including ones the target build has never seen. The checksum detects accidental 
 hashes, this assumes a trusted ledger writer.
 
 Plain table and column additions need no declaration. The exact `store_meta` version update can accompany
-them. For a registered `CHECK` or foreign key added `NOT VALID` with the replay guard from 0046, or a companion
-preflight consisting of a single read-only `SELECT`, put `-- rollback: compatible` on the first nonblank line
-of the migration only after reviewing the preflight and every older writer allowed by the runner floor.
+them. A registered `CHECK` or foreign key added `NOT VALID` with the replay guard from 0046 needs explicit
+review, as does a companion preflight. Only a literal refusal like `SELECT 'missing id' AS refusal FROM runs
+WHERE id IS NULL LIMIT 1` or the paired NULL comparison in 0046 qualifies. Other queries, including function
+calls, leave rollback unproven. Put `-- rollback: compatible` on the first nonblank line of the migration
+only after reviewing the preflight and every older writer allowed by the runner floor.
 Leave it out when that guarantee is unavailable. No declaration can authorize a contract, data rewrite,
 arbitrary procedural code or other unrecognized statement. Such a file interrupts the proof even if later changes
 are additive. The usual forward migration policy still applies.
