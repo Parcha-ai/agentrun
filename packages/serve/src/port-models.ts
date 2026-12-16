@@ -19,6 +19,7 @@ import type { SessionPort } from "@parcha/agentrun-kernel";
 import { CONVERSATION_HEADER, conversationLabel, REQUEST_OUTCOME_HEADER } from "@parcha/agentrun-kernel/host";
 import { ANSWER_TOKENS_LEAST } from "@parcha/agentrun-kernel/kernel/cap";
 import { attachingImages } from "./attach-images.js";
+import { toolsAsTextStream } from "./text-tools-session.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "./uncut-fetch.js";
 
 /** The provider id the port's one model is listed under. */
@@ -43,7 +44,7 @@ export type ThinkingLevelMap = NonNullable<Model<Api>["thinkingLevelMap"]>;
  *  reasoning and a conversation cache key; its thinking blocks may have no signature. `unsignedThinking`: the route
  *  streams thinking with no signature, so the session sends it back as thinking (pi-ai's `allowEmptySignature`), which
  *  the route drops, never as the assistant's text, pi-ai's choice for an unsigned block otherwise. */
-export type SessionLike = Partial<Pick<Model<Api>, "reasoning" | "cost" | "contextWindow" | "maxTokens" | "thinkingLevelMap">> & { readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly translatedChatCompletions?: boolean; readonly unsignedThinking?: boolean };
+export type SessionLike = Partial<Pick<Model<Api>, "reasoning" | "cost" | "contextWindow" | "maxTokens" | "thinkingLevelMap">> & { readonly input?: readonly string[]; readonly inputLimits?: unknown; readonly developerRole?: boolean; readonly adaptiveThinking?: boolean; readonly translatedChatCompletions?: boolean; readonly unsignedThinking?: boolean; /** The model takes its tools as text (text-tools-session.ts): a request with tools has them in its system prompt and its calls read back from its reply. */ readonly toolsAsText?: boolean };
 
 /** Pi's side port with its route's catalog metadata. A plain harness port remains valid; the kernel needs only the
  *  proxy coordinates, while the host's model client also keeps its reasoning, limits and translation settings. */
@@ -120,10 +121,13 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, 
       ...(!translated ? {} : options?.cacheRetention === "none" ? { metadata: { ...options.metadata, user_id: "" } } : options?.sessionId ? { metadata: { ...options.metadata, user_id: options.sessionId } } : {}),
     };
   };
-  const stream: ProviderStreams["stream"] = (model, context, options) =>
+  const sent: ProviderStreams["stream"] = (model, context, options) =>
     keepOutcome ? withRequestOutcome(own.stream, model, context, withSession(options)) : own.stream(model, context, withSession(options));
-  const streamSimple: ProviderStreams["streamSimple"] = (model, context, options) =>
+  const sentSimple: ProviderStreams["streamSimple"] = (model, context, options) =>
     keepOutcome ? withRequestOutcome(own.streamSimple, model, context, withSession(options)) : own.streamSimple(model, context, withSession(options));
+  // A model that takes its tools as text: each request's tools written into it, and its reply's calls read back.
+  const stream = like?.toolsAsText ? toolsAsTextStream(sent) : sent;
+  const streamSimple = like?.toolsAsText ? toolsAsTextStream(sentSimple) : sentSimple;
   return {
     ...own,
     stream,

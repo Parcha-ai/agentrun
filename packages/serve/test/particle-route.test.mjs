@@ -12,11 +12,12 @@ const TOOL = { name: "read", description: "Read a record.", parameters: { type: 
 const chunk = (fields) => `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "particle-ai/particle-1", ...fields })}\n\n`;
 const delta = (value, finish_reason = null) => chunk({ choices: [{ index: 0, delta: value, finish_reason }] });
 const used = () => chunk({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050, prompt_tokens_details: { cached_tokens: 800 }, completion_tokens_details: { reasoning_tokens: 30 } } });
+// particle-1 takes its tools as text (particle-provider.ts): its call is DSML in its reply, streamed in pieces.
 const toolReply = () => delta({ role: "assistant", reasoning_content: "I should inspect the record." })
   + chunk({ choices: [] }) // Particle's keep-alive chunk must not end the reply.
-  + delta({ tool_calls: [{ index: 0, id: "call/one", type: "function", function: { name: "read", arguments: '{"id":' } }] })
-  + delta({ tool_calls: [{ index: 0, function: { arguments: '"record-1"}' } }] })
-  + delta({}, "tool_calls") + used() + "data: [DONE]\n\n";
+  + delta({ content: '<function_calls>\n<invoke name="read">\n<parameter name="id" string="true">record' })
+  + delta({ content: '-1</parameter>\n</invoke>\n</function_calls>' })
+  + delta({}, "stop") + used() + "data: [DONE]\n\n";
 const textReply = () => delta({ role: "assistant", content: "The value is 42." }) + delta({}, "stop") + used() + "data: [DONE]\n\n";
 
 async function session(t, upstream) {
@@ -43,7 +44,7 @@ function recorder(responses) {
   };
 }
 
-test("Particle's Pi route preserves native streamed tools, reasoning replay, cache affinity and usage through its proxy", async (t) => {
+test("Particle's Pi route takes its tools as text and preserves reasoning replay, cache affinity and usage through its proxy", async (t) => {
   const upstream = recorder([toolReply(), textReply()]);
   const at = await session(t, upstream.fetch);
   assert.equal(at.route.provider.api, "anthropic-messages", "Pi uses the existing translated route, never HTTP Responses upstream");
@@ -62,18 +63,18 @@ test("Particle's Pi route preserves native streamed tools, reasoning replay, cac
     assert.equal(sent.url, "https://api.particle.ai/v1/chat/completions");
     assert.equal(sent.headers.get("authorization"), `Bearer ${KEY}`);
     assert.equal(sent.body.model, "particle-1");
-    assert.equal(sent.body.tools[0].function.name, "read");
+    assert.equal(sent.body.tools, undefined, "no tools parameter");
+    assert.match(JSON.stringify(sent.body.messages[0]), /<functions>.*\\"name\\":\\"read\\"/, "its tools in the system prompt");
     assert.equal(sent.body.reasoning, undefined, "OpenRouter reasoning options are absent");
     assert.ok(sent.body.prompt_cache_key);
-    assert.equal(sent.body.messages.some((message) => typeof message.content === "string" && message.content.includes("<tool_call>")), false);
   }
   assert.equal(upstream.sent[0].body.reasoning_effort, "max");
   assert.equal(upstream.sent[1].body.reasoning_effort, "low");
   assert.equal(upstream.sent[0].body.prompt_cache_key, upstream.sent[1].body.prompt_cache_key);
   const replay = upstream.sent[1].body.messages.find((message) => message.role === "assistant");
   assert.equal(replay.reasoning_content, "I should inspect the record.");
-  assert.equal(replay.tool_calls[0].id, "call/one", "the original native call id is restored after the Messages hop");
-  assert.equal(upstream.sent[1].body.messages.find((message) => message.role === "tool").tool_call_id, "call/one");
+  assert.match(JSON.stringify(replay.content), /<invoke name=\\"read\\">/, "the call replayed as text");
+  assert.match(JSON.stringify(upstream.sent[1].body.messages.at(-1).content), /<function_results>.*42/, "its result as text");
   await at.complete({ messages: [USER] }, { sessionId: "conversation-two", maxTokens: 2048 });
   assert.notEqual(upstream.sent[2].body.prompt_cache_key, upstream.sent[1].body.prompt_cache_key);
   assert.equal(upstream.sent[2].body.reasoning_effort, "none", "Pi's off request is explicit, not Particle's implicit high default");
