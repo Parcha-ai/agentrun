@@ -16,6 +16,7 @@
 // old one's). Nothing such reaches the computer.
 import { SurfaceError, type Surface } from "@parcha/agentrun-computer/surface";
 import type { ComputerPort } from "@parcha/agentrun-kernel/kernel";
+import type { CommandEnv } from "../runner/operator-github.js";
 
 /** What a call of the computer's shell is told when its agent's computer has exec off. */
 export const NO_PROGRAMS_WORDS = "this agent's computer runs no programs: its exec setting is off, so its scripts have no computer.shell and no computer.processes. Drive it through what it shows: its screen, its input and its apps.";
@@ -25,13 +26,14 @@ const SHELL_OPS: ReadonlySet<string> = new Set(["shell.run", "processes.start"])
 
 /** What the run's bash adds under its bash policy: the environment that locks git's config down, set over any a call
  *  gives, and the line that runs git only at the floor version. */
-export type ShellPolicy = { readonly env: Readonly<Record<string, string>>; readonly prelude: string };
+export type ShellPolicy = { readonly env: Readonly<Record<string, string>>; readonly prelude: string; /** Each shell op's environment from the policy's over the call's own, asked as it is sent (a run's GitHub token: runner/operator-github.ts). */ readonly commandEnv?: CommandEnv };
 
 /** `args` of a shell op as the computer is sent them: with the policy's environment over the call's own, and its prelude
  *  ahead of a command given as text. */
-function shaped(args: unknown, shell: ShellPolicy): unknown {
+async function shaped(args: unknown, shell: ShellPolicy): Promise<unknown> {
   const given = (args ?? {}) as Record<string, unknown>;
-  const env = { ...((given.env ?? {}) as Record<string, string>), ...shell.env };
+  const fixed = { ...((given.env ?? {}) as Record<string, string>), ...shell.env };
+  const env = shell.commandEnv ? await shell.commandEnv(fixed) : fixed;
   return { ...given, ...(Object.keys(env).length > 0 ? { env } : {}), ...(shell.prelude !== "" && typeof given.command === "string" ? { command: `${shell.prelude}${given.command}` } : {}) };
 }
 
@@ -43,7 +45,7 @@ export const portOf = (surface: Surface, { replaced = false, shell, programs }: 
     groups: surface.card.groups,
     call: async (op, args, signal) => {
       if (SHELL_OPS.has(op) && programs === false) throw new Error(NO_PROGRAMS_WORDS);
-      return surface.call(op, SHELL_OPS.has(op) && shell ? shaped(args, shell) : args, signal ? { signal } : {});
+      return surface.call(op, SHELL_OPS.has(op) && shell ? await shaped(args, shell) : args, signal ? { signal } : {});
     },
   };
   return replaced ? replacedGuard(port) : port;

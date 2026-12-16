@@ -19,6 +19,7 @@ import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
+import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
 import type { HarnessLook } from "./harness-look.js";
 import type { AlsoRow } from "../store/store.js";
@@ -137,6 +138,10 @@ export interface Held {
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */
   githubAppAccess(): Promise<GithubAppAccessAt | undefined>;
+  /** The claim's GitHub token from its operator's launch hook (operator-github.ts), for a run started with
+   *  `github: "operator"`: the runner's own claim's tokens, asked, held in its redactor and revoked at its release by the
+   *  runner. None for any other run, or when the operator gave none. */
+  githubToken(): Promise<OperatorToken | undefined>;
   /** The saved model keys of the models of the claim's subagent tiers (claim-secrets.ts subagentTierKeys asks): an agentic
    *  run granted the subagent tool gets its routed tiers' keys; a replay's or an audit's grader, its fast tier's key alone
    *  (none when its revision names agree_on or routes no fast tier: its grader is then the run's own model, on the key

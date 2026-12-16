@@ -77,6 +77,7 @@ import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
+import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
 import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
@@ -844,7 +845,7 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
 /** The claim as the runner read it, for heldFor. */
 interface ClaimReads {
   readonly claim: Claim;
-  readonly run: Pick<RunRow, "agentId" | "revisionId" | "signInHanded" | "startedAt">;
+  readonly run: Pick<RunRow, "agentId" | "revisionId" | "signInHanded" | "startedAt"> & Partial<Pick<RunRow, "labels">>;
   readonly launch: import("../run-launch.js").RunLaunch;
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
@@ -1024,6 +1025,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // Each credential the claim opens, refreshes or mints here (its MCP's, its GitHub App tokens) joins the runner's redactor.
   const hold = (values: string[]) => cut.hold(values);
   const github = () => githubAppAccess(store, sealKey, launch.input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
+  // The run's operator tokens (launch.github, operator-github.ts): asked here for the run's process, each held in the
+  // runner's redactor and carried for the run's journal, and each revoked at the claim's release.
+  let operatorTokens: OperatorGithubTokens | undefined;
+  let operatorReleased = false;
+  releases.push(() => {
+    operatorReleased = true;
+    return operatorTokens?.release();
+  });
   /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
   let mountedFolder: Workspace | undefined;
   /** A folderless hold reads settings for placement, without claiming a disk. */
@@ -1259,6 +1268,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           return piece;
         },
       };
+    },
+    githubToken: async () => {
+      // None once the claim is let go: a process its runner could not reap asks for nothing more.
+      if (launch.github !== GITHUB_OPERATOR || operatorReleased) return undefined;
+      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
+      return operatorTokens.current();
     },
     githubAppAccess: async () => {
       // A run's process mints for one thing alone: its revision's pull-request checkout (pr-checkout.ts), of the pull
