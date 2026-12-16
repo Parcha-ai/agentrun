@@ -255,12 +255,21 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           if (!held) return;
           let live = true;
           let matched: string | undefined;
+          let misdirected = false;
           let usd: number | undefined;
           let writing: Promise<void> | undefined;
           try {
             const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
               if (!live || matched !== undefined) return;
               matched = typeof receipt === "string" ? receipt : key;
+              // Another receipt this runner holds beside a known charge (priced, its ceiling that charge) takes no other
+              // receipt's report. Nothing is committed, and the refusal is thrown so the child's ledger writes nothing on
+              // it either: the run's cap and this ledger both keep it at its charge and the source at its hold. An unknown
+              // receipt named instead is the mismatch below.
+              if (matched !== key && (row ?? at).awaiting?.[matched]?.ceilingUsd !== undefined) {
+                misdirected = true;
+                throw new Error("a priced receipt takes no other receipt's report");
+              }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
               if (held.reported !== undefined) return (usd = held.reported);
@@ -273,7 +282,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (live) return (usd = amount);
-            }));
+            })).catch((error: unknown) => {
+              if (!misdirected) throw error;
+              return undefined;
+            });
+            if (misdirected) {
+              log(`level=error event=charge_misdirected step=${held.step} receipt=${digest(key)} child_receipt=${digest(matched!)}`);
+              return undefined;
+            }
             if (usd === undefined || accepted === undefined || !row?.awaiting) return;
             const observed = digest(matched ?? key);
             const mismatch = usd !== accepted || matched !== key

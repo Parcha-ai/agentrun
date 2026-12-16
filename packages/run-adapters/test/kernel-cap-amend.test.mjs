@@ -289,7 +289,7 @@ for (const row of RATED) {
     assert.deepEqual(reportedTurns(folded), folded, "folding again changes nothing");
     // A usage read still matches the folded turn to the runner's ledger by its receipt's key.
     const turn = folded.find((r) => r.kind === "runner.turn").data;
-    assert.deepEqual([turn.usd, turn.awaitingCharge], [row.lowered, { key: "receipt", loweredFromUsd: row.charge }], "the key stays, the ceiling goes, named as the charge it lowered");
+    assert.deepEqual([turn.usd, Object.keys(turn.awaitingCharge).sort()], [row.lowered, ["key"]], "the key stays, the ceiling goes");
   });
 }
 

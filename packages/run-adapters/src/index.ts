@@ -1,4 +1,4 @@
-export { reportedTurns, type AwaitingCharge, type AmendCharge, type FoldedReceipt } from "./reported-charge.js";
+export { reportedTurns, type AwaitingCharge, type AmendCharge } from "./reported-charge.js";
 export { answeredUnpriced, billedToPlan, costOfParts, createHarnessRunner, CUT_AT_HOLD, modelPortFor, PENDING_AT_HOLD, rebooked, sessionSpendOf, STOPPED_RULE, SUBMIT_TOOL, RUNNER_RECORDS, turnCostOf } from "./runner.js";
 export { ratedRecords, ratedSessions, type RateOf, RECORD_WAIT_MS, runBooking, type RunBookingOptions, type RunSessions, WAIT_POLL_FIRST_MS, WAIT_POLL_MOST_MS, WAIT_STALL_MS } from "./run-booking.js";
 export type { Admission, BeforeRequest, Refusal, HarnessRunner, HarnessRunnerOptions, HoldShort, InFlight, ModelBooking, ModelPortEvent, NoUsage, ModelPortOptions, CostParts, SessionCost } from "./runner.js";
