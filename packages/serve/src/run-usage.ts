@@ -862,7 +862,11 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
     const usd = intended.get(receipt);
     if (usd !== undefined && tools.has(data.turn)) {
       intended.delete(receipt);
-      return { ...entry, data: { ...data, usd } };
+      // The runner's report replaces the turn's figure, and its booked one with it (a lost claim's cut, booked at its
+      // hold): every reader of a turn's cost reads a booked figure first (turnCostOf), as a folded charge does
+      // (reportedTurns).
+      const { bookedUsd: _booked, ...kept } = data as typeof data & { bookedUsd?: unknown };
+      return { ...entry, data: { ...kept, usd } };
     }
     const misplaced = redirected.get(receipt);
     if (!misplaced) return entry;
