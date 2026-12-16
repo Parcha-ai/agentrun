@@ -2490,6 +2490,7 @@ export interface Store {
   readonly balance: ReturnType<typeof import("./balance-control.js").balanceControls>;
   readonly gpuDeadlines: ReturnType<typeof import("./gpu-deadlines.js").gpuDeadlines>;
   readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
+  readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;

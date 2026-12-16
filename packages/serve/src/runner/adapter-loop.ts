@@ -679,7 +679,8 @@ export function bookingOfAnswer(records: readonly SessionRecord[], given: Readon
   for (const record of records) {
     if (record.kind !== RUNNER_RECORDS.turn) continue;
     const turn = record.data as { turn?: unknown; usd?: unknown; bookedUsd?: unknown; rule?: unknown; billing?: unknown };
-    if (typeof turn.turn !== "number" || given.has(turn.turn)) continue;
+    // A turn's second record (a refused write that landed, written again) is the first's: read once.
+    if (typeof turn.turn !== "number" || given.has(turn.turn) || turns.includes(turn.turn)) continue;
     if (side.has(turn.turn)) {
       turns.push(turn.turn);
       continue;
@@ -997,9 +998,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  learning's runaway bound, and what it spends past the cap is the server's (the run read's `cost.learning_spend`). A
    *  learning child (AdapterRunSpec.learningChild: a replay, a shadow) is held to its own cap, already learning's share. */
   const learnsPastCap = (): boolean => claimPhase.reflecting && specNow?.learningChild !== true;
+  const learningCeilingUsd = (cap: number) => learnsPastCap() ? learningCeilingOf(cap) : cap;
   const capAdmitting = (): number | undefined => {
     const cap = capNow();
-    return cap !== undefined && learnsPastCap() ? learningCeilingOf(cap) : cap;
+    return cap === undefined ? undefined : learningCeilingUsd(cap);
   };
   /** The ceiling the run goes on under after a raise (ceiling/1, journal-kinds.ts ceilingNowOf): the newest raise's, none
    *  when it named none; read and kept as raisedCapUsd is. Undefined until a raise or a claim's read: the spec's (its
@@ -1489,7 +1491,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const ceiling = ceilingNow();
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE;
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...keyed, keyGrows, judged, capUsd: capAdmitting, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);

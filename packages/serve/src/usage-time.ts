@@ -17,7 +17,7 @@ interface History {
   readonly attempts: readonly RunAttemptRow[];
 }
 
-type Evidence = Pick<UsageTimeSample, "complete" | "lines">;
+type Evidence = Pick<UsageTimeSample, "complete" | "lines" | "openBrowsers">;
 type Group = Pick<UsageTimeLine, "provider" | "unit" | "resource" | "gpuType" | "attempt" | "turnId" | "billable" | "absorbed">;
 
 function origin(history: History, tag: AttemptTag) {
@@ -118,8 +118,12 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
   }
   // Charges already include any minimum paid at release. Estimate only the
   // uncovered part of a session, including a provider minimum while open.
+  let openBrowsers = 0;
   for (const session of browserSessionsOf(entries)) {
     if (unheldBrowserTag(session.tag) || session.provider_record_status === "no_session") continue;
+    // A paid minimum can cover the whole observation while the session
+    // continues to accrue time. Only a confirmed end closes it.
+    if (!session.ended_at) openBrowsers++;
     const from = session.started_at ? Date.parse(session.started_at) : starts.get(session.tag);
     const end = session.ended_at ? Date.parse(session.ended_at) : history.through;
     const { provider } = session;
@@ -135,5 +139,5 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
     sums.add({ ...origin(history, tags.atTime(from)), provider, unit: "second" },
       quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
   }
-  return sums.result();
+  return openBrowsers ? { ...sums.result(), openBrowsers } : sums.result();
 }

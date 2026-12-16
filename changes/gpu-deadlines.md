@@ -7,3 +7,5 @@ For runs with live usage and turn budgets enabled, GPU starts require current fu
 If a claim handoff or turn change occurs while a GPU start is pending, the server requests release of all GPUs in the run. This can interrupt work already running on other GPUs.
 
 If a successful start has a saved provider ID but its usage interval is missing, the server keeps the original deadline or shortens it. Cleanup uses that ID and blocks purge until the provider confirms billing has stopped.
+
+Protected GPU starts currently require a runner in the server process. A separate `agentrun-serve runner --data DIR` process cannot reach the server's funding check or receive its stop signal, so it refuses the start before contacting the provider. Keep this feature disabled for separate runners.

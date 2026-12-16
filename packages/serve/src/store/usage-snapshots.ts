@@ -26,6 +26,7 @@ export interface UsageTimeLine {
 }
 
 export interface UsageTimeSample {
+  readonly openBrowsers?: number;
   readonly claimEpoch: number;
   readonly runId: string;
   readonly turnId: string;
@@ -98,6 +99,7 @@ export type LedgerProof = { count: number; hash: string; after?: string };
 export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
 export interface PinnedUsageCut extends UsageHead {
+  readonly openBrowsers?: number;
   readonly validUntil: string;
   readonly hostScope: HostScope;
   readonly observedThrough: string;
@@ -133,6 +135,7 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  openBrowsers?: number;
   revision: number;
   digest: string;
   observedThrough: string;
@@ -224,6 +227,7 @@ function pinned(value: Saved): PinnedUsageCut {
     validUntil: new Date(complete ? until : 0).toISOString(),
     lines: parts.flatMap(p => p.lines),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
@@ -253,6 +257,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   return {
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
@@ -316,7 +321,7 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
   if (!run || run.ended_at === null || run.purged_at !== null || completedTurn !== run.epoch + "." + run.ended_at ||
       turnId !== cut.turnId || !nextTurnId || value.turns.some(t => t.turnId === nextTurnId) ||
       value.completedTurn !== completedTurn || !cut.complete || Date.parse(cut.observedThrough) < run.ended_at ||
-      cut.unmatched.length || cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null))) {
+      cut.openBrowsers || cut.unmatched.length || cut.lines.some(l => l.open_computers || (l.billable && l.providerMicros === null))) {
     throw new UsageCutUnavailable(runId);
   }
   const row = await tx.get<{ epoch: number | null }>("SELECT MAX(epoch) AS epoch FROM run_attempts WHERE run_id = ?", runId);
