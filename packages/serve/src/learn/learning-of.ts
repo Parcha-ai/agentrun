@@ -5,7 +5,7 @@
 // (RunRow.disk null, store.runs.list's `disk`), and its records (learn/promote.ts) are the agent's.
 import type { RunLaunch } from "../run-launch.js";
 
-/** The disk a run's launch names as its own: the launch's `archilDisk` of kind "launch", by its id; null for none or its
- *  agent's own (the default disk). The store keeps the same on the run's row (RunRow.disk). */
+/** Only a caller's separate disk has its own id for learning. A pane on its workspace disk uses
+ *  the agent's own history (null). The store keeps the same on the run's row (RunRow.disk). */
 export const learningDiskOf = (launch: Pick<RunLaunch, "archilDisk">): string | null =>
   launch.archilDisk?.kind === "launch" ? launch.archilDisk.diskId : null;

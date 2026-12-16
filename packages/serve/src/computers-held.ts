@@ -30,7 +30,7 @@
 // this server has them (the deps' providers: serve's registryHere, the view a run's start reads), so an image the
 // operator names here (E2B's AGENTRUN_E2B_TEMPLATE, Daytona's AGENTRUN_DAYTONA_SNAPSHOT) is one a caller may ask for.
 //
-// The walk: a start tries the picks in order, up to MAX_TRIES, each one a run of its own (an attempt). An attempt whose
+// The walk: a start tries the picks in order, up to MAX_TRIES per choice, each one a run of its own (an attempt). An attempt whose
 // computer is not up within START_MS, or whose run failed, is let go (letGo) and the next is made; when its end is not
 // seen, the walk stops there (computer_cleanup_unconfirmed), since it may still bring a computer up. The walk is its
 // runs and one record: its first attempt's run id is the walk's (minted here), each next attempt's run id is made from
@@ -72,7 +72,7 @@ import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall
 import { PUSH_PREFIX } from "./computers-push.js";
 import { type Agentless, HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
-import { LONE_SURROGATE } from "./run-labels.js";
+import { LONE_SURROGATE, MAX_LABEL_VALUE } from "./run-labels.js";
 import { isTerminalStatus } from "./run-status.js";
 import { STARTED_IMAGE_PREFIX, startedImage } from "./image-builds.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
@@ -324,7 +324,7 @@ function imageIssues(image: unknown, kind: unknown): InputIssue[] {
 }
 
 /** What POST /computers/held asks: its body, checked (422 by field). */
-type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean; name?: string; maxSeconds?: number };
+type StartAsk = { order?: GpuSpec[]; kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean; name?: string; maxSeconds?: number };
 /** limits.max_seconds above `ceiling`, in words: the server's limit for a new start, or MAX_SECONDS for any body. */
 const secondsIssue = (ceiling: number) => issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${ceiling} on this server: the computer is let go that long after its start, whatever runs on it`);
 /** The body checked against MAX_SECONDS alone: the server's limit applies to a new start only (startAnswer), so a keyed
@@ -350,7 +350,9 @@ function startAsk(body: Json, ceiling: number = MAX_SECONDS): StartAsk {
     ...(isObject(needs)
       ? [
           ...Object.keys(needs).filter((key) => !NEEDS_FIELDS.includes(key)).map((key) => issue(`needs.${key}`, "not_allowed", `needs keeps no field ${key}: ${NEEDS_FIELDS.join(", ")}`)),
-          gpuIssue("needs.gpu", needs.gpu),
+          ...(Array.isArray(needs.gpu) && needs.gpu.length
+            ? needs.gpu.map((one, i) => gpuIssue(`needs.gpu[${i}]`, one))
+            : [gpuIssue("needs.gpu", needs.gpu)]),
           ...imageIssues(needs.image, body.kind),
           choiceIssue("needs.isolation", needs.isolation, ISOLATION_NEEDS),
           ...sizeIssues("needs.", needs.size, needs.cpus, needs.memory_gb, typeof body.kind === "string" ? body.kind : undefined),
@@ -360,9 +362,11 @@ function startAsk(body: Json, ceiling: number = MAX_SECONDS): StartAsk {
   ].filter((one): one is InputIssue => one !== undefined);
   if (issues.length) throw invalid(issues);
   const given = needs as Json;
-  const gpu = given.gpu as { type: string; count: number } | undefined;
+  const order = Array.isArray(given.gpu) ? (given.gpu as GpuSpec[]).map(({ type, count }) => ({ type, count })) : undefined;
+  const gpu = (order ? order[0] : given.gpu) as GpuSpec | undefined;
   return {
     kind: body.kind as string,
+    ...(order ? { order } : {}),
     named: (body.provider as string | undefined) ?? "auto",
     needs: {
       ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(given.image === undefined ? {} : { image: typeof given.image === "string" ? given.image : keptImageSpec(given.image as ImageSpec) }), ...(given.isolation === undefined ? {} : { isolation: given.isolation as Needs["isolation"] }), ...sizeNeeds(given.size, given.cpus, given.memory_gb),
@@ -767,13 +771,13 @@ type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason
  *  unlike an agent's run, whose `ready` the view says), else its reason is why it is skipped. Only the providers of the
  *  server's registry are ranked: a person's own paired computer is no provider to route to; and of them, only those
  *  whose configuration gives `needs`. The view's refusal, when it refuses, is passed on. */
-async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly string[], prefer: Prefer, region: string | undefined, needs: Needs): Promise<Routed[]> {
+async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly string[], prefer: Prefer, region: string | undefined, needs: Needs, variants: Needs[] = [needs]): Promise<Routed[]> {
   const answer = await call({ method: "GET", path: "/computers" });
   if (answer.status >= 400) throw passed(answer);
   const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; runs_refused?: string | null }[] }[] };
   const here = await deps.providers();
   const now = deps.now();
-  return Promise.all(kinds.map(async (kind) => {
+  return (await Promise.all(kinds.map(async (kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
     const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
     // Each provider's readiness read once, before the router (which asks it as it ranks).
@@ -785,13 +789,16 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
       return [one.id, "refused" in said ? said.refused : undefined];
     })));
     const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
-    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
-    const offers = (pick: RoutePick): Json => {
-      const entry = providers.find((one) => one.id === pick.provider);
-      return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
-    };
-    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
-  }));
+    // Read readiness once. A start with alternatives ranks providers inside each GPU preference.
+    return variants.map((needs) => {
+      const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
+      const offers = (pick: RoutePick): Json => {
+        const entry = providers.find((one) => one.id === pick.provider);
+        return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
+      };
+      return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
+    });
+  }))).flat();
 }
 
 /** GET /computers/providers: with a kind, {kind, picks, skipped}; without, {kinds: [...]}, one for each held kind. */
@@ -1031,7 +1038,7 @@ function differs(run: RunRead, ask: StartAsk): string | undefined {
   const needs = needsOf(run);
   // needs.image by its key (askedImageKey: a spec by its digest), beside its needs.volumes and the job's name and max_seconds.
   const imageKey = (image: CallerImage | undefined) => (image === undefined ? undefined : askedImageKey(image));
-  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && imageKey(needs.image) === imageKey(ask.needs.image) && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs)
+  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && imageKey(needs.image) === imageKey(ask.needs.image) && JSON.stringify(gpuPlan(run)?.order ?? [needs.gpu]) === JSON.stringify(ask.order ?? [ask.needs.gpu]) && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs)
     && JSON.stringify(needs.volumes ?? null) === JSON.stringify(ask.needs.volumes ?? null)
     && run.labels?.[JOB.name] === ask.name && run.labels?.[JOB.maxSeconds] === ask.maxSeconds?.toString();
   const job = `${run.labels?.[JOB.name] === undefined ? "" : ` named ${JSON.stringify(run.labels[JOB.name])}`}${run.labels?.[JOB.maxSeconds] === undefined ? "" : ` for at most ${run.labels[JOB.maxSeconds]} s`}`;
@@ -1045,24 +1052,52 @@ function triedOf(run: RunRead, provider: string, startMs: number): Json {
   return { provider, run_id: run.run_id, outcome: `its computer was not up within ${startMs / 1000} s`, left: "nothing" };
 }
 
-type Walk = { first: RunRead; kind: string; plan: string[]; attempts: RunRead[] };
+// A plan can now visit the same provider twice with different hardware. Keep the request
+// (including unsupported choices) for idempotency and the choice of each pick for replay.
+const GPU_PLAN = "agentrun.computer.gpu-plan";
+function gpuPlanLabel(order: readonly GpuSpec[], picks: number[]) {
+  const value = JSON.stringify({ order: order.map(({ type, count }) => [type, count]), picks });
+  if ([...value].length > MAX_LABEL_VALUE) throw invalid([issue("needs.gpu", "not_an_option", "The gpu list is too long to save for a retry. Pass fewer choices.")]);
+  return value;
+}
+
+const sameGpu = (a?: GpuSpec | null, b?: GpuSpec | null) => a?.type === b?.type && a?.count === b?.count;
+function gpuPlan(run: RunRead) {
+  const raw = run.labels?.[GPU_PLAN];
+  if (raw === undefined) return undefined;
+  const data = labelObject(raw);
+  const order = Array.isArray(data?.order) ? data.order.map((pair) => Array.isArray(pair) ? { type: pair[0], count: pair[1] } : null) : undefined;
+  const picks = data?.picks;
+  if (!Array.isArray(order) || !order.length || order.some((gpu) => gpuIssue("gpu", gpu)) ||
+      !Array.isArray(picks) || picks.length !== run.labels?.[WALK.plan]?.split(" ").length ||
+      picks.some((i) => !Number.isSafeInteger(i) || !order[Number(i)])) {
+    throw new ApiError("computer_unavailable", "Cannot read this start's GPU choices");
+  }
+  return { order: order as GpuSpec[], picks: picks.map((i) => order[Number(i)] as GpuSpec) };
+}
+
+type Walk = { gpus?: GpuSpec[]; first: RunRead; kind: string; plan: string[]; attempts: RunRead[] };
 
 /** The walk whose first attempt is run `first`, with each attempt made so far. 404 unless that run is a walk's first. */
 async function walkOf(call: Dispatch, first: string): Promise<Walk> {
   const run = await readRun(call, first);
   if (!run || !walkFirst(run)) throw notHeld(first);
   const plan = (run.labels?.[WALK.plan] ?? "").split(" ").filter(Boolean);
+  const gpus = gpuPlan(run)?.picks;
   const attempts = [run];
   for (let k = 1; k < plan.length; k++) {
     const next = await readRun(call, attemptId(first, k));
     if (!next) break;
     // Attempt ids count runs, not picks. A fallback may have skipped providers that became unavailable
     // after the plan was saved. Reconstruct that choice from the run, even after another restart.
-    const chosen = plan.indexOf(next.computer?.provider ?? "", k);
-    if (chosen > k) plan.splice(k, chosen - k);
+    const chosen = plan.findIndex((provider, i) => i >= k && provider === next.computer?.provider && (!gpus || sameGpu(gpus[i], next.computer?.gpu)));
+    if (chosen > k) {
+      plan.splice(k, chosen - k);
+      gpus?.splice(k, chosen - k);
+    }
     attempts.push(next);
   }
-  return { first: run, kind: String(run.computer?.kind ?? ""), plan, attempts };
+  return { first: run, kind: String(run.computer?.kind ?? ""), plan, attempts, ...(gpus ? { gpus } : {}) };
 }
 
 /** Where a walk is after one step: still starting on `provider`; up, its computer the run `run`; or over, with its
@@ -1280,9 +1315,12 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   const providers = await deps.providers();
   const had = walk.first.computer ?? {};
   // A saved plan ranks candidates. It does not grant permission to launch them after a restart.
-  for (const next of walk.plan.slice(n)) {
+  for (let i = n; i < walk.plan.length; i++) {
+    const next = walk.plan[i]!;
+    const gpu = walk.gpus?.[i];
+    const needs = { ...needsOf(walk.first), ...(gpu ? { gpu } : {}) };
     const entry = providers.find((one) => one.id === next);
-    const attempt = entry ? attemptOf(entry, walk.kind as ComputerSettingKind, needsOf(walk.first)) : { reason: `this server has no provider ${next} now` };
+    const attempt = entry ? attemptOf(entry, walk.kind as ComputerSettingKind, needs) : { reason: `this server has no provider ${next} now` };
     if ("reason" in attempt) {
       all.push({ provider: next, outcome: `not tried: ${attempt.reason}`, left: "nothing" });
       continue;
@@ -1412,11 +1450,11 @@ async function askedImage(deps: ComputersDeps, image: CallerImage | undefined, r
 }
 
 /** Steps walk `first` every pollMs until it ends: 201 with its computer up, or its refusal. */
-async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kind: string, whyOf: (provider: string) => Json | string | null, replay: boolean): Promise<HeldAnswer> {
+async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kind: string, whyOf: (provider: string, gpu?: GpuSpec | null) => Json | string | null, replay: boolean): Promise<HeldAnswer> {
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   for (;;) {
     const at = await stepOf(call, deps, first, replay);
-    if (at.state === "up") return { status: 201, body: await upAnswer(call, deps, at, kind, whyOf(at.provider)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
+    if (at.state === "up") return { status: 201, body: await upAnswer(call, deps, at, kind, whyOf(at.provider, at.run.computer?.gpu)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
     if (at.state === "over") throw at.refusal;
     await sleep(pollMs);
   }
@@ -1459,34 +1497,55 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const owner = ownerNow();
   const home = ask.needs.volumes === undefined ? undefined : await volumesHome(deps, ask, owner);
   const named = home ?? ask.named;
-  let candidates: { provider: string; why: Json | "named" | "volumes" }[];
+  // Check the saved request bound before expanding it against the registry.
+  if (ask.order) gpuPlanLabel(ask.order, []);
+  const variants = ask.order ? ask.order.map((gpu) => ({ ...ask.needs, gpu })) : [ask.needs];
+  const distinct = variants.filter((one, i) => variants.findIndex((other) => sameGpu(other.gpu, one.gpu)) === i);
+  const candidates: { provider: string; why: Json | "named" | "volumes"; needs: Needs }[] = [];
+  const requested = distinct.map(needsWords).join(" or");
   if (named === "auto") {
-    const [{ picks, skipped }] = (await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs)) as [Routed];
-    if (picks.length === 0) {
-      const message = skipped.some((one) => one.reason === PHONE_IN_USE) ? PHONE_IN_USE : `no provider can give a ${ask.kind} computer${needsWords(ask.needs)} here`;
+    const ranked = await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs, distinct);
+    for (const [i, route] of ranked.entries()) {
+      for (const pick of route.picks.slice(0, MAX_TRIES)) {
+        // Once a volume has a home no fallback may mount that name on another provider.
+        if (ask.needs.volumes && candidates.length && candidates[0]!.provider !== pick.provider) continue;
+        candidates.push({ provider: String(pick.provider), why: pick, needs: distinct[i]! });
+        if (ask.needs.volumes) break;
+      }
+    }
+    if (!candidates.length) {
+      const skipped = ranked.flatMap((route) => route.skipped);
+      const message = skipped.some((one) => one.reason === PHONE_IN_USE) ? PHONE_IN_USE : `no provider can give a ${ask.kind} computer${requested} here`;
       throw new ApiError("computer_unavailable", message, { details: { skipped } });
     }
-    // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
-    candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
     // Named: check the offer, a known session limit and the same workspace readiness as discovery. In a workspace
     // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
     // any other name its run would resolve on the server's own, refused before anything is made.
     const entry = (await deps.providers()).find((one) => one.id === named);
     if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
-    const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
-    if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
+    const refusals: string[] = [];
+    for (const needs of distinct) {
+      const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, needs);
+      if (offered && "reason" in offered) refusals.push(offered.reason);
+      else candidates.push({ provider: named, why: home === undefined ? "named" : "volumes", needs });
+    }
+    if (!candidates.length) {
+      const reason = refusals.join(". ");
+      throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${requested}: ${reason}`, { details: { provider: named, reason } });
+    }
     if (workspaceNow() !== undefined || entry?.ledger?.sessionLimitEnv) {
       const ready = await deps.ready({ kind: ask.kind, provider: named });
       if ("refused" in ready && ready.refused === PHONE_IN_USE) throw new ApiError("computer_unavailable", ready.refused, { details: { provider: named, reason: "capacity" } });
       if ("refused" in ready && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", ready.refused)]);
     }
-    candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];
   }
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
+  if (ask.order && [...plan.join(" ")].length > MAX_LABEL_VALUE) throw invalid([issue("needs.gpu", "not_an_option", "This gpu list has too many matching providers. Pass fewer choices or name a provider.")]);
   const sizeAsk = sizeAskOf(ask.needs);
   const labels: Record<string, string> = {
+    ...(ask.order ? { [GPU_PLAN]: gpuPlanLabel(ask.order, candidates.map((one) => variants.indexOf(one.needs))) } : {}),
     [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: named === "auto" ? ask.prefer : "named",
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
     // A spec by its built name (its digest's): the label holds a line, and needsOf reads the spec back off the run.
@@ -1497,9 +1556,10 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
   // A named provider this server has none of starts what was asked, and its run refuses it in its words.
   const entry = (await deps.providers()).find((one) => one.id === plan[0]);
-  const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs) : undefined;
+  const initial = candidates[0]!.needs;
+  const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, initial) : undefined;
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
-  const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
+  const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(initial.gpu === undefined ? {} : { gpu: initial.gpu }) };
   let created: Answered;
   try {
     // The volumes reserved for this start (keepVolumes' marks, by its first run's id), then its first create: whatever
@@ -1519,9 +1579,9 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     if (won !== undefined) return replayAnswer(call, deps, won, ask);
     throw passed(created);
   }
-  const whyOf = (provider: string): Json | string => candidates.find((one) => one.provider === provider)?.why ?? "named";
+  const whyOf = (provider: string, gpu?: GpuSpec | null): Json | string => candidates.find((one) => one.provider === provider && (!ask.order || sameGpu(one.needs.gpu, gpu)))?.why ?? "named";
   if (!ask.wait) {
-    const made: RunRead = { run_id: first, status: "queued", created_at: new Date(uuidv7Ms(first)).toISOString(), labels, ...(ask.needs.gpu ? { computer: { gpu: ask.needs.gpu } } : {}) };
+    const made: RunRead = { run_id: first, status: "queued", created_at: new Date(uuidv7Ms(first)).toISOString(), labels, ...(initial.gpu ? { computer: { gpu: initial.gpu } } : {}) };
     return { status: 202, body: await startingAnswer(deps, made, ask.kind, ask.needs, { state: "starting", provider: plan[0]!, tried: [], runId: first }), headers: { location: `/v2/computers/held/${first}` } };
   }
   return untilDone(call, deps, first, ask.kind, whyOf, false);
