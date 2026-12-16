@@ -20,7 +20,8 @@
 // worker within the time its listing has left, and from when the worker takes it runs for at most LISTING_CHECK_MS, or
 // what its listing has left when that is less. Past either, or past the worker's heap limit, the listing is refused
 // (upstream_failed, the words a listing that could not be read takes), never answered unchecked: a check still waiting is
-// dropped, and one running is stopped by terminating its worker.
+// dropped, and one running is stopped by terminating its worker. A check that ran short because it waited is refused as
+// one to send again, naming the wait; one that ran out of its own time, with what to grant instead.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import type { Held } from "./mcp-listing-check.js";
@@ -30,7 +31,10 @@ import { serveFile } from "./serve-file.js";
 import { WorkerPool } from "./worker-pool.js";
 import { workspaceNow } from "./workspace-scope.js";
 
-/** The longest the worker runs one check, whatever its listing: the bound on the worker's time each check takes. */
+/** The longest the worker runs one check, whatever its listing: the bound on the worker's time each check takes. It is
+ *  counted on the clock, not in the worker's CPU time, so which listings it refuses depends on the host's speed and load:
+ *  an idle host checks about 3 times as fast as one under heavy load, and a listing of 1,332 tools checked in under a
+ *  second alone took 2.73 s on one CPU shared with other work. */
 export const LISTING_CHECK_MS = 3_000;
 
 /** The checks one workspace has waiting or running at once, at most, of both kinds. */
@@ -130,6 +134,9 @@ type Check = {
   readonly kind: CheckKind;
   /** When its listing's time runs out (performance.now()). */
   readonly endsAt: number;
+  /** When it started waiting for the worker (performance.now()), and the time it would have had, taken then (ms). */
+  readonly queued: number;
+  readonly full: number;
   readonly resolve: (held: Held) => void;
   readonly reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
@@ -178,6 +185,8 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
       sent,
       kind,
       endsAt: performance.now() + timeMs,
+      queued: performance.now(),
+      full: Math.min(listingCheck.ms, timeMs),
       resolve: (held) => (release(), resolve(held)),
       reject: (error) => (release(), reject(error)),
     };
@@ -238,10 +247,14 @@ function next(): void {
   if (kind === "heavy") lightTurn = 0;
   clearTimeout(check.timer);
   // Whole milliseconds, as the refusal words them.
-  const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - performance.now())));
   const started = performance.now();
+  const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - started)));
+  // A check its wait left a tenth or more short of the time it would have had: past that, the wait is what to name, and
+  // the listing is one to send again (a check that ran out of its own time would run out again: the pool's late words).
+  const waited = check.full - ms >= check.full / 10 ? started - check.queued : undefined;
+  const late = waited === undefined ? undefined : (why: string) => refused(`it waited ${(waited / 1000).toFixed(1)} s for other listings' checks, and ${why}, what its listing had left`);
   void poolOf()
-    .run({ listed: check.listed, sent: check.sent }, ms)
+    .run({ listed: check.listed, sent: check.sent }, ms, late)
     .then(check.resolve, check.reject)
     .finally(() => {
       const took = performance.now() - started;

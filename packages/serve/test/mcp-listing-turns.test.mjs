@@ -112,7 +112,8 @@ test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running ha
 
 test("a check that waits past what its listing has left is refused in words of tenths of a second, and the worker's check runs on", async (t) => {
   const slow = escapedListing(512 * 2 ** 10, 4);
-  listingCheck.ms = LISTING_CHECK_MS;
+  // The check the worker holds is answered however busy the host: no ceiling cuts it.
+  listingCheck.ms = 120_000;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-e", () => unechoedOff(slow, SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-f", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, 120)));
@@ -137,6 +138,23 @@ test("a check that waited for the worker runs for what its listing has left afte
   assert.ok((await ahead).ok);
   assert.equal(behind.code, "upstream_failed", `refused, not answered: ${behind.ms.toFixed(0)} ms`);
   assert.ok(behind.ms < left + 500, `refused when its listing's ${left} ms ran out, the wait included: ${behind.ms.toFixed(0)} ms (${behind.message})`);
+});
+
+test("a check that ran short of its time because it waited is refused as one to send again, naming the wait, never with what to grant instead", async () => {
+  // Ahead: a check the worker runs for the whole of LISTING_CHECK_MS, then is stopped. Behind it: one with half as much
+  // again left, so about half the ceiling once the worker takes it, and a check that needs many times that on any host.
+  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
+  const big = escapedListing(512 * 2 ** 10, 4);
+  assert.ok(checkEstimateOf(big, long) > 10 * LISTING_CHECK_MS);
+  listingCheck.ms = LISTING_CHECK_MS;
+  const ahead = outcome(() => inWorkspace("ws-w1", () => unechoedOff(big, long, undefined, LEFT)));
+  const behind = await outcome(() => inWorkspace("ws-w2", () => unechoedOff(big, long, undefined, 1.5 * LISTING_CHECK_MS)));
+  assert.match((await ahead).message, /did not finish within 3000 ms\. Grant this server's tools by name/, "a check that ran out of its own time names what to grant");
+  assert.equal(behind.code, "upstream_failed");
+  assert.match(behind.message, /^The MCP server's listing could not be checked: it waited \d+\.\d s for other listings' checks, and the check of the listing did not finish within \d+ ms, what its listing had left\. Try again\.$/);
+  const [waited, within] = /waited (\S+) s.*within (\d+) ms/.exec(behind.message).slice(1).map(Number);
+  assert.ok(waited >= 2.5 && within < 0.9 * LISTING_CHECK_MS, `waited ${waited} s, then ${within} ms`);
+  assert.equal(holdsToken(`${behind.message} ${behind.extra ? JSON.stringify(behind.extra) : ""}`), false);
 });
 
 test("a listing estimated within INLINE_CHECK_MS is checked on the caller's thread: answered, and cut, while the worker holds another check of its own workspace", async () => {
@@ -309,7 +327,7 @@ test("heavy checks wait for LIGHT_TURN_MS (3 s) of light checks at most: with li
   assert.ok(left > 3_000, `while light checks were still waiting: ${left.toFixed(0)} ms left`);
 });
 
-test("a listing estimated just within INLINE_CHECK_MS against eight short values, the shape the estimate reads lowest, checked 60 times as requests come in, on the caller's thread: each well under 100 ms, the loop held up under 100 ms more than without them", async (t) => {
+test("a listing estimated just within INLINE_CHECK_MS against eight short values, the shape the estimate reads lowest, checked 60 times as requests come in, on the caller's thread: each well under 100 ms of the thread's time, the loop held up under 100 ms of it more than without them", async (t) => {
   const eight = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN.slice(0, 20)}${at}`);
   let bytes = 512;
   while (checkEstimateOf(escapedListing(bytes + 64, 2), eight) <= INLINE_CHECK_MS) bytes += 64;
@@ -317,12 +335,20 @@ test("a listing estimated just within INLINE_CHECK_MS against eight short values
   const estimate = checkEstimateOf(listed, eight);
   assert.equal(pathOf(listed, eight), "inline");
   assert.ok(estimate > INLINE_CHECK_MS - 2, `estimated ${estimate.toFixed(1)} ms`);
-  const gapOver = async (work) => {
-    let last = performance.now();
-    let gap = 0;
+  // Times are of this thread's CPU (process.threadCpuUsage), not the clock: what a check costs the loop, the same on a
+  // host however busy. A process's first check compiles what the matcher runs, once: it is checked before the 60.
+  const cpu = () => {
+    const { user, system } = process.threadCpuUsage();
+    return (user + system) / 1000;
+  };
+  await inWorkspace("ws-inline-warm", () => unechoedOff(listed, eight, undefined, LEFT));
+  /** The most of this thread's time taken between two turns of a 5 ms beat while `work` runs (ms). */
+  const heldOver = async (work) => {
+    let last = cpu();
+    let held = 0;
     const beat = setInterval(() => {
-      const now = performance.now();
-      gap = Math.max(gap, now - last);
+      const now = cpu();
+      held = Math.max(held, now - last);
       last = now;
     }, 5);
     try {
@@ -330,28 +356,26 @@ test("a listing estimated just within INLINE_CHECK_MS against eight short values
     } finally {
       clearInterval(beat);
     }
-    return gap;
+    return held;
   };
   const times = [];
-  // As requests come in: one every 5 ms, each on its own turn of the loop.
+  // As requests come in: one every 5 ms, each on its own turn of the loop. An inline check runs whole within its call.
   const checks = async () => {
     const all = [];
     for (let at = 0; at < 60; at++) {
-      all.push((async () => {
-        const started = performance.now();
-        await inWorkspace(`ws-inline-${at % 6}`, () => unechoedOff(listed, eight, undefined, LEFT));
-        times.push(performance.now() - started);
-      })());
+      const started = cpu();
+      all.push(inWorkspace(`ws-inline-${at % 6}`, () => unechoedOff(listed, eight, undefined, LEFT)));
+      times.push(cpu() - started);
       await sleep(5);
     }
     await Promise.all(all);
   };
-  const control = await gapOver(async () => { for (let at = 0; at < 60; at++) await sleep(5); });
-  const gap = await gapOver(checks);
+  const control = await heldOver(async () => { for (let at = 0; at < 60; at++) await sleep(5); });
+  const held = await heldOver(checks);
   const worst = Math.max(...times);
-  t.diagnostic(`${listed.tools.length} tools, ${bytes} bytes, estimated ${estimate.toFixed(1)} ms: worst check ${worst.toFixed(0)} ms, median ${times.sort((a, b) => a - b)[30].toFixed(0)} ms; the loop's longest wait ${gap.toFixed(0)} ms, ${control.toFixed(0)} ms without them`);
-  assert.ok(worst < 100, `worst check ${worst.toFixed(0)} ms`);
-  assert.ok(gap < control + 100, `the loop's longest wait ${gap.toFixed(0)} ms, ${control.toFixed(0)} ms without them`);
+  t.diagnostic(`${listed.tools.length} tools, ${bytes} bytes, estimated ${estimate.toFixed(1)} ms: worst check ${worst.toFixed(0)} ms of the thread's time, median ${times.sort((a, b) => a - b)[30].toFixed(0)} ms; the loop held up ${held.toFixed(0)} ms of it at most, ${control.toFixed(0)} ms without them`);
+  assert.ok(worst < 100, `worst check ${worst.toFixed(0)} ms of the thread's time`);
+  assert.ok(held < control + 100, `the loop held up ${held.toFixed(0)} ms of the thread's time, ${control.toFixed(0)} ms without them`);
 });
 
 test("a check stops at LISTING_CHECK_MS whatever its listing: refused in words with no value, its worker let go and the next check answered; granting a named tool checks only that one", async () => {
@@ -454,7 +478,8 @@ test("the header values count toward where a listing is checked: one checked inl
   const eight = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN.slice(0, 20)}${at}`);
   assert.equal(pathOf(mid), "light");
   assert.equal(pathOf(mid, eight), "heavy");
-  listingCheck.ms = LISTING_CHECK_MS;
+  // The check the worker holds is answered however busy the host: no ceiling cuts it.
+  listingCheck.ms = 120_000;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(512 * 2 ** 10, 4), SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-u", () => unechoedOff(small, long, undefined, 120)));
