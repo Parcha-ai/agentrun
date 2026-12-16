@@ -264,9 +264,15 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_024_899);
-  assert.equal(digest(document), "53dbe462bf76843aeb9dbfb19c1d62a948279ed4757daa80aef20c14647430dc");
+  assert.equal(document.length, 2_025_283);
+  assert.equal(digest(document), "961d20c929b041f476de31554b82b75dd5380b57cd7480c9e7c66b0321fc0b15");
   const { schemas, securitySchemes } = JSON.parse(document).components;
+  const harnesses = schemas.Capabilities.properties.harnesses;
+  assert.equal(harnesses["x-agentrun-serve"], "harness/7");
+  assert.equal(schemas.Effort["x-agentrun-serve"], "effort/2");
+  assert.deepEqual(schemas.Effort.enum, ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(harnesses.items.properties.effort_levels.items.$ref, "#/components/schemas/Effort");
+  assert.equal(harnesses.items.properties.model_effort_levels.additionalProperties.items.$ref, "#/components/schemas/Effort");
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));

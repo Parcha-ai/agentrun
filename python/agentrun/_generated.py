@@ -4115,7 +4115,7 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     label: str | None
 
 
-Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
+Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\", \"xhigh\", \"max\"]"
 
 
 class _RunErrorRequired(TypedDict):
@@ -11351,6 +11351,8 @@ class _CapabilitiesHarnessesItemRequired(TypedDict):
 
 
 class CapabilitiesHarnessesItem(_CapabilitiesHarnessesItemRequired, total=False):
+    effort_levels: list[Effort]
+    model_effort_levels: dict[str, list[Effort]]
     reason: str
     needs: list[Literal["key", "chatgpt"]]
     installs: Literal["on_first_use"]

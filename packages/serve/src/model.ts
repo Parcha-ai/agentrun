@@ -50,11 +50,11 @@ export const FAUX_UPSTREAM_ENV = "AGENTRUN_SERVE_FAUX_UPSTREAM";
  *  that names its default (runs.ts). A model id, never a secret, so its name has no secret's segment: a harness's log keeps it (adapters.ts harnessLog). */
 export const DEFAULT_MODEL_ENV = "AGENTRUN_SERVE_DEFAULT_MODEL";
 export const MODEL_PROVIDER = "agent-model";
-export const EFFORTS = ["low", "medium", "high"] as const;
-export type Effort = (typeof EFFORTS)[number];
 /** The thinking levels a revision or the host may name. Never off. */
 export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+export const EFFORTS = THINKING_LEVELS;
+export type Effort = ThinkingLevel;
 export const TIERS = ["fast", "default", "strong"] as const;
 export type Tier = (typeof TIERS)[number];
 export const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGENT_MODEL", strong: "AGENT_MODEL_STRONG" };
@@ -1111,7 +1111,22 @@ export function gatewayBaseCeiling(provider: string, ceiling: number | null | un
   return provider === MODEL_PROVIDER && typeof ceiling === "number" && ceiling > GATEWAY_OUTPUT ? GATEWAY_OUTPUT : undefined;
 }
 
-/** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
+/** Match the longest provider/model suffix first. An alias can prefix a whole provider route, and the model
+ *  itself can contain slashes (team/openrouter/particle-ai/particle-1). Only the lookup drops prefixes. */
+export function gatewayEffortEntry<T>(id: string, lookup: (provider: string, key: string) => T | undefined): T | undefined {
+  const parts = id.split("/");
+  for (let i = 0; i < parts.length - 1; i++) {
+    const provider = parts[i]!;
+    const key = parts.slice(i + 1).join("/");
+    for (const form of [key, ...flippedForms(key)]) {
+      const entry = lookup(provider, form);
+      if (entry !== undefined) return entry;
+    }
+  }
+  return undefined;
+}
+
+/** A gateway model's thinking levels in `catalog` (catalogPrices'), by provider route first, then by its own id in either
  *  version form: the vendor's entry (the id's segment before it, else `named`); else each level every entry that says
  *  agrees on (gpt-6.1-sol's entries differ on `minimal` alone: openai-codex's asks low), a level they differ on left to
  *  pi-ai's default. None: undefined, pi-ai's defaults. So pi through a gateway at thinking off asks gpt-6.1-sol for no
@@ -1121,6 +1136,10 @@ export function gatewayBaseCeiling(provider: string, ceiling: number | null | un
 export function catalogThinking(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): ThinkingLevelMap | undefined {
   const segments = id.split("/");
   const own = segments.at(-1)!;
+  if (segments.length > 2) {
+    const match = gatewayEffortEntry(id, (provider, key) => catalog.get(key)?.find((entry) => entry.provider === provider));
+    if (match) return match.thinkingLevelMap;
+  }
   const vendor = segments.length > 1 ? segments.at(-2) : named;
   const listed = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []);
   if (!listed.length) return { off: null } as ThinkingLevelMap;
