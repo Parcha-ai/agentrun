@@ -242,6 +242,20 @@ func TestClaimWaitsForAnOpenAtWork(t *testing.T) {
 	_ = taken.Close()
 }
 
+func TestListenOutBindsOnlyTheRequestedInterface(t *testing.T) {
+	for _, loopback := range []bool{true, false} {
+		l, err := portrelay.ListenOut(0, loopback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ip := l.Addr().(*net.TCPAddr).IP
+		_ = l.Close()
+		if (loopback && !ip.Equal(net.IPv4(127, 0, 0, 1))) || (!loopback && !ip.IsUnspecified()) {
+			t.Fatalf("loopback=%t: bound %s", loopback, ip)
+		}
+	}
+}
+
 // ListenOut on a port something else listens on refuses in words, never ErrServing: only the lock says a relay of ours
 // serves there, so a vendor's own service on that port is never handed a tunnel.
 func TestListenOutRefusesAPortInUse(t *testing.T) {
@@ -251,7 +265,7 @@ func TestListenOutRefusesAPortInUse(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = l.Close() })
 	port := uint16(l.Addr().(*net.TCPAddr).Port)
-	if _, err := portrelay.ListenOut(port); err == nil || errors.Is(err, portrelay.ErrServing) || !strings.Contains(err.Error(), fmt.Sprint(port)) {
+	if _, err := portrelay.ListenOut(port, false); err == nil || errors.Is(err, portrelay.ErrServing) || !strings.Contains(err.Error(), fmt.Sprint(port)) {
 		t.Fatalf("a port in use: %v", err)
 	}
 }

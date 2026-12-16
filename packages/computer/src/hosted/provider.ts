@@ -3122,7 +3122,7 @@ export class HostedProvider implements ComputerProvider {
 				const detail = Buffer.from(check.value.stderr, "base64").toString("utf8").trim().slice(0, 300);
 				return this.#fail("refused", `Could not verify the listener on port ${port} (exit ${check.value.exitCode})${detail ? ": " + detail : "."}`);
 			}
-			relays = portCommands(port, String(read.value.uid));
+			relays = portCommands(port, String(read.value.uid), this.host.facts.loopbackPortRelay);
 			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
 			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
 		} finally {

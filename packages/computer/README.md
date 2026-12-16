@@ -2533,7 +2533,7 @@ SSH verifies that key before sending the login. It connects directly to the
 on port 22. The server uploads the arm64 daemon for [GH200](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)
 and amd64 for the other supported types. A port URL works on the server's loopback only.
 Send the returned header to that address. The server forwards the request over SSH to the guest's
-loopback and leaves the account firewall alone.
+loopback. The guest relay binds only there, even when the account firewall permits inbound traffic.
 
 Keep the janitor running. It reads every page of [GET /instances](https://docs.lambda.com/api/cloud)
 and checks the scoped run hash in the instance name and the run, epoch, deadline, agent and lease tags.

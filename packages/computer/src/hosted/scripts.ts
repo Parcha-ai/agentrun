@@ -328,9 +328,10 @@ const PORT_OUT_SCRIPT = ["# agentrun-computer: port-out", ROOT, 'exec $p "$1" po
  * user's: `in`, the computer's side, as process.start runs it (the user, in the programs' own network); `out`, the
  * machine's side, as root runs it (PORT_OUT_SCRIPT).
  */
-export function portCommands(port: number, uid: string): { readonly in: string[]; readonly out: string[] } {
+export function portCommands(port: number, uid: string, loopback = false): { readonly in: string[]; readonly out: string[] } {
 	const socket = `${SOCKET_DIR}/port-${port}.sock`;
-	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(PORT_OUT_SCRIPT, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
+	const script = loopback ? `${PORT_OUT_SCRIPT} --loopback` : PORT_OUT_SCRIPT;
+	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(script, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
 }
 
 /** The last words init wrote to its log, as root; nothing when it wrote none. */

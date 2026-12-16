@@ -152,7 +152,7 @@ function slotsFor(now: () => number, account: string) {
 
 class LambdaHost implements MachineHost {
 	readonly descriptor = LAMBDA;
-	readonly facts: HostFacts = { daemon: "child", isolation: "vm", lifetime: "janitor", maxLifetimeMs: 86_400_000, arch: "amd64", vendorAgentPorts: [22] };
+	readonly facts: HostFacts = { daemon: "child", isolation: "vm", lifetime: "janitor", maxLifetimeMs: 86_400_000, arch: "amd64", vendorAgentPorts: [22], loopbackPortRelay: true };
 	readonly #ssh: SshExec;
 	readonly #url: string;
 	readonly #slots: Slots;
