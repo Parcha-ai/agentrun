@@ -109,13 +109,18 @@ function busy(): ApiError {
   );
 }
 
+const NOUN = "check of the listing";
+
+/** A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it. */
+const ranOut = (why: string): ApiError =>
+  new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+
 let pool: WorkerPool<{ listed: Listed; sent: readonly string[] }, Held> | undefined;
 const poolOf = () =>
   (pool ??= new WorkerPool<{ listed: Listed; sent: readonly string[] }, Held>(serveFile("dist/mcp-listing-worker.js"), {
-    noun: "check of the listing",
+    noun: NOUN,
     unserved: refused,
-    // A check that ran out of time would run out again: what to do instead, as a listing too large to check takes it.
-    late: (why) => new ApiError("upstream_failed", `The MCP server's listing could not be checked: ${why}. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`),
+    late: ranOut,
     answer: (reply) => {
       const answer = reply as ListingReply;
       return "held" in answer ? { value: answer.held } : { failed: answer.failed };
@@ -251,8 +256,14 @@ function next(): void {
   const started = performance.now();
   const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - started)));
   // A check its wait left a tenth or more short of the time it would have had: past that, the wait is what to name, and
-  // the listing is one to send again (a check that ran out of its own time would run out again: the pool's late words).
-  const late = check.full - ms >= check.full / 10 ? (why: string) => refused(`${WAITED}, and ${why}, what its listing had left`) : undefined;
+  // the listing is one to send again. Short of that, it ran out of its own time and would run out again: what to grant.
+  // Either names the time it would have had (the ceiling in force), never what its wait left of it, which would give the
+  // wait back: other listings' checks, of any workspace.
+  const full = Math.max(1, Math.floor(check.full));
+  const late =
+    check.full - ms >= check.full / 10
+      ? () => refused(`${WAITED}, and the ${NOUN} did not finish within what its listing had left of ${full} ms`)
+      : () => ranOut(`the ${NOUN} did not finish within ${full} ms`);
   void poolOf()
     .run({ listed: check.listed, sent: check.sent }, ms, late)
     .then(check.resolve, check.reject)

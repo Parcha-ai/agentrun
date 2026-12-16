@@ -21,7 +21,7 @@ const holdsToken = valueMatcher([TOKEN]);
 const LEFT = 30_000;
 // The words of a check its wait dropped, and of one its wait cut short: no duration, since the wait is other listings'.
 const DROPPED_WORDS = "The MCP server's listing could not be checked: it waited for other listings' checks. Try again.";
-const CUT_WORDS = /^The MCP server's listing could not be checked: it waited for other listings' checks, and the check of the listing did not finish within \d+ ms, what its listing had left\. Try again\.$/;
+const cutWords = (ms) => `The MCP server's listing could not be checked: it waited for other listings' checks, and the check of the listing did not finish within what its listing had left of ${ms} ms. Try again.`;
 const DURATION = /\d(?:\.\d+)?\s*s\b/;
 const schema = (properties = { q: { type: "string" } }) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const listing = (...tools) => ({ protocol: "2026-07-28", server_info: { name: "fake", version: "1" }, instructions: "Use the tools.", tools });
@@ -165,10 +165,29 @@ test("a check that ran short of its time because it waited is refused as one to 
   const behind = await outcome(() => inWorkspace("ws-w2", () => unechoedOff(big, long, undefined, 1.5 * ceiling)));
   assert.match((await ahead).message, /did not finish within 500 ms\. Grant this server's tools by name/, "a check that ran out of its own time names what to grant");
   assert.equal(behind.code, "upstream_failed");
-  assert.match(behind.message, CUT_WORDS);
-  const within = Number(/within (\d+) ms/.exec(behind.message)[1]);
-  assert.ok(behind.ms - within >= 0.8 * ceiling && within < 0.9 * ceiling, `answered at ${behind.ms.toFixed(0)} ms, ${within} ms of it the check`);
+  // The time it would have had, the ceiling: what its listing had left once the worker took it would give back the wait.
+  assert.equal(behind.message, cutWords(ceiling));
+  assert.ok(behind.ms >= 1.4 * ceiling && behind.ms < 1.5 * ceiling + 1_500, `refused when its listing's ${1.5 * ceiling} ms ran out: ${behind.ms.toFixed(0)} ms`);
   assert.equal(holdsToken(`${behind.message} ${behind.extra ? JSON.stringify(behind.extra) : ""}`), false);
+});
+
+test("a check the worker takes a little late, short of a tenth of its time, names the ceiling in force, not what the wait left of it", async (t) => {
+  // Ahead: a check whose listing has 50 ms, stopped then. Behind it: one whose listing has the whole 2 s ceiling, taken
+  // about 50 ms late, so it runs about 1,950 ms, and is stopped then on any host: twice the ceiling row's listing, its
+  // estimate past 90 times the ceiling (the 1 MiB one's, about 30 times what a fast host takes).
+  const { long } = pastAnyCeiling();
+  const big = escapedListing(2 * 2 ** 20, 16);
+  const ceiling = 2_000;
+  assert.ok(checkEstimateOf(big, long) > 90 * ceiling);
+  listingCheck.ms = ceiling;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+  const ahead = outcome(() => inWorkspace("ws-n1", () => unechoedOff(big, long, undefined, 50)));
+  const behind = await outcome(() => inWorkspace("ws-n2", () => unechoedOff(big, long, undefined, ceiling)));
+  const words = (ms) => `The MCP server's listing could not be checked: the check of the listing did not finish within ${ms} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`;
+  assert.equal((await ahead).message, words(50));
+  assert.ok((await ahead).ms >= 50, "the check behind waited for the one ahead");
+  assert.equal(behind.code, "upstream_failed");
+  assert.equal(behind.message, words(ceiling), `refused at ${behind.ms.toFixed(0)} ms`);
 });
 
 test("neither refusal for a wait says how long the check waited", async (t) => {
@@ -185,7 +204,7 @@ test("neither refusal for a wait says how long the check waited", async (t) => {
   assert.match((await ahead).message, /did not finish within 500 ms\. Grant this server's tools by name/);
   const [one, two] = [await dropped, await cut];
   assert.equal(one.message, DROPPED_WORDS);
-  assert.match(two.message, CUT_WORDS);
+  assert.equal(two.message, cutWords(ceiling));
   for (const { code, message } of [one, two]) {
     assert.equal(code, "upstream_failed");
     assert.doesNotMatch(message, DURATION, "no number of seconds");
