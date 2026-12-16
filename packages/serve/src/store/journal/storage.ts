@@ -6,6 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Context } from "@earendil-works/chord/context";
@@ -503,12 +504,17 @@ export class RunStorage implements Journal {
         for (const write of writes) {
           if (write.type !== "entry") continue;
           const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
+            await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
+          }
           if (kind !== "agentrun.browser_session_open" && kind !== "agentrun.browser_session_ended") continue;
           const tag = (data as { tag?: unknown } | null)?.tag;
           if (typeof tag !== "string") continue;
           const key = "usage-browser." + createHash("sha256").update(JSON.stringify([this.#runId, tag])).digest("hex");
-          if (kind === "agentrun.browser_session_ended") await writer.run("DELETE FROM settings WHERE key = ?", key);
-          else await writer.run(`INSERT INTO settings (key, value, updated_at)
+          if (kind === "agentrun.browser_session_ended") {
+            await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
+            await writer.run("DELETE FROM settings WHERE key = ?", key);
+          } else await writer.run(`INSERT INTO settings (key, value, updated_at)
             SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText("body", ["features", "live_usage_v1"])} IS NOT NULL
             ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId }), this.#now(), this.#runId);
         }

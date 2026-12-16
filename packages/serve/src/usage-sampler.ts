@@ -1,10 +1,7 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { BoundTimer } from "./runner/loop.js";
 import type { RunnerStore } from "./runner/store-port.js";
 import { StoreLaunchMissing, type Store } from "./store/store.js";
 import type { TimeSource } from "./store/usage-snapshots.js";
-import type { EntryLike } from "./timeline/index.js";
 
 const PERIOD_MS = 5000;
 const STALE_MS = 15000;
@@ -23,26 +20,6 @@ async function enabled(store: Reader, runId: string) {
   }
 }
 
-/** Browser custody and charge records live only on the root. A broken read
- * must leave the last evidence alone, never replace it with an empty list. */
-async function browserEntries(store: Store, runId: string) {
-  const journal = store.readJournal(runId, { light: true, keep: 256 });
-  const entries: EntryLike[] = [];
-  try {
-    // A new claim may have no root conversation yet.
-    if (!await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) return entries;
-    let cursor;
-    do {
-      const page = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
-      for (const entry of page.items) if (entry.kind.startsWith("agentrun.browser")) entries.push(entry as EntryLike);
-      cursor = page.next;
-    } while (cursor !== undefined);
-  } finally {
-    await journal.close(BACKGROUND_CONTEXT);
-  }
-  return entries;
-}
-
 async function publish(store: Reader, runId: string, source: TimeSource, now: () => number, env: NodeJS.ProcessEnv, epoch?: number) {
   const { browserTime, computeTime } = await import("./usage-time.js");
   for (let tries = 0; tries < 3; tries++) {
@@ -52,14 +29,16 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
     const run = await store.runs.get(runId);
     if (!run || (epoch !== undefined && run.epoch !== epoch)) return false;
     const turns = await usage.turns(runId);
-    const observation = await store.snapshot(async snapshot => {
+    if (source === "browser_time") await usage.prepareBrowser(runId, now());
+    const { observation, pending } = await store.snapshot(async snapshot => {
+      const pending = await snapshot.usageSnapshots.pendingTime(runId, source);
       const through = now();
       const attempts = await snapshot.runAttempts.forRun(runId);
       const history = { attempts, turns, through, env };
       const evidence = source === "compute_time"
         ? computeTime(history, await snapshot.computerIntervals.forRun(runId))
-        : browserTime(history, await browserEntries(snapshot, runId));
-      return { ...evidence, observedThrough: new Date(through).toISOString() };
+        : browserTime(history, await snapshot.usageSnapshots.browserEntries(runId));
+      return { observation: { ...evidence, observedThrough: new Date(through).toISOString() }, pending };
     });
     // A failed compare requires an entirely new observation, including time.
     const age = now() - Date.parse(observation.observedThrough);
@@ -67,7 +46,7 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
       const result = await usage.recordTimeSample({
         ...observation, complete: observation.complete && age >= 0 && age < STALE_MS,
         runId, turnId: head.turnId, revision: head.sequence + 1, source, claimEpoch: run.epoch,
-      });
+      }, pending);
       if (result !== "stale") return true;
     } catch (error) {
       // A release and the periodic producer may both observe the same
