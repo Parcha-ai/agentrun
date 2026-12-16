@@ -48,7 +48,9 @@ test("a host scope belongs to one saved run and survives a restart and a guarded
   assert.equal(conflict.body.error.code, "idempotency_mismatch");
   const path = "/runs/" + id;
   const view = await answered(next.api("GET", path), 200);
-  assert.doesNotMatch(JSON.stringify(view.body), /scope-0042/);
+  assert.deepEqual(view.body.host_scope, scope);
+  const delegated = await answered(next.api("GET", path, undefined, { "agentrun-caller": "reader" }), 200);
+  assert.doesNotMatch(JSON.stringify(delegated.body), /scope-0042/);
   assert.ok(view.body.completed_turn);
   const message = { content: "Continue.", expect_mode: "follow_up", follow_up_after: view.body.completed_turn };
   const send = (fields) => next.api("POST", path + "/messages", { ...message, ...fields }, { "idempotency-key": "follow" });
@@ -140,4 +142,22 @@ test("the launch pins only negotiated true bits and keeps them across a switch r
     assert.equal(readLaunchBody({ ...stored, features: bad }), undefined);
   }
   assert.equal(readLaunchBody({ ...stored, host_scope: undefined }), undefined);
+});
+
+test("the host sees a named error for a damaged scope on a stored launch", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, names);
+  const { api, store, data } = await serve(t, { runner: false });
+  const { raw } = await import("./store-target.mjs");
+  const { join } = await import("node:path");
+  const db = await raw(join(data, "store.sqlite"));
+  t.after(() => db.close());
+  await answered(api("POST", "/agents", agent("summary")), 201);
+  const start = await answered(api("POST", saved, { input, host_scope: scope }), 202);
+  const id = start.body.run_id;
+  const launch = (await store.runs.launch(id)).body;
+  launch.host_scope.version = null;
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), id);
+  const failure = await answered(api("GET", "/runs/" + id), 503);
+  assert.equal(failure.body.error.details.reason, "invalid_host_scope");
+  assert.doesNotMatch(JSON.stringify(failure.body), /scope-0042/);
 });

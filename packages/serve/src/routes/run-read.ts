@@ -14,9 +14,10 @@ import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
-import type { Store } from "../store/store.js";
+import { StoreLaunchMissing, type Store } from "../store/store.js";
+import { hostScopeOf } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
-import { ID } from "../validate.js";
+import { ID, isObject } from "../validate.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
 
@@ -102,7 +103,21 @@ export function runReadRoutes({
     }
   };
 
-  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean) {
+  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
+    if (trusted) {
+      const row = await readSources.store.runs.launch(id).catch(error => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      if (isObject(row?.body) && row.body.host_scope !== undefined) {
+        const host_scope = hostScopeOf(row.body.host_scope);
+        if (!host_scope) throw new ApiError("unavailable", "The stored host scope is invalid.", { details: { reason: "invalid_host_scope" } });
+        // Kept answers are shared with delegated callers. Attach the reference only to this response.
+        const run = await runRead(id, origin);
+        if (!run) throw new ApiError("not_found", `no run ${id}`);
+        return send(res, 200, { ...run, host_scope });
+      }
+    }
     if (ended) {
       return sendJson(res, 200, await keptAnswers.read(id, `run ${origin}`, async (from) => {
         const run = await runRead(id, origin, from);
