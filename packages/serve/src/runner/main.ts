@@ -33,6 +33,7 @@ import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARN
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine, runnerLine, shipLine } from "../line-out.js";
+import { outputsWritten } from "./output-lines.js";
 import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
@@ -921,6 +922,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     ender.stop();
     gauge.stop();
     await stallProfile?.stop();
+    // A run's output still being read is written first, within LINES_FLUSH_MS (output-lines.ts outputsWritten).
+    await outputsWritten(LINES_FLUSH_MS);
     // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
     await flushLines(LINES_FLUSH_MS);
   }

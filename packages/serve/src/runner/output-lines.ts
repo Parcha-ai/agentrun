@@ -61,6 +61,23 @@ function turn(): void {
   }
 }
 
+/** Every reader's promise (eachOutputLine's) until it settles. */
+const reading = new Set<Promise<void>>();
+
+/** Resolves true once every reader started so far has written all it read and settled, or false `boundMs` from now if
+ *  some still read or wait for room: a runner's close (runner/main.ts, runner/beside.ts) waits for it before it flushes
+ *  its lines and exits, so a run's last output, still being read, is not lost with the process. */
+export async function outputsWritten(boundMs: number): Promise<boolean> {
+  if (reading.size === 0) return true;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)));
+  try {
+    return await Promise.race([Promise.all([...reading]).then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A run's end, as a reader of the run's output is told it. */
 export interface OutputEnd {
   readonly signal: AbortSignal;
@@ -95,7 +112,7 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
     open = false;
     if (size > 0) each(shown, size);
   };
-  return new Promise((resolve) => {
+  const reader = new Promise<void>((resolve) => {
     /** A chunk read and decoded, written up to `from`. */
     let text = "";
     let from = 0;
@@ -194,4 +211,7 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
     if (ended?.signal.aborted) runEnded();
     else ended?.signal.addEventListener("abort", runEnded, { once: true });
   });
+  reading.add(reader);
+  void reader.then(() => reading.delete(reader));
+  return reader;
 }

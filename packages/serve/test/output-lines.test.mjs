@@ -7,7 +7,7 @@ import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
-const { eachOutputLine, OUTPUT_HEAD_CHARS, OUTPUT_TURN_MS, END_QUIET_MS, END_READ_BYTES } = await import("../dist/runner/output-lines.js");
+const { eachOutputLine, outputsWritten, OUTPUT_HEAD_CHARS, OUTPUT_TURN_MS, END_QUIET_MS, END_READ_BYTES } = await import("../dist/runner/output-lines.js");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -148,4 +148,23 @@ test("a stream that gives more than END_READ_BYTES after its run's end is let go
   assert.equal(stream.destroyed, true, "let go");
   assert.ok(gone > 0, `with what it held in hand counted (${gone})`);
   assert.ok(lines * 2 <= END_READ_BYTES, `at most END_READ_BYTES of it written (${lines} lines)`);
+});
+
+test("a runner's close waits for every reader to write what it read (outputsWritten), within its bound", { timeout: 10_000 }, async () => {
+  assert.equal(await outputsWritten(1_000), true, "no reader: at once");
+  const stream = new PassThrough();
+  const lines = [];
+  let open;
+  let opened = false;
+  const shut = new Promise((resolve) => (open = resolve));
+  const read = eachOutputLine(stream, (head) => void lines.push(head), () => (opened ? undefined : shut));
+  stream.end("first\nlast words\n");
+  await tick();
+  assert.equal(await outputsWritten(50), false, "a reader waiting for room holds it to its bound");
+  const written = outputsWritten(5_000);
+  opened = true;
+  open();
+  assert.equal(await written, true, "and it resolves once the reader has written all it read");
+  assert.deepEqual(lines, ["first", "last words"]);
+  await read;
 });
