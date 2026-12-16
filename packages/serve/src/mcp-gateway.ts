@@ -88,6 +88,9 @@ export type McpQuote = {
   units?: number;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
+  /** Jobs held at a length no one read (an unread audio, a video's length, or one the model picks): their holds are the
+   *  cap's alone, and each is booked at $0 unless a cost is reported (or, for one the model picked, a length is stated). */
+  estimatedLengths?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */

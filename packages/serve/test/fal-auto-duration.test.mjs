@@ -3,10 +3,10 @@
 // 2026-12-10), never under it.
 //  - FLUX 3 and 3.1 video (and 3.1 fast), LTX 2.5 text- and image-to-video, ElevenLabs sound effects v2 and v3: per second
 //    at the rate the page states for the job's resolution. A length the job names is exact; "auto" or none is held at
-//    the longest its OpenAPI takes, and booked at the length its output states, up to that hold (at the hold when it
-//    states none).
-//  - Seedance 2.0 and 2.5: per 1,000 tokens of output video; "auto" is held at the longest duration it takes (15 s, 30 s)
-//    and booked at that hold, as fal reports no usage. Seedance 2.0 mini's text- and image-to-video at $0.007 per 1,000
+//    the longest its OpenAPI takes, and booked at the length its output states, up to that hold ($0 when it states
+//    none: that hold is an estimate).
+//  - Seedance 2.0 and 2.5: per 1,000 tokens of output video; "auto" is held at the longest duration it takes (15 s, 30 s),
+//    an estimate booked at $0 unless fal states a cost, as fal reports no usage. Seedance 2.0 mini's text- and image-to-video at $0.007 per 1,000
 //    tokens, its page's rate.
 //  - Gemini Omni Flash v1.2 text- and image-to-video: per second at the resolution's rate, plus input tokens at $1.50
 //    per million, held at the model's 131,072-token input limit. Its reference-to-video also bills text and thought
@@ -116,30 +116,33 @@ const tokens = [
   ["bytedance/seedance-2.5/us/reference-to-video", 0.0214, {}, seedance(720, 30, 0.0214)],
 ];
 for (const [endpoint, unitPrice, input, want] of tokens) {
-  test(`${endpoint} ${JSON.stringify(input)}, its duration left to the model, is held at the longest it takes, $${want}, and booked at it`, async () => {
+  test(`${endpoint} ${JSON.stringify(input)}, its duration left to the model, is held at the longest it takes, $${want}, estimated, and booked at $0`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, { unit: "1000 tokens", unitPrice });
     assert.ok("usd" in quote, JSON.stringify(quote));
     assert.equal(quote.usd, want, quote.words);
+    assert.ok(quote.words.startsWith("estimated: "), quote.words);
     const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, "1000 tokens"), signal);
     assert.equal(metered.holdUsd, want);
-    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, seed: 1 })), want, "fal reports no usage: booked at its hold");
+    // fal reports no usage, and a video's stated length is never read as its tokens: its hold is an estimate, booked at $0.
+    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, seed: 1 })), 0, "fal reports no usage: booked at $0");
+    assert.equal(metered.chargeOf(done({ video: { url: V, duration: 5 }, usage: { cost: 0.42 } })), 0.42, "a cost fal states wins");
   });
 }
 
-test("a job whose length the model picked is booked at the length its output states, up to its hold", async () => {
+test("a job whose length the model picked is booked at the length its output states, up to its hold, and at $0 when it states none", async () => {
   const { falMeter } = await load();
   // LTX 2.5 fast at 1080p, "auto": held at 20 s ($2.60); its output states an 8.04 s video, booked at 9 whole seconds.
   const ltx = await falMeter().quote("run_model", { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } }, pricing(0.01, "units"), signal);
   assert.ok(near(ltx.holdUsd, 2.6), String(ltx.holdUsd));
   assert.ok(near(ltx.chargeOf(done({ video: { url: V, duration: 8.04, fps: 25, num_frames: 201 } })), 9 * 0.13));
-  assert.ok(near(ltx.chargeOf(done({ video: { url: V } })), 2.6), "no length stated: booked at its hold");
+  assert.equal(ltx.chargeOf(done({ video: { url: V } })), 0, "no length stated: its hold is an estimate, booked at $0");
   assert.ok(near(ltx.chargeOf(done({ video: { url: V, duration: 40 } })), 2.6), "never over its hold");
   // FLUX 3 at 720p, left out: held at 20 s at $0.17; an output stating 6 s is booked at 6 s.
   const flux = await falMeter().quote("run_model", { endpoint_id: "blackforestlabs/flux-3/text-to-video", input: { prompt: "a fox" } }, pricing(0.085, "seconds"), signal);
   assert.ok(near(flux.holdUsd, 3.4), String(flux.holdUsd));
   assert.ok(near(flux.chargeOf(done({ video: { url: V, duration: 6 } })), 6 * 0.17));
-  assert.ok(near(flux.chargeOf(done({ video: { url: V } })), 3.4));
+  assert.equal(flux.chargeOf(done({ video: { url: V } })), 0);
   // A length the job names is exact and booked at its hold, whatever its output states.
   const named = await falMeter().quote("run_model", { endpoint_id: "blackforestlabs/flux-3/text-to-video", input: { prompt: "a fox", duration: 10 } }, pricing(0.085, "seconds"), signal);
   assert.ok(near(named.holdUsd, 1.7), String(named.holdUsd));

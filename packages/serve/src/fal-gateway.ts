@@ -633,7 +633,7 @@ export const forgetGatewayPrices = (): void => {
  *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
  *  (and the length of its input media, read through the job's download guard, where fal bills by that). A missing
  *  price leaves the caller to try the model's default size, a bound where enabled, then unpriced admission. */
-async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; unitUsd?: number; quotedUnits?: number } | { why: string; unitUsd?: number }> {
+async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; estimatedLength?: true; unitUsd?: number; quotedUnits?: number } | { why: string; unitUsd?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   const gateway = deps.route !== "direct";
   const now = deps.now ?? Date.now;
@@ -716,7 +716,7 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   const quote = await falMeter({ ...(media ? { media } : {}), ...(deps.lengths ? { lengths: deps.lengths } : {}), onlyFalMedia: true, estimate }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   const rate = quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd };
   if (quote.unpriceable !== undefined) return { why: scrub(quote.unpriceable, key), ...rate };
-  return { ...rate, holdUsd: quote.holdUsd, estimateOnly: !!quote.estimates, ...(quote.units === undefined || quote.estimates ? {} : { quotedUnits: quote.units }), basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
+  return { ...rate, holdUsd: quote.holdUsd, estimateOnly: !!quote.estimates, ...(quote.estimatedLengths ? { estimatedLength: true as const } : {}), ...(quote.units === undefined || quote.estimates ? {} : { quotedUnits: quote.units }), basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
 }
 
 /** The units fal's quote of `input` pins a job of `model` at (liveQuote's), read for them alone: within
@@ -823,6 +823,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   let sized: string | undefined;
   // Without a quote, the hold limits admission only. The gateway may still state a charge.
   let unpriced = false;
+  // Held at a length no one read (fal-price.ts Priced.estimated: an unread audio, a video's length, or one the model
+  // picks): the hold limits admission only, and it is booked at $0 unless the gateway states a charge.
+  let estimatedLength = false;
   let unitUsd: number | undefined;
   // The units the job's input is quoted at (an exact quote alone): a job charged at a known figure has it lowered once to
   // the units fal bills (collect), at the rate it was charged at. An operator's flat entry reads them in collect.
@@ -858,6 +861,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     } else {
       ({ holdUsd: hold, basis } = quoted);
       unpriced = quoted.estimateOnly;
+      estimatedLength = quoted.estimatedLength === true;
       if (!unpriced) quotedUnits = quoted.quotedUnits;
     }
   }
@@ -869,7 +873,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // A missing charge remains unknown in usage. Only the cap counts the hold.
   const takenAt = (result: { cost?: number }): number | null => {
     const stated = deps.route === "direct" ? undefined : result.cost;
-    return unpriced ? stated || null : stated ?? hold;
+    return unpriced ? stated || null : stated ?? (estimatedLength ? 0 : hold);
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {

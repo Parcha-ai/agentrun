@@ -1112,8 +1112,10 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
  *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
  *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
  *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
- *  most its OpenAPI lets the job run because its own media's length could not be read, so its quote's words start
- *  "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads that as a hold, never a charge.
+ *  most its OpenAPI lets the job run because no length was read for it (its audio's could not be read, a video's is
+ *  never read, or the model picks it, "auto"), so its quote's words start "estimated:", as worstJob's do: a backend
+ *  charging on POST /v2/fal/quote reads that as a hold, never a charge, and this server books it at $0 unless a cost is
+ *  reported (Priced.estimated).
  *  `inBaseUnits`: `units` count the bound's base rate, not fal's unit (a media-length hold at a rate over its base, as
  *  H3 Max lip-sync at 1080P: $0.16 a second × 901 s × 1.2 is 3459.84 units at $0.05), so its quote's words name them as
  *  units at that rate, never as seconds or minutes. */
@@ -1136,9 +1138,9 @@ const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 7
 /** Seedance 2.0 and 2.5 (fal's model pages and OpenAPI, read 2026-12-10): billed per 1,000 tokens, "(height of output
  *  video * width of output video * duration * 24) / 1024", at the rate its page states for each resolution (`rates`).
  *  fal reports no usage after the job (its OpenAPI output states no length or usage, read 2026-12-10), so a job is
- *  held and booked at its bound: its resolution as named (or its default, 720p), its duration as named (4 s to
- *  `longest`), or, for "auto" (its default, which leaves the length to the model), `longest`, the most its OpenAPI's
- *  duration takes (15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9
+ *  held and booked at its bound (an "auto" one, an estimate, booked at $0): its resolution as named (or its default,
+ *  720p), its duration as named (4 s to `longest`), or, for "auto" (its default, which leaves the length to the model),
+ *  `longest`, the most its OpenAPI's duration takes (15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9
  *  (the widest aspect ratio it names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
  *  (fal bills each input video's length too, which is not read here) or with draft set (its rate is not decided here). */
 function seedance(rates: Readonly<Record<string, number>>, longest: number): Bound {
@@ -1152,7 +1154,8 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
-      // "auto", its default, leaves the length to the model: held at the longest it takes.
+      // "auto", its default, leaves the length to the model: held at the longest it takes, an estimate (Held.estimated),
+      // booked at $0 absent a reported cost, as its output states no length. A named duration, 15 or 30 s too, is exact.
       const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
       if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${shownJson(asked)}, not a whole number of seconds from 4 to ${longest}` };
@@ -1160,7 +1163,7 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
-      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}` };
+      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}`, ...(auto ? { estimated: true as const } : {}) };
     },
   };
 }
@@ -1555,13 +1558,16 @@ function byDollars(unit: string, base: number, usd: (input: Record<string, unkno
     base,
     of: (input) => {
       const most = usd(input);
-      return "why" in most ? most : heldIn(most.usd, base, most.words, most.book);
+      if ("why" in most) return most;
+      const held = heldIn(most.usd, base, most.words, most.book);
+      return most.estimated ? { ...held, estimated: true as const } : held;
     },
   };
 }
 /** A bound's most USD, in words, or why it has none. `book`: the USD its completed output costs at the same rates, read
  *  from what the output states (the length or sizes it left to the model, the images it returns; Held's book). */
-type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
+/** `estimated`: held at the longest its OpenAPI takes, the length left to the model ("auto"): Held.estimated. */
+type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
   let n = 0;
@@ -1695,6 +1701,8 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   let times = table.per === "output" ? count : 1;
   // A length the model picks: the whole seconds its completed output states, when it states one.
   let picked: ((output: unknown) => number | undefined) | undefined;
+  // Held at the longest its OpenAPI takes, the length left to the model: an estimate (Held.estimated).
+  let estimated = false;
   if (table.per === "second") {
     const length = table.seconds!;
     const raw = input[length.field] ?? length.default;
@@ -1702,6 +1710,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
       // "auto", null or left out: the model picks the length, at most the longest its OpenAPI takes. Held there, and
       // booked at the length its output states (unitsAfter), up to that hold.
       times = Math.max(length.max, length.least ?? 0);
+      estimated = true;
       const given = input[length.field];
       words.push(`${length.field} ${given === undefined ? "left out" : shownJson(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
       picked = (output) => {
@@ -1738,7 +1747,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     const images = isObject(output) && Array.isArray(output.images) ? output.images.length : undefined;
     return images ? rate * images + extraUsd + table.fixed_usd : undefined;
   } : undefined;
-  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}) };
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}), ...(estimated ? { estimated: true as const } : {}) };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
@@ -1950,9 +1959,9 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
       const held = heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
       if ("why" in held) return held;
       // Its units count the base rate (Held.inBaseUnits), whether its media's length was read or not.
-      // Held at the longest its OpenAPI takes because this job's audio could not be read: a worst case
-      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is not estimated.
-      return { ...held, inBaseUnits: true, ...(heard && read === undefined ? { estimated: true as const } : {}) };
+      // Held at its longest because no length was read for it, a worst case (Held.estimated): an audio that could not be
+      // read, or a bound that never reads its media (no `heard`: a video's length, H3 relight).
+      return { ...held, inBaseUnits: true, ...(read === undefined ? { estimated: true as const } : {}) };
     },
   };
 }
@@ -2783,7 +2792,11 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
-type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
+/** `estimated`: held at the longest its OpenAPI takes because no length was read for it (Held.estimated, its words
+ *  "estimated:"): its audio's could not be read, a video's is never read, or the model picks it ("auto"). Its hold is
+ *  for the cap alone: never charged, it is booked at $0 unless fal reports a cost, or, for "auto", at the length its
+ *  output states (book). */
+type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
 /** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
@@ -2791,6 +2804,12 @@ type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 const pinnedUnits = (quote: Priced | Unpriced): number | undefined =>
   "holdUsd" in quote && !quote.admissionOnly && !quote.bounded && !quote.book && positive(quote.holdUsd) && positive(quote.units) &&
     !(quote.job.endpoint !== undefined && TOKEN_BILLED.has(quote.job.endpoint)) ? quote.units : undefined;
+
+/** What a job is booked at when nothing says what it cost (no reported cost, no units its output states): its hold, or
+ *  $0 for one held at an estimated length (Priced.estimated), whose hold is the cap's alone; null for one with no price
+ *  or held at an estimate of its settings (admissionOnly). */
+const atHoldOf = (quote: Priced | Unpriced): number | null =>
+  "holdUsd" in quote && !quote.admissionOnly ? (quote.estimated ? 0 : quote.holdUsd) : null;
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
@@ -2849,7 +2868,7 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. */
 function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
-  const hold = "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null;
+  const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
   if (item.submission_replayed === true) return 0;
   // fal refused the input before it made a job (no request_id, and a validation error or a rejection it says so in):
@@ -2858,7 +2877,7 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   // fal made the job (its entry names it) and ended it failed. A content policy refusal is billed at the job's price,
   // the price a completed job of that request is billed at, by the units it was priced at. Any other refusal of its
   // input (a validation error) is $0. Any other failure stays at its hold.
-  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
+  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? (quote.estimated ? 0 : micro(quote.unitPrice * quote.units)) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (item.status === "completed") {
     const cost = reportedJobCost(item, quote.unitUsd);
@@ -2877,7 +2896,7 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (after === undefined || (quote.bounded && quote.unit !== TOKEN_UNIT)) {
     // A job held at the most a size or length it left to the model can be: booked at what its output states, up to the hold.
     const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
-    return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
+    return booked === undefined ? hold : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   }
   return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
@@ -3380,6 +3399,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
     at: price.at,
     words,
     bounded: true,
+    ...(held.estimated ? { estimated: true as const } : {}),
     ...(copies ? { copies } : {}),
     // Its output's sizes at the same rates, scaled up as the hold is.
     ...(book ? { book: (output: unknown) => { const usd = book(output); return usd === undefined ? undefined : usd * scale; } } : {}),
@@ -3564,6 +3584,10 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       for (const job of falJobsOf(tool, args) ?? []) quotes.push(await quoteJob(job, ask, signal));
       const priced = quotes.filter((quote): quote is Priced => "holdUsd" in quote);
       const estimates = priced.filter((quote) => quote.admissionOnly).length;
+      const estimatedLengths = priced.filter((quote) => quote.estimated).length;
+      // A reply lost after the call left: each job at what it is booked at with no answer (atHoldOf), an estimated
+      // length at $0.
+      const atHold = micro(priced.reduce((sum, quote) => sum + (atHoldOf(quote) ?? 0), 0));
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
@@ -3596,7 +3620,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
         return {
           requestId: item.request_id as string,
-          atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null,
+          atHoldUsd: atHoldOf(quote),
           chargeOf: (entry) => chargeOfJob(quote, entry),
         };
       };
@@ -3622,13 +3646,14 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
         ...(estimates ? { estimates } : {}),
+        ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.
-          if (!reply) return unpriced || estimates ? null : holdUsd;
+          if (!reply) return unpriced || estimates ? null : atHold;
           const items = itemsOf(reply);
-          if (!items) return unpriced || estimates ? null : holdUsd;
+          if (!items) return unpriced || estimates ? null : atHold;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
             const charge = chargeOfJob(quote, items[at]);

@@ -186,15 +186,17 @@ test("H3 Max relight is held per second of its source video at its resolution, a
   assert.deepEqual(read, [], "no video is read");
 });
 
-test("each priced endpoint is booked at its hold, whatever its output states", async () => {
+test("an endpoint priced from its input is booked at its hold, and one held at a video's longest at $0, whatever its output states", async () => {
   const { falMeter } = await load();
-  for (const [endpoint, input, unitPrice] of [
-    [RELIGHT, { video_url: VIDEO, reference_image_url: "https://v3b.fal.media/files/b/x/s.png" }, 0.05],
-    [LTX13, { prompt: "a fox", image_url: "https://v3b.fal.media/files/b/x/a.png", num_frames: 121 }, 0.04],
+  // The frames named: exact, booked at its hold. A video's length is never read: an estimate, booked at $0.
+  for (const [endpoint, input, unitPrice, booked] of [
+    [LTX13, { prompt: "a fox", image_url: "https://v3b.fal.media/files/b/x/a.png", num_frames: 121 }, 0.04, "hold"],
+    [RELIGHT, { video_url: VIDEO, reference_image_url: "https://v3b.fal.media/files/b/x/s.png" }, 0.05, 0],
   ]) {
     const quote = await falMeter({ onlyFalMedia: true }).quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice), signal);
     assert.equal(quote.unpriceable, undefined, `${endpoint}: ${quote.unpriceable}`);
-    assert.equal(quote.chargeOf(done({ video: { url: VIDEO, duration: 2 } })), quote.holdUsd, endpoint);
+    assert.ok(quote.holdUsd > 0, endpoint);
+    assert.equal(quote.chargeOf(done({ video: { url: VIDEO, duration: 2 } })), booked === "hold" ? quote.holdUsd : booked, endpoint);
   }
 });
 
