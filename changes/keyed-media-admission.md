@@ -8,4 +8,4 @@ A certified follow-up starts its own media history on the active turn. Unfinishe
 
 Temporary receipt delivery failures keep the original media handle available and leave the receipt pending. A host denial remains terminal. Replacement still requires acknowledged nonexecution.
 
-When a job cannot fit the available budget, the runner checks again after five seconds. The delay doubles up to one minute while the budget remains insufficient. A balance pause still waits for funding.
+When a protected job cannot fit the available budget, a valid raise wakes the run. The runner records the raise before reassessing the same step. It also checks again after five seconds, doubling the delay up to one minute while the budget remains insufficient. A balance pause still waits for funding.

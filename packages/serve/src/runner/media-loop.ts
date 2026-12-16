@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID as root, type StorageWrite } from "@earendil-works/pi-durable";
 import { ratedRecords, sessionSpendOf, type RunSessions } from "@parcha/agentrun-kernel";
-import { overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, checkRaise, overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import type { AgenticBody } from "../agent-rows.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { runRevision } from "../default-tools.js";
@@ -22,7 +22,7 @@ import { falEstimating } from "../fal-price.js";
 import { servedProviderOfHost } from "../model-charger.js";
 import { absorbedProviders } from "../prices.js";
 import type { RunLaunch } from "../run-launch.js";
-import { rateOfLimits } from "../run-limits.js";
+import { limitsNowOf, limitsSumUsd, rateOfLimits, runLimitsOf } from "../run-limits.js";
 import { inLogOrder } from "../store-reads/journal.js";
 import type { RunPatch } from "../store/store.js";
 import { runGate } from "../tool-gate.js";
@@ -31,7 +31,8 @@ import { openRunWorkspace, mountRefused } from "../workspace/run-workspace.js";
 import { withoutAbsorbed } from "./adapter-loop.js";
 import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
-import { KINDS, type EndData } from "./journal-kinds.js";
+import { KINDS, type EndData, type RaiseData } from "./journal-kinds.js";
+import { capOf } from "./runner-ledger.js";
 import { journalEntries } from "./journal-reader.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
@@ -169,6 +170,10 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
     const stop = new LoopStop("escalate");
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, deps.signal]);
+    // Delivery can precede start. Take each buffered row with its raise entry
+    // under the fresh claim, before either ledger or the host reads the cap.
+    const raises: RaiseData[] = [];
+    let collecting = true;
     async function start(claim: Claim): Promise<LoopEnd> {
       const holds = new SpecHolds();
       const journal = deps.journal(claim);
@@ -179,8 +184,12 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       let activeTurn: string | undefined;
       try {
         await deps.delivered;
+        collecting = false;
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
+        for (const raise of raises) await append(journal, KINDS.raise, raise, {}, raise.takes[0]);
+        const commands = launch.features?.tool_admission_v1 ? await host.store.commands(claim.runId, 0) : [];
+        const effective = { ...launch, maxCostUsd: capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
         const entries = await journalEntries(journal, ctx);
         activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
         const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
@@ -195,7 +204,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
-        // Media accepts no raise command. Poll until room returns, cancellation
+        // A raise wakes the run. Poll for other changes in room until cancellation
         // or program end. A different wait or a new turn resets the delay.
         if (last?.type === "job" && !("request_id" in last.job)) {
           const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
@@ -204,7 +213,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
             budgetDelayMs = Math.max(5_000, Math.min(60_000, 2 * wait.budgetDelayMs));
           }
         }
-        const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
+        const actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
           () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
           const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
@@ -273,7 +282,25 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         stop.move({ type: "attach", settled });
         return settled;
       },
-      async command() { return { refused: "A media program accepts cancellation only." }; },
+      async command(command) {
+        if (!launch.features?.tool_admission_v1) return { refused: "A media program accepts cancellation only." };
+        if (command.kind !== "raise") return { refused: "A media program accepts only cancellation and budget raises." };
+        if (!collecting) return { later: "The next media claim will take the raise." };
+        const body = command.body as { capUsd?: unknown; limits?: unknown; ceilingUsd?: unknown } | null;
+        const usd = typeof body?.capUsd === "number" ? body.capUsd : NaN;
+        const capUsd = raises.at(-1)?.capUsd ?? capOf(launch.maxCostUsd, await host.store.commands(command.runId, 0));
+        const lastRaise = capUsd !== undefined && capUsd !== launch.maxCostUsd ? { to: capUsd } : undefined;
+        const check = checkRaise({ capUsd, lastRaise }, usd);
+        if (check.refused !== undefined) return { refused: check.refused };
+        const limits = runLimitsOf(body?.limits);
+        if ((launch.limits || body?.limits !== undefined) && (!limits || !launch.limits ||
+            !isDeepStrictEqual(limits.rates, launch.limits.rates) || Math.abs(limitsSumUsd(limits) - usd) > CAP_TOLERANCE)) {
+          return { refused: "The raised budgets must match the cap and keep the launch rates." };
+        }
+        raises.push({ capUsd: usd, takes: [command.id], ...(limits ? { allowances: limits.allowances } : {}),
+          ...(typeof body?.ceilingUsd === "number" ? { ceilingUsd: body.ceilingUsd } : {}) });
+        return { taken: true };
+      },
       async stop(reason) {
         stop.move({ type: "stop", reason });
         if (reason.kind !== "command") abort.abort();
