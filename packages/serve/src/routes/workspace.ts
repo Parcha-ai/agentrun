@@ -4,8 +4,7 @@ import { type AgentEntry, ownedElsewhere } from "../agents-store.js";
 import { archilRoute, type ArchilRoutes, liveRunsOnDisk } from "../archil-routes.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, invalid } from "../errors.js";
-import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
-import { FILE_LIST_CAP } from "../run-reads-over-store.js";
+import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
 import type { Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "../workspace-disk-files.js";
@@ -80,7 +79,7 @@ export function workspaceRoutes({
     }
     // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
     // is now, so it is true. Where the list stopped is `truncated`'s.
-    return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
+    return send(res, 200, fileListOf(files, deep), { "cache-control": "no-store" });
   }
 
   async function readFile(req: IncomingMessage, res: ServerResponse, url: URL, first: string) {

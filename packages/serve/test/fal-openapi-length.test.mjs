@@ -57,9 +57,12 @@ test("reported units need an unambiguous rate when duration is estimated", async
   const charge = (fields) => q.chargeOf({ structuredContent: { ...item, ...fields } });
   assert.equal(q.holdUsd, 1.4);
   assert.equal(charge({}), null, "a video's duration alone is not its billable units");
-  assert.equal(q.unitUsd, undefined, "audio changes the rate on this model");
-  assert.equal(charge({ billable_units: 5 }), null);
+  assert.equal(q.unitUsd, 0.14, "the model defaults to audio on");
+  assert.equal(charge({ billable_units: 5 }), 0.7);
   assert.equal(charge({ billable_units: 5, result: { usage: { cost: 0.6 } } }), 0.6);
+  const ambiguous = await quote(KLING26, { duration: "abc", generate_audio: "auto" }, { unitPrice: 0.07 });
+  assert.equal(ambiguous.unitUsd, undefined, "an unlisted audio setting leaves the rate unknown");
+  assert.equal(ambiguous.chargeOf({ structuredContent: { ...item, billable_units: 5 } }), null);
   const single = await quote(HAND, { duration: "abc" }, { unitPrice: 0.07 });
   assert.equal(single.unitUsd, 0.07);
   assert.equal(single.chargeOf({ structuredContent: { ...item, billable_units: 5 } }), 0.35);

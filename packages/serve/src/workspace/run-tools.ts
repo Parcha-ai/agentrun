@@ -64,7 +64,7 @@ import { narrowing } from "./local.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
-import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
+import { type ClaimBrowser, grepOn, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
 import { type StepMarks, stepEpoch, stepNow } from "../step-marks.js";
@@ -201,8 +201,8 @@ function askedBy(computer: AttachableComputer, caller: AttachCaller): Attachable
 
 /**
  * `workspace` attached to a sandbox made at the run's first call of it (LazySandbox), as runHands attaches an eager one
- * (attach, then the run's scratch folder made), at its first call that needs it. `made`: every call (a file, a command, a
- * background program) makes it first (lazy.make: one start however many calls ask), then goes through it, as a call of
+ * (attach, then the run's scratch folder made), at its first call that needs it. `made`: a file call other than grep,
+ * a command or a background program makes it first (lazy.make: one start however many calls ask), then goes through it, as a call of
  * an attached one would; one outside a tool call starts nothing and fails in lazy.make's words. The background programs'
  * list answers none while nothing is made (no program can run on it), so the run's end lists without making one.
  * `following`: the folder as it is now, never making it: `workspace` itself until it is made, the attached one after
@@ -288,7 +288,8 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
       stat: async (path) => (await at()).stat(path),
       list: async (dir) => (await at()).list(dir),
       mkdir: async (dir) => (await at()).mkdir(dir),
-      grep: async (pattern, options) => (await at()).grep(pattern, options),
+      // Even attached, grep goes to the underlying folder (attach.ts). A search never needs to start the sandbox.
+      grep: (pattern, options) => workspace.grep(pattern, options),
       remove: async (path, options) => (await at()).remove(path, options),
       exec: async (argv, options) => (await at()).exec(argv, options),
       process: processes,
@@ -611,8 +612,9 @@ export type RunTools = {
   /** A desktop or a phone the run's folder is not mounted in, and whether the run has computer_screenshot (whose save_as
    *  saves into the run's files): what the model is told once (computer-deps.ts computerFilesNote). None for any other. */
   readonly apart?: { readonly kind: "desktop" | "phone"; readonly screenshot: boolean };
-  /** The registry's tools `names` names, as the kernel's HostTool an adapter's session takes, each call through the
-   *  run's gate decided before its intent, each answer kept in `results`; `writes`, the gate lets the run write a file, so
+  /** The registry's tools `names` names (on Archil, read brings grep too), as the kernel's HostTool an adapter's
+   *  session takes, each call through the run's gate decided before its intent, each answer kept in `results`;
+   *  `writes`, the gate lets the run write a file, so
    *  computer_screenshot offers save_as; `opsRefused`, the ops computer_op leaves out (bindTools). */
   hostTools(names: readonly string[], options?: { readonly results?: ToolResults; readonly writes?: boolean; readonly opsRefused?: readonly string[] }): HostTool[];
   /** The run's end, before the computer is let go: its background processes ended (TERM, then KILL 3 s later; none with
@@ -644,7 +646,8 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  */
 export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
-  const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, kinds: run.kinds, groups: run.groups, executors: run.executors });
+  const grep = grepOn(options.mode, options.noExec, options.agentless);
+  const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors });
   const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);
   const kindTools = registry.list().map((def) => def.name).filter((name) => brought.has(name));
   return {
@@ -658,7 +661,10 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     kindTools,
     ...(run.computer ? { computer: run.computer } : {}),
     ...(run.apart ? { apart: { kind: run.apart, screenshot: kindTools.includes("computer_screenshot") } } : {}),
-    hostTools: (names, options) => bindTools(run, registry, names, options),
+    hostTools(names, options) {
+      const search = grep && names.includes("read") && !names.includes("grep");
+      return bindTools(run, registry, search ? [...names, "grep"] : names, options);
+    },
     async settleProject(settleOptions) {
       const before = await run.hands.processes?.list() ?? [];
       await endBackground(run.hands);
