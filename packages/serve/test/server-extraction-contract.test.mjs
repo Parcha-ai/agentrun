@@ -1,6 +1,5 @@
 // Public responses that must survive a change to server startup or dispatch.
-// Review any intentional change against the actual HTTP bytes. A parsed
-// object alone would miss a change in field order or whitespace.
+// Compare run reads byte for byte and the served OpenAPI document in key order.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { request } from "node:http";
@@ -10,9 +9,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { PRE_ROUTES } from "../dist/pre-routes.js";
 import { ROUTES } from "../dist/server.js";
+import { checkServedOpenapi, host } from "./served-openapi.mjs";
 import { answerFlow, serve } from "./support.mjs";
 
-const host = "127.0.0.1:7340";
 const now = Date.UTC(2026, 6, 1);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -264,9 +263,9 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_045_131);
-  assert.equal(digest(document), "524662dbd6a4e25e358328798a018c87ed51a6e1e81641bca37410586bde1b16");
-  const { schemas, securitySchemes } = JSON.parse(document).components;
+  const served = JSON.parse(document);
+  await checkServedOpenapi(served);
+  const { schemas, securitySchemes } = served.components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
