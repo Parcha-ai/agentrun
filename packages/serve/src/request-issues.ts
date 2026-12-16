@@ -63,12 +63,18 @@ export function requestIssues(openapi: Json, harnesses: readonly string[]) {
 }
 
 /** A malformed name can hide a second refusal when the version in the same request is wrong. Repair both together. */
-function editIssues(issues: readonly InputIssue[], entry: AgentEntry, body: Json, harnesses: readonly string[]): readonly InputIssue[] {
+function editIssues(thrown: readonly InputIssue[], entry: AgentEntry, body: Json, harnesses: readonly string[]): readonly InputIssue[] {
   const contract = !("definition" in body);
   const sent = contract ? body : body.definition;
   const needsName = (issue: InputIssue) => issue.example === undefined && !issue.fix && issue.field === "definition.name" && (issue.reason === "wrong_type" || issue.reason === "too_short");
   const needsVersion = (issue: InputIssue) => issue.example === undefined && !issue.fix && issue.field === "definition.version" && issue.reason === "wrong_type";
-  if (!isObject(sent) || !issues.some((issue) => needsName(issue) || needsVersion(issue))) return issues;
+  // A contract edit's missing or stale version is refused before its definition is checked (agent-writes.ts). Its name,
+  // malformed or a rename, would be refused only by the next request, after the suggested version was sent: tell it here.
+  const fastVersion = contract && isObject(sent) && thrown.length === 1 && thrown[0]!.field === "definition.version" && (thrown[0]!.reason === "missing" || thrown[0]!.reason === "not_an_option");
+  const issues = fastVersion
+    ? [...thrown, ...definitionBodyIssues({ definition: sent }, { creating: false, harnesses }).filter((issue) => issue.field === "definition.name")]
+    : thrown;
+  if (!isObject(sent) || !(fastVersion || issues.some((issue) => needsName(issue) || needsVersion(issue)))) return issues;
 
   const definition = { ...sent };
   if (issues.some(needsName)) definition.name = entry.agent.name;
