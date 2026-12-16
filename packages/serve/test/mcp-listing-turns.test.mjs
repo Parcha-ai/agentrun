@@ -19,6 +19,10 @@ const SENT = [`Bearer ${TOKEN}`];
 const holdsToken = valueMatcher([TOKEN]);
 /** What a listing has left of its 30 s for its check, as listServer passes it, when it was listed at once. */
 const LEFT = 30_000;
+// The words of a check its wait dropped, and of one its wait cut short: no duration, since the wait is other listings'.
+const DROPPED_WORDS = "The MCP server's listing could not be checked: it waited for other listings' checks. Try again.";
+const CUT_WORDS = /^The MCP server's listing could not be checked: it waited for other listings' checks, and the check of the listing did not finish within \d+ ms, what its listing had left\. Try again\.$/;
+const DURATION = /\d(?:\.\d+)?\s*s\b/;
 const schema = (properties = { q: { type: "string" } }) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const listing = (...tools) => ({ protocol: "2026-07-28", server_info: { name: "fake", version: "1" }, instructions: "Use the tools.", tools });
 /** The process's worker threads running now, by the name Node gives their threads (Linux; undefined elsewhere): in this
@@ -110,14 +114,14 @@ test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running ha
   assert.ok((await outcome(() => inWorkspace("ws-c", () => unechoedOff(slow, SENT, undefined, LEFT)))).ok);
 });
 
-test("a check that waits past what its listing has left is refused in words of tenths of a second, and the worker's check runs on", async (t) => {
+test("a check that waits past what its listing has left is refused in words that name the wait, and the worker's check runs on", async (t) => {
   const slow = escapedListing(512 * 2 ** 10, 4);
   listingCheck.ms = LISTING_CHECK_MS;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-e", () => unechoedOff(slow, SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-f", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, 120)));
   assert.equal(late.code, "upstream_failed");
-  assert.equal(late.message, "The MCP server's listing could not be checked: it waited 0.1 s for other listings' checks. Try again.");
+  assert.equal(late.message, DROPPED_WORDS);
   assert.ok((await running).ok, "the check the worker held is answered");
 });
 
@@ -466,7 +470,7 @@ test("the header values count toward where a listing is checked: one checked inl
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(512 * 2 ** 10, 4), SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-u", () => unechoedOff(small, long, undefined, 120)));
-  assert.equal(late.message, "The MCP server's listing could not be checked: it waited 0.1 s for other listings' checks. Try again.");
+  assert.equal(late.message, DROPPED_WORDS);
   assert.ok((await running).ok);
   assert.ok((await inWorkspace("ws-u", () => unechoedOff(small, long, undefined, LEFT))) === small, "answered as listed once the worker is free");
 });

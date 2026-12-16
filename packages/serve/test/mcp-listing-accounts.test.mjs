@@ -180,3 +180,21 @@ test("a request listing many servers keeps its account through each listing read
   assert.equal(turnKey(undefined, "ws-trigger"), "w|ws-trigger");
   assert.equal(turnKey(undefined, ""), "");
 });
+
+test("a check another account's check holds past what its listing has left is refused in the exact words, which say how long it waited nowhere", async (t) => {
+  // The check the worker holds is answered however busy the host: no ceiling cuts it.
+  listingCheck.ms = 120_000;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+  assert.equal(pathOf(light), "light", "a check that waits for the worker, not one on the caller's thread");
+  const running = inWorkspace("ws-r", () => unechoedOff(escapedListing(512 * 2 ** 10, 4), SENT, undefined, LEFT), "acct-r");
+  const late = await inWorkspace("ws-l", () => unechoedOff(light, SENT, undefined, 120), "acct-l").then(
+    () => assert.fail("answered, not refused"),
+    (error) => error,
+  );
+  assert.equal(late.code, "upstream_failed");
+  assert.equal(late.message, "The MCP server's listing could not be checked: it waited for other listings' checks. Try again.");
+  const duration = /\d(?:\.\d+)?\s*s\b/;
+  assert.doesNotMatch(late.message, duration, "no number of seconds");
+  assert.match("it waited 0.1 s for other listings' checks", duration, "the check catches the words that named the wait in seconds");
+  assert.ok(await running, "the check the worker held is answered");
+});

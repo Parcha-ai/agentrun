@@ -6497,6 +6497,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Features.mcp_client.server_grant_leaves_out_retyped");
   // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
   fields.push("Features.workspaces.echoed");
+  // workspaces/3: a request in a workspace may name its account, whose workspaces share one listing-check turn
+  // (Features.workspaces.accounts).
+  fields.push("Features.workspaces.accounts");
   // webhookenv/1: capabilities' webhooks.env says the webhook is the one the server was started with.
   fields.push("Features.webhooks.env");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {

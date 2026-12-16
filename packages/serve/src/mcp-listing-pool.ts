@@ -233,7 +233,7 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
       resolve: (held) => (release(), resolve(held)),
       reject: (error) => (release(), reject(error)),
     };
-    check.timer = setTimeout(() => dropped(check, timeMs), timeMs);
+    check.timer = setTimeout(() => dropped(check), timeMs);
     const lane = lanes[kind];
     let within = lane.within.get(key);
     if (!within) lane.within.set(key, (within = rotaOf()));
@@ -246,8 +246,11 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
   });
 }
 
+/** The words of a check its wait cut short. No duration: the wait is other listings' checks, of any workspace. */
+const WAITED = "it waited for other listings' checks";
+
 /** A check whose listing's time ran out before the worker took it. */
-function dropped(check: Check, timeMs: number): void {
+function dropped(check: Check): void {
   const lane = lanes[check.kind];
   const within = lane.waiting.get(check.key);
   const queue = within?.waiting.get(check.workspace);
@@ -256,7 +259,7 @@ function dropped(check: Check, timeMs: number): void {
   queue.splice(at, 1);
   if (queue.length === 0) within!.waiting.delete(check.workspace);
   if (within!.waiting.size === 0) lane.waiting.delete(check.key);
-  check.reject(refused(`it waited ${(timeMs / 1000).toFixed(1)} s for other listings' checks`));
+  check.reject(refused(WAITED));
 }
 
 /** The kind the worker takes next: light while any wait, but heavy once light checks have had listingCheck.lightTurnMs
