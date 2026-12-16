@@ -48,6 +48,14 @@ function escapedListing(bytes, tools) {
   return listing(...Array.from({ length: tools }, (_, at) => ({ name: `t${at}`, description: "Add.", input_schema: schema({ q: { type: "string", enum: strings.slice(at * per, (at + 1) * per) } }) })));
 }
 
+/** Strings of every escape the matcher reads through, 1 MiB over 8 tools, against eight long header values: a host under
+ *  heavy load checks it in about 11 s and a fast one in under 3 s, so it is past a ceiling of a row's own (500 ms at most)
+ *  on any host. */
+const pastAnyCeiling = () => ({
+  big: escapedListing(2 ** 20, 8),
+  long: Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`),
+});
+
 /** A clean listing of `tools` tools, each of about `bytes` of prose. */
 function proseListing(bytes, tools) {
   const sentence = (seed, i) => `${seed}.${i} the "quick" brown fox's jump + over a lazy dog (50% off);`;
@@ -144,36 +152,37 @@ test("a check that waited for the worker runs for what its listing has left afte
   assert.ok(behind.ms < left + 500, `refused when its listing's ${left} ms ran out, the wait included: ${behind.ms.toFixed(0)} ms (${behind.message})`);
 });
 
-test("a check that ran short of its time because it waited is refused as one to send again, naming the wait, never with what to grant instead", async () => {
-  // Ahead: a check the worker runs for the whole of LISTING_CHECK_MS, then is stopped. Behind it: one with half as much
-  // again left, so about half the ceiling once the worker takes it, and a check that needs many times that on any host.
-  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
-  const big = escapedListing(512 * 2 ** 10, 4);
-  assert.ok(checkEstimateOf(big, long) > 10 * LISTING_CHECK_MS);
-  listingCheck.ms = LISTING_CHECK_MS;
+test("a check that ran short of its time because it waited is refused as one to send again, naming the wait, never with what to grant instead", async (t) => {
+  // Ahead: a check the worker runs for the whole of a 500 ms ceiling, then is stopped. Behind it: one with half as much
+  // again left, so about half the ceiling once the worker takes it. Both check the ceiling row's listing (1 MiB against
+  // eight long values: about 11 s on a host under heavy load, under 3 s on a fast one), past either time on any host.
+  const { big, long } = pastAnyCeiling();
+  const ceiling = 500;
+  assert.ok(checkEstimateOf(big, long) > 100 * ceiling);
+  listingCheck.ms = ceiling;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const ahead = outcome(() => inWorkspace("ws-w1", () => unechoedOff(big, long, undefined, LEFT)));
-  const behind = await outcome(() => inWorkspace("ws-w2", () => unechoedOff(big, long, undefined, 1.5 * LISTING_CHECK_MS)));
-  assert.match((await ahead).message, /did not finish within 3000 ms\. Grant this server's tools by name/, "a check that ran out of its own time names what to grant");
+  const behind = await outcome(() => inWorkspace("ws-w2", () => unechoedOff(big, long, undefined, 1.5 * ceiling)));
+  assert.match((await ahead).message, /did not finish within 500 ms\. Grant this server's tools by name/, "a check that ran out of its own time names what to grant");
   assert.equal(behind.code, "upstream_failed");
   assert.match(behind.message, CUT_WORDS);
   const within = Number(/within (\d+) ms/.exec(behind.message)[1]);
-  assert.ok(behind.ms - within >= 2_500 && within < 0.9 * LISTING_CHECK_MS, `answered at ${behind.ms.toFixed(0)} ms, ${within} ms of it the check`);
+  assert.ok(behind.ms - within >= 0.8 * ceiling && within < 0.9 * ceiling, `answered at ${behind.ms.toFixed(0)} ms, ${within} ms of it the check`);
   assert.equal(holdsToken(`${behind.message} ${behind.extra ? JSON.stringify(behind.extra) : ""}`), false);
 });
 
 test("neither refusal for a wait says how long the check waited", async (t) => {
-  // Ahead: a check the worker runs for the whole of a 1 s ceiling, then is stopped. Behind it, of other workspaces: one
-  // whose listing's 120 ms run out while it waits (dropped), and one with 1.6 s left, so cut short once the worker takes it.
-  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
-  const big = escapedListing(512 * 2 ** 10, 4);
-  const ceiling = 1_000;
-  assert.ok(checkEstimateOf(big, long) > 30 * ceiling);
+  // Ahead: a check the worker runs for the whole of a 500 ms ceiling, then is stopped. Behind it, of other workspaces: one
+  // whose listing's 120 ms run out while it waits (dropped), and one with 800 ms left, so cut short once the worker takes it.
+  const { big, long } = pastAnyCeiling();
+  const ceiling = 500;
+  assert.ok(checkEstimateOf(big, long) > 100 * ceiling);
   listingCheck.ms = ceiling;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const ahead = outcome(() => inWorkspace("ws-d1", () => unechoedOff(big, long, undefined, LEFT)));
   const dropped = outcome(() => inWorkspace("ws-d2", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, 120)));
   const cut = outcome(() => inWorkspace("ws-d3", () => unechoedOff(big, long, undefined, 1.6 * ceiling)));
-  assert.match((await ahead).message, /did not finish within 1000 ms\. Grant this server's tools by name/);
+  assert.match((await ahead).message, /did not finish within 500 ms\. Grant this server's tools by name/);
   const [one, two] = [await dropped, await cut];
   assert.equal(one.message, DROPPED_WORDS);
   assert.match(two.message, CUT_WORDS);
@@ -422,11 +431,8 @@ test("a check stops at the ceiling in force (LISTING_CHECK_MS, 3 s) whatever its
   // The ceiling in force is LISTING_CHECK_MS unless a test sets another.
   assert.equal(LISTING_CHECK_MS, 3_000);
   assert.equal(listingCheck.ms, LISTING_CHECK_MS);
-  // Strings of every escape the matcher reads through, 1 MiB over 8 tools, against eight long header values, checked
-  // under a ceiling of 200 ms: a host under heavy load checks it in about 11 s and a fast one in under 3 s, so it is past
-  // this ceiling on any host.
-  const big = escapedListing(2 ** 20, 8);
-  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
+  // The listing past any ceiling a row sets, checked under one of 200 ms.
+  const { big, long } = pastAnyCeiling();
   const ceiling = 200;
   assert.ok(checkEstimateOf(big, long) > 100 * ceiling);
   listingCheck.ms = ceiling;
