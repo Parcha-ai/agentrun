@@ -229,9 +229,9 @@ test("runnableDecisionProvidersIn omits gateway-only Jev when the run carries no
   assert.equal(await runnableDecisionProvidersIn(gwEnv, false), undefined, "gateway Jev with no run key is not advertised to compile");
   const keyed = await runnableDecisionProvidersIn(gwEnv, true);
   assert.ok(keyed?.providers.jev, "gateway Jev with a per-run model_key is advertised");
-  const direct = await runnableDecisionProvidersIn({ ...gwEnv, TYPESAFE_API_KEY: "ts-test-key" }, false);
+  const direct = await runnableDecisionProvidersIn({ ...gwEnv, TYPESAFE_API_KEY: "fake-test-key" }, false);
   assert.ok(direct?.providers.jev, "direct TYPESAFE_API_KEY Jev works without a per-run model_key");
-  const parallel = await runnableDecisionProvidersIn({ ...gwEnv, PARALLEL_API_KEY: "par-test-key" }, false);
+  const parallel = await runnableDecisionProvidersIn({ ...gwEnv, PARALLEL_API_KEY: "fake-test-key" }, false);
   assert.equal(parallel?.providers.jev, undefined, "gateway Jev omitted when unkeyed");
   assert.ok(parallel?.providers.parallel, "direct Parallel provider preserved");
 });
