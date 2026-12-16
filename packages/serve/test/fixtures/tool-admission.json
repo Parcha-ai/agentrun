@@ -1,0 +1,511 @@
+{
+  "context": {
+    "as_of": "2026-01-01T00:00:00Z",
+    "rate_multiplier": "2",
+    "description": "Independent scenarios unless linked. Assessment is the internal exchange for equality. Counts measure effects after processing each case. Increment equals rated after minus rated before. The host supplies the five separate rating vectors.",
+    "rounding": {
+      "actual": "nearest_half_up_once",
+      "admission_bound": "ceil",
+      "provider_ceiling": "floor",
+      "submicro_rate": "exact_quote_terms",
+      "host_rating": "exact_cumulative_ceil_once",
+      "cost_plus": "group_by_margin_half_even_1e-10_USD",
+      "unit_cost_plus_time": "18_decimal_places_until_rating"
+    }
+  },
+  "cases": {
+    "equality": {
+      "given": {"cash_room_micros": 384000, "inline": true},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-01", "price_version": "card-1", "quote_basis": "live", "provider_micros": 192000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "64", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-01", "decision_id": "decision-01", "decision": "allow", "reason": "fits", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 384000, "rated_cost_micros": 384000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 192000, "reserved_provider_micros": 192000, "dispatch_state": "ready",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 1, "tools_debits": 0, "gateway_debits": 1}
+    },
+    "assessment": {
+      "request": {
+        "hook": "assessTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-01", "price_version": "card-1", "quote_basis": "live", "provider_micros": 192000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "64", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false,
+          "decision_id": "decision-01"
+        }
+      },
+      "response": {
+        "body": {
+          "coverage_status": "fit", "decision_id": "decision-01", "room_revision": 44, "valid_until": "2026-01-01T00:00:15Z",
+          "rated_cash_micros": 384000, "rated_cost_micros": 384000, "covered_provider_micros": 0, "provider_ceiling_micros": 192000,
+          "reserved_provider_micros": 192000
+        }
+      },
+      "expect": {"new_posts": 0}
+    },
+    "accepted": {
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "accepted", "sequence": 1, "record_id": "accept-01"
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 1}},
+      "expect": {"new_posts": 0, "retain_exposure": true},
+      "given": {"after": "equality"}
+    },
+    "accepted_replay": {
+      "given": {"after": "accepted", "restart": true},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 5, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-01", "price_version": "card-1", "quote_basis": "live", "provider_micros": 192000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "64", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-01", "decision_id": "decision-01", "decision": "allow", "reason": "fits", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 384000, "rated_cost_micros": 384000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 192000, "reserved_provider_micros": 192000, "dispatch_state": "accepted",
+          "replayed": true
+        }
+      },
+      "expect": {"new_posts": 0, "attach_to": "provider-01"}
+    },
+    "changed_input": {
+      "given": {"after": "accepted"},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "quote_id": "quote-01", "price_version": "card-1", "quote_basis": "live", "provider_micros": 192000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "64", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {"error": "call_conflict"},
+      "expect": {"new_posts": 0}
+    },
+    "metered": {
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "metered", "sequence": 2, "record_id": "usage-01", "actual_provider_micros": 192000, "billable": true
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 2}},
+      "expect": {"new_posts": 0},
+      "given": {"after": "accepted"}
+    },
+    "credit": {
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "credited", "sequence": 3, "record_id": "adjustment-01", "actual_provider_micros": 12000, "billable": true,
+          "credit_provider_micros": 180000
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 3}},
+      "expect": {"new_posts": 0, "new_credits": 1, "net_rated_micros": 24000},
+      "given": {"after": "metered"}
+    },
+    "credit_replay": {
+      "given": {"after": "credit", "restart": true},
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "credited", "sequence": 3, "record_id": "adjustment-01", "actual_provider_micros": 12000, "billable": true,
+          "credit_provider_micros": 180000
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 3}},
+      "expect": {
+        "new_posts": 0, "new_credits": 0, "net_rated_micros": 24000,
+        "acknowledged_by": "install + host_scope + run_id + turn_id + call_id + sequence", "additional_debits": 0
+      }
+    },
+    "refused": {
+      "given": {"cash_room_micros": 100000},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-02", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "quote_id": "quote-02", "price_version": "card-1", "quote_basis": "live", "provider_micros": 55000, "unit_price_micros": 55000,
+          "unit": "image", "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-02", "decision_id": "decision-02", "decision": "refuse_step", "reason": "price_exceeds_room", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 110000, "rated_cost_micros": 110000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 50000, "reserved_provider_micros": 0, "dispatch_state": "unsent",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 0, "new_exposures": 0, "pause": false}
+    },
+    "refused_replay": {
+      "given": {"after": "refused", "restart": true},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-02", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "quote_id": "quote-02", "price_version": "card-1", "quote_basis": "live", "provider_micros": 55000, "unit_price_micros": 55000,
+          "unit": "image", "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-02", "decision_id": "decision-02", "decision": "refuse_step", "reason": "price_exceeds_room", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 110000, "rated_cost_micros": 110000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 50000, "reserved_provider_micros": 0, "dispatch_state": "unsent",
+          "replayed": true
+        }
+      },
+      "expect": {"new_posts": 0, "new_exposures": 0}
+    },
+    "uncertain": {
+      "given": {"after": "assessment", "lost_reply": true, "dispatch_consumed": true},
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sequence": 1, "outcome": "uncertain",
+          "record_id": "uncertain-01"
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 1}},
+      "expect": {"new_posts": 0, "retain_exposure": true, "may_resend": false}
+    },
+    "stale_unsent": {
+      "given": {"before_forward": true, "after": "assessment", "decision_issued": true},
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sequence": 1, "outcome": "unsent",
+          "record_id": "proof-01", "reason": "stale_quote", "billable": false
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 1}},
+      "expect": {"new_posts": 0, "may_requote": true}
+    },
+    "requote": {
+      "given": {"after": "stale_unsent"},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-03", "price_version": "card-2", "quote_basis": "live", "provider_micros": 192000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "64", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-01", "decision_id": "decision-03", "decision": "allow", "reason": "fits", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 46, "rated_cash_micros": 384000, "rated_cost_micros": 384000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 192000, "reserved_provider_micros": 192000, "dispatch_state": "ready",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 1, "active_exposures": 1}
+    },
+    "batch": {
+      "given": {"cash_room_micros": 40000},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "batch_id": "batch-01",
+          "items": [
+            {
+              "call_id": "item-01", "carrier": "mcp", "provider": "fal", "operation": "sample/render",
+              "input_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "quote_id": "item-quote-01",
+              "price_version": "card-1", "quote_basis": "live", "provider_micros": 10000, "unit_price_micros": 10000, "unit": "image",
+              "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "mcp", "estimated": false
+            },
+            {
+              "call_id": "item-02", "carrier": "mcp", "provider": "fal", "operation": "sample/render",
+              "input_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "quote_id": "item-quote-02",
+              "price_version": "card-1", "quote_basis": "live", "provider_micros": 10000, "unit_price_micros": 10000, "unit": "image",
+              "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "mcp", "estimated": false
+            }
+          ]
+        }
+      },
+      "response": {
+        "body": {
+          "batch_id": "batch-01", "decision_id": "batch-decision-01", "decision": "allow", "reason": "fits", "retryable": false,
+          "room_revision": 45, "valid_until": "2026-01-01T00:00:15Z", "dispatch_state": "ready", "replayed": false,
+          "items": [
+            {
+              "call_id": "item-01", "rated_cash_micros": 20000, "rated_cost_micros": 20000, "covered_provider_micros": 0,
+              "provider_ceiling_micros": 10000, "reserved_provider_micros": 10000
+            },
+            {
+              "call_id": "item-02", "rated_cash_micros": 20000, "rated_cost_micros": 20000, "covered_provider_micros": 0,
+              "provider_ceiling_micros": 10000, "reserved_provider_micros": 10000
+            }
+          ]
+        }
+      },
+      "expect": {"new_posts": 1, "forwarded_items": 2, "rated_total_micros": 40000}
+    },
+    "batch_short": {
+      "given": {"cash_room_micros": 20000},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "batch_id": "batch-01",
+          "items": [
+            {
+              "call_id": "item-01", "carrier": "mcp", "provider": "fal", "operation": "sample/render",
+              "input_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "quote_id": "item-quote-01",
+              "price_version": "card-1", "quote_basis": "live", "provider_micros": 10000, "unit_price_micros": 10000, "unit": "image",
+              "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "mcp", "estimated": false
+            },
+            {
+              "call_id": "item-02", "carrier": "mcp", "provider": "fal", "operation": "sample/render",
+              "input_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "quote_id": "item-quote-02",
+              "price_version": "card-1", "quote_basis": "live", "provider_micros": 10000, "unit_price_micros": 10000, "unit": "image",
+              "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "mcp", "estimated": false
+            }
+          ]
+        }
+      },
+      "response": {
+        "body": {
+          "batch_id": "batch-01", "decision_id": "batch-decision-01", "decision": "refuse_step", "reason": "price_exceeds_room",
+          "retryable": false, "room_revision": 45, "valid_until": "2026-01-01T00:00:15Z", "dispatch_state": "unsent", "replayed": false,
+          "items": [
+            {
+              "call_id": "item-01", "rated_cash_micros": 20000, "rated_cost_micros": 20000, "covered_provider_micros": 0,
+              "provider_ceiling_micros": 10000, "reserved_provider_micros": 0
+            },
+            {
+              "call_id": "item-02", "rated_cash_micros": 20000, "rated_cost_micros": 20000, "covered_provider_micros": 0,
+              "provider_ceiling_micros": 10000, "reserved_provider_micros": 0
+            }
+          ]
+        }
+      },
+      "expect": {"new_posts": 0, "forwarded_items": 0}
+    },
+    "contention": {
+      "given": {"initial_cash_micros": 20000, "winner_pending_micros": 20000},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "call_id": "other-call", "carrier": "mcp", "provider": "fal", "operation": "sample/render",
+          "input_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "quote_id": "other-quote",
+          "price_version": "card-1", "quote_basis": "live", "provider_micros": 10000, "unit_price_micros": 10000, "unit": "image",
+          "quantity": "1", "valid_until": "2026-01-01T00:01:00Z", "route": "mcp", "estimated": false,
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "other-call", "decision_id": "other-decision", "decision": "retry", "reason": "pending", "retryable": true,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 20000, "rated_cost_micros": 20000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 0, "reserved_provider_micros": 0, "dispatch_state": "unsent",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 0, "pause": false}
+    },
+    "estimate": {
+      "given": {"cash_room_micros": 120000, "approved_unreadable_length_path_shipped": true},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": 180000, "guard_remaining_micros": 1000000000, "call_id": "call-01", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-01", "price_version": "card-1", "quote_basis": "live", "provider_micros": 375000, "unit_price_micros": 3000,
+          "unit": "image", "quantity": "125", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": true
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-01", "decision_id": "decision-01", "decision": "allow", "reason": "bounded_estimate", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 120000, "rated_cost_micros": 120000,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 60000, "reserved_provider_micros": 60000, "dispatch_state": "ready",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 1, "actual_provider_micros": 75000, "overrun_provider_micros": 15000, "uncollected_provider_micros": 15000}
+    },
+    "unknown": {
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-04", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-04", "quote_basis": "unknown", "provider_micros": null, "valid_until": "2026-01-01T00:01:00Z", "route": "direct",
+          "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-04", "decision_id": "decision-04", "decision": "allow", "reason": "price_unknown", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": null, "rated_cost_micros": null,
+          "covered_provider_micros": 0, "provider_ceiling_micros": null, "reserved_provider_micros": null, "dispatch_state": "ready",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 1, "guessed_debits": 0}
+    },
+    "rounding": {
+      "given": {"rate_numerator_micros": 1, "rate_denominator_units": 4, "cash_room_micros": 7},
+      "request": {
+        "hook": "admitTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "usage_sequence": 7,
+          "cap_remaining_micros": null, "guard_remaining_micros": 1000000000, "call_id": "call-fraction", "carrier": "fal", "provider": "fal",
+          "operation": "sample/render", "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quote_id": "quote-fraction", "price_version": "card-1", "quote_basis": "live", "provider_micros": 3, "unit": "image",
+          "quantity": "9", "valid_until": "2026-01-01T00:01:00Z", "route": "gateway", "estimated": false
+        }
+      },
+      "response": {
+        "body": {
+          "call_id": "call-fraction", "decision_id": "decision-fraction", "decision": "allow", "reason": "fits", "retryable": false,
+          "valid_until": "2026-01-01T00:00:15Z", "room_revision": 44, "rated_cash_micros": 6, "rated_cost_micros": 6,
+          "covered_provider_micros": 0, "provider_ceiling_micros": 3, "reserved_provider_micros": 3, "dispatch_state": "ready",
+          "replayed": false
+        }
+      },
+      "expect": {"new_posts": 1, "delivered_quantity": "6", "actual_provider_micros": 2}
+    },
+    "revision_changed": {
+      "given": {"after": "assessment", "decision_issued": true, "current_room_revision": 45, "current_usage_sequence": 8, "as_of": "2026-01-01T00:00:03Z"},
+      "request": {
+        "hook": "dispatchTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "room_revision": 44, "usage_sequence": 7,
+          "valid_until": "2026-01-01T00:00:15Z"
+        }
+      },
+      "response": {"body": {"decision": "retry", "reason": "revision_changed", "dispatch_state": "unsent", "record_id": "proof-revision_changed"}},
+      "expect": {"new_posts": 0, "may_requote": true}
+    },
+    "expired": {
+      "given": {"after": "assessment", "decision_issued": true, "current_room_revision": 44, "current_usage_sequence": 7, "as_of": "2026-01-01T00:00:15Z"},
+      "request": {
+        "hook": "dispatchTool",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "room_revision": 44, "usage_sequence": 7,
+          "valid_until": "2026-01-01T00:00:15Z"
+        }
+      },
+      "response": {"body": {"decision": "retry", "reason": "expired", "dispatch_state": "unsent", "record_id": "proof-expired"}},
+      "expect": {"new_posts": 0, "may_requote": true}
+    },
+    "missing_gateway_cost": {
+      "given": {"after": "accepted", "cost_header_present": false},
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "accepted", "sequence": 2, "record_id": "observation-01", "actual_provider_micros": null, "billable": true
+        }
+      },
+      "response": {"body": {"call_id": "call-01", "sequence": 2}},
+      "expect": {"local_tools_micros": 0, "gateway_coverage_owed": true, "shadow_debits": 0}
+    },
+    "outcome_conflict": {
+      "given": {"after": "credit", "restart": true},
+      "request": {
+        "hook": "toolOutcome",
+        "body": {
+          "host_scope": {"source": "example", "kind": "session", "id": "scope-0042", "version": "1"},
+          "run_id": "019413e8-7f00-7000-8000-000000000042", "turn_id": "turn-01", "claim_epoch": 3, "call_id": "call-01",
+          "decision_id": "decision-01", "quote_id": "quote-01",
+          "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "provider_request_id": "provider-01",
+          "outcome": "credited", "sequence": 3, "record_id": "different-adjustment", "actual_provider_micros": 12000, "billable": true,
+          "credit_provider_micros": 180000
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "error": {
+            "code": "idempotency_mismatch", "message": "The outcome sequence already has another record.", "retryable": false,
+            "request_id": "reply-conflict"
+          }
+        }
+      },
+      "expect": {"new_credits": 0, "additional_debits": 0, "new_posts": 0}
+    }
+  }
+}
