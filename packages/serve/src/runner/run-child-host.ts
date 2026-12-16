@@ -107,6 +107,7 @@ import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type S
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
+import { eachOutputLine } from "./output-lines.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
 import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
@@ -1564,7 +1565,9 @@ const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fro
 export interface ChildLoopsOptions {
   readonly deps: AdapterSpecDeps & { readonly sealKey: Buffer };
   readonly isolation: RunIsolation;
-  readonly log: (line: string) => void;
+  /** The runner's log: `run`, the run a line is the words of (its process posted it, or wrote it to its stdout or stderr),
+   *  so its log record is that run's whatever the line says (otel/logs.ts logRecordOf). */
+  readonly log: (line: string, run?: string) => void;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
   /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
@@ -1895,6 +1898,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const { deps, isolation } = options;
   // A line that holds a run's text, the run's own lines among them, is cut to its shown head, then written as one line.
   const log = (line: string) => options.log(oneLine(headCut(cut, line, SHOWN_HEAD_CHARS)));
+  // A line in a run's own words (posted, or written to its stdout or stderr): marked as the run's, ahead of anything it
+  // says, and its record the run's. `bytes`: the whole line's size, when `line` is only its head (output-lines.ts).
+  const wrote = (runId: string, how: string, line: string, bytes?: number) => {
+    const marked = `run ${runId} wrote${how}: `;
+    options.log(oneLine(headCut(cut, marked + line, SHOWN_HEAD_CHARS, bytes === undefined ? undefined : Buffer.byteLength(marked) + bytes)), runId);
+  };
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
@@ -2304,7 +2313,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const [program, ...rest] = argv;
           at = stepNow();
           oomKillsAtSpawn = (options.oomKills ?? oomKills)();
-          child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          child = spawn(program!, rest, { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          // What it writes to its stdout and stderr is the run's: each line on the runner's log as a line it posted is,
+          // never written to the runner's own streams as it came.
+          for (const [stream, how] of [[child.stdout, " on stdout"], [child.stderr, " on stderr"]] as const) {
+            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined));
+          }
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
           // one's to write): there the process's own first line is the one. A process that starts non-dumpable (a node its
@@ -2373,7 +2387,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 keeps = args[1] === true;
                 return undefined;
               case "log":
-                if (typeof args[0] === "string") return void log(args[0]);
+                if (typeof args[0] === "string") return void wrote(claim.runId, "", args[0]);
                 if (!notText) log(`run ${claim.runId}: its process posted a log line that is not text`);
                 notText = true;
                 return undefined;

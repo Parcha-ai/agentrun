@@ -243,7 +243,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
-    log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
+    log: (line: string, run?: string) => errLine(`agentrun-serve runner: ${line}`, "info", run),
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
     keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
