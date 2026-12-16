@@ -18,7 +18,7 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
@@ -33,12 +33,7 @@ import { piecedWorkspace } from "./pieced.js";
 import type { Workspace } from "./workspace.js";
 import { type RunDisk, type RunDiskOptions, runDiskOf } from "./run-disk.js";
 
-export { ARCHIL_API_KEY_ROW, type ArchilSettings };
-
-/** A claim this step refused, in words a person reads: no Archil call was made. */
-export class ArchilClaimRefused extends Error {
-  override name = "ArchilClaimRefused";
-}
+export { ARCHIL_API_KEY_ROW, ArchilClaimRefused, type ArchilSettings };
 
 /** The credential's safety net: no longer than its computer can live (COMPUTER_LIFETIME_MS). It's removed at the
  *  computer's release, the run's end, a lost claim and a reclaim; the ttl only ends one whose removal never ran (a

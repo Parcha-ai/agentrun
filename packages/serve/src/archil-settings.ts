@@ -76,6 +76,11 @@ export class ArchilSettingsEnvInvalid extends Error {
   override readonly name = "ArchilSettingsEnvInvalid";
 }
 
+/** A refusal the runner can report on the run, including a disk change while a claim waited. */
+export class ArchilClaimRefused extends Error {
+  override name = "ArchilClaimRefused";
+}
+
 /** Only new disks use placement. A typo must not silently put a disk in the default region. */
 export function archilPlacement(env: KeyEnv): Partial<Record<DiskKind, string>> {
   const value = envValue(env, ARCHIL_PLACEMENT_ENV);
@@ -420,7 +425,7 @@ export async function keepRunDisk(store: { settings: Pick<Settings, "put" | "put
   const key = runDiskKey(typeof run === "string" ? run : run.runId);
   const held = await store.settings.putIfAbsent(key, pin, undefined, typeof run === "string" ? undefined : run) as Partial<LaunchDisk> | null;
   if (held?.diskId !== diskId || held.kind === "workspace" || held.region !== region) {
-    throw new ApiError("unavailable", "The run's disk changed before its agent disk was ready.");
+    throw new ArchilClaimRefused("The run's disk changed before its agent disk was ready.");
   }
 }
 

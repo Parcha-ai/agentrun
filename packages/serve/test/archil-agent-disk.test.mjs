@@ -254,6 +254,29 @@ test("with regional keys alone an archived agent keeps its disk after a 412 and 
   assert.equal(east.disks.has(CUSTOMER), false);
 });
 
+test("a competing workspace pin refuses the live agent disk claim in words", async t => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  await store.settings.put("archil.agent.agent-1", { diskId: CUSTOMER });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  const workspace = { diskId: ELSEWHERE, region: "aws-us-west-2", scope: { kind: "workspace", id: null } };
+  const fake = archilControlFetch({ region: REGION, strict: true, disks: [{ id: CUSTOMER }] });
+  const fetch = async (url, init) => {
+    const response = await fake.fetch(url, init);
+    // A pin appeared during the read, but this claim still holds its lease.
+    await keepPaneDisk(store.settings, claim, workspace);
+    return response;
+  };
+  await assert.rejects(archilClaim({
+    settings: SETTINGS, keys: store.sealedKeys, sealKey: undefined, control: { fetch },
+    env: { ARCHIL_API_KEY: API, ARCHIL_API_KEY_AWS_US_WEST_2: DEFAULT_KEY },
+    signal: new AbortController().signal, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: 60_000 },
+    run: { agentId: "agent-1", store, claim }, makeDisk: () => new FakeArchilDisk(),
+  }), error => error instanceof ArchilClaimRefused && /disk changed before its agent disk was ready/.test(error.message));
+  assert.deepEqual(await store.settings.get(runDiskKey(claim.runId)),
+    { diskId: workspace.diskId, region: workspace.region, kind: "workspace" });
+});
+
 test("a slow agent disk claim that lost its lease cannot create a pin before its successor gets there", async t => {
   const { store, clock } = await storeOn(t);
   await queued(store);
