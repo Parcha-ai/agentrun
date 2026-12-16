@@ -1,7 +1,8 @@
 import type { IncomingMessage } from "node:http";
+import { type AgentEntry, editNameIssues, previewVersion } from "./agents-store.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { deref, explain } from "./explain.js";
-import { definitionBodyIssues, isObject, type Json } from "./validate.js";
+import { checkDefinitionBody, definitionBodyIssues, inlineDefinitionIssues, isObject, type Json } from "./validate.js";
 
 /** Explain field issues against the request and the document served by this instance. */
 export function requestIssues(openapi: Json, harnesses: readonly string[]) {
@@ -10,16 +11,17 @@ export function requestIssues(openapi: Json, harnesses: readonly string[]) {
   const told = (error: ApiError) => (explained.add(error), error);
   /** Each request's body as bodyOf read it, for the 422's suggestions to be checked against. */
   const bodies = new WeakMap<IncomingMessage, Json>();
+  const editing = new WeakMap<IncomingMessage, AgentEntry>();
   /** The check of a whole body a route makes before anything else, by operation, for the body sent: what a suggested
    *  value must pass. PUT .../definition's contract body (the definition itself) has none here. */
   const definitionCheck = (creating: boolean) => (body: unknown) => definitionBodyIssues(isObject(body) ? body : {}, { creating, harnesses });
   const BODY_CHECKS: Record<string, (sent: Json) => ((body: unknown) => readonly InputIssue[]) | undefined> = {
     createAgent: () => definitionCheck(true),
     updateDefinition: (sent) => ("definition" in sent ? definitionCheck(false) : undefined),
-    // POST /runs' agent, given inline, is POST /agents' body inside its own: checked as that one is.
+    // Apply the inline restrictions even to examples nested inside a proposed definition.
     createInlineRun: () => (body: unknown) => {
       const { definition, skills, note } = isObject(body) ? body : {};
-      return definitionBodyIssues({ definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) }, { harnesses });
+      return inlineDefinitionIssues({ definition, skills, note }, harnesses);
     },
   };
 
@@ -51,9 +53,42 @@ export function requestIssues(openapi: Json, harnesses: readonly string[]) {
   function rethrow(req: IncomingMessage, name: string | undefined, error: unknown): never {
     if (!(error instanceof ApiError) || error.code !== "input_invalid" || !error.extra.fields?.length || !name || explained.has(error)) throw error;
     const body = bodies.get(req);
-    const fields = explain(error.extra.fields, openapi, bodySchemaOf(name), { examples: examplesOf(name), body, check: body && BODY_CHECKS[name]?.(body) });
+    const entry = name === "updateDefinition" ? editing.get(req) : undefined;
+    const issues = entry && body ? editIssues(error.extra.fields, entry, body, harnesses) : error.extra.fields;
+    const fields = explain(issues, openapi, bodySchemaOf(name), { examples: examplesOf(name), body, check: body && BODY_CHECKS[name]?.(body) });
     throw new ApiError(error.code, error.message === error.extra.fields[0]!.message ? fields[0]!.message : error.message, { ...error.extra, fields }, error.headers);
   }
 
-  return { bodies, told, examplesOf, rethrow };
+  return { bodies, editing, told, examplesOf, rethrow };
+}
+
+/** A malformed name can hide a second refusal when the version in the same request is wrong. Repair both together. */
+function editIssues(issues: readonly InputIssue[], entry: AgentEntry, body: Json, harnesses: readonly string[]): readonly InputIssue[] {
+  const contract = !("definition" in body);
+  const sent = contract ? body : body.definition;
+  const needsName = (issue: InputIssue) => issue.example === undefined && !issue.fix && issue.field === "definition.name" && (issue.reason === "wrong_type" || issue.reason === "too_short");
+  const needsVersion = (issue: InputIssue) => issue.example === undefined && !issue.fix && issue.field === "definition.version" && issue.reason === "wrong_type";
+  if (!isObject(sent) || !issues.some((issue) => needsName(issue) || needsVersion(issue))) return issues;
+
+  const definition = { ...sent };
+  if (issues.some(needsName)) definition.name = entry.agent.name;
+  if (issues.some(needsVersion)) delete definition.version;
+  let version: ReturnType<typeof previewVersion>;
+  try {
+    const checked = checkDefinitionBody(contract ? { definition } : { ...body, definition }, { creating: false, harnesses });
+    version = previewVersion(entry, checked, contract);
+  } catch {
+    // Other invalid fields can still prevent building a revision. A wrapped version is optional.
+  }
+  const repaired = issues.map((issue) => {
+    if (needsName(issue) && !version) return { ...issue, fix: "Remove definition.name. An edit keeps the agent's name." };
+    if (needsVersion(issue) && !version) return { ...issue, fix: contract
+      ? "Send a version greater than the current one."
+      : "Leave definition.version out. The server determines it when saving the edit." };
+    const example = needsName(issue) ? definition.name : needsVersion(issue) ? version?.example : undefined;
+    return example === undefined ? issue : { ...issue, message: `${issue.message}, e.g. ${JSON.stringify(example)}`, example };
+  });
+  repaired.push(...editNameIssues(entry.agent, definition));
+  if (version && "issue" in version && version.issue) repaired.push(version.issue);
+  return repaired;
 }

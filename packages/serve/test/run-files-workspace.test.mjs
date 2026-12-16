@@ -6,6 +6,8 @@ import { chmod, mkdir, open, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { READ_MAX } from "../dist/workspace/index.js";
+import { runFolder } from "../dist/workspace/paths.js";
+import { seedRun, served, workOf } from "./read-work.mjs";
 import { follow, runDir, serve, startRun } from "./support.mjs";
 
 async function finishedRun(t) {
@@ -16,6 +18,36 @@ async function finishedRun(t) {
 }
 
 const get = (baseUrl, token, path, method = "GET") => fetch(`${baseUrl}${path}`, { method, headers: { authorization: `Bearer ${token}` } });
+
+test("listing and reading an ordinary run's files never opens its journal, live or ended", async (t) => {
+  const { baseUrl, token, store, data } = await served(t, { runner: false, listerIdleMs: Infinity });
+  for (const id of ["live", "ended"]) {
+    await seedRun(store, id, { agentId: "writer", pairs: 12, live: id === "live" });
+    const root = runFolder(data, "writer", id);
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "report.txt"), "ready");
+    const files = `/runs/${id}/files`;
+    const work = await workOf(store, async () => {
+      const list = await get(baseUrl, token, files);
+      assert.equal(list.status, 200);
+      assert.equal((await list.json()).files[0].path, "report.txt");
+      for (const suffix of ["", "?cut=run"]) {
+        const res = await get(baseUrl, token, files + "/report.txt" + suffix);
+        assert.equal(res.status, 200);
+        assert.equal(await res.text(), "ready");
+      }
+      const head = await get(baseUrl, token, files + "/report.txt", "HEAD");
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get("content-length"), "5");
+    });
+    assert.deepEqual(work, { journals: 0, renders: 0 }, id);
+  }
+  for (const suffix of ["", "/report.txt"]) {
+    const missing = await get(baseUrl, token, "/runs/missing/files" + suffix);
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error.code, "not_found");
+  }
+});
 
 test("the list gives each file's size and last change as the run's Workspace lists them", async (t) => {
   const { api, run_id, work } = await finishedRun(t);

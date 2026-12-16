@@ -119,14 +119,15 @@ const serverLog = (line: string): void => void process.stderr.write(`agentrun-se
 const codeWord = (code: unknown): string | undefined => (typeof code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : undefined);
 
 /** A web call's receipt as one log line, `web_receipt`: its `op`, the `provider` that answered (none where none did),
- *  `tries` (each provider asked, in turn, as provider:outcome, a failure's code after a "/"), the `classifier` (off,
+ *  `tries` (each provider asked, in turn, as provider:outcome, a failure's code after a "/", and the results the
+ *  search's after left out of its answer as "(after_dropped:N)" where it left any out), the `classifier` (off,
  *  or ran or not_run with the items it was given and kept, its model, and its error's code or why it skipped), the
  *  call's `cost_usd`, and `cache=hit` for a page the run had read. Ids, counts and figures only: never the URL asked,
  *  the objective or queries, a page's or result's text, an error's message or a key. */
 export function receiptLine(receipt: Receipt): string {
   const tries = receipt.tries.map((one) => {
     const code = codeWord(one.failure?.code);
-    return `${one.provider}:${one.outcome}${code ? `/${code}` : ""}`;
+    return `${one.provider}:${one.outcome}${code ? `/${code}` : ""}${one.dropped ? `(after_dropped:${one.dropped})` : ""}`;
   });
   const record = receipt.classifier === "off" ? undefined : receipt.classifier;
   const error = codeWord(record?.error?.code);

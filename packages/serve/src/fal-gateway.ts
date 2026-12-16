@@ -51,6 +51,8 @@ import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
 import { FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, falHidden, falMeter, falSafeInput, falVideoRouter, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, reportedFalCost } from "./fal-price.js";
+import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
+import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidLedger, paidStep, trackOverage, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -75,7 +77,7 @@ export const FAL_PRICING_PATH = "/fal-pricing";
 export const FAL_COST_HEADER = "x-litellm-response-cost";
 /** The header fal states the units it billed a request in (its "billable units"), set by the model's app on its answer
  *  and replayed on the queue's result read: read there, on the gateway (which passes it on) and direct. A record of fal's
- *  own figure only: no price and no booking reads it. */
+ *  own figure. It can settle an unknown charge when the receipt carries a matching unit rate. */
 export const FAL_BILLABLE_UNITS_HEADER = "x-fal-billable-units";
 /** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
 export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
@@ -493,13 +495,13 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
- *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
+ *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is. */
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
     headers: { authorization: deps.route === "direct" ? `Key ${key}` : `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(body === undefined ? {} : { body }),
     redirect: "error",
     signal,
   });
@@ -751,6 +753,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   let sent = falSafeInput(input as Record<string, unknown>, model, deps.runId);
   const fieldIssue = await inputFieldIssue(deps, model, sent);
   if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
+  // Before any hold or charge, too: an input nested too deeply to write as JSON (a body of a few kB can nest thousands of
+  // levels, in a field the pricer never reads) can't be sent to fal, so it is refused as the caller's, never thrown.
+  if (sendableJson(sent, 0) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -794,6 +799,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       unpriced = quoted.estimateOnly;
     }
   }
+  // The submit's body, written once here, before the hold, and sent as this exact text (so none spared): written again
+  // inside the paid step, a few frames deeper, an input just shallow enough to be written here could run out of stack
+  // after the hold, and be booked at its hold with nothing sent.
+  const body = sendableJson(sent, 0);
+  if (body === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
   // A missing charge remains unknown in usage. Only the cap counts the hold.
   const takenAt = (result: { cost?: number }): number | null => {
     const stated = deps.route === "direct" ? undefined : result.cost;
@@ -818,9 +828,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       async () => {
         if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", 1);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
-        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, sent, FAL_SUBMIT_MS);
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
         if (step !== undefined || deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, body, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input; or the gateway's pricer

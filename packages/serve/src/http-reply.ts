@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 
-/** A fresh controller for this reply. It aborts when this request or response closes. */
-export function abortOnClose(target: IncomingMessage | ServerResponse) {
+/** A fresh controller for this reply. It aborts when this request, response or socket closes. */
+export function abortOnClose(target: IncomingMessage | ServerResponse | Duplex) {
   const controller = new AbortController();
   target.once("close", () => controller.abort());
   return controller;
