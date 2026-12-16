@@ -16,7 +16,7 @@ import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { falTool } from "../dist/fal-gateway.js";
+import { FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -74,6 +74,8 @@ async function job(t, ready, mode = "ok", child) {
       wait: async () => { now = Math.min(ready * 1000, 600_000); },
       fetch: async (url, { method, signal }) => {
         signal.throwIfAborted();
+        // fal's pricing route answers no price, so the job is held at the operator price; the rows count job reads only.
+        if (new URL(url).pathname === FAL_PRICING_PATH) return new Response(null, { status: 404 });
         trace(method);
         calls.push({ epoch: claim.epoch, method, url });
         if (method === "POST") return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.35" } });
