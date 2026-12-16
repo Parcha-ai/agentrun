@@ -35,6 +35,7 @@ import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
 import { permissionKeys } from "../tool-gate.js";
+import { withUnshapedInput } from "./unshaped-input.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
@@ -130,7 +131,8 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
     const pinned = pin[name]!;
     const wire = wireName(name);
     catalog.set(wire, name);
-    return [{
+    // Its shapeless fields (an Apify actor's list with no items) offered as their value or JSON text (unshaped-input.ts).
+    return [withUnshapedInput({
       name: wire,
       description: pinned.description,
       inputSchema: pinned.input as Record<string, unknown>,
@@ -149,7 +151,7 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
         // call answered an object or a string by its length. Held to SCRIPT_VALUE_MAX, since the value is recorded.
         return { text, ...(whole.length <= SCRIPT_VALUE_MAX ? { structured: answer as JsonValue } : {}) };
       },
-    } satisfies HostTool];
+    } satisfies HostTool)];
   });
   return {
     tools,

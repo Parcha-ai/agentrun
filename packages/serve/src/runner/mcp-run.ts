@@ -47,6 +47,7 @@ import { type HeldMcp, type HeldMcpTool, heldOrThrow } from "./held.js";
 import type { HeldCallCheck } from "./held-mcp-gate.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { filedBy } from "../filed-tool.js";
+import { withUnshapedInput } from "./unshaped-input.js";
 
 /** The GitHub App access for a claim (runner/github-app.ts githubAppAccess, tl-triggers'): the server's App, read from
  *  the store with the runner's seal key, bound to the repository the run's launch input names. */
@@ -331,7 +332,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       const properties = (tool.inputSchema as { properties?: unknown } | undefined)?.properties;
       if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) declared.set(name, new Set(Object.keys(properties)));
       schemas.set(name, tool.inputSchema);
-      tools.push({
+      // Its shapeless fields offered as their value or JSON text, read back before the call leaves (unshaped-input.ts).
+      tools.push(withUnshapedInput({
         name: wire,
         description: tool.description || tool.title || `${tool.name}, a tool of the MCP server ${server}.`,
         inputSchema: tool.inputSchema,
@@ -346,7 +348,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
-      });
+      }));
     }
   }
   return {
