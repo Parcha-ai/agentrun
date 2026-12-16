@@ -52,6 +52,7 @@ for (const [scenario, childUsd, expected] of [
   ["other receipt with own charge", 1.5, 1.9],
   ["other receipt with earlier charge", 1.5, 1.9],
   ["other receipt and amount with own charge", 3, 1.9],
+  ["other receipt with two equal redirects and own charge", 1.5, 3.4],
 ]) test(`reported tool usage after acknowledgement and restart: ${scenario}`, async (t) => {
   const { store, file } = await storeOn(t);
   await queued(store);
@@ -63,8 +64,10 @@ for (const [scenario, childUsd, expected] of [
   const both = ledger.over(paid);
   const redirected = scenario.startsWith("other");
   const independent = redirected && expected !== null;
-  for (const id of redirected ? [key, other] : [key]) {
-    await both.admit({ id, name: "render", basis: "estimate", holdUsd: 2, chargedBy: id === key ? "fal" : "other", reported: true,
+  const twice = scenario.includes("two equal");
+  const sources = twice ? [key, "third-receipt"] : [key];
+  for (const id of [key, ...(redirected ? [other] : []), ...sources.slice(1)]) {
+    await both.admit({ id, name: "render", basis: "estimate", holdUsd: 2, chargedBy: id === other ? "other" : "fal", reported: true,
       ...(scenario === "model key" ? { onModelKey: true } : {}) });
     await both.settle(id, null, { awaitingCharge: { key: id } });
   }
@@ -77,10 +80,14 @@ for (const [scenario, childUsd, expected] of [
   });
   await wrong.amend(key, () => 1.5);
   await wrong.amend(key, () => 1.5);
-  assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, scenario === "agree" ? 0 : 1);
-  assert.equal(await ledger.spentUsd(), redirected ? 7 : 3, "the runner still counts the rated figure");
-
   const records = await sessions.read(TOOL_SESSION);
+  if (twice) {
+    // A different source acknowledges the same destination and amount.
+    await ledger.over({ ...paid, amend: (_, price) => price(undefined, other) }).amend(sources[1], () => 1.5);
+    records.push({ kind: "runner.charge", data: { turn: 2, key: other, usd: 1.5 } });
+  }
+  assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, scenario === "agree" ? 0 : sources.length);
+  assert.equal(await ledger.spentUsd(), 3 * sources.length + (redirected ? 4 : 0), "the runner still counts the rated figure");
   if (independent) {
     // A second, independent report on the destination receipt must survive
     // removal of the misdirected charge, even if the original fold hid it.
@@ -105,9 +112,9 @@ for (const [scenario, childUsd, expected] of [
     assert.equal(lines.length, redirected ? 2 : 1);
     for (const line of lines) {
       assert.equal(line.meter, "tools");
-      assert.equal(line.quantity, 1);
+      assert.equal(line.quantity, line.charged_by === "fal" ? sources.length : 1);
     }
-    assert.equal(lines.find((line) => line.charged_by === "fal").usd, redirected ? 1.5 : expected);
+    assert.equal(lines.find((line) => line.charged_by === "fal").usd, redirected ? 1.5 * sources.length : expected);
     if (scenario === "model key") assert.equal(lines[0].on_model_key, true);
     if (redirected) assert.equal(lines.find((line) => line.charged_by === "other").usd, independent ? 0.4 : null);
     assert.equal(total.usd, expected);
@@ -121,7 +128,7 @@ for (const [scenario, childUsd, expected] of [
   if (scenario === "agree") assert.equal(before.mismatches, undefined);
   else {
     const observed = digest(redirected ? other : key);
-    assert.deepEqual(before.mismatches, [{ intended: digest(key), observed, usd: 1.5,
-      ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) }]);
+    assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5,
+      ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) })));
   }
 });

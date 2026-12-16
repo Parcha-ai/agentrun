@@ -781,11 +781,12 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   if (!paid) return entries;
   const conversation = Number(paid.conversation);
   const intended = new Map(mismatches.map((m) => [m.intended, m.usd]));
-  const redirected = new Map<string, Set<string>>();
+  const redirected = new Map<string, Map<string, number>>();
   for (const { observed, intended, usd, report } of mismatches) {
     if (observed === intended) continue;
-    const misplaced = redirected.get(observed) ?? new Set<string>();
-    misplaced.add(report ?? reportDigest(observed, usd));
+    const misplaced = redirected.get(observed) ?? new Map<string, number>();
+    const digest = report ?? reportDigest(observed, usd);
+    misplaced.set(digest, (misplaced.get(digest) ?? 0) + 1);
     redirected.set(observed, misplaced);
   }
   const tools = new Set<number>();
@@ -818,7 +819,12 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
     // Re-fold just this turn, without the misdirected report.
     const own = (reports.get(data.turn) ?? []).filter((report) => {
       const charge = report.data as { key?: string; usd?: number };
-      return charge.key === key && typeof charge.usd === "number" && !misplaced.delete(reportDigest(receipt, charge.usd));
+      if (charge.key !== key || typeof charge.usd !== "number") return false;
+      const digest = reportDigest(receipt, charge.usd);
+      const remaining = misplaced.get(digest) ?? 0;
+      if (!remaining) return true;
+      misplaced.set(digest, remaining - 1);
+      return false;
     });
     const original = { ...entry, data: { ...data, usd: null } };
     return reportedTurns([original, ...own])[0]!;
