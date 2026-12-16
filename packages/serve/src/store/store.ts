@@ -1136,6 +1136,14 @@ export class TriggersLeft extends Error {
   }
 }
 
+/** A scoped inline start named a reference held outside its workspace. Nothing was written. */
+export class ExternalWorkspaceConflict extends Error {
+  override name = "ExternalWorkspaceConflict";
+  constructor() {
+    super("no agent for this external reference in this workspace");
+  }
+}
+
 /** An inline-agent run whose body differs from the one already stored for its external reference and version: refused,
  *  nothing written (Runs.createInline). A version's body is immutable; a changed body needs a new version. */
 export class ExternalBodyConflict extends Error {
@@ -1360,11 +1368,12 @@ export interface Runs {
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
    *  the run, its origin and its launch. Idempotent — a later run under the same (`ref`, `version`) reuses that revision and
    *  changes nothing; a different body under an existing version is refused (ExternalBodyConflict), nothing written. The
-   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `run.workspace`: the
-   *  run's own workspace (a computer held with no agent, started in one: runs-over-store.ts StartOptions.workspace),
-   *  written with it; absent, none, and the run is its agent's. */
+   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `agent.workspace`
+   *  stamps a new agent and requires an existing one to be in that workspace, null in none (ExternalWorkspaceConflict
+   *  otherwise).
+   *  `run.workspace` is written on the run itself. A computer held with no agent gives only the run's workspace. */
   createInline(input: {
-    agent: { id: string; name: string; description?: string | null; ref: string };
+    agent: { id: string; name: string; description?: string | null; ref: string; workspace?: string | null };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
     run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string; workspace?: string };
     launch: RunLaunchInput;

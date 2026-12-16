@@ -321,7 +321,13 @@ function unresolvedRefs(node: unknown, doc: Json): string | undefined {
   const at = (pointer: string): { found: boolean; value?: unknown } => {
     let here: unknown = doc;
     for (const raw of pointer.split("/").slice(1)) {
-      const part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      // A segment that does not decode (a stray %, a cut UTF-8 sequence) names nothing, as a missing one does.
+      let part: string;
+      try {
+        part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      } catch {
+        return { found: false };
+      }
       if (Array.isArray(here) && /^(0|[1-9]\d*)$/.test(part) && Number(part) < here.length) here = here[Number(part)];
       else if (isObject(here) && Object.hasOwn(here, part)) here = here[part];
       else return { found: false };

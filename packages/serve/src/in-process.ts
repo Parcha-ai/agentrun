@@ -13,6 +13,11 @@ import { type Answered, type Call, MAX_ANSWER } from "./mcp-tool.js";
  *  a route's own call that asks for it (Call.agentless: the held computers' start, computers-held.ts), never on an MCP
  *  tool's. */
 export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
+/** The `external.source` of a held computer's inline run (computers-held.ts attemptBody). */
+export const HELD_SOURCE = "computers";
+/** Every `external.source` this server's own in-process starts use. A scoped request may not name one
+ *  (routes/run-create.ts): a workspace that took such a reference first would own the server's shared agent. */
+export const SERVER_SOURCES: ReadonlySet<string> = new Set([HELD_SOURCE]);
 
 /** On a route's own call in process (`where` "request"), never one off the wire or an MCP tool's: the call is part of the
  *  request that made it, so load shedding (load-shed.ts) counts that request alone, not its calls again. */

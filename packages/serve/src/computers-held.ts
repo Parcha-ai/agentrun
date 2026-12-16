@@ -76,7 +76,7 @@ import { LONE_SURROGATE } from "./run-labels.js";
 import { isTerminalStatus } from "./run-status.js";
 import { STARTED_IMAGE_PREFIX, startedImage } from "./image-builds.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
-import type { Dispatch } from "./in-process.js";
+import { type Dispatch, HELD_SOURCE } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
@@ -826,7 +826,7 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
   const identity = setting.type === undefined ? keyed : { ...keyed, type: setting.type };
   const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
   return {
-    external: { source: "computers", kind: "held", id: `${kind}-${provider}${digest}`, version: DEFINITION_VERSION },
+    external: { source: HELD_SOURCE, kind: "held", id: `${kind}-${provider}${digest}`, version: DEFINITION_VERSION },
     definition: { name: `Held ${kind} on ${provider}`, instructions: HELD_INSTRUCTIONS, tools: [], computer: { kind, provider, ...pinned } },
     input: { content: HELD_INSTRUCTIONS },
     run_id: runId,
