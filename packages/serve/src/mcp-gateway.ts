@@ -691,7 +691,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
       if (checked.action === "withhold") return said(checked.text, true);
       // A cut result has no whole file. Keep file-only metadata out of the answer.
-      if (moderation.mode === "gate" && checked.sentChars < candidate.length) {
+      if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
         const note = checked.text.slice(checked.sentChars);
         return said(text.slice(0, checked.sentChars) + note, isError);
       }

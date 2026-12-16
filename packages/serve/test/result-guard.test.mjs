@@ -111,11 +111,9 @@ test("missing scores and unavailable host answers withhold retryably in gate", a
   assert.equal(refused.retryable, true);
 });
 
-test("disabled or unconfigured result checks stay silent", async () => {
+test("disabled result moderation stays silent", async () => {
   const logs = [];
-  for (const deps of [{ mode: "off", check: allow }, { mode: "shadow" }]) {
-    await guardResult(ask, { ...deps, log: line => logs.push(line) });
-  }
+  await guardResult(ask, { mode: "off", check: allow, log: line => logs.push(line) });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(logs, []);
 });
@@ -134,13 +132,33 @@ test("a long web result ends with the same delivery note", async () => {
   assert.equal(result.text, text.slice(0, 64000) + "\nThe rest of this result was not read.");
 });
 
-test("a configured MCP host still needs an operator page judge to deliver in gate", async () => {
-  const result = await guardResult(ask, { mode: "gate", check: allow });
-  assert.equal(result.action, "withhold");
-  assert.equal(result.injection, "unjudged");
-  assert.equal(result.retryable, false);
-  assert.equal(result.text, "result moderation is not set up on this server mcp:example/list");
-});
+for (const mode of ["gate", "shadow"]) {
+  for (const [name, deps, harm, injection, action] of [
+    ["host allows", { check: allow }, "allow", undefined, "deliver"],
+    ["neither judge is present", {}, undefined, undefined, "deliver"],
+    ["page judge allows", { decider: score(0) }, undefined, "0", "deliver"],
+    ["page judge fails", { decider: { guard: async () => { throw Error("CHECK-A"); } } }, undefined, "unjudged", "withhold"],
+    ["host refuses", { check: async () => ({ verdict: "refuse", text: "LINE-A" }) }, "refuse", undefined, "withhold"],
+  ]) test(`MCP result moderation in ${mode} when ${name}`, async () => {
+    const logs = [];
+    const text = deps.check || deps.decider ? ask.text : "A".repeat(64001);
+    const result = await guardResult({ ...ask, text }, { mode, ...deps, log: line => logs.push(line) });
+    if (mode === "shadow" || action === "deliver") {
+      assert.equal(result.action, "deliver");
+      assert.equal(result.text, text);
+    } else {
+      assert.equal(result.action, "withhold");
+      assert.equal(result.retryable, injection === "unjudged");
+      assert.equal(result.text, harm === "refuse" ? "LINE-A" : unavailable);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(logs.length, 1);
+    const { attributes } = logRecordOf(logs[0], "info");
+    assert.equal(attributes["agentrun.harm"], harm);
+    assert.equal(attributes["agentrun.injection"], injection);
+    assert.equal(attributes["agentrun.action"], mode === "shadow" && action === "withhold" ? "would_withhold" : action);
+  });
+}
 
 test("the operator result mode defaults to shadow, rejects unknown values and reaches children", async () => {
   const { resultGuardFrom } = await import("../dist/env-switch.js");
@@ -152,13 +170,6 @@ test("the operator result mode defaults to shadow, rejects unknown values and re
     assert.equal(resultGuardFrom(env), mode);
   }
   assert.throws(() => resultGuardFrom({ AGENTRUN_RESULT_GUARD: "warn" }), /AGENTRUN_RESULT_GUARD/);
-});
-
-test("a missing MCP page judge only records would_withhold in shadow", async () => {
-  const logged = Promise.withResolvers();
-  const result = await guardResult(ask, { mode: "shadow", check: allow, log: logged.resolve });
-  assert.equal(result.text, ask.text);
-  assert.equal(logRecordOf(await logged.promise, "info").attributes["agentrun.action"], "would_withhold");
 });
 
 test("a stop bounds both pending checks and an unavailable host cannot pass on a good page score", async () => {
