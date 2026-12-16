@@ -19,6 +19,10 @@ const SENT = [`Bearer ${TOKEN}`];
 const holdsToken = valueMatcher([TOKEN]);
 /** What a listing has left of its 30 s for its check, as listServer passes it, when it was listed at once. */
 const LEFT = 30_000;
+// The words of a check its wait dropped, and of one its wait cut short: no duration, since the wait is other listings'.
+const DROPPED_WORDS = "The MCP server's listing could not be checked: it waited for other listings' checks. Try again.";
+const CUT_WORDS = /^The MCP server's listing could not be checked: it waited for other listings' checks, and the check of the listing did not finish within \d+ ms, what its listing had left\. Try again\.$/;
+const DURATION = /\d(?:\.\d+)?\s*s\b/;
 const schema = (properties = { q: { type: "string" } }) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const listing = (...tools) => ({ protocol: "2026-07-28", server_info: { name: "fake", version: "1" }, instructions: "Use the tools.", tools });
 /** The process's worker threads running now, by the name Node gives their threads (Linux; undefined elsewhere): in this
@@ -110,7 +114,7 @@ test("a workspace with LISTING_CHECKS_PER_WORKSPACE checks waiting or running ha
   assert.ok((await outcome(() => inWorkspace("ws-c", () => unechoedOff(slow, SENT, undefined, LEFT)))).ok);
 });
 
-test("a check that waits past what its listing has left is refused in words of tenths of a second, and the worker's check runs on", async (t) => {
+test("a check that waits past what its listing has left is refused in words that name the wait, and the worker's check runs on", async (t) => {
   const slow = escapedListing(512 * 2 ** 10, 4);
   // The check the worker holds is answered however busy the host: no ceiling cuts it.
   listingCheck.ms = 120_000;
@@ -118,7 +122,7 @@ test("a check that waits past what its listing has left is refused in words of t
   const running = outcome(() => inWorkspace("ws-e", () => unechoedOff(slow, SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-f", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, 120)));
   assert.equal(late.code, "upstream_failed");
-  assert.equal(late.message, "The MCP server's listing could not be checked: it waited 0.1 s for other listings' checks. Try again.");
+  assert.equal(late.message, DROPPED_WORDS);
   assert.ok((await running).ok, "the check the worker held is answered");
 });
 
@@ -151,10 +155,34 @@ test("a check that ran short of its time because it waited is refused as one to 
   const behind = await outcome(() => inWorkspace("ws-w2", () => unechoedOff(big, long, undefined, 1.5 * LISTING_CHECK_MS)));
   assert.match((await ahead).message, /did not finish within 3000 ms\. Grant this server's tools by name/, "a check that ran out of its own time names what to grant");
   assert.equal(behind.code, "upstream_failed");
-  assert.match(behind.message, /^The MCP server's listing could not be checked: it waited \d+\.\d s for other listings' checks, and the check of the listing did not finish within \d+ ms, what its listing had left\. Try again\.$/);
-  const [waited, within] = /waited (\S+) s.*within (\d+) ms/.exec(behind.message).slice(1).map(Number);
-  assert.ok(waited >= 2.5 && within < 0.9 * LISTING_CHECK_MS, `waited ${waited} s, then ${within} ms`);
+  assert.match(behind.message, CUT_WORDS);
+  const within = Number(/within (\d+) ms/.exec(behind.message)[1]);
+  assert.ok(behind.ms - within >= 2_500 && within < 0.9 * LISTING_CHECK_MS, `answered at ${behind.ms.toFixed(0)} ms, ${within} ms of it the check`);
   assert.equal(holdsToken(`${behind.message} ${behind.extra ? JSON.stringify(behind.extra) : ""}`), false);
+});
+
+test("neither refusal for a wait says how long the check waited", async (t) => {
+  // Ahead: a check the worker runs for the whole of a 1 s ceiling, then is stopped. Behind it, of other workspaces: one
+  // whose listing's 120 ms run out while it waits (dropped), and one with 1.6 s left, so cut short once the worker takes it.
+  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
+  const big = escapedListing(512 * 2 ** 10, 4);
+  const ceiling = 1_000;
+  assert.ok(checkEstimateOf(big, long) > 30 * ceiling);
+  listingCheck.ms = ceiling;
+  t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+  const ahead = outcome(() => inWorkspace("ws-d1", () => unechoedOff(big, long, undefined, LEFT)));
+  const dropped = outcome(() => inWorkspace("ws-d2", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, 120)));
+  const cut = outcome(() => inWorkspace("ws-d3", () => unechoedOff(big, long, undefined, 1.6 * ceiling)));
+  assert.match((await ahead).message, /did not finish within 1000 ms\. Grant this server's tools by name/);
+  const [one, two] = [await dropped, await cut];
+  assert.equal(one.message, DROPPED_WORDS);
+  assert.match(two.message, CUT_WORDS);
+  for (const { code, message } of [one, two]) {
+    assert.equal(code, "upstream_failed");
+    assert.doesNotMatch(message, DURATION, "no number of seconds");
+  }
+  // The check catches the words that named the wait in seconds.
+  assert.match("it waited 0.1 s for other listings' checks", DURATION);
 });
 
 test("a listing estimated within INLINE_CHECK_MS is checked on the caller's thread: answered, and cut, while the worker holds another check of its own workspace", async () => {
@@ -503,7 +531,7 @@ test("the header values count toward where a listing is checked: one checked inl
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
   const running = outcome(() => inWorkspace("ws-v", () => unechoedOff(escapedListing(512 * 2 ** 10, 4), SENT, undefined, LEFT)));
   const late = await outcome(() => inWorkspace("ws-u", () => unechoedOff(small, long, undefined, 120)));
-  assert.equal(late.message, "The MCP server's listing could not be checked: it waited 0.1 s for other listings' checks. Try again.");
+  assert.equal(late.message, DROPPED_WORDS);
   assert.ok((await running).ok);
   assert.ok((await inWorkspace("ws-u", () => unechoedOff(small, long, undefined, LEFT))) === small, "answered as listed once the worker is free");
 });

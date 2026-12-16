@@ -134,8 +134,7 @@ type Check = {
   readonly kind: CheckKind;
   /** When its listing's time runs out (performance.now()). */
   readonly endsAt: number;
-  /** When it started waiting for the worker (performance.now()), and the time it would have had, taken then (ms). */
-  readonly queued: number;
+  /** The time it would have had, taken when it started waiting for the worker (ms). */
   readonly full: number;
   readonly resolve: (held: Held) => void;
   readonly reject: (error: Error) => void;
@@ -185,12 +184,11 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
       sent,
       kind,
       endsAt: performance.now() + timeMs,
-      queued: performance.now(),
       full: Math.min(listingCheck.ms, timeMs),
       resolve: (held) => (release(), resolve(held)),
       reject: (error) => (release(), reject(error)),
     };
-    check.timer = setTimeout(() => dropped(workspace, check, timeMs), timeMs);
+    check.timer = setTimeout(() => dropped(workspace, check), timeMs);
     const lane = lanes[kind];
     let queue = lane.waiting.get(workspace);
     if (!queue) {
@@ -202,15 +200,18 @@ export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: num
   });
 }
 
+/** The words of a check its wait cut short. No duration: the wait is other listings' checks, of any workspace. */
+const WAITED = "it waited for other listings' checks";
+
 /** A check whose listing's time ran out before the worker took it. */
-function dropped(workspace: string, check: Check, timeMs: number): void {
+function dropped(workspace: string, check: Check): void {
   const lane = lanes[check.kind];
   const queue = lane.waiting.get(workspace);
   const at = queue?.indexOf(check) ?? -1;
   if (!queue || at < 0) return;
   queue.splice(at, 1);
   if (queue.length === 0) lane.waiting.delete(workspace);
-  check.reject(refused(`it waited ${(timeMs / 1000).toFixed(1)} s for other listings' checks`));
+  check.reject(refused(WAITED));
 }
 
 /** The kind the worker takes next: light while any wait, but heavy once light checks have had listingCheck.lightTurnMs
@@ -251,8 +252,7 @@ function next(): void {
   const ms = Math.max(1, Math.round(Math.min(listingCheck.ms, check.endsAt - started)));
   // A check its wait left a tenth or more short of the time it would have had: past that, the wait is what to name, and
   // the listing is one to send again (a check that ran out of its own time would run out again: the pool's late words).
-  const waited = check.full - ms >= check.full / 10 ? started - check.queued : undefined;
-  const late = waited === undefined ? undefined : (why: string) => refused(`it waited ${(waited / 1000).toFixed(1)} s for other listings' checks, and ${why}, what its listing had left`);
+  const late = check.full - ms >= check.full / 10 ? (why: string) => refused(`${WAITED}, and ${why}, what its listing had left`) : undefined;
   void poolOf()
     .run({ listed: check.listed, sent: check.sent }, ms, late)
     .then(check.resolve, check.reject)
