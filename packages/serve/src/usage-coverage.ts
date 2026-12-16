@@ -54,18 +54,12 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
         const run = await store.runs.get(id);
         if (!run) return;
         const final = closed && run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt;
-        let idleAt = final || run.purgedAt !== null ? cut.sequence : undefined;
+        // A different runner can append a late charge without a local wake.
+        const idleAt = final || run.purgedAt !== null ? cut.sequence : undefined;
         if (idleAt === undefined) {
           const sample = await usageJournalSample(store, id, now);
           if (!sample || signal.aborted) return;
-          const result = await store.usageSnapshots.recordSource(sample);
-          if (result === "stale") continue;
-          // Polling cannot price a missing bill. A journal notification or a new
-          // adapter sequence will wake this run again.
-          if (run.endedAt !== null && Date.parse(sample.observedThrough) >= run.endedAt &&
-              sample.lines.some(line => line.billable && line.providerMicros === null)) {
-            idleAt = result === "stored" ? sample.revision : sample.revision - 1;
-          }
+          if (await store.usageSnapshots.recordSource(sample) === "stale") continue;
         }
         await deliver(id, now);
         if (idleAt !== undefined && sent.get(id) === idleAt) idle.set(id, idleAt);

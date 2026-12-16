@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { storeOn, agentWithRevision, T0 } from "./store-helpers.mjs";
-import { liveUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { liveUsageOverStore } from "../dist/run-usage.js";
+import { usageDelivery, startUsageCoverage } from "../dist/usage-coverage.js";
+import { raw } from "./store-target.mjs";
 
 const iso = ms => new Date(ms).toISOString();
 const runId = "run-1";
@@ -61,7 +63,6 @@ test("an adapter cannot cover a paid call ahead of the measured journal group", 
 
 test("an adapter racing the end sample cannot make delivery retire a stale journal", async t => {
   const { store, usage, clock, proof } = await fixture(t);
-  const { usageDelivery } = await import("../dist/usage-coverage.js");
   const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
   clock.now += 1000;
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
@@ -162,7 +163,6 @@ test("a closed checkpoint survives expiry, purge and a late correction without r
 
 test("a lost wake replays the durable head on restart and never carries a charge", async t => {
   const { usage, store, file, proof } = await fixture(t, true);
-  const { usageDelivery } = await import("../dist/usage-coverage.js");
   await usage.reportCoverage("tools", proof);
   await usage.reportCoverage("gateway", proof);
   const wakes = [];
@@ -217,15 +217,22 @@ test("a report cannot relabel a proof or silently reduce a pending bound", async
   assert.equal((await usage.head(runId)).sequence, 4);
 });
 
-test("a committed journal booking and a time revision notify the local server before its next scan", async t => {
-  const { store, usage, proof } = await fixture(t);
-  const { startUsageCoverage } = await import("../dist/usage-coverage.js");
+async function writeTurn(journal, charge) {
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
-  const journal = store.journal(claim);
   const conversation = await journal.mintId();
   const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry(1, "agentrun.session.key", { key: "harness", conversation }),
+    await entry(conversation, "runner.request", { turn: 1, model: "example/model" }),
+    await entry(conversation, "runner.turn", { turn: 1, ...charge, rule: "answered" }),
+  ], BACKGROUND_CONTEXT);
+}
+
+test("a committed journal booking and a time revision notify the local server before its next scan", async t => {
+  const { store, usage, proof } = await fixture(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: T0 });
   const controller = new AbortController();
   const first = Promise.withResolvers(), booking = Promise.withResolvers(), measured = Promise.withResolvers();
@@ -235,12 +242,7 @@ test("a committed journal booking and a time revision notify the local server be
   }, controller.signal, () => queue.shift()?.reject(new Error("monitor failed")));
   t.after(async () => { controller.abort(); await monitor.stop(); });
   const initial = await first.promise;
-  await commitWrites(journal, [
-    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
-    await entry(1, "agentrun.session.key", { key: "harness", conversation }),
-    await entry(conversation, "runner.request", { turn: 1, model: "example/model" }),
-    await entry(conversation, "runner.turn", { turn: 1, usd: 0.02, bookedUsd: 0.02, rule: "answered" }),
-  ], BACKGROUND_CONTEXT);
+  await writeTurn(store.journal(claim), { usd: 0.02, bookedUsd: 0.02 });
   const booked = await booking.promise;
   assert.equal(booked.sequence, initial.sequence + 1);
   assert.deepEqual((await usage.cut(runId, booked.sequence)).lines.map(line => line.providerMicros), [20000]);
@@ -251,8 +253,6 @@ test("a committed journal booking and a time revision notify the local server be
 
 async function endedSources(t, unpriced = false) {
   const { store, usage, clock, proof, file, read } = await fixture(t);
-  const { usageDelivery } = await import("../dist/usage-coverage.js");
-  const { raw } = await import("./store-target.mjs");
   const cuts = async () => {
     const db = await raw(file, { readOnly: true });
     try { return Number((await db.get("SELECT COUNT(*) AS n FROM usage_cuts WHERE run_id = ?", runId)).n); }
@@ -260,20 +260,7 @@ async function endedSources(t, unpriced = false) {
   };
   for (const owner of ["tools", "gateway"]) await usage.reportCoverage(owner, proof);
   const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
-  if (unpriced) {
-    const { commitWrites } = await import("@earendil-works/pi-durable/testing");
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-    const journal = store.journal(claim);
-    const conversation = await journal.mintId();
-    const entry = async (conversationId, kind, data) =>
-      ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
-    await commitWrites(journal, [
-      { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
-      await entry(1, "agentrun.session.key", { key: "harness", conversation }),
-      await entry(conversation, "runner.request", { turn: 1, model: "example/model" }),
-      await entry(conversation, "runner.turn", { turn: 1, usd: null, rule: "answered" }),
-    ], BACKGROUND_CONTEXT);
-  }
+  if (unpriced) await writeTurn(store.journal(claim), { usd: null, awaitingCharge: { key: "bill" } });
   clock.now += 1000;
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
   const { epoch, endedAt } = await store.runs.get(runId);
@@ -285,7 +272,7 @@ async function endedSources(t, unpriced = false) {
   const report = owner => usage.reportCoverage(owner, { ...proof, claimEpoch: epoch, revision: 2, observedThrough: iso(clock.now) });
   const wakes = [];
   const delivery = usageDelivery(store, async notice => { wakes.push(notice.sequence); });
-  return { store, delivery, clock, read, report, cuts, wakes, endedAt };
+  return { store, delivery, clock, read, report, cuts, wakes, endedAt, file };
 }
 
 for (const gap of [5000, 20000]) test(`final coverage includes adapter reports ${gap} ms after the end journal`, async t => {
@@ -320,7 +307,6 @@ for (const gap of [5000, 20000]) test(`final coverage includes adapter reports $
 
 test("an unchanged unpriced end does not add a cut or wake on subsequent scans", async t => {
   const { delivery, clock, read, report, cuts, wakes, store } = await endedSources(t, true);
-  const write = t.mock.method(store.usageSnapshots, "recordSource");
   for (const owner of ["tools", "gateway"]) await report(owner);
   clock.now += 5000;
   await delivery.scan(clock.now);
@@ -333,16 +319,36 @@ test("an unchanged unpriced end does not add a cut or wake on subsequent scans",
     await delivery.scan(clock.now);
   }
   assert.deepEqual([await cuts(), wakes], [before, [first.sequence]]);
-  assert.equal(write.mock.callCount(), 1);
-  const { usageDelivery } = await import("../dist/usage-coverage.js");
   const replay = usageDelivery(store, async notice => { wakes.push(notice.sequence); });
   await replay.scan(clock.now);
   assert.deepEqual([await cuts(), wakes], [before, [first.sequence, first.sequence]]);
-  const sample = await usageJournalSample(store, runId, clock.now);
-  assert.ok(sample.lines.some(line => line.billable && line.providerMicros === null));
-  const lines = sample.lines.map(line => ({ ...line, providerMicros: 10 }));
-  assert.equal(await store.usageSnapshots.recordSource({ ...sample, lines, complete: true }), "stored");
-  await replay.scan(clock.now);
-  assert.equal((await read(clock.now)).final, true);
-  assert.equal(wakes.at(-1), first.sequence + 1);
+});
+
+test("one scan finds a late charge written through another handle without a wake", async t => {
+  const { delivery, clock, read, report, file, wakes, cuts } = await endedSources(t, true);
+  for (const owner of ["tools", "gateway"]) await report(owner);
+  await delivery.scan(clock.now);
+  const first = await read(clock.now);
+  assert.equal(first.final, false);
+  const db = await raw(file);
+  try {
+    const { id, conversation_id: conversationId } = await db.get("SELECT id, conversation_id FROM pi_entries WHERE run_id = ? ORDER BY id DESC LIMIT 1", runId);
+    const charge = { id: id + 1, conversationId, kind: "runner.charge", data: { turn: 1, key: "bill", usd: 0.002 } };
+    await db.run("INSERT INTO pi_entries (run_id, id, conversation_id, commit_seq, record) VALUES (?, ?, ?, 2, ?)", runId, charge.id, conversationId, JSON.stringify(charge));
+  } finally { await db.close(); }
+  assert.equal(await cuts(), first.sequence + 1);
+  await delivery.scan(clock.now + 20000);
+  const final = await read(clock.now + 20000);
+  assert.equal(final.final, true);
+  assert.deepEqual(final.lines.map(line => line.provider_micros), [2000]);
+  assert.deepEqual(wakes, [first.sequence, first.sequence + 1]);
+});
+
+for (const ended of [false, true]) test(`a booking ahead of the journal needs an end read (ended=${ended})`, async t => {
+  const { usage, proof, read } = await fixture(t, ended, ["tools"]);
+  const later = { ...proof, observedThrough: iso(T0 + 1000), coveredIds: ["one"], bookings: [booking(proof.turnId, "one", 1)] };
+  await usage.reportCoverage("gateway", proof);
+  if (!ended) return assert.rejects(usage.reportCoverage("tools", later), { name: "UsageCutUnavailable" });
+  assert.equal(await usage.reportCoverage("tools", later), "stored");
+  assert.equal((await read(T0 + 1000)).final, true);
 });

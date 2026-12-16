@@ -239,7 +239,7 @@ const amount = (v: number | null) => v === null || (Number.isSafeInteger(v) && v
 function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Evidence {
   const at = Date.parse(sample.observedThrough);
   const expiry = "validUntil" in sample && sample.validUntil ? Date.parse(sample.validUntil) : at + 15000;
-  if (!Number.isFinite(at) || !Number.isFinite(expiry) || typeof sample.complete !== "boolean") throw new Error("Invalid usage measurement boundary.");
+  if (!Number.isFinite(at) || !Number.isFinite(expiry) || expiry <= at || typeof sample.complete !== "boolean") throw new Error("Invalid usage measurement boundary.");
   const lines: readonly UsageCutLine[] = "unmatched" in sample ? sample.lines : sample.lines.map(({ gpuType, openComputers, ...line }) => ({
     ...line, gpu_type: gpuType, open_computers: openComputers, meter: sample.source, model: null, charged_by: sample.source === "compute_time" ? line.provider : null,
     measured_to: sample.observedThrough,
@@ -300,14 +300,12 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   // last running sample has the same millisecond timestamp as the end.
   if (!end) delete value.completedTurn;
   else if (source === "journal") value.completedTurn = end;
-  // A last journal read can seal a fixed interval even when the adapters reported
-  // farther apart than the live freshness window. Every source must cover the end
-  // and be observed by this read. Keep each original deadline for live decisions.
+  // Each complete source includes everything through observedThrough. Once all
+  // cover the fixed end, a journal read can seal it without extending live deadlines.
   const endRead = value.live === true && source === "journal" && end !== undefined;
   const recut = endRead && sources.every(key => {
     const part = value.evidence[key];
-    return part?.complete && Date.parse(part.observedThrough) < Date.parse(part.validUntil) &&
-      Date.parse(part.observedThrough) <= Date.parse(sample.observedThrough);
+    return part?.complete && Date.parse(part.observedThrough) <= Date.parse(sample.observedThrough);
   });
   const closed = run.ended_at !== null && value.completedTurn === end && (cut.complete || recut) &&
     Date.parse(cut.observedThrough) >= run.ended_at &&
@@ -393,6 +391,13 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
   const ids = complete ? coveredIds : prior?.proof?.ids ?? [];
   const bookings = new Map(prior?.proof?.bookings?.map(b => [b.coveredId, b]));
   const journal = value.evidence.journal;
+  // A later adapter may attest an exact group already measured through this end.
+  // Waiting for a newer journal timestamp would stall on unchanged samples.
+  if (report.bookings?.length && !value.closed && journal && Date.parse(journal.observedThrough) < Date.parse(observedThrough)) {
+    const run = await tx.get<{ ended_at: number | null }>("SELECT ended_at FROM runs WHERE id = ? AND epoch = ?", runId, claimEpoch);
+    if (run?.ended_at == null || value.completedTurn !== claimEpoch + "." + run.ended_at ||
+        Date.parse(journal.observedThrough) < run.ended_at) throw new UsageCutUnavailable(runId);
+  }
   const lines = new Map(journal?.lines.map(line => [identity(line), line]));
   const holds = new Map(prior?.unmatched.map(item => [item.callId, item]));
   for (const booking of report.bookings ?? []) {
@@ -400,7 +405,6 @@ async function reportCoverage(tx: Tx, owner: CoverageOwner, report: CoverageRepo
     const hold = holds.get(booking.coveredId);
     if (!complete || !covered.has(booking.coveredId) || bookings.has(booking.coveredId) ||
         !journal?.complete || journal.revision !== booking.journalRevision ||
-        (!value.closed && Date.parse(journal.observedThrough) < Date.parse(observedThrough)) ||
         !line?.billable || line.meter !== (owner === "tools" ? "tools" : "tokens") ||
         line.providerMicros === null || line.providerMicros !== booking.providerMicros ||
         (hold && hold.turnId !== line.turnId)) throw new UsageCutUnavailable(runId);
