@@ -1,6 +1,7 @@
 // A pane's Archil box runs in its workspace disk's region. Each disk carries its own region.
 // A disk without exec cannot use an Archil box, even on a server with an AWS default.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -79,6 +80,19 @@ test("Mode 1 pane admission ignores workspace placement while Archil storage is 
   const launch = (await store.runs.launch(started.body.run_id)).body;
   assert.equal(launch.archil_disk, undefined);
   assert.equal(launch.pane_disk_region, undefined);
+});
+
+test("regional keys present only at boot govern pane admission, claim and cleanup without placement", () => {
+  // The SQLite guard can import Serve before this file runs. Start a fresh process with
+  // the accounts already set so the normal startup path takes them out of process.env.
+  const homeKey = "fake-default-account", eastKey = "fake-east-account";
+  const fixture = file => new URL(`./fixtures/${file}.mjs`, import.meta.url);
+  const child = spawnSync(process.execPath, ["--import", fixture("sqlite-guard-register").href, fixture("archil-regional-boot").pathname], {
+    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+    encoding: "utf8", timeout: 90_000,
+  });
+  if (child.error) throw child.error;
+  assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
 test("with regional keys alone pane readiness and the launch use the workspace disk over the default agent disk", async t => {
