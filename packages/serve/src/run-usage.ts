@@ -1065,7 +1065,7 @@ export async function liveUsageOverStore(store: Store, runId: string, now = Date
     const { cut, missing, coverage, completedTurn } = await snapshot.usageSnapshots.latest(runId, now);
     const ended = run.endedAt !== null;
     const final = ended && completedTurn === run.epoch + "." + run.endedAt && cut.complete &&
-      Date.parse(cut.observedThrough) >= run.endedAt! && !cut.unmatched.length &&
+      Date.parse(cut.observedThrough) >= run.endedAt! && !cut.openBrowsers && !cut.unmatched.length &&
       !cut.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null));
     return {
       run_id: runId, host_scope: cut.hostScope, turn_id: cut.turnId, sequence: cut.sequence,

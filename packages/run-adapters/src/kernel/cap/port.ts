@@ -35,6 +35,8 @@ export interface BeforeRequestOptions {
   readonly turn?: TurnBudget;
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
+  /** While learning, the host can fund spend beyond the user's run cap. */
+  learningCeilingUsd?(capUsd: number): number;
   /** A model as the cap prices it, by its id and the route its request came by (ModelRequest.route; absent, the
    *  session's own): one id two routes price apart is priced as its route books it. Undefined: a model with no price here. */
   modelOf(id: string, route?: string): CapModel | undefined;
@@ -143,19 +145,25 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
   };
 }
 
+export function admissionLimit(options: Pick<BeforeRequestOptions, "capUsd" | "learningCeilingUsd">, turn?: TurnBudget) {
+  const explicit = options.capUsd();
+  if (turn && (![turn.guardUsd, turn.spentUsd, turn.heldUsd, turn.earlierUsd, turn.earlierHeldUsd].every(isFigure) ||
+      turn.guardUsd <= 0 || (explicit !== undefined && (!isFigure(explicit) || explicit > turn.guardUsd)))) {
+    throw new Error("Invalid turn budget.");
+  }
+  if (explicit === undefined) return { capUsd: turn?.guardUsd, guard: !!turn };
+  // Validate the user's cap first. Only the host's learning phase can
+  // raise the admission ceiling, still counting prior turns and holds.
+  const capUsd = options.learningCeilingUsd ? options.learningCeilingUsd(explicit) : explicit;
+  if (options.learningCeilingUsd && (!isFigure(capUsd) || capUsd < explicit)) throw new Error("Invalid learning ceiling.");
+  return { capUsd, guard: false };
+}
+
 /** The host's beforeRequest for a CLI harness's session: the runner's spend and holds, judged by the one rule. */
 export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
   return (request) => {
     const turn = options.turn;
-    const explicit = options.capUsd();
-    // Every prior charge and hold is nonnegative. An explicit run limit
-    // no greater than the guard therefore binds first, including after raises.
-    const guard = turn && explicit === undefined;
-    const capUsd = explicit ?? turn?.guardUsd;
-    if (turn && (![turn.guardUsd, turn.spentUsd, turn.heldUsd, turn.earlierUsd, turn.earlierHeldUsd].every(isFigure) || turn.guardUsd <= 0 ||
-        (explicit !== undefined && (!isFigure(explicit) || explicit > turn.guardUsd)))) {
-      throw new Error("Invalid turn budget.");
-    }
+    const { capUsd, guard } = admissionLimit(options, turn);
     if (capUsd === undefined) return undefined;
     // `owed`: money already owed at the provider: booked and held, never asked of the rule; only for charges incurred
     // outside a call (a browser session's release, the time a person used). It counts in the run's spend and holds like

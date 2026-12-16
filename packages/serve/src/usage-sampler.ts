@@ -96,27 +96,35 @@ export async function sampleReleased(store: Reader, runId: string, now: () => nu
 }
 
 export async function startTimeSampler(store: RunnerStore, claim: { runId: string; epoch: number }, clock: Clock,
-  env: NodeJS.ProcessEnv = process.env, failed: (error: unknown) => void) {
+  env: NodeJS.ProcessEnv = process.env, failed: (error: unknown) => void, shutdown?: AbortSignal) {
   const reader = timeReader(store);
-  if (!reader) return;
+  if (!reader || shutdown?.aborted) return;
   const { runId, epoch } = claim;
   let timer: unknown;
   let finished = false;
   let pending: Promise<void> | undefined;
 
+  const stop = () => {
+    finished = true;
+    clock.clearTimeout(timer);
+  };
   const tick = async () => {
     const started = clock.now();
     pending = sampleTime(reader, runId, () => clock.now(), env, epoch).catch(failed);
     await pending;
     if (!finished) timer = clock.setTimeout(tick, Math.max(0, PERIOD_MS - (clock.now() - started)));
   };
-  if (!await enabled(reader, runId)) return;
+  if (!await enabled(reader, runId) || shutdown?.aborted) return;
+  // A loop may outlive the runner's bounded close. Register before the
+  // first observation so even a delayed read cannot rearm its timer.
+  shutdown?.addEventListener("abort", stop, { once: true });
   await tick();
   return {
     async finish() {
-      finished = true;
-      clock.clearTimeout(timer);
+      shutdown?.removeEventListener("abort", stop);
+      stop();
       await pending;
+      if (shutdown?.aborted) return;
       await sampleTime(reader, runId, () => clock.now(), env).catch(failed);
     },
   };
