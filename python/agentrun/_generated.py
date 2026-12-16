@@ -1461,6 +1461,7 @@ __all__ = [
     "StartHeldComputerBodyLimits",
     "StartHeldComputerBodyNeeds",
     "StartHeldComputerBodyNeedsGpu",
+    "StartHeldComputerBodyNeedsGpuItem",
     "StartHeldComputerBodyNeedsImage",
     "StartHeldComputerResponse",
     "StartHeldComputerResponseObject1",
@@ -5218,7 +5219,7 @@ class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
 
 
 class StartHeldComputerBodyNeeds(TypedDict, total=False):
-    gpu: StartHeldComputerBodyNeedsGpu
+    gpu: StartHeldComputerBodyNeedsGpu | list[StartHeldComputerBodyNeedsGpuItem]
     image: str | StartHeldComputerBodyNeedsImage
     isolation: Literal["container", "gvisor", "microvm", "vm", "machine"]
     size: str
@@ -5228,6 +5229,11 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
 
 
 class StartHeldComputerBodyNeedsGpu(TypedDict):
+    type: str
+    count: int
+
+
+class StartHeldComputerBodyNeedsGpuItem(TypedDict):
     type: str
     count: int
 

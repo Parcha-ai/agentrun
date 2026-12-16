@@ -1816,8 +1816,16 @@ agentrun computers release "$ID"
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
+  (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
+  tries eight first. Within each choice the usual provider ranking applies. Unsupported choices and
+  duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
+  Retry the same list in the same order with the same key. The order and matching providers must fit
+  the saved run labels (256 characters each). Each attempted run requests just one
+  shape. A refusal includes the capacity details the providers returned. The overall start deadline
+  and the computer's lifetime cap still apply across all choices.
 - **Start.** `POST /v2/computers/held` with `{kind, needs?: {gpu, image, isolation, size, cpus, memory_gb}, provider?, prefer?, region?,
-  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
+  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries up to three providers per GPU choice in order. A provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
@@ -6172,7 +6180,9 @@ A number argument that arrives as a string holding one (`"minutes": "5"`) is ref
 words that say the client's tool list is older than the server's (naming `whoami`'s `schema`) and to reconnect: a client
 that never read an argument's type sends it as a string.
 
-A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
+A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`computers_exec` or `process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A failed listing on a capped computer leaves the command pending until the next check.
+The computer can keep accruing charges until the result is known, you release it, or it reaches
+`max_seconds`. A hold without a cap still expires on a failed listing. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"
