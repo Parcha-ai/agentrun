@@ -7,6 +7,33 @@ const model = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCe
 const step = (name, holdUsd) => ({ id: name, name, tool: name, holdUsd, basis: "quoted" });
 const first = { guardUsd: 1000, spentUsd: 998, heldUsd: 1, earlierUsd: 0, earlierHeldUsd: 0 };
 
+test("learning can draw on its own ceiling while the user cap and active stops still bind", async () => {
+  let learning = false, stopped = false, capUsd = 400, spentUsd = 400;
+  const cap = runCap({
+    sessions: memorySessionStore(), capUsd: () => capUsd, modelOf: () => model,
+    learningCeilingUsd: cap => learning ? cap * 3 : cap,
+    turnBudget: async () => {
+      if (stopped) throw new Error("stopped");
+      return { ...first, spentUsd, heldUsd: 0 };
+    },
+  });
+  const ask = turn => cap.before({ key: "main", turn, model: "m", inputTokensMax: 100, outputTokensAsked: 10 });
+  assert.ok((await ask(1)).refuse);
+  learning = true;
+  assert.equal((await ask(2))?.refuse, undefined);
+  spentUsd = 1200;
+  assert.ok((await ask(3)).refuse);
+  spentUsd = 400;
+  learning = false;
+  assert.ok((await ask(4)).refuse);
+  learning = true;
+  capUsd = 1001;
+  await assert.rejects(ask(5), /Invalid turn budget/);
+  capUsd = 400;
+  stopped = true;
+  await assert.rejects(ask(6), /stopped/);
+});
+
 for (const name of ["tool", "browser", "compute"]) {
   test(name + " checks turn room at every admission with no explicit cap", async () => {
     const sessions = memorySessionStore();
