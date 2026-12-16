@@ -22,7 +22,7 @@ import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, 
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { balanceControls, parkBalance, unfinished } from "../balance-control.js";
+import { balanceControls, parkBalance, unfinished, type ReleaseRecord } from "../balance-control.js";
 import { usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
@@ -3205,10 +3205,16 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
       },
       ended: async (provider, providerId, at) => {
-        const [result] = await db.write([{ sql: `UPDATE computer_intervals SET ended_at = ?
-          WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND NOT EXISTS
-          (SELECT 1 FROM commands WHERE run_id = computer_intervals.run_id AND ${unfinished(d)}) RETURNING run_id`, params: [at, provider, providerId] }]);
-        const ended = result!.rows[0] as { run_id: string } | undefined;
+        const ended = await db.transaction(async tx => {
+          const row = await tx.get<{ run_id: string; started_at: number }>("SELECT run_id, started_at FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL", provider, providerId);
+          if (!row) return;
+          await d.lockRow(tx, "runs", "id", row.run_id, "update");
+          const pending = await tx.all<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND ${unfinished(d)}`, row.run_id);
+          if (pending.some(p => (JSON.parse(p.body) as ReleaseRecord).resources.some(r => r.kind !== "browser" &&
+            r.provider === provider && r.id === providerId && r.startedAt === Number(row.started_at)))) return;
+          return tx.get<{ run_id: string }>(`UPDATE computer_intervals SET ended_at = ?
+            WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id`, at, provider, providerId);
+        });
         if (ended) await this.#sampleReleased(ended.run_id);
       },
       booked: async (provider, providerId, ms) => {

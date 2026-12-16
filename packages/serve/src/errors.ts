@@ -40,6 +40,7 @@ export const ERROR_STATUS = {
   // answer to a browser hand-over that already has a different one (browser-person.ts).
   key_set_by_server: 409,
   balance_stop_unverified: 409,
+  release_pending: 409,
   budget_reached: 409,
   webhook_off: 409,
   slack_off: 409,
@@ -158,7 +159,7 @@ export const ERROR_STATUS = {
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts"]);
+const RETRYABLE = new Set<ErrorCode>(["release_pending", "home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts"]);
 
 /** A field that is missing or wrong. `example`: a value the field accepts, read from the request body's schema (explain.ts). */
 export type InputIssue = { field: string; reason: string; message: string; expected?: string; fix?: string; code?: string; example?: unknown };

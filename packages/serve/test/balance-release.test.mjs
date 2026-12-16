@@ -78,6 +78,7 @@ test("an expired claim, missing proof and stale generation survive restart and c
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {
   const { releaseStats } = await import("../dist/balance-release.js");
   const trials = Array.from({ length: 100 }, (_, i) => ({ finished: true, resources: [{ elapsedMs: 0 }, { elapsedMs: i + 1 }] }));
+  assert.equal(releaseStats(trials.slice(0, 60)).p99Ms, 60);
   assert.deepEqual(releaseStats([...trials.reverse(), { resources: [{}] }]),
     { count: 100, unresolved: 1, p99Ms: 99, maximumMs: 100, tailMs: [100] });
 });
@@ -96,7 +97,7 @@ test("a local deadline interrupts and releases without creating a funding contro
     : (await import("../dist/store/dialect.js")).SQLITE;
   const input = { runId, turnId: "first", releaseId: "deadline", ...releaseStart() };
   try {
-    await tx.exec("BEGIN");
+    await tx.exec(tx.kind === "postgres" ? "BEGIN" : "BEGIN IMMEDIATE");
     await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
     await enqueueRelease(tx, input);
     await enqueueRelease(tx, input);
@@ -112,4 +113,49 @@ test("a local deadline interrupts and releases without creating a funding contro
   assert.equal(commands[0].body.revision, undefined);
   assert.equal(commands[0].body.stop_id, undefined);
   assert.ok((await server.computerIntervals.forRun(runId))[0].endedAt);
+});
+
+for (const live of [false, true]) test(`browser custody with ${live ? "legacy hints" : "no live sampling"}`, async () => {
+  const { server, file, now } = await stores();
+  await setup(server, now, live);
+  const claim = await server.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = server.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
+      data: { provider: "sample", opened_at: now(), tag: "legacy" } } }], BACKGROUND_CONTEXT);
+  if (live) {
+    const db = await raw(file);
+    try { await db.run("UPDATE settings SET value = ? WHERE key LIKE 'usage-browser.%'", JSON.stringify({ runId })); }
+    finally { await db.close(); }
+  }
+  const stop = await pauseForBalance(server, host, request);
+  assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "legacy");
+  await (await import("../dist/balance-release.js")).releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: now() }));
+  await server.release(claim, { state: "running" });
+  assert.deepEqual(await server.balance.pending(), []);
+});
+
+test("superseding stops keep the first clock and reject impossible closure times", async () => {
+  const { server, now } = await stores();
+  await setup(server, now);
+  const clock = { now, monotonic: () => 1, processId: "first" };
+  const first = await pauseForBalance(server, host, request, clock);
+  const next = await pauseForBalance(server, { verifyBalanceStop: async () => ({ ok: true, revision: 2 }) },
+    { ...request, stopId: "new" }, { ...clock, monotonic: () => 100 });
+  assert.equal(next.tick, first.tick);
+  for (const closedAt of [first.resources[0].startedAt - 1, now() + 100000]) {
+    await server.balance.confirm(runId, next.release_id, { ...next.resources[0], elapsedMs: 1, closedAt });
+    assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+  }
+});
+
+test("a pending release does not swallow another interval end", async () => {
+  const { server, now } = await stores();
+  await setup(server, now);
+  await pauseForBalance(server, host, request);
+  await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt: now(),
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: null, gpuCount: null, diskGb: null });
+  const end = now();
+  await server.computerIntervals.ended("sample", "late", end);
+  assert.equal((await server.computerIntervals.forRun(runId)).find(r => r.providerId === "late").endedAt, end);
 });

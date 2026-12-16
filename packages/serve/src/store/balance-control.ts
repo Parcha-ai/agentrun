@@ -1,6 +1,7 @@
 // Balance controls share the run's command lock. Verification and resource
 // cleanup are external calls and must happen outside these transactions.
-import { randomUUID } from "node:crypto";
+import { PI_TABLE } from "./schema.js";
+import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
 import { storeNow } from "./fence.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
@@ -22,9 +23,10 @@ export type BalancePause = ReleaseRecord & {
   pause_id: string; stop_id: string; revision: number; prior: string;
 };
 
-export function appliedBalancePause(commands: readonly Command[]) {
+export class ReleasePending extends Error {}
+export function appliedBalancePause(commands: readonly Command[], includePending = false) {
   const row = commands.findLast(c => c.kind === "balance_pause" && c.refused === null);
-  if (!row || row.takenAt === null) return;
+  if (!row || (!includePending && row.takenAt === null)) return;
   const pause = row.body as BalancePause;
   return commands.some(c => c.id > row.id && c.kind === "balance_resume" && c.takenAt !== null && c.refused === null &&
     (c.body as BalancePause).turn_id === pause.turn_id && (c.body as BalancePause).pause_id === pause.pause_id) ? undefined : pause;
@@ -62,6 +64,9 @@ async function latest(tx: Tx, runId: string) {
   return row && { ...row, pause: parse(row) };
 }
 
+export const browserKey = (runId: string, tag: string) =>
+  "usage-browser." + createHash("sha256").update(JSON.stringify([runId, tag])).digest("hex");
+
 async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
   const resources = await tx.all<{ provider: string; provider_id: string; kind: string; started_at: number; gpu_type: string | null }>(
     "SELECT provider, provider_id, kind, started_at, gpu_type FROM computer_intervals WHERE run_id = ? AND ended_at IS NULL", runId);
@@ -69,11 +74,19 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
     if (!pause.resources.some(r => sameResource(resource, r))) pause.resources.push(resource);
   };
   for (const r of resources) add({ provider: r.provider, kind: r.gpu_type ?? r.kind, id: r.provider_id, startedAt: Number(r.started_at) });
-  const tags = await tx.all<{ value: string }>(`SELECT value FROM settings WHERE key LIKE 'usage-browser.%'
+  const tags = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key LIKE 'usage-browser.%'
     AND ${tx.dialect.jsonText("value", ["runId"])} = ?`, runId);
-  for (const { value } of tags) {
-    const { provider, tag, startedAt } = JSON.parse(value);
-    if (!provider || !tag || !Number.isSafeInteger(startedAt)) throw new TurnConflict();
+  for (const { key, value } of tags) {
+    let { provider, tag, startedAt } = JSON.parse(value);
+    if (!tag) {
+      // Older discovery hints only named the run. Match the original journal handle by its hash.
+      const opens = await tx.all<{ record: string }>(`SELECT record FROM ${PI_TABLE.entries} WHERE run_id = ?
+        AND ${tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"])} = 'agentrun.browser_session_open' ORDER BY id DESC`, runId);
+      const open = opens.map(r => JSON.parse(r.record).data).find(r => browserKey(runId, r.tag) === key);
+      if (!open) continue;
+      ({ provider, tag, opened_at: startedAt } = open);
+      await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify({ runId, provider, tag, startedAt }), key);
+    }
     add({ provider, kind: "browser", id: tag, startedAt });
   }
 }
@@ -192,6 +205,10 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         const pause_id = randomUUID();
         const pause: BalancePause = { turn_id: turnId, stop_id: stopId, revision, pause_id, release_id: pause_id,
           prior: active ? last!.pause.prior : run.state, startedAt, resources: [], tick: input.tick, processId: input.processId };
+        if (active && !last!.pause.finished) {
+          const { startedAt, tick, processId } = last!.pause;
+          Object.assign(pause, { startedAt, tick, processId });
+        }
         if (active && last!.taken_at === null) {
           await tx.run("UPDATE commands SET taken_at = ? WHERE id = ?", now(), last!.id);
         }
@@ -217,9 +234,9 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         await reserveReceipt(tx, key, now);
         const run = await check(tx, input);
         const last = await latest(tx, runId);
-        if (!last?.pause.finished || last.taken_at === null || run.runner || run.state !== "parked" ||
-            last.pause.pause_id !== input.pauseId || last.pause.turn_id !== turnId ||
+        if (!last || last.pause.pause_id !== input.pauseId || last.pause.turn_id !== turnId ||
             !(revision > last.pause.revision) || !await hasActiveBalanceStop(tx, runId)) throw new TurnConflict();
+        if (!last.pause.finished || last.taken_at === null || run.runner || run.state !== "parked") throw new ReleasePending();
         const cut = await advanceUsageControl(tx, runId, turnId);
         const body = JSON.stringify({ pause_id: input.pauseId, turn_id: turnId, revision });
         const row = await tx.get<{ id: number }>(

@@ -7,7 +7,8 @@ import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, t
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
+import { parkBalance } from "../balance-control.js";
+import type { Tx, SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
@@ -313,7 +314,7 @@ export const reopenableWhere = (d: Dialect): string =>
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
  *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. Returns `cancelled` when a
  *  cancel changed the staged end, so its journal commit can record that decision. */
-export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<"cancelled" | void> {
+export async function refuseLeftovers(tx: Tx, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<"cancelled" | void> {
   if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
@@ -347,6 +348,8 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, r
       runId,
     );
     if (reopened) {
+      // The end released its runner. Take the stop here since it fences the next claim.
+      if (await parkBalance(tx, runId, now, false)) await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }

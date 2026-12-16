@@ -46,7 +46,7 @@ export async function releasePending(store: Store, release?: ReleaseResource, cl
         if (!result || !sameResource(result.resource, resource)) return;
         const elapsedMs = clock.processId === pause.processId ? clock.monotonic() - pause.tick : clock.now() - pause.startedAt;
         clearTimeout(timer);
-        publishing = publishing.then(() => store.balance.confirm(runId, pause.release_id,
+        publishing = publishing.catch(() => {}).then(() => store.balance.confirm(runId, pause.release_id,
           { ...resource, closedAt: result.billingStoppedAt, elapsedMs }));
         await publishing;
       } catch {
@@ -84,6 +84,6 @@ export function releaseStats(trials: readonly ReleaseRecord[]) {
     ? [Math.max(...t.resources.map(r => r.elapsedMs!))] : []).sort((a, b) => a - b);
   const count = values.length;
   const p99Ms = values[Math.ceil(count * 0.99) - 1] ?? null;
-  return { count, unresolved: trials.length - count, p99Ms, maximumMs: values.at(-1) ?? null,
+  return { count, unresolved: trials.filter(t => !t.finished || t.resources.length).length - count, p99Ms, maximumMs: values.at(-1) ?? null,
     tailMs: p99Ms === null ? [] : values.filter(ms => ms > p99Ms) };
 }

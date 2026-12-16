@@ -2,7 +2,7 @@ import { type ReleaseClock, type ReleaseResource, releaseClock, releaseStart, re
 import { ApiError, invalid } from "./errors.js";
 import type { HostScope } from "./host-scope.js";
 import type { RunMoment } from "./run-view.js";
-import { appliedBalancePause, type BalancePause } from "./store/balance-control.js";
+import { appliedBalancePause, ReleasePending, type BalancePause } from "./store/balance-control.js";
 import type { MutationKey } from "./store/mutation-receipt.js";
 import { TurnConflict, type Store } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
@@ -13,7 +13,7 @@ type Verdict<T extends string> = { ok: true; revision: number } |
   { ok: false; reason: "unknown" | "scope_mismatch" | "superseded" | T };
 
 export interface BalanceHost {
-  releaseResource?: ReleaseResource;
+  releaseResource: ReleaseResource;
   verifyBalanceStop(input: Identity): Promise<Verdict<"funded">>;
   verifyFundedResume(input: Identity & { stopRevision: number }): Promise<Verdict<"still_empty">>;
 }
@@ -43,7 +43,7 @@ export async function pauseForBalance(store: Store, host: Pick<BalanceHost, "ver
   { runId, turnId, stopId }: Omit<Identity, "hostScope">, clock: ReleaseClock = releaseClock) {
   const start = releaseStart(clock);
   const input = await target(store, runId, turnId);
-  const prior = (await store.commands(runId, 0)).find(c => c.kind === "balance_pause" &&
+  const prior = (await store.commands(runId, 0)).find(c => c.kind === "balance_pause" && c.refused === null &&
     (c.body as BalancePause).turn_id === turnId && (c.body as BalancePause).stop_id === stopId);
   if (prior) return prior.body as BalancePause;
   const revision = await verify(() => host.verifyBalanceStop({ ...input, stopId }));
@@ -60,7 +60,7 @@ export function requiredId(value: unknown, field: string): string {
 export async function fundedResume(store: Store, host: BalanceHost, runId: string, turnId: string,
   pauseId: string, key: MutationKey, needRun: (id: string) => Promise<RunMoment>) {
   const input = await target(store, runId, turnId);
-  const pause = appliedBalancePause(await store.commands(runId, 0));
+  const pause = appliedBalancePause(await store.commands(runId, 0), true);
   if (pause?.pause_id !== pauseId || pause.turn_id !== turnId) throw staleTurn();
   const revision = await verify(() => host.verifyFundedResume({ ...input, stopId: pause.stop_id, stopRevision: pause.revision }));
   const run = await needRun(runId);
@@ -72,6 +72,7 @@ export async function fundedResume(store: Store, host: BalanceHost, runId: strin
 }
 
 export function balanceError(error: unknown): never {
+  if (error instanceof ReleasePending) throw new ApiError("release_pending", "Wait for provider release and retry this resume.");
   if (error instanceof TurnConflict) throw staleTurn();
   if (error instanceof UsageCutUnavailable) throw usageUnavailable();
   throw error;

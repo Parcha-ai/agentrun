@@ -12,7 +12,7 @@ const path = "/runs/" + id;
 const key = { "idempotency-key": "funded" };
 const turn = { expected_turn_id: "first" };
 
-async function setup(t, releaseResource) {
+async function setup(t, releaseResource = async () => undefined) {
   const host = {
     releaseResource,
     verifyBalanceStop: async () => ({ ok: true, revision: 9 }),
@@ -102,6 +102,9 @@ test("duplicate stop and funded resume replay their receipts and retain input, s
 test("a newer stop or cancellation racing verification wins", async t => {
   const { pause, resume, store, host, server } = await setup(t);
   const first = (await pause()).body.pause_id;
+  assert.equal((await pause("equal")).status, 409);
+  host.verifyFundedResume = async () => ({ ok: true, revision: 9 });
+  assert.equal((await resume(first)).status, 409);
   const verification = Promise.withResolvers();
   const entered = Promise.withResolvers();
   host.verifyFundedResume = async () => { entered.resolve(); return verification.promise; };
@@ -133,8 +136,8 @@ test("funding clears only the balance park, leaving independent budget and sessi
     { type: "entry", value: { id: marker, conversationId: 1, kind: "agentrun.budget",
       data: { pending: { kind: "budget", limit: "user", cap_usd: 8, spent_usd: 5, needs_usd: 4, least_cap_usd: 9 },
         words: "Raise the cap to at least $9.00." } } }], BACKGROUND_CONTEXT);
-  await store.release(claim, { state: "parked" });
   const stop = await pause();
+  await store.release(claim, { state: "parked" });
   const pauseId = stop.body.pause_id;
   assert.ok(pauseId);
   assert.equal((await resume(pauseId, {})).status, 400);
@@ -164,7 +167,10 @@ test("the server starts release on receipt, with no funded resume until closure"
   assert.equal(turnId, "first");
   assert.equal(pauseId, stop.body.pause_id);
   assert.equal(resource.id, "unit");
-  assert.equal((await resume(pauseId)).status, 409);
+  const pending = await resume(pauseId);
+  assert.equal(pending.status, 409);
+  assert.equal(pending.body.error.code, "release_pending");
+  assert.equal(pending.body.error.retryable, true);
   assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
   const { releasePending } = await import("../dist/balance-release.js");
   await releasePending(store, async () => ({ resource, billingStoppedAt: Date.now() }));
@@ -183,4 +189,32 @@ test("a resume for a different pause cannot clear the active stop in run reads",
   assert.equal(read.pause_id, pause_id);
   assert.deepEqual(read.pending, { kind: "balance" });
   assert.equal(await store.claim(id, "next", { leaseMs: 30000 }), null);
+});
+
+test("a queued steer at end preserves a concurrent stop and its live receipt", async t => {
+  const { store, pause, resume, host } = await setup(t);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  await store.command(id, { kind: "steer", body: { text: "later" } });
+  const both = Promise.withResolvers();
+  let seen = 0;
+  host.verifyBalanceStop = async () => { if (++seen === 2) both.resolve(); await both.promise; return { ok: true, revision: 9 }; };
+  const [a, b] = await Promise.all([pause(), pause()]);
+  assert.equal(a.status, 202);
+  assert.deepEqual(a.body, b.body);
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const [steer, stop] = await store.commands(id, 0);
+  assert.equal(steer.takenAt, null);
+  assert.equal(stop.refused, null);
+  assert.equal(await store.claim(id, "next", { leaseMs: 30000 }), null);
+  assert.deepEqual((await pause()).body, a.body);
+  assert.equal((await resume(a.body.pause_id)).status, 200);
+  assert.ok(await store.claim(id, "next", { leaseMs: 30000 }));
+});
+
+test("a stop refused by a final commit cannot replay as active", async t => {
+  const { store, pause } = await setup(t);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  assert.equal((await pause()).status, 202);
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  assert.equal((await pause()).status, 409);
 });

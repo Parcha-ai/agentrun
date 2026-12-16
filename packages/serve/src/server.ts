@@ -1404,7 +1404,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
-  const stopReleases = options.balanceHost && watchReleases(store, options.balanceHost.releaseResource?.bind(options.balanceHost));
+  const stopReleases = options.balanceHost && watchReleases(store, options.balanceHost.releaseResource.bind(options.balanceHost));
   if (stopReleases) stops.push(stopReleases);
   // GET /v2/live's measure of the event loop (liveness.ts), started once this server answers requests: a start's own
   // holds (loading, the store's open) are no stall of a server that serves.
