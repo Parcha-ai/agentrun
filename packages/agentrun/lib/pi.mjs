@@ -16,6 +16,7 @@
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
 import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { consoleOf } from "./target.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -108,6 +109,7 @@ export const PI = {
       watchRun: (watcher) => watchers.push(watcher),
       // The TUI's /raise-cap, the person's own ask: the run's new cap (PATCH max_cost_usd), as runs raise-cap sends it.
       raiseCap: (usd) => call(cli, target, quiet, "PATCH", `/runs/${encodeURIComponent(runId)}`, { max_cost_usd: usd }),
+      consoleUrl: consoleOf(target.base),
     });
     clearInterval(watch);
     // Said before the TUI drew, which cleared the screen: said again, now it is gone.

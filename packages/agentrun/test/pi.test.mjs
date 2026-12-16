@@ -447,7 +447,7 @@ test("the TUI on a run paused for funds says so once, with where to add them, st
 
 test("the TUI on a run paused at its spend cap says what it spent of which cap and how to raise it; it raises only when asked (/raise-cap), with PATCH max_cost_usd, and a 402 says where to add funds", async () => {
   const raised = [];
-  let answer = { answer: { run_id: "run-1", status: "running" } };
+  let answer = { answer: { run_id: "run-1", status: "running", resumed: true } };
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1", raiseCap: async (usd) => (raised.push(usd), answer) });
   screen.setLink("attached");
   screen.runRead({ run_id: "run-1", status: "input_required", pending: BUDGET });
@@ -477,6 +477,49 @@ test("the TUI on a run paused at its spend cap says what it spent of which cap a
   assert.match(plain(screen.chat.render(110)), /out of credits: add funds at https:\/\/console\.example\.com\/billing/);
   screen.submit("/raise-cap lots", false);
   assert.deepEqual(raised, [0.5, 0.2, 1], "a cap that is not dollars is never sent");
+});
+
+test("the TUI keeps the cap a raise asks for current at each read, even with no new pause to say", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1", raiseCap: async () => ({}) });
+  screen.setLink("attached");
+  screen.runRead({ run_id: "run-1", status: "input_required", pending: BUDGET });
+  // Raised to $0.20, the run reached that cap before the next read: still budget, a new suggestion.
+  screen.runRead({ run_id: "run-1", status: "input_required", pending: { ...BUDGET, cap_usd: 0.2, spent_usd: 0.2, suggested_cap_usd: 0.8 } });
+  assert.match(plain(screen.status.render(110)), /\/raise-cap 0\.8/, "the status line names the new suggestion");
+  screen.submit("/raise-cap", false);
+  assert.equal(screen.dialogs.length, 1);
+  assert.match(plain(screen.dialogs.at(-1).component.render(110)), /0\.8/, "the prompt is filled with the new suggestion");
+});
+
+test("the TUI says the pause again after a dropped connection draws the chat anew", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.runRead({ run_id: "run-1", status: "input_required", pending: BALANCE });
+  screen.rebuild([]);
+  assert.match(plain(screen.chat.render(110)), /Add funds: https:\/\/console\.example\.com\/billing/, "the funding link is back");
+  screen.runRead({ run_id: "run-1", status: "running", pending: null });
+  screen.rebuild([]);
+  assert.doesNotMatch(plain(screen.chat.render(110)), /Add funds/, "a pause that ended is not said again");
+});
+
+test("a raise the server refuses for funds with no link of its own names the server's console; a raise that leaves the run paused says so", async () => {
+  let answer = { refused: { status: 402, code: "insufficient_credits", message: "No credits.", details: { reason: "balance_exhausted" } } };
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1", consoleUrl: "https://console.example.com", raiseCap: async () => answer });
+  screen.setLink("attached");
+  screen.submit("/raise-cap 1", false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(plain(screen.chat.render(110)), /add funds in the console at https:\/\/console\.example\.com/);
+
+  answer = { answer: { run_id: "run-1", max_cost_usd: 2, resumed: false, status: "input_required", state: "waiting" } };
+  screen.submit("/raise-cap 2", false);
+  await new Promise((resolve) => setImmediate(resolve));
+  const chat = plain(screen.chat.render(110));
+  assert.match(chat, /Cap raised to \$2\.00, but the run is still paused at it/);
+  assert.doesNotMatch(chat, /\$2\.00; the run goes on/);
+
+  answer = { answer: { run_id: "run-1", max_cost_usd: 3, resumed: true, status: "running" } };
+  screen.submit("/raise-cap 3", false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(plain(screen.chat.render(110)), /Cap raised to \$3\.00; the run goes on\./);
 });
 
 test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
@@ -734,14 +777,14 @@ test("agentrun pi hands its TUI each read of the run (a pause among them) and a 
   const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => true }, stderr: { write: () => true } };
   let seen;
   const loadTui = async () => ({
-    runPiTui: async ({ watchRun, raiseCap }) => {
+    runPiTui: async ({ watchRun, raiseCap, consoleUrl }) => {
       const runs = [];
       watchRun((run) => runs.push(run));
       assert.deepEqual(silent.patches, [], "no raise before one is asked for");
       mock.timers.tick(5_000);
       await until(() => runs.length, "a read of the run");
       const raised = await raiseCap(0.75);
-      seen = { runs, raised };
+      seen = { runs, raised, consoleUrl };
       return { left: "quit" };
     },
   });
@@ -750,6 +793,7 @@ test("agentrun pi hands its TUI each read of the run (a pause among them) and a 
   assert.equal(seen.runs[0].pending.kind, "balance");
   assert.deepEqual(silent.patches, [{ path: "/v2/runs/run-7", body: { max_cost_usd: 0.75 } }]);
   assert.equal(seen.raised.answer?.run_id, "run-7");
+  assert.match(seen.consoleUrl ?? "", /^https?:\/\//, "the TUI is told the server's console, for a refused raise's funding line");
 });
 
 test("agentrun pi on a workspace out of credits (402 insufficient_credits) says where to add funds, not the code alone", { timeout: 30_000 }, async (t) => {
