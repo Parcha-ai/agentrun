@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { FalDelivery } from "../dist/runner/fal-delivery.js";
 import { heldIn } from "../dist/computer-held.js";
 import { entriesOf } from "../dist/computer-commands.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
@@ -170,7 +171,10 @@ async function job(t, ready, mode = "ok", child) {
     await db.server.command("run-1", { kind: "computer_start" });
     await until(async () => (await state()) === "ended", "owner still holds computer", 5000);
     try {
-      await until(() => downloads === 1, "file delivered before hand-back", 5000);
+      await until(async () => {
+        const timeline = await runTimeline(db.server, "run-1", BACKGROUND_CONTEXT);
+        return /saved.*\.mp4/i.test(JSON.stringify(timeline));
+      }, "file saved before hand-back", 5000);
     } finally {
       await db.server.command("run-1", { kind: "computer_release" });
     }
@@ -255,6 +259,39 @@ if (process.env.FAL_TEST_CUT) {
     assert.equal(result.epochs.length, 1);
     assert.equal(result.downloads, 1);
     assert.equal(result.calls.filter(c => c.method === "GET" && !c.url.endsWith("/status")).length, 1);
+  });
+
+  test("releasing the computer aborts the active download and leaves the receipt open", async () => {
+    const release = Promise.withResolvers();
+    const downloading = Promise.withResolvers();
+    const records = [];
+    const delivery = new FalDelivery({
+      run: "run-1", epoch: 1, now: () => 600_000, signal: new AbortController().signal,
+      shortWait: () => true, current: () => true, write: async item => { records.push(item); },
+    });
+    const deps = { runId: "run-1", workspace: "original", key: () => "fixture" };
+    await delivery.execute({ model }, deps, async () => ({ pending: true, model, request_id }), "call");
+    const resumed = Promise.withResolvers();
+    delivery.bind(() => deps, async (_, { signal }) => {
+      downloading.resolve(signal);
+      await resumed.promise;
+      return { ok: false, refused: "download interrupted" };
+    });
+    const handBack = delivery.duringHold({}, release.promise);
+    const signal = await downloading.promise;
+    release.resolve("released");
+    await new Promise(resolve => setImmediate(resolve));
+    const interrupted = signal.aborted;
+    resumed.resolve();
+    assert.equal(await handBack, "released");
+    assert.equal(interrupted, true, "the download sees release before returning");
+    assert.equal(delivery.outstanding, true);
+    assert.equal(records.length, 1);
+
+    await delivery.execute({ model, request_id }, deps, async () => ({ ok: true, files: [{ path: "clip.mp4" }] }), "collect");
+    assert.equal(delivery.outstanding, false);
+    assert.equal(records.length, 2);
+    assert.match(records[1].outcome, /saved clip\.mp4/);
   });
 
   test("a slow download has the remaining delivery time after the status GET", async (t) => {

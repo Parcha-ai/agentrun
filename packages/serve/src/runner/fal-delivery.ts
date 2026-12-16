@@ -103,7 +103,7 @@ export class FalDelivery {
     const wait = released.finally(() => end.abort());
     const signal = AbortSignal.any([this.host.signal, end.signal]);
     while (this.outstanding && !signal.aborted) {
-      const wake = await this.finish(paid, true);
+      const wake = await this.finish(paid, signal);
       if (wake === undefined || signal.aborted) break;
       await delay(Math.max(1, wake - this.host.now()), undefined, { signal }).catch(error => {
         if (!signal.aborted) throw error;
@@ -113,8 +113,9 @@ export class FalDelivery {
   }
 
   /** A single GET pass per pending job. Only a live computer hold prevents parking between attempts. */
-  async finish(paid: PaidBooking, holding = false): Promise<number | undefined> {
-    const { epoch, now, signal } = this.host;
+  async finish(paid: PaidBooking, holding?: AbortSignal): Promise<number | undefined> {
+    const { epoch, now } = this.host;
+    const signal = holding ?? this.host.signal;
     for (const item of this.pending.values()) {
       if (signal.aborted) break;
       if (now() >= item.expires) await this.done(item, "delivery expired before the output was saved");
@@ -123,7 +124,11 @@ export class FalDelivery {
         if (!tool) await this.done(item, "delivery stopped because the tool is unavailable");
         else {
           const deps = await tool.read();
-          await bookedIn({ call: item.call, paid }, () => this.collect(item, deps, tool.job, true));
+          if (signal.aborted) break;
+          const read = holding
+            ? { ...deps, signal: deps.signal ? AbortSignal.any([holding, deps.signal]) : holding }
+            : deps;
+          await bookedIn({ call: item.call, paid }, () => this.collect(item, read, tool.job, true));
         }
       }
     }
