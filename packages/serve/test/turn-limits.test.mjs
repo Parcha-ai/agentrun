@@ -112,7 +112,7 @@ test("protected budget pauses express the binding amount in whole micros", () =>
   assert.ok(!("cap_micros" in pending(undefined, 5)));
 });
 
-import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { journalBookings, runnerLedger } from "../dist/runner/runner-ledger.js";
 
 test("the runner cannot spend past the guard while current holds are absent from the cut", async () => {
   let row;
@@ -163,4 +163,84 @@ test("a runner adds new settlements to the cut across claims until the journal p
     await next.settle("fits", 100);
     await assert.rejects(next.admit(step("one micro", 0.000001)), { name: "CapRefusal" });
   }
+});
+
+function ledgerFixture(initial, cap) {
+  let row = initial;
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+  };
+  const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+  const claim = epoch => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
+    cap, undefined, undefined, async () => turn);
+  return { turn, claim, read: () => row };
+}
+
+const job = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+
+test("a certified follow-up starts an untagged ledger at the turn baseline, while the explicit cap stays cumulative", async () => {
+  for (const cap of [undefined, 1000]) {
+    const { claim, turn } = ledgerFixture({ epoch: 1, settled: 700_000_000, open: {} }, cap);
+    Object.assign(turn, { earlierUsd: 700, spentUsd: 20, baselineSequence: 9 });
+    const paid = claim(2).over();
+    if (cap) await assert.rejects(paid.admit(job("over", 281)), { name: "CapRefusal" });
+    else await paid.admit(job("fits", 980));
+  }
+});
+
+test("a step already booked under its stable ref adds no second hold when replayed on another claim", async () => {
+  const { claim } = ledgerFixture(undefined, 1000);
+  const first = claim(1);
+  await first.over({ admit: async () => {} }).admit({ ...job("first", 300), ref: "step" });
+  assert.equal(await first.spentUsd(), 300);
+  const next = claim(2);
+  const replay = next.over({ admit: async () => ({ booked: true }) });
+  assert.ok((await replay.admit({ ...job("retry", 300), ref: "step" })).booked);
+  assert.equal(await next.spentUsd(), 300);
+  await next.over().admit(job("another", 700));
+});
+
+test("five thousand proven bookings fold into a bounded ledger across claims without losing new spend", async () => {
+  for (const cap of [undefined, 1000]) {
+    const charges = Object.fromEntries(Array.from({ length: 5000 }, (_, i) =>
+      ["booking-" + i, { turnId: "now", micros: 100000 }]));
+    const settled = 500_000_000;
+    const { claim, turn, read } = ledgerFixture({ epoch: 1, settled, turn: { id: "now", settled }, open: {}, charges }, cap);
+    const store = { settings: { get: async () => read() } };
+    const entries = Object.keys(charges).map((id, entry) => ({
+      entry, id, turnId: "now", provider: "example", providerMicros: 100000,
+    }));
+    const initial = await journalBookings(store, "r", entries);
+    Object.assign(turn, { spentUsd: 600, ledgerCharges: charges, ledgerProof: initial.ledgerProof });
+    const ledger = claim(2);
+    const paid = ledger.over();
+    await paid.admit(job("next", 200));
+    await paid.settle("next", 200);
+    assert.equal(await ledger.spentUsd(), 700);
+    assert.ok(Buffer.byteLength(JSON.stringify(read())) < 1024);
+    const sampled = await journalBookings(store, "r", entries);
+    assert.ok(Buffer.byteLength(JSON.stringify(sampled)) < 512);
+    delete turn.ledgerCharges;
+    turn.ledgerProof = sampled.ledgerProof;
+    const resumed = claim(3).over();
+    await assert.rejects(resumed.admit(job("over", 201)), { name: "CapRefusal" });
+    await resumed.admit(job("fits", 200));
+    await resumed.settle("fits", 0);
+    // A replacement that loses the old proof must not offset unrelated spend.
+    entries[0].id = "unrelated";
+    turn.ledgerProof = (await journalBookings(store, "r", entries)).ledgerProof;
+    await assert.rejects(resumed.admit(job("no-proof", 1)), { name: "CapRefusal" });
+  }
+});
+
+test("a guard drops earlier charges even when the new journal has no matching bookings", async () => {
+  const { claim, turn, read } = ledgerFixture({
+    epoch: 1, settled: 500000, turn: { id: "then", settled: 500000 }, open: {},
+    charges: { old: { turnId: "then", micros: 500000 } },
+  });
+  turn.baselineSequence = 5;
+  await claim(2).over().admit(job("fresh", 1000));
+  assert.equal(read().charges?.old, undefined);
 });
