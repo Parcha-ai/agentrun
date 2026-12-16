@@ -16,7 +16,7 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, falJob } from "../dist/fal-gateway.js";
-import { falMeter } from "../dist/fal-price.js";
+import { falMeter, fractionalFalCost } from "../dist/fal-price.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { usageLinesOf, withoutModelKeyed } from "../dist/run-usage.js";
 import { bookedSpend, costWordsOf } from "../dist/runner/metrics.js";
@@ -330,4 +330,19 @@ test("a receipt's listed rate is fal's price as read, never the rate a job is he
     near(quote.holdUsd, held, `${speed}: held at its settings' rate`);
     assert.equal(quote.listedUsd, 0.15, `${speed}: listed at the price read`);
   }
+});
+
+test("controls: another model listed at exactly $0.05 per 1000 characters, or turbo's evidence in another unit, keeps the charge", async (t) => {
+  const lines = keptLines(t);
+  const other = await falRun({ model: MULTILINGUAL, rate: 0.05, cost: "0.05", billed: "0.034" });
+  near(other.paid.spentUsd(), 0.05, "multilingual-v2 at turbo's exact rate and charge: the charge");
+  assert.equal((await other.charges()).length, 0, "no report");
+  assert.deepEqual(lines, [], "another model's fraction is not this rule's: nothing counted");
+  const evidence = { listedUsd: 0.05, listedUnit: PER_1000, quotedUnits: 1 };
+  assert.deepEqual(fractionalFalCost(TURBO, "0.034", 0.05, evidence), { usd: 0.0017 }, "the pinned case");
+  assert.equal(fractionalFalCost(MULTILINGUAL, "0.034", 0.05, evidence), undefined, "another model, every other pin held");
+  assert.deepEqual(fractionalFalCost(TURBO, "0.034", 0.05, { ...evidence, listedUnit: "characters" }), { kept: "unit" }, "another unit, every other pin held");
+  assert.deepEqual(fractionalFalCost(TURBO, "0.034", 0.05, { ...evidence, listedUnit: "1000 Characters" }), { kept: "unit" }, "the unit exactly as fal writes it");
+  assert.deepEqual(fractionalFalCost(TURBO, "0.034", 0.05, { ...evidence, quotedUnits: 1.5 }), { kept: "pin_mismatch" }, "quoted units not whole");
+  assert.deepEqual(fractionalFalCost(TURBO, "0.034", 0.05, undefined), { kept: "no_evidence" });
 });

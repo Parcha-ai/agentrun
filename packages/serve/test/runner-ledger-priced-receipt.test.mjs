@@ -174,7 +174,7 @@ test("a priced receipt's evidence survives its close and a reclaim, and its repo
   assert.ok(handed.length >= 1 && handed.every((evidence) => JSON.stringify(evidence) === JSON.stringify(EVIDENCE)), JSON.stringify(handed));
 });
 
-test("a receipt with no evidence, or only part of it, hands its report none", async () => {
+test("a receipt with no evidence, or with some of its fields missing, hands its report none", async () => {
   for (const partial of [{}, { listedUsd: 0.05 }, { listedUsd: 0.05, listedUnit: "1000 characters" }, { listedUsd: "0.05", listedUnit: "1000 characters", quotedUnits: 2 }]) {
     const { booking } = await run({ receipt: { key: "receipt", unitUsd: RATE, ceilingUsd: CHARGE, ...partial } });
     const handed = [];
