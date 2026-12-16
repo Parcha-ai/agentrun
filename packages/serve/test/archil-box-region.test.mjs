@@ -205,6 +205,7 @@ for (const [missing, panes, placement, regional] of [
     const { api, store } = await serve(t, { runner: false });
     const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
+    assert.deepEqual(made.body.warnings.filter(issue => issue.field === "definition.computer"), [noArchilExec]);
     await store.settings.put("archil.workspace-disk", { diskId: "dsk-00000000000000ab", region: "aws-us-east-1", scope: { kind: "workspace", id: null } });
     const read = await api("GET", "/agents/notes");
     assert.equal(read.status, 200);
@@ -215,6 +216,25 @@ for (const [missing, panes, placement, regional] of [
     assert.equal(start.body.error.message, read.body.run_blockers.message);
   });
 }
+
+test("agent create and edit warnings agree with GET before the first pane's workspace disk exists", async t => {
+  const defaultKey = "fake-default-account", eastKey = "fake-east-account";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY: defaultKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+  ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const { api } = await serve(t, { runner: false });
+  const computer = { kind: "sandbox", provider: "archil" };
+  const made = await api("POST", "/agents", agent("notes", { computer }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const edited = await api("PUT", "/agents/notes/definition", { definition: { instructions: "Answer briefly.", computer } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  const read = await api("GET", "/agents/notes");
+  assert.equal(read.status, 200);
+  assert.equal(read.body.run_blockers, null);
+  for (const saved of [made, edited]) {
+    assert.deepEqual(saved.body.warnings.filter(issue => issue.field === "definition.computer" && issue.reason === "not_set_up_here"), []);
+  }
+});
 
 test("agent readiness uses a pending workspace disk's recorded region even after a placement change", async t => {
   const key = "fake-east-account";

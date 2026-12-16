@@ -2078,22 +2078,40 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A paired computer is one more provider of the registry (workspace/attached-computers.ts), ready while its driver is
   // attached: to this process's hub, or relayed to the runner that holds a run of it. `noFolder`: a computer held with no
   // agent (POST /v2/computers/held), which holds no run's folder in either mode (resolve-computer.ts resolveComputer).
-  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } }, { noFolder = false, disk }: { noFolder?: boolean; disk?: { region: string } } = {}) => {
+  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } },
+    { noFolder = false, disk, reading = false, workspace = null, agent }: {
+      noFolder?: boolean; disk?: { region: string }; reading?: boolean; workspace?: string | null; agent?: string;
+    } = {}) => {
     const paired = await store.pairedComputers.list();
     const row = paired.find((one) => one.id === setting.provider);
     const offline = row ? pairedRefusal(row, { online: (id) => attachHub.online(id) || attach.relayedTo(id) !== undefined }) : undefined;
     if (offline) return { refused: offline };
     const defaults = await loadArchilSettings(store, process.env);
-    let keys = runnerKeys();
-    if (setting.provider === "archil" && defaults && disk && disk.region !== defaults.region) {
-      try {
-        const account = await archilAccount(disk.region, { defaults, store, sealKey, env: archilEnv });
-        keys = withArchilKey(keys, account.control.key);
-      } catch (error) {
-        return { refused: (error as Error).message };
+    const check = async (target?: { region: string }) => {
+      let keys = runnerKeys();
+      if (setting.provider === "archil" && defaults && target && target.region !== defaults.region) {
+        try {
+          const account = await archilAccount(target.region, { defaults, store, sealKey, env: archilEnv });
+          keys = withArchilKey(keys, account.control.key);
+        } catch (error) {
+          return { refused: (error as Error).message };
+        }
       }
-    }
-    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(disk ?? defaults), { noFolder });
+      return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(target ?? defaults), { noFolder });
+    };
+    // Agent reads and save warnings describe the same computer. A start checks only its
+    // selected disk. A new definition has no agent disk yet, so use the agent rule.
+    if (!reading || setting.kind !== "sandbox" || setting.provider !== "archil" || !defaults || !archilRegions) return check(disk);
+    const region = disk?.region ?? (agent ? await runDiskRegion(store, agent, undefined, defaults, archilEnv)
+      : placedDiskRegion("agent", undefined, defaults, archilEnv));
+    const ready = await check({ region });
+    if ("ok" in ready || process.env[CODEX_TUI_FLAG] !== "1" || !archilPlacementEnabled(archilEnv)) return ready;
+    // Before the first pane, its workspace disk may still be pending or not yet created.
+    const stored = await workspaceDiskOf(store, workspace, defaults.region, archilRegions);
+    const paneRegion = placedDiskRegion("workspace", stored?.region, defaults, archilEnv);
+    if (paneRegion === region) return ready;
+    const paneReady = await check({ region: paneRegion });
+    return "ok" in paneReady ? paneReady : ready;
   };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
@@ -3430,19 +3448,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
-    // GET agent doesn't name a run kind. If the ordinary run can't use its Archil sandbox,
-    // check the region a pane would use, even before the workspace creates its disk.
-    // A start still needs a ready disk where required and checks only its own region.
-    const checkComputer = async (setting: RevisionComputer) => {
-      const ready = await computerReady(setting, { noFolder, disk });
-      if (!reading || "ok" in ready || setting.kind !== "sandbox" || setting.provider !== "archil" ||
-          !agent || !defaults || process.env[CODEX_TUI_FLAG] !== "1" || !archilPlacementEnabled(archilEnv)) return ready;
-      const workspace = await workspaceDiskForAgent(agent, defaults.region);
-      const region = placedDiskRegion("workspace", workspace?.region, defaults, archilEnv);
-      if (region === disk?.region) return ready;
-      const paneReady = await computerReady(setting, { disk: { region } });
-      return "ok" in paneReady ? paneReady : ready;
-    };
+    const checkComputer = (setting: RevisionComputer) => computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null });
     const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
@@ -3594,15 +3600,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const mcp = listing.tools;
     const mcpUrl = listing.url;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
+    const checkComputer = (setting: RevisionComputer) => computerReady(setting, { reading: true, workspace, agent: previous?.agentId });
+    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady: checkComputer, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run. A named tool a run starts without (Blocker.leftOut) is no such
     // tool: each run says why it has none, so the save warns of it.
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid, decisionPrice });
+      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady: checkComputer, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
+      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady: checkComputer, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. So is a tool
