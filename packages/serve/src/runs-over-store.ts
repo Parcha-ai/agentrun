@@ -682,6 +682,7 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
+  readonly heldNetwork?: (kind: string, provider: string) => RunLaunch["heldNetwork"];
   /** Resolve the run's model from the agent and revision at start, a pane's for its CLI (`pane`). The runner reads the
    *  pinned model from the launch record. */
   modelOf(entry: AgentEntry, revision: Revision, pane?: string): Promise<{ provider: string; modelId: string } | undefined>;
@@ -1300,14 +1301,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
-  const hold = holdOf(body, (settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place)).kind);
+  const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);
+  const hold = holdOf(body, setting.kind);
+  const heldNetwork = agentless && setting.kind !== "none" ? deps.heldNetwork?.(setting.kind, setting.provider) : undefined;
   if (hold !== undefined && "field" in hold) throw invalid([hold]);
   // A workflow's loop opens no held computer and takes no start or release: its run holds nothing.
   if (hold !== undefined && revision.kind === "workflow") throw invalid([{ field: "hold", reason: "not_an_option", message: "hold is for an agent's run: a workflow run does not hold its computer for its owner." }]);
   // A computer held with no agent (POST /v2/computers/held's own create) holds its computer: never one that holds none.
   if (agentless && hold === undefined) throw new Error("a computer held with no agent is created with hold: true");
   // A pane (attach-clis.ts): an agent's run whose computer is a sandbox, every command of its session run there.
-  const pane = paneOf(body, (settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place)).kind);
+  const pane = paneOf(body, setting.kind);
   if (pane !== undefined && typeof pane !== "string") throw invalid([pane]);
   if (pane !== undefined && revision.kind === "workflow") throw invalid([{ field: "pane", reason: "not_an_option", message: "pane is for an agent's run: a workflow run is no CLI session." }]);
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
@@ -1421,6 +1424,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(leftOut.length ? { toolsLeftOut: leftOut } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
+    ...(heldNetwork ? { heldNetwork } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
     ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),

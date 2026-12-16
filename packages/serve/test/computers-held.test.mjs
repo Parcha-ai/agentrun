@@ -11,7 +11,8 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
-import { scratch, startRun } from "./support.mjs";
+import { join } from "node:path";
+import { scratch, serve, startRun, withEnv } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { uuidv7Ms } = await import("../dist/ids.js");
@@ -322,7 +323,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
+function fakeRoutes({ launchNetwork, script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -379,7 +380,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   };
   // runOver: the store's own read, no caller's scope (the sweep's): over once its status is terminal.
   const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  const deps = (timing) => ({ launchNetwork, providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls, deps };
 }
@@ -1694,6 +1695,81 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
     });
   }
   assert.equal(routes.bodies.length, made, "no run made");
+});
+
+test("network visibility follows the claim decision and distinguishes the vendor from the server", async () => {
+  const { networkPolicy } = await import("../dist/computer-network.js");
+  const hosts = ["pypi.org", "*.example.org"];
+  const entry = { network: ["none", "open", "allow"] };
+  const allow = { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] };
+  assert.deepEqual(networkPolicy("sandbox", entry, hosts, false), allow);
+  assert.deepEqual(networkPolicy("desktop", entry, hosts, false), { mode: "open", managed_by: "server" });
+  assert.deepEqual(networkPolicy("browser", entry, hosts, true), allow);
+  assert.deepEqual(networkPolicy("desktop", entry, hosts, true), allow);
+  assert.deepEqual(networkPolicy("sandbox", { network: ["none"] }, hosts, true), { mode: "none", managed_by: "server" });
+  assert.deepEqual(networkPolicy("sandbox", entry, "none", true), { mode: "none", managed_by: "server" });
+  assert.deepEqual(networkPolicy("phone", { network: ["open"] }, hosts, true), { mode: "open", managed_by: "vendor" });
+  assert.deepEqual(networkPolicy("sandbox", entry, undefined, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("sandbox", undefined, hosts, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("sandbox", {}, hosts, true), allow);
+  assert.deepEqual(hosts, ["pypi.org", "*.example.org"]);
+});
+
+test("network visibility on discovery, start and read comes from the held launch", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_BOX_ALLOW: "PYPI.org,*.example.org,pypi.org" });
+  const seam = claimSeam(await scratch(t));
+  const data = join(await scratch(t), "agents");
+  const boot = () => serve(t, { data, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const server = await boot();
+  const expected = { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] };
+  const offers = await server.api("GET", "/computers/providers?kind=desktop");
+  assert.deepEqual(offers.body.picks.map(one => one.network), [expected, expected]);
+  const held = await server.api("POST", "/computers/held", { kind: "desktop" });
+  assert.equal(held.status, 201, JSON.stringify(held.body));
+  assert.deepEqual(held.body.network, expected);
+  await server.stop();
+  process.env.AGENTRUN_BOX_ALLOW = "none";
+  const restarted = await boot();
+  const now = await restarted.api("GET", "/computers/providers?kind=desktop");
+  assert.deepEqual(now.body.picks.map(one => one.network.mode), ["none", "none"]);
+  const path = "/computers/held/" + held.body.id;
+  const read = await restarted.api("GET", path);
+  assert.deepEqual(read.body.network, expected);
+  await restarted.api("DELETE", path);
+});
+
+test("network visibility on a retry belongs to the new attempt and a legacy read never guesses", async () => {
+  const first = { mode: "none", managed_by: "server" };
+  const second = { mode: "allow", managed_by: "server", hosts: ["example.org"] };
+  const saved = new Map();
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [STARTING, STARTING, UP] },
+    launchNetwork: async (id) => {
+      if (!saved.size) {
+        saved.set(id, first);
+        saved.set(attemptId(id, 1), second);
+      }
+      return saved.get(id);
+    } });
+  const start = { body: { kind: "desktop", wait: false }, key: "network-1" };
+  const pending = await routes.route("startHeldComputer", start);
+  assert.deepEqual(pending.body.network, first);
+  assert.deepEqual((await routes.route("startHeldComputer", start)).body.network, second);
+  const up = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: start.key });
+  assert.deepEqual(up.body.network, second);
+  saved.delete(up.body.id);
+  assert.deepEqual((await routes.route("getHeldComputer", { id: up.body.id })).body.network, { mode: "unknown" });
+});
+
+test("network visibility never reads another workspace's launch even if a lookup returns a foreign run", async () => {
+  const policy = { mode: "allow", managed_by: "server", hosts: ["private.example.org"] };
+  const routes = fakeRoutes({ script: { "faux-desktop": [UP] }, launchNetwork: async () => policy });
+  const own = await inWorkspace("ws-a", () => routes.route("startHeldComputer", { body: { kind: "desktop", provider: "faux-desktop" } }));
+  assert.deepEqual(own.body.network, policy);
+  const foreign = await inWorkspace("ws-b", () => routes.route("getHeldComputer", { id: own.body.id }));
+  assert.deepEqual(foreign.body.network, { mode: "unknown" });
+  // An unscoped (operator) request reads every workspace's runs, so it sees the saved launch too.
+  const operator = await routes.route("getHeldComputer", { id: own.body.id });
+  assert.deepEqual(operator.body.network, policy);
 });
 
 test("ordered GPU choices survive a retry on the same provider, and order belongs to the key", async () => {
