@@ -6,3 +6,5 @@ CREATE TABLE IF NOT EXISTS usage_cuts (
   body TEXT COLLATE "C" NOT NULL CHECK (body::json IS NOT NULL),
   PRIMARY KEY (run_id, sequence)
 );
+
+UPDATE store_meta SET schema_version = 48 WHERE singleton = 1;
