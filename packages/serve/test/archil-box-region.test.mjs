@@ -169,14 +169,64 @@ for (const source of ["regional", "legacy", "absent"]) for (const same of [true,
   });
 }
 
-test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
+const noArchilExec = {
+  field: "definition.computer", reason: "not_set_up_here",
+  message: "Archil needs its archilRegion setting, and this server names none: pick another provider for this agent's computer in Settings → Computers.",
+};
+
+test("without regional accounts a workspace disk does not change the agent's computer blocker", async t => {
+  const key = "fake-default-account";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: key },
+    ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE",
+      ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
+  const { api, store } = await serve(t, { runner: false });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await store.settings.put("archil.workspace-disk", { diskId: "dsk-00000000000000ab", region: "aws-us-east-1", scope: { kind: "workspace", id: null } });
+  const read = await api("GET", "/agents/notes");
+  assert.equal(read.status, 200);
+  assert.deepEqual(read.body.run_blockers?.fields, [noArchilExec]);
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Answer." } });
+  assert.equal(start.status, 409);
+  assert.deepEqual(start.body.error.fields, read.body.run_blockers.fields);
+  assert.equal(start.body.error.message, read.body.run_blockers.message);
+});
+
+test("agent readiness uses the agent's own ready workspace disk even after a placement change", async t => {
+  const key = "fake-east-account";
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
-    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-placement-key" },
-  ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: key },
+  ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "ARCHIL_API_KEY_AWS_US_WEST_2"]);
+  const { api, store } = await serve(t, { runner: false });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await store.agents.adoptWorkspace("notes", "team");
+  const disk = { diskId: "dsk-00000000000000ab", region: "aws-us-east-1", scope: { kind: "workspace", id: "team" } };
+  await store.settings.put("archil.workspace-disk.team", { ...disk, pending: true });
+  const before = await api("GET", "/agents/notes");
+  assert.equal(before.status, 200);
+  assert.equal(before.body.run_blockers?.fields[0].message, "Archil needs its key ARCHIL_API_KEY saved: add it in Settings → Computers.");
+  await store.settings.put("archil.workspace-disk.team", disk);
+  const read = await api("GET", "/agents/notes");
+  assert.equal(read.status, 200);
+  assert.equal(read.body.run_blockers, null);
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  assert.equal((await store.runs.launch(start.body.run_id)).body.archil_disk.region, disk.region);
+});
+
+test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
+  const key = "fake-default-account";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY: key, ARCHIL_API_KEY_AWS_US_EAST_1: "fake-placement-key" },
+  ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const fake = archilControlFetch({ region: "aws-us-east-1", strict: true });
   const { api, store } = await serve(t, { runner: false, archilControl: { fetch: fake.fetch, makeDisk: () => new FakeArchilDisk() } });
   const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
+  const before = await api("GET", "/agents/notes");
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.body.run_blockers?.fields, [noArchilExec], "without a workspace disk the agent still uses the default");
   const start = () => api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
   const missing = await start();
   assert.match(missing.body.error?.message ?? "", /workspace disk.*POST .*workspace\/disk/, JSON.stringify(missing.body));
@@ -184,12 +234,20 @@ test("pane admission requires its placed workspace disk and checks the box again
   assert.equal(fake.requests.length, 0);
   const disk = await api("POST", "/workspace/disk");
   assert.equal(disk.status, 200, JSON.stringify(disk.body));
+  const requests = fake.requests.length;
+  const read = await api("GET", "/agents/notes");
+  assert.equal(read.status, 200);
+  assert.equal(read.body.run_blockers, null, "the Archil sandbox can run on the workspace disk");
+  assert.equal(fake.requests.length, requests, "the agent read makes no control-plane request");
   const started = await start();
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const launch = await store.runs.launch(started.body.run_id);
   assert.deepEqual(launch.body.archil_disk, { disk_id: disk.body.workspace_disk.disk_id, kind: "workspace", region: "aws-us-east-1" });
   const headless = await api("POST", "/agents/notes/runs", { input: { content: "Answer." } });
+  assert.equal(headless.status, 409);
   assert.equal(headless.body.error?.code, "agent_not_runnable", "a GCP headless run cannot start an AWS box");
+  assert.deepEqual(headless.body.error.fields, [noArchilExec]);
+  assert.equal(headless.body.error.message, before.body.run_blockers.message);
   const named = await api("POST", "/agents/notes/runs", { input: { content: "Answer." },
     archil_disk: { disk_id: disk.body.workspace_disk.disk_id } });
   assert.equal(named.status, 202, JSON.stringify(named.body));

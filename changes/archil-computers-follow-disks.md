@@ -9,6 +9,8 @@ stored region in `workspace_disk.region`, even after placement changes.
 In Mode 2 with an explicit workspace placement rule, a pane needs a ready workspace disk. Create it with
 `POST /v2/workspace/disk` before starting the pane. Even after the rule is removed, a configured regional key
 keeps pane admission and the runner on the ready workspace disk. An expired claim cannot replace its pin.
+With placement and panes enabled, an agent read no longer reports the Archil sandbox as unavailable
+when it can run on the ready workspace disk. Each run still checks its own disk at start.
 Serve records the region checked for a pane even if its agent has no disk or only an older disk ID.
 If a workspace disk becomes ready after admission, the runner can use it in that region even after a
 default change. In another region, start a new pane so Serve can check the computer there.

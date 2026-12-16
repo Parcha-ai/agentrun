@@ -2058,6 +2058,10 @@ Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement 
 `POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
 `false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
 Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
+With placement and panes enabled, `GET /v2/agents/{agent_id}` checks whether a ready workspace disk
+can run the agent's Archil sandbox when its own disk cannot. If so, `run_blockers` omits that computer
+refusal. Each start still checks its selected disk. A run without a pane or an explicit disk can
+therefore be refused even when a pane can start.
 When a placement rule or regional key is set, Serve records the region checked for the pane's computer
 at launch, even if its agent has no disk or only an older disk ID. If the workspace disk becomes ready
 later, the runner can use it in that region even if the default has since changed. For a different region

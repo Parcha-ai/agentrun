@@ -282,12 +282,18 @@ export async function agentDiskOf(store: { settings: Pick<Settings, "get"> }, ag
   return (await agentDiskRow(store, agentId, defaultRegion, placement))?.disk;
 }
 
+/** Readiness and creation use the same account. A recorded disk, including a legacy disk
+ *  resolved in the default account, stays put when a placement rule changes. */
+export function placedDiskRegion(kind: "agent" | "workspace", recorded: string | undefined, defaults: ArchilSettings, env: KeyEnv): string {
+  return recorded ?? archilPlacement(env)[kind] ?? defaults.region;
+}
+
 /** A pinned launch keeps its region. Only a new agent disk consults placement. An external disk
  *  named by id alone belongs to the default account. */
 export async function runDiskRegion(store: { settings: Pick<Settings, "get"> }, agentId: string, launch: LaunchDisk | undefined, defaults: ArchilSettings, env: KeyEnv = {}): Promise<string> {
   if (launch && launch.kind !== "agent") return launch.region ?? defaults.region;
   const stored = await agentDiskOf(store, agentId, defaults.region, archilPlacementEnabled(env));
-  return stored?.region ?? launch?.region ?? archilPlacement(env).agent ?? defaults.region;
+  return placedDiskRegion("agent", stored?.region ?? launch?.region, defaults, env);
 }
 
 /** The agents whose own disk (agentDiskOf) is `diskId`, read from every agent's disk row. */
