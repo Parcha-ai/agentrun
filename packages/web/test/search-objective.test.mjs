@@ -63,6 +63,36 @@ const parallelDays = (...days) => ({
   send: { parallel: keyed(() => json({ results: days.map((publish_date, i) => row(i, { publish_date, excerpts: ["An excerpt."] })) })).send },
 });
 
+for (const stop of [true, false]) {
+  test(`web_search with a clean gate check ${stop ? "withholds hits when stopped mid-check" : "delivers hits without a stop"}`, async () => {
+    const caller = new AbortController(), started = Promise.withResolvers(), finish = Promise.withResolvers();
+    const w = web.createWeb({
+      order: { search: ["parallel"], fetch: [] }, ...parallelDays(leapDay),
+      judge: { decider: () => undefined, resultGuard: "gate", checkResult({ signal }) {
+        started.resolve(signal);
+        return finish.promise;
+      } },
+    });
+    const pending = w.search({ objective: OBJECTIVE }, { signal: caller.signal });
+    const signal = await started.promise;
+    if (stop) caller.abort();
+    finish.resolve(undefined);
+    const { answer, receipt } = await pending;
+    assert.equal(signal.aborted, stop);
+    assert.equal(receipt.unsifted, undefined);
+    if (stop) {
+      assert.equal(answer.retryable, true);
+      assert.equal(answer.withheld, true);
+      assert.match(answer.error, /page guard is unavailable.*web_search/);
+      assert.equal(answer.results, undefined);
+      assert.doesNotMatch(web.searchText(answer), /An excerpt|2024-02-29/);
+    } else {
+      assert.equal(answer.error, undefined);
+      assert.equal(answer.results[0].published, leapDay);
+    }
+  });
+}
+
 test("web_search result moderation leaves caller words out and keeps the dropped line", async () => {
   const checked = [];
   const input = { objective: "OBJECTIVE-A", queries: ["QUERY-B"], after: "2024-01-01" };
