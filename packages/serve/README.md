@@ -5563,9 +5563,11 @@ with its group or workspace, by its runner (a run whose tools run in the server'
 
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
-without `--apply` writes nothing and prints what it would do. An agent the server owns, the shared one behind a held
-computer's start (external source `computers`), is skipped: it serves every workspace only while it is in none, so it
-stays there, and the command exits 1 as it does for a refused agent. On SQLite it adds the workspace columns first when a server
+without `--apply` writes nothing and prints what it would do. It never writes an agent the server owns: one whose
+external source is among the server's own (`SERVER_SOURCES`, the shared agents behind its in-process starts, such as a
+held computer's). Such an agent serves every workspace only while it is in none: one in none is skipped and stays
+there, and one a workspace already holds is named, since the server's own starts answer 404 until its workspace is
+cleared. Either exits 1, as a refused agent does. On SQLite it adds the workspace columns first when a server
 of this build has not yet opened the store. A store behind this build (on Postgres, below migration 0040) is refused with
 exit 2 and never migrated: start a server of this build once, then run it again.
 

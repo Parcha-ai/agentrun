@@ -239,7 +239,8 @@ bad arguments or a run the store does not hold.
 
 \`agentrun-serve workspace-backfill FILE\` puts agents made before an API-only server's backend sent the AgentRun-Workspace
 header in a workspace: FILE is JSON, {"<agent id>": "<workspace>"}. An agent with none is set; one in another workspace is
-refused and kept as it is; one the server owns (the shared agent behind its own starts) is skipped and stays in none. It
+refused and kept as it is; one the server owns (the shared agent behind its own starts) is never written, and is named
+when a workspace already holds it. It
 writes nothing without --apply, and prints what it would do. The store is the server's (AGENTRUN_STORE_URL's Postgres,
 else SQLite in --data), the server running or not; on SQLite it adds the workspace columns first when no server of this
 build has opened the store yet. Exit 0 when every agent is set or already there, 1 when any is refused, missing or
