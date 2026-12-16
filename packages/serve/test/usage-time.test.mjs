@@ -337,3 +337,22 @@ for (const state of ["parked", "ended"]) {
     ]);
   });
 }
+
+test("a released-resource poll runs on its own timer, independently of claim deadlines, until close", async t => {
+  const { runners: [store] } = await stores();
+  const clock = fakeClock();
+  const releasedTimeTimer = fakeClock();
+  let polls = 0;
+  store.runs.timeSources = async () => { polls++; return []; };
+  const { createLoop } = fauxLoops();
+  const runner = startRunner({ store, createLoop, clock, releasedTimeTimer, ...STEADY_LEASE, name: "poller" });
+  t.after(() => runner.close());
+  clock.advance(5000);
+  releasedTimeTimer.advance(4999);
+  assert.equal(polls, 0);
+  releasedTimeTimer.advance(1);
+  assert.equal(polls, 1);
+  await runner.close();
+  releasedTimeTimer.advance(5000);
+  assert.equal(polls, 1);
+});
