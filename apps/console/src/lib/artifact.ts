@@ -12,7 +12,7 @@ export type EmbedKind = "image" | "video" | "audio" | "html" | "pdf" | "file";
 /** The image types drawn inline: the ones the server serves as images (file-types.ts). Never SVG: it can carry script. */
 const BY_EXTENSION: Record<string, EmbedKind> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image",
-  mp4: "video", webm: "video", mp3: "audio", wav: "audio", m4a: "audio", ogg: "audio",
+  mp4: "video", webm: "video", mp3: "audio", wav: "audio", m4a: "audio", ogg: "audio", opus: "audio", flac: "audio", aac: "audio",
   html: "html", htm: "html", pdf: "pdf",
 };
 

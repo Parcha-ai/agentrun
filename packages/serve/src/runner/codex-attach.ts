@@ -769,7 +769,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.
     let tail = "";
     app.stderr!.on("data", (d: Buffer) => (tail = (tail + d.toString()).slice(-4000)));
-    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
+    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, wellFormed: codex.wellFormed, ...(log ? { log } : {}) });
     stops.push(async () => upstream.close());
     // An end before the answer: its output's end comes before its exit, so the reason waits for the exit (and the last of
     // its stderr) a moment, and is the jail's refusal when it was one (its probe held, and the start did not).

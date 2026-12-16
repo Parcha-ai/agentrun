@@ -95,8 +95,8 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 266);
-  assert.equal(digest(JSON.stringify(routes)), "b774517911712aef089548692d5f82ea030cd801ce4d46550e6c9e78371dc944");
+  assert.equal(routes.length, 267);
+  assert.equal(digest(JSON.stringify(routes)), "a2085ba882e94074b6f301b80d7f5114fa40a8a25817a694f7268d9741d54ad0");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -264,13 +264,16 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_025_703);
-  assert.equal(digest(document), "ca7d55722a07110d28cb89c9d07c5933bbab2a2adbe034176bdaab2466c40256");
+  assert.equal(document.length, 2_042_406);
+  assert.equal(digest(document), "cf2cacd02c9ef1bf4729baee499943868b32c7b0570d62e23f470a633fcd0a7a");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");
+  assert.equal(schemas.Features.properties.inline_media_program.type, "boolean");
+  assert.equal(schemas.RunCreateMedia.additionalProperties, false);
+  assert.equal(schemas.RunCreateMedia.properties.definition, undefined);
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");

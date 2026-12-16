@@ -133,7 +133,10 @@ const shown = (command: string) => `/bin/bash -lc ${quoted(command)}`;
 
 /** What the model is given after a person's command: Codex's own record of one. */
 export function userShellRecord(command: string, exitCode: number | null | undefined, ms: number, output: string): string {
-  const kept = output.length > RECORD_CHARS ? `${output.slice(0, RECORD_CHARS)}\n[... ${output.length - RECORD_CHARS} more characters not kept]` : output;
+  // Cut at a whole character: one unit fewer when the cut would split a surrogate pair (an emoji), whose first half alone
+  // would make the record one app-server refuses.
+  const end = RECORD_CHARS - (/[\uD800-\uDBFF]/.test(output[RECORD_CHARS - 1] ?? "") && /[\uDC00-\uDFFF]/.test(output[RECORD_CHARS] ?? "") ? 1 : 0);
+  const kept = output.length > RECORD_CHARS ? `${output.slice(0, end)}\n[... ${output.length - end} more characters not kept]` : output;
   return `<user_shell_command>\n<command>\n${command}\n</command>\n<result>\nExit code: ${exitCode === undefined ? "unknown" : exitCode ?? "none (ended by a signal)"}\nDuration: ${(ms / 1000).toFixed(4)} seconds\nOutput:\n${kept}\n</result>\n</user_shell_command>`;
 }
 

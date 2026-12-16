@@ -35,6 +35,31 @@ export class RpcError extends Error {
   }
 }
 
+/** A `\udXXX` escape in JSON.stringify's output, after an even run of backslashes (a real escape, not an escaped backslash
+ *  and text): JSON.stringify writes a whole surrogate pair as its character, so an escaped surrogate is always a lone one. */
+const LONE_SURROGATE_ESCAPE = /(?<!\\)((?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
+
+/**
+ * `value` as Codex can read it: its JSON form with every lone UTF-16 surrogate replaced by U+FFFD. Text cut by UTF-16 index
+ * (a script's `line.slice(0, 99)` on a line with an emoji) can end in half a character, and JSON.stringify writes that half
+ * as a `\udXXX` escape, which Codex's reader refuses: it drops the whole message ("Failed to deserialize JSONRPCMessage:
+ * unexpected end of hex escape") and never says so, so a call answered that way stays unanswered and its turn waits for
+ * good. The JSON form is what is repaired, so a key, and text a `toJSON` returns, are too. A value whose JSON holds no lone
+ * surrogate is returned itself; one that cannot be serialized is returned as given, for the channel to refuse as before.
+ */
+export function wellFormed<T>(value: T): T {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    return value;
+  }
+  if (text === undefined) return value;
+  LONE_SURROGATE_ESCAPE.lastIndex = 0;
+  if (!LONE_SURROGATE_ESCAPE.test(text)) return value;
+  return JSON.parse(text.replace(LONE_SURROGATE_ESCAPE, '$1\\ufffd')) as T;
+}
+
 export interface AppServerOptions {
   onNotification?: (n: RpcNotification) => void;
   onRequest?: (r: RpcServerRequest) => Promise<unknown>;
@@ -94,10 +119,10 @@ export class AppServer {
       const handler = this.options.onRequest;
       if (!handler) throw Object.assign(new Error(`unhandled ${req.method}`), { code: -32601 });
       const result = await handler(req);
-      this.proc.send({ id: req.id, result });
+      this.proc.send(wellFormed({ id: req.id, result }));
     } catch (err) {
       const code = typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : -32000;
-      this.proc.send({ id: req.id, error: { code, message: (err as Error).message ?? String(err) } });
+      this.proc.send(wellFormed({ id: req.id, error: { code, message: (err as Error).message ?? String(err) } }));
     }
   }
 
@@ -107,7 +132,7 @@ export class AppServer {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { method, resolve, reject });
-      if (!this.proc.send({ id, method, params })) {
+      if (!this.proc.send(wellFormed({ id, method, params }))) {
         this.pending.delete(id);
         reject(new Error(`codex app-server: stdin is closed (${method})`));
       }
@@ -115,7 +140,7 @@ export class AppServer {
   }
 
   notify(method: string, params: unknown = {}): void {
-    this.proc.send({ method, params });
+    this.proc.send(wellFormed({ method, params }));
   }
 
   /** `initialize` with the experimental API (dynamic tools, `thread/inject_items`), then `initialized`. */

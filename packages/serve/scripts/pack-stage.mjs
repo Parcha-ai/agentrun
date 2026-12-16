@@ -34,6 +34,7 @@ export const ENTRIES = {
   "first-read-worker": "serveFile",
   "import-worker": "serveFile",
   "learn/dry-run-worker": "serveFile",
+  "mcp-listing-worker": "serveFile",
   "pattern-worker": "serveFile",
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",

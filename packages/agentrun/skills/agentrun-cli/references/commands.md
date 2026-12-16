@@ -1218,7 +1218,7 @@ Route: none, it runs on this machine.
 
 EXPERIMENTAL: pi's TUI on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
 
-Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi`.
+Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi, PATCH /runs/{run_id} (the TUI's /raise-cap)`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
