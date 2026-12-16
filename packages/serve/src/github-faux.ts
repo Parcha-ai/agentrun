@@ -9,7 +9,8 @@
 // installation holds contents write, as an App connected with `contents: write` does; POST /_faux/permissions sets what
 // it holds, so a test (or a demo) shows a create refused for a permission. The App, its private key and its webhook
 // secret are made fresh at each start; a test signs a delivery with the webhook secret, kept beside the data
-// (FAUX_GITHUB_FILE). Never on a server without --faux.
+// (FAUX_GITHUB_FILE). GET /_faux/revoked says how many tokens were revoked (DELETE /installation/token), apart from
+// the state, which is what was written. Never on a server without --faux.
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -87,6 +88,8 @@ export async function startFauxGitHub({ webDir }: { webDir?: string } = {}): Pro
   const tokens = new Map<string, string[] | undefined>();
   /** How many tokens were minted, revoked ones too: what a test reads to see the App was never used. */
   let minted = 0;
+  /** How many tokens were revoked (DELETE /installation/token): what a test reads to see a release revoked its tokens. */
+  let revoked = 0;
   const covered = (names: string[] | undefined) => FAUX_GITHUB.repositories.filter((full) => !names || names.includes(full.split("/")[1]!));
   const answer = (res: ServerResponse, status: number, doc?: unknown) => {
     res.writeHead(status, doc === undefined ? {} : { "content-type": "application/json" });
@@ -110,7 +113,9 @@ export async function startFauxGitHub({ webDir }: { webDir?: string } = {}): Pro
       minted++;
       return answer(res, 201, { token, expires_at: new Date(Date.now() + TOKEN_MS).toISOString(), permissions: { ...installation.permissions }, repository_selection: "selected" });
     }
-    const bearer = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+    // An installation token is sent as `Bearer <token>` or as `token <token>` (a run's operator token revoked at its
+    // claim's release, runner/operator-github.ts), as GitHub takes either.
+    const bearer = String(req.headers.authorization ?? "").replace(/^(Bearer|token) /, "");
     if (req.method === "GET" && path === "/installation/repositories") {
       if (!tokens.has(bearer)) return answer(res, 401, { message: "Bad credentials" });
       const full = covered(tokens.get(bearer));
@@ -118,12 +123,15 @@ export async function startFauxGitHub({ webDir }: { webDir?: string } = {}): Pro
     }
     if (req.method === "DELETE" && path === "/installation/token") {
       if (!tokens.delete(bearer)) return answer(res, 401, { message: "Bad credentials" });
+      revoked++;
       return answer(res, 204);
     }
     const repo = /^\/repos\/([^/]+)\/([^/]+)\/installation$/.exec(path);
     if (req.method === "GET" && repo) return FAUX_GITHUB.repositories.includes(`${repo[1]}/${repo[2]}`) ? answer(res, 200, installation) : answer(res, 404, { message: "Not Found" });
     // What a test or a demo reads and sets of the fake: everything written, and the installation's permissions.
     if (req.method === "GET" && path === "/_faux/state") return answer(res, 200, { permissions: installation.permissions, branches: Object.fromEntries(state.branches), commits: Object.fromEntries(state.commits), trees: Object.fromEntries(state.trees), pulls: state.pulls, minted });
+    // How many tokens were revoked: apart from the state, which is what was written (a revoke writes nothing).
+    if (req.method === "GET" && path === "/_faux/revoked") return answer(res, 200, { revoked });
     if (req.method === "POST" && path === "/_faux/permissions") {
       try {
         installation.permissions = { ...installation.permissions, ...(JSON.parse(body || "{}") as Record<string, string>) };
