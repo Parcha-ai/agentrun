@@ -351,9 +351,14 @@ function partLine(page: Page, name: string, save?: string): string | undefined {
   return `${line}${saveWords(save)}`;
 }
 
-/** What an objective's answer says of a page only partly read: the rest was never searched. */
+/** An objective's answer's line for a page whose host reset the connection before closing it: no save tool named, as
+ *  for its last part (outOfReach). */
+const FOUND_RESET_LINE = "The host reset the connection before the page was closed, so the page may end early: these chunks are from the part that came.";
+
+/** What an objective's answer says of a page only partly read: the rest was never searched; or, for a page whose
+ *  connection was reset, that it may end early. */
 function foundLine(page: FoundPage, save?: string): string | undefined {
-  if (!outOfReach(page as unknown as Page)) return undefined;
+  if (!outOfReach(page as unknown as Page)) return page.cut_reset ? FOUND_RESET_LINE : undefined;
   const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
   return save ? `${line}${saveWords(save)}` : line;
 }
