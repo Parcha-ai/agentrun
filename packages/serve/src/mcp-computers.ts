@@ -3,7 +3,8 @@
 // (computers-held.ts), called in process with the caller's token as every MCP tool's are, so it ranks, starts, falls
 // back and lets go exactly as GET /v2/computers/providers, POST /v2/computers/held and the rest do, and a route's
 // refusal is the tool's error. What is the tool's own is how an answer reads in a client's context: computers_call's
-// screen shot as an image (read whole), its output as text where it is UTF-8, and a long answer cut at MAX_TEXT.
+// screen shot as an image (read whole), its output as text where it is UTF-8, a long read answered whole with fewer
+// bytes (fittedRead) and any other long answer cut at MAX_TEXT.
 //
 // Always listed (mcp.ts mcpEndpoint): tools/list is built once and clients keep it, so one who saves a provider's keys
 // after adding this server still sees them. Any holder of a token gets a computer on the providers whose keys this server
@@ -329,8 +330,24 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
       throw new ArgumentError("params.expect.timeoutMs", "too_long", `${words}: give expect.timeoutMs ${Math.max(0, EXEC_MS - budget.steps - budget.settle)} or less (it is ${DEFAULT_EXPECT_MS} when left out), then act again with steps [] and the expect (timeoutMs ${rest} or less) to wait for the rest`);
     }
   }
+  // Its own entries only: a method named for an inherited property (toString, __proto__) is no read.
+  const most = Object.hasOwn(READ_MOST, method) ? READ_MOST[method] : undefined;
+  if (most) {
+    const [field, bytes] = most;
+    const asked = given?.[field];
+    if (asked === undefined || asked === null || (typeof asked === "number" && asked > bytes)) return { params: { ...given, [field]: bytes } };
+  }
   return { params: given };
 }
+
+/** What computers_call asks a pageable read for at most, the field it names and the bytes: a files.read or process.read
+ *  of more than MAX_TEXT bytes can never fit an answer (each byte is one character at least), so fittedRead keeps what
+ *  fits of at most that; a tar.pull.read cannot read its bytes again, so it asks for no more than its base64 fits. */
+const READ_MOST: Record<string, [field: string, bytes: number]> = {
+  "files.read": ["length", MAX_TEXT],
+  "process.read": ["maxBytes", MAX_TEXT],
+  "tar.pull.read": ["maxBytes", Math.floor((MAX_TEXT - JSON.stringify({ ok: true, value: { data: "", eof: false } }).length) / 4) * 3],
+};
 
 /** How long a phone's ui.act settles after its steps, at most (UiDriver.java): it reads one final view, settling its
  *  window (MAX_SETTLE_MS) and, for a window expect, the app's main window too (MAX_SETTLE_MS more); a verified set holds
@@ -363,11 +380,11 @@ function stoppedNote(value: unknown, timeoutMs: number): string | undefined {
 }
 
 /** Base64 fields of a call's answer as text, where every one of them is UTF-8: exec.run's stdout and stderr, a read's
- *  data. `encoding` says which they are. */
+ *  data. `encoding` says which they are. A leading byte order mark is kept: it is one of the bytes. */
 function decoded(value: Json): Json {
   const fields = ["stdout", "stderr", "data"].filter((key) => typeof value[key] === "string");
   if (fields.length === 0) return value;
-  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   try {
     return { ...value, ...Object.fromEntries(fields.map((key) => [key, utf8.decode(Buffer.from(value[key] as string, "base64"))])), encoding: "utf8" };
   } catch {
@@ -381,9 +398,48 @@ const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$
 /** An error result of the tool's own, in the routes' envelope. */
 const refusal = (context: Context, code: string, message: string, details?: Json): Json => ownResult({ error: { code, message, ...(details ? { details } : {}), request_id: context.requestId } }, true);
 
-/** A computer call's answer as a tool's result: a screen shot as an image, output as text where it is UTF-8, and the
- *  text cut at MAX_TEXT, saying so. */
-function callResult(method: string, body: Json): Json {
+/** A files.read or process.read answer over MAX_TEXT as the longest start of its bytes whose answer fits, as text where
+ *  they are UTF-8 (cut on a character, so it stays text; a character the read ended inside goes to the next read) and
+ *  base64 otherwise, with eof (process.read: exited) false, nextOffset after the bytes kept, and a note naming both.
+ *  Its bytes are read from the computer's base64, not from decoded's text, which drops a leading byte order mark.
+ *  undefined when the answer is not a read this can page. */
+function fittedRead(method: string, body: Json, params: Json | undefined): Json | undefined {
+  const value = body.value as Json;
+  if (typeof value.data !== "string" || !BASE64.test(value.data)) return undefined;
+  let raw = Buffer.from(value.data, "base64");
+  const start = method === "files.read" ? (params?.offset ?? 0) : value.nextOffset;
+  if (!Number.isSafeInteger(start)) return undefined;
+  // process.read's bytes end at its nextOffset (they start later than asked when its ring dropped some).
+  const offset = method === "files.read" ? (start as number) : (start as number) - raw.length;
+  let text = false;
+  try {
+    raw = Buffer.from(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw, { stream: true }), "utf8");
+    text = true;
+  } catch {}
+  const answer = (kept: number): Json => {
+    const part = raw.subarray(0, kept);
+    const shown = { data: part.toString(text ? "utf8" : "base64"), encoding: text ? "utf8" : "base64", [method === "files.read" ? "eof" : "exited"]: false, nextOffset: offset + kept };
+    return { ...body, value: { ...value, ...shown }, note: `capped at ${kept} bytes so the answer fits ${MAX_TEXT >> 10} KiB whole: read on from offset ${offset + kept}` };
+  };
+  // The most bytes, `kept` or fewer, that end on a character when the read is text.
+  const whole = (kept: number): number => {
+    while (text && kept > 0 && kept < raw.length && (raw[kept]! & 0xc0) === 0x80) kept -= 1;
+    return kept;
+  };
+  const fits = (kept: number): boolean => Buffer.byteLength(JSON.stringify(answer(whole(kept)))) <= MAX_TEXT;
+  let [low, high] = [0, raw.length];
+  while (low < high) {
+    const middle = Math.floor((low + high + 1) / 2);
+    [low, high] = fits(middle) ? [middle, high] : [low, middle - 1];
+  }
+  const kept = whole(low);
+  return kept > 0 && fits(kept) ? answer(kept) : undefined;
+}
+
+/** A computer call's answer as a tool's result: a screen shot as an image, output as text where it is UTF-8, a
+ *  files.read or process.read over MAX_TEXT as fewer bytes whole (fittedRead), and any other text cut at MAX_TEXT,
+ *  saying so. The text's size is its JSON as JSON.stringify writes it: UTF-8 as it is, a control character escaped. */
+function callResult(method: string, body: Json, params?: Json): Json {
   const refused = body.ok === false;
   const value = isObject(body.value) ? body.value : undefined;
   // A shot whose PNG is whole (eof): in its first answer, or made whole by wholeShot.
@@ -400,7 +456,9 @@ function callResult(method: string, body: Json): Json {
   const answer = value && ["exec.run", "files.read", "process.read"].includes(method) ? { ...body, value: decoded(value) } : body;
   const whole = JSON.stringify(answer);
   if (Buffer.byteLength(whole) <= MAX_TEXT) return ownResult(answer, refused);
-  const cut = Buffer.from(whole).subarray(0, MAX_TEXT).toString("utf8");
+  const fitted = !refused && value && ["files.read", "process.read"].includes(method) ? fittedRead(method, body, params) : undefined;
+  if (fitted) return ownResult(fitted);
+  const cut =Buffer.from(whole).subarray(0, MAX_TEXT).toString("utf8");
   const text = `${cut}\n\n[cut at ${MAX_TEXT >> 10} KiB of ${Buffer.byteLength(whole)} bytes: write long output to a file and read it in parts (files.read with offset and length), or run it with process.start and read it with process.read]`;
   return { content: [{ type: "text", text }], structuredContent: { truncated: true, text }, ...(refused ? { isError: true } : {}) };
 }
@@ -696,7 +754,7 @@ function routeTools(download: Download): Tool[] {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       outputSchema: COMPUTER_OUTPUT.call,
       description: `${CALL_GUIDANCE} Methods: exec.run {argv, timeoutMs} (max ${EXEC_MS} ms), files.*, process.*, screen.shot, input.actions, ui.act. Host denied (e.g. download.blender.org)? See network.hosts (80/443).`,
-      docs: `${CALL_GUIDANCE} Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again. If denied, name the blocked host (for example, download.blender.org), check network.hosts and ask the operator for approval.`,
+      docs: `${CALL_GUIDANCE} Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut, except a read's: files.read and process.read answer fewer bytes, whole, with nextOffset where to read on and a note saying so, and tar.pull.read reads fewer bytes; exec.run's output, a screen.watch frame and a long list are still cut, so write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again. If denied, name the blocked host (for example, download.blender.org), check network.hosts and ask the operator for approval.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -716,7 +774,7 @@ function routeTools(download: Download): Tool[] {
         const body = json(answer);
         if (method === "screen.shot" && body.ok !== false && isObject(body.value) && body.value.eof === false) return wholeShot(context, runId, body);
         const said = note ?? (method === "exec.run" ? stoppedNote(body.value, Number(params?.timeoutMs)) : undefined);
-        return callResult(method, said ? { ...body, note: said } : body);
+        return callResult(method, said ? { ...body, note: said } : body, params);
       },
       late: (args) => `Its answer is not kept: read what it did on the computer (files.read, process.list) with computers_call ${JSON.stringify(String(args.id ?? ""))}. Run work that takes longer than a call waits with computers_exec, and wait for it with process.wait.`,
     },

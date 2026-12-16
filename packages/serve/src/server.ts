@@ -4920,11 +4920,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
   server.headersTimeout = 10_000;
-  const workspaceRequired = (req: IncomingMessage) => workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "");
+  // Pane upgrades have already checked the bearer. HTTP can require the workspace before a route authenticates.
+  const workspaceRequired = (req: IncomingMessage) =>
+    workspaceTokens.size > 0 && workspaceTokens.has(tokenUsed.get(req) ?? bearerOf(req.headers.authorization) ?? "");
   const upgrades = attachUpgradeRoutes({
-    attach, viewers, stopping, bearer, authFailed,
+    attach, viewers, stopping, bearer, authFailed, runs: store.runs,
     get closing() { return closing; },
     workspaceRequired,
+    canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),
     pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
     runOver: (runId) => runOver(store, runId),
     proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
