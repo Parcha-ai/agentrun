@@ -78,6 +78,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/runs\/([^/]+)\/kill$/, name: "killRun", capability: "runs.kill" },
   { method: "GET", pattern: /^\/runs$/, name: "listAllRuns" },
   { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
+  { method: "POST", pattern: /^\/runs\/media$/, name: "createMediaRun" },
   { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
   { method: "PATCH", pattern: /^\/runs\/([^/]+)$/, name: "raiseRunCap" },
   // A run purged, its cost kept, with the runs made from it (agent-delete.ts purgeRun).
