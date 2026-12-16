@@ -316,7 +316,7 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { agentDiskKey, agentDiskRow, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2462,24 +2462,33 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
     // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
     // agent's, as the run's row reads it after (Runs.workspace).
+    archilPlacement: archilPlacementEnabled(process.env),
     paneDiskOf: async (agentId) => {
-      if (!(await inArchilMode(store, process.env))) return undefined;
+      const settings = await loadArchilSettings(store, process.env);
+      if (!settings) return undefined;
       const { workspaceDiskOf } = await import("./workspace/workspace-disk.js");
-      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null);
-      return disk === undefined || disk.pending ? undefined : disk.diskId;
+      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      return disk?.pending ? undefined : disk;
     },
     launchDiskOf: async (agentId, named) => {
       if (named !== undefined) {
         const workspace = workspaceNow();
         const owners = await agentsOnDisk(store, named);
         const unseen = (await Promise.all(owners.map((owner) => agentOutOfScope(owner)))).some(Boolean);
-        await archil.checkLaunchDisk(named, { unseen, ...(owners.length === 0 ? { launch: { workspace } } : {}) });
-        return { diskId: named, kind: "launch" };
+        const region = await archil.checkLaunchDisk(named, { unseen, ...(owners.length === 0 ? { launch: { workspace } } : { owner: owners[0] }) });
+        return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
       }
-      if (!(await inArchilMode(store, process.env))) return undefined;
-      const own = await agentDiskOf(store, agentId);
-      if (own?.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${own.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
-      return own ? { diskId: own.diskId, kind: "agent" } : undefined;
+      const settings = await loadArchilSettings(store, process.env);
+      if (!settings) return undefined;
+      // Startup removes account keys from process.env: read the regional accounts the runner sees.
+      const archilEnv = withSecrets(process.env, "own");
+      const regional = archilRegionsEnabled(archilEnv);
+      const row = await agentDiskRow(store, agentId, settings.region, regional);
+      if (!row) return undefined;
+      const { disk } = row;
+      if (disk.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${disk.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
+      const pin = archilPlacementEnabled(archilEnv) || (regional && row.regional);
+      return { diskId: disk.diskId, kind: "agent", ...(pin ? { region: disk.region } : {}) };
     },
     workflowTitle,
     serverSecrets,
@@ -3173,8 +3182,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     removeDisk: async (agentId) => {
       // The disk stored on the agent, read whatever the Archil settings are now: with Archil off the route below removes
       // nothing, and the agent's row going would leave its disk at Archil with nothing here to reach it.
-      const stored = await agentDiskOf(store, agentId);
-      if (!stored) return;
+      const stored = await store.settings.get(agentDiskKey(agentId));
+      if (!isObject(stored) || typeof stored.diskId !== "string" || !ARCHIL_DISK_ID.test(stored.diskId)) return;
       if (!(await archil.agentView(agentId)).on) throw new ApiError("unavailable", `The agent ${agentId}'s Archil disk ${stored.diskId} is not deleted yet: Archil is off on this server, so it can't be deleted there. Turn Archil on again (PUT /v2/workspace/archil). ${AGAIN}`, { retry_after_ms: 5_000 });
       // Archil's failure (424), a live run of another agent on the disk (412) or no key (503): each is retried by the next DELETE.
       await notYetWith(() => archil.removeAgentDisk({ id: agentId, archived: true, external: true, liveOn: (diskId: string) => liveRunsOnDisk(store.runs, agentId, diskId) }), ["upstream_failed", "precondition_failed", "unavailable"]);
@@ -3186,13 +3195,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
       // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
       const launched = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      // The agent's learning folder there too, kept from before learning moved to the store's rows: a Mode 2 end wrote
-      // the run's diff and correction in it, and nothing reads it (learn/legacy/scrub.ts).
-      if (launched?.kind === "launch") {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched.diskId), ["unavailable", "upstream_failed"], again);
-        await notYetWith(() => archil.removeLearningFolder(agentId, launched.diskId), ["unavailable", "upstream_failed"], again);
+      if (launched && launched.kind !== "agent") {
+        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched, launched.kind), ["unavailable", "upstream_failed"], again);
       } else if (alone) {
-        const own = launched?.diskId ?? (await runDiskKept(store, runId));
+        const own = launched ?? (await runDiskKept(store, runId));
         if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
@@ -4910,11 +4916,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
   server.headersTimeout = 10_000;
-  const workspaceRequired = (req: IncomingMessage) => workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "");
+  // Pane upgrades have already checked the bearer. HTTP can require the workspace before a route authenticates.
+  const workspaceRequired = (req: IncomingMessage) =>
+    workspaceTokens.size > 0 && workspaceTokens.has(tokenUsed.get(req) ?? bearerOf(req.headers.authorization) ?? "");
   const upgrades = attachUpgradeRoutes({
-    attach, viewers, stopping, bearer, authFailed,
+    attach, viewers, stopping, bearer, authFailed, runs: store.runs,
     get closing() { return closing; },
     workspaceRequired,
+    canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),
     pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
     runOver: (runId) => runOver(store, runId),
     proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),

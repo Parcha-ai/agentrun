@@ -35,7 +35,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, falReceiptEndpoints, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -86,6 +86,12 @@ export type McpQuote = {
   requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
+  /** The units a single job's own input pins it at, in the unit its price states (an exact quote alone). */
+  units?: number;
+  /** fal's listed rate for that single job and the unit it is listed in, as its price was read beside `units` (an exact
+   *  quote alone): the evidence a receipt keeps of the quote it was charged at. */
+  listedUsd?: number;
+  listedUnit?: string;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
@@ -831,6 +837,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const receiptKey = (server: string, id: string) => createHash("sha256").update(JSON.stringify(["fal-mcp", options.run, server, id])).digest("hex");
   type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
+  /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
+  const closedHere = new Set<string>();
+  /** Another claim's jobs whose kept fractional units this claim has counted: a repeated answer counts each once. */
+  const countedKept = new Set<string>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
   /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
    *  it is settled. It is marked settled, and its jobs dropped from the open steps, only when the ledger's settle lands.
@@ -845,7 +855,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
-        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) open.delete(openKey(step.server, job.requestId));
+        for (const job of step.jobs) if ("requestId" in job && open.get(openKey(step.server, job.requestId))?.step === step) { open.delete(openKey(step.server, job.requestId)); closedHere.add(openKey(step.server, job.requestId)); }
       }
       return landed;
     });
@@ -862,6 +872,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
         if (entry.status === "completed" && entry.submission_replayed !== true) {
+          // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
+          // and the gap is counted.
+          const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
+          const key = openKey(name, requestId);
+          if (!held && !closedHere.has(key) && !countedKept.has(key) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) {
+            countedKept.add(key);
+            logFalFractionKept(options.run, "mcp", "no_evidence");
+          }
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
         }
         continue;

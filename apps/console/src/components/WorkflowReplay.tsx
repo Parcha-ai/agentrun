@@ -144,7 +144,7 @@ export function Steps({ data, stepMs = STEP_MS, promotions = [], serving = null,
         <WorkflowGraph graph={step.graph} marks={step.marks} label={`The workflow at revision ${at + 1} of ${n}, as a graph`} minScale={0.5} maxScale={1.6} className="m-auto" />
       </div>
       <div className="space-y-1.5">
-        <GraphLegend />
+        <GraphLegend graph={step.graph} marks={step.marks} />
         <p className="font-mono text-label text-muted-foreground"><span className="font-semibold text-foreground">NEW</span> first appears in this revision · <span className="font-semibold text-foreground">EDITED</span> its prompt, code, inputs or tier changed</p>
       </div>
     </div>

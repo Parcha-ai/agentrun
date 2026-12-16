@@ -896,6 +896,11 @@ export interface ModelProxyOptions {
   /** The price of a response, or null when it is unknown. */
   price?: (model: string, usage: ProxyUsage) => number | null;
   log?: (message: string, detail?: Record<string, unknown>) => void;
+  /** Told how many requests this proxy has taken and not yet finished answering, each time that changes: one arrives, or
+   *  its answer ends (read whole, cut, or refused). A request waiting on the host (`beforeRequest`, for room under a cap)
+   *  counts from its arrival. A harness that bounds its client's silence counts each as work, not silence. A throw is
+   *  dropped. */
+  onInflight?: (open: number) => void;
   /** Told each forwarded request's route and the provider's status once it answers: what a route does on this
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
@@ -2199,6 +2204,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const inflight = new Set<AbortController>();
+  /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
+  let taking = 0;
+  /** The host's count of them, which must never break a request. */
+  const tellInflight = () => {
+    try { options.onInflight?.(taking); } catch { /* the host's count failed; the request goes on */ }
+  };
   /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
    *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
@@ -2308,9 +2319,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  request until its end (afterRequest), which tells it if answered and gives it back if not. */
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const taken: { note?: string } = {};
+    taking += 1;
+    tellInflight();
     try {
       await serveRequest(req, res, taken);
     } finally {
+      taking -= 1;
+      tellInflight();
       if (taken.note !== undefined) {
         const note = taken.note;
         taken.note = undefined;
