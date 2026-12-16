@@ -1081,7 +1081,10 @@ then sweep failed claims by ID. The shutdown time is the final backstop.
 Run conformance with a fresh scope. Its environment uses COMPUTER_KUBERNETES_
 followed by SERVER, NAMESPACE, OWNER, POOL, IMAGE, NETWORK_SELECTOR and optional LABELS. Only set
 AGENTRUN_COMPUTER_LIVE_KUBERNETES=1 on a disposable pool. Test the exec stream
-first, then the whole suite. This provider supports timed Linux computers with
+first, then the whole suite. The version drift case connects a client expecting
+a different version to the same pinned daemon. It needs no alternate image
+or second pool, and the same sweep covers its claims.
+This provider supports timed Linux computers with
 synchronized folders. Persistent agent ownership, desktop, GPU, custom images
 and direct mounts are unavailable.
 

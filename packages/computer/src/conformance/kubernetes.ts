@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { create } from "../kubernetes.js";
+import { create, createVersionDrift } from "../kubernetes.js";
 import { KubernetesHost, type KubernetesOptions } from "../kubernetes-host.js";
 import { requireLive, type Env } from "./module-kit.js";
 
@@ -34,6 +34,7 @@ function liveSettings({ env = process.env }: Options = {}) {
 	return settingsFromEnv(env);
 }
 export const createProvider = (options?: Options) => create(liveSettings(options));
+export const createDriftedProvider = (options?: Options) => createVersionDrift(liveSettings(options));
 export const createHost = (options?: Options) => new KubernetesHost(liveSettings(options));
 export const conformanceImage = () => "default";
 export function sweepScope({ env = process.env }: Options = {}): string {

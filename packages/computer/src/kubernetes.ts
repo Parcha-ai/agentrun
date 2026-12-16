@@ -57,10 +57,11 @@ function info(machine: Machine): ComputerInfo {
 
 class KubernetesProvider implements ComputerProvider {
 	readonly id = "kubernetes";
-	readonly version = VERSION;
+	readonly version: string;
 	readonly #requests = new CreateRequests();
 	readonly host: KubernetesHost;
-	constructor(options: KubernetesOptions) {
+	constructor(options: KubernetesOptions, version = VERSION) {
+		this.version = version;
 		this.host = new KubernetesHost(options);
 	}
 	capabilities(): ComputerCapabilities {
@@ -243,4 +244,6 @@ class KubernetesProvider implements ComputerProvider {
 	}
 }
 export const create = (options: KubernetesOptions): ComputerProvider => new KubernetesProvider(options);
+// The conformance client expects a different version. It uses the same immutable pool and handshake.
+export const createVersionDrift = (options: KubernetesOptions): ComputerProvider => new KubernetesProvider(options, `${VERSION}-drift`);
 export const conformance = () => import("./conformance/kubernetes.js");

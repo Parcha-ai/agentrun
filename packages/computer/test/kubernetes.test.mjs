@@ -135,6 +135,21 @@ if (verb==="get") {
  assert.deepEqual(JSON.parse(readFileSync(file,"utf8")).map(r=>r.metadata.name),["before","another","parallel"]);
 });
 
+test("the native version drift case uses a mismatched client on the same gated pool", async () => {
+ const { conformance } = await import("../dist/kubernetes.js");
+ const { createProvider, createDriftedProvider } = await conformance();
+ const settings = Object.fromEntries(Object.entries(env).map(([k,v]) => [k.replace("AGENTRUN_KUBERNETES_", "COMPUTER_KUBERNETES_"), v]));
+ settings.COMPUTER_KUBERNETES_POOL = "sandbox";
+ await assert.rejects(async () => createDriftedProvider({env: settings}), /AGENTRUN_COMPUTER_LIVE_KUBERNETES=1/);
+ settings.AGENTRUN_COMPUTER_LIVE_KUBERNETES = "1";
+ const normal = await createProvider({env: settings});
+ const drifted = await createDriftedProvider({env: settings});
+ assert.notEqual(drifted.version, normal.version);
+ assert.deepEqual(drifted.capabilities(), normal.capabilities());
+ assert.equal((await createProvider({env: settings})).version, normal.version);
+ await assert.rejects(async () => createDriftedProvider({env: {...settings, COMPUTER_KUBERNETES_IMAGE:"latest"}}), /SHA-256/);
+});
+
 test("a lost create reply pins the first recovered UID and never adopts a replacement", async (t) => {
  const { mkdtempSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
  const { tmpdir } = await import("node:os");
