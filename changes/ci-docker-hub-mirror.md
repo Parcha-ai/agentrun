@@ -2,4 +2,4 @@
 packages: repo
 kind: ci
 ---
-CI jobs on GitHub-hosted runners that pull or build Docker images (computer-docker, server-image, deploy-compose, image-custody) pull Docker Hub images through mirror.gcr.io. Anonymous pulls from docker.io had started failing every run with "429 Too Many Requests: too many failed login attempts" while fetching a token. Digest-pinned images resolve to the same content; self-hosted runners and builds outside CI still pull from docker.io.
+CI and release jobs on GitHub-hosted runners pull Docker Hub images through mirror.gcr.io. Anonymous pulls from docker.io had started failing ("429 Too Many Requests: too many failed login attempts", "unauthorized"), and beta.956's server image never reached ghcr. The release's BuildKit builders start from mirror.gcr.io's copy of their pinned image and read the Dockerfiles' `FROM` lines through the mirror. CI's computer-docker, server-image, deploy-compose and image-custody jobs and the daily image build set the daemon's mirror. Digest-pinned images resolve to the same content; self-hosted runners and builds outside CI still pull from docker.io.

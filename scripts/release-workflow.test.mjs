@@ -218,6 +218,14 @@ test('the server image is built natively per architecture from the start, pushed
   assert.equal(build.with.outputs, 'type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true');
   const buildx = image.steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
   assert.match(buildx.with['driver-opts'], /@sha256:[0-9a-f]{64}$/, 'BuildKit by digest');
+  // Docker Hub refused the runners' anonymous pulls (beta.956's image never reached ghcr): every builder's own image comes
+  // from mirror.gcr.io, and each build reads Docker Hub images (its FROM lines) through it.
+  for (const name of ['image', 'image-release', 'box']) {
+    const setup = jobs[name].steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
+    assert.match(setup.with['driver-opts'], /^image=mirror\.gcr\.io\/moby\/buildkit:[^@]+@sha256:[0-9a-f]{64}$/, `${name}: BuildKit from the mirror`);
+    if (name === 'image-release') continue;
+    assert.match(setup.with['buildkitd-config-inline'], /^\[registry\."docker\.io"\]\n\s+mirrors = \["mirror\.gcr\.io"\]\n$/, `${name}: FROM through the mirror`);
+  }
   const kept = image.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.equal(kept.with.name, 'image-digest-${{ matrix.arch }}');
   const evidence = publish.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && /^beta-release-/.test(step.with.name));

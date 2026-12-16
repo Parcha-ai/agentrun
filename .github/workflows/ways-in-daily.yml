@@ -45,6 +45,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # Docker Hub images through mirror.gcr.io, not docker.io, whose anonymous token fetch fails from the runners'
+      # shared addresses at times (scripts/ci-docker-hub-mirror.sh).
+      - name: Docker Hub images through a mirror
+        run: sh scripts/ci-docker-hub-mirror.sh
       - name: Build and save it
         run: |
           docker build -q -f packages/serve/docker/Dockerfile -t agentrun-walk:daily .
