@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { mediaAssets } from "../dist/runner/media-assets.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { AUDIO } from "./fixtures/audio-samples.mjs";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
 
 const mime = "image/png";
@@ -220,3 +221,16 @@ test("declared audio in an MP4 container keeps its audio type", async (t) => {
   assert.equal(file.mime, "audio/mp4");
   assert.equal((await media.save({ file, path: "clip.m4a" })).path, "media/clip.m4a");
 });
+
+for (const [what, clip, declared, extension] of [["FLAC", AUDIO.flac, "audio/flac", "flac"], ["AAC in ADTS frames", AUDIO.aac, "audio/aac", "aac"], ["Opus in Ogg", AUDIO.opus, "audio/ogg", "ogg"]]) {
+  test(`declared ${what} keeps its audio type, uploaded and saved under its own extension`, async (t) => {
+    const { deps, calls } = await fixture(t);
+    deps.resolve = async () => ({ bytes: clip, mime: declared });
+    deps.fetch = async (url, init) => (calls.push({ url, init }), Response.json({ ...receipt, content_type: declared, size_bytes: clip.length }));
+    const media = mediaAssets(deps);
+    const file = await media.upload({ attachment_id: "recording" });
+    assert.equal(file.mime, declared);
+    assert.equal(calls[0].init.body.get("file").name, `file.${extension}`);
+    assert.equal((await media.save({ file, path: `clip.${extension}` })).path, `media/clip.${extension}`);
+  });
+}

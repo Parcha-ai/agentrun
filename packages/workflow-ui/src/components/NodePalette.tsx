@@ -1,3 +1,4 @@
+import { format, kindLabel, useLabels } from "../labels";
 import { type EditResult, placeholderNode, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { type CSSProperties, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
 import { Button } from "../ui/button";
@@ -46,6 +47,7 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   className?: string;
   style?: CSSProperties;
 }) {
+  const words = useLabels();
   const panel = useRef<HTMLDivElement>(null);
   const groups = useMemo(() => paletteOf(kinds).map((g) => ({
     ...g,
@@ -57,17 +59,17 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   })), [doc, kinds, place]);
   useEffect(() => { panel.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }, []);
   return (
-    <div ref={panel} role="dialog" aria-label="Node kinds" data-canvas-panel className={cn(panelClass, className)} style={style} onKeyDown={(e) => panelKeys(e, onClose)}>
+    <div ref={panel} role="dialog" aria-label={words.nodeKinds} data-canvas-panel className={cn(panelClass, className)} style={style} onKeyDown={(e) => panelKeys(e, onClose)}>
       {groups.map((g) => (
         <div key={g.group} className="py-1">
-          <p className="caps px-2 pb-1 text-micro text-muted-foreground">{g.group}</p>
+          <p className="caps px-2 pb-1 text-micro text-muted-foreground">{g.group === "Generative" ? words.generative : g.group === "Judgment" ? words.judgment : words.otherKinds}</p>
           {g.kinds.map(({ kind, run, refused }) => (
-            <Button key={kind} type="button" variant="ghost" size="xs" disabled={!!refused} title={refused ?? `Insert a ${kind} node`}
-              className="w-full justify-start" onClick={() => onPick(run)}>{kind}</Button>
+            <Button key={kind} type="button" variant="ghost" size="xs" disabled={!!refused} title={refused ?? format(words.insertKind, { kind: kindLabel(words, kind).toLowerCase() })}
+              className="w-full justify-start" onClick={() => onPick(run)}>{kindLabel(words, kind).toLowerCase()}</Button>
           ))}
         </div>
       ))}
-      {!groups.length && <p className="px-2 py-1.5 font-mono text-label text-muted-foreground">The server runs none of these kinds.</p>}
+      {!groups.length && <p className="px-2 py-1.5 font-mono text-label text-muted-foreground">{words.noKinds}</p>}
     </div>
   );
 }

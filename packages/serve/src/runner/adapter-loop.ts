@@ -77,7 +77,8 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 };
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
-import { createReleaseWindow } from "./loop/release.js";
+import { withModelError } from "./loop-trace.js";
+import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
@@ -117,6 +118,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions"> & {
    *  grew the key with it. Undefined: a run on no key of its own. */
   keyOf?(limits: RunLimits): number;
 };
+import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
@@ -382,6 +384,11 @@ export interface HostLifecycle {
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
+  /** Each computer's time booked up to now (runner/final-sync.ts registerComputerRelease): among the beforeRelease hooks
+   *  at a park, a shutdown or a lost claim (register.settle places it there too); at the run's end after its project
+   *  capture, still before its cost is read, so the capture's time is in the run's cost. Its `ending` runs when the end
+   *  begins (loop/release.ts SettleHook). */
+  readonly settle?: readonly SettleHook[];
   /** Asked when the run's turn ends on its question to the person (ask_person), before it parks: a tool host holding
    *  something the person may still use while they answer (the browser's open session, its live view, its page) holds the
    *  person's time for it under the run's cap and answers a PersonWait, and the run waits in its claim (the browser's
@@ -405,27 +412,37 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
-  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void };
+  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
 } {
   const onConversation: HostLifecycle["onConversation"][number][] = [];
   const beforeResume: HostLifecycle["beforeResume"][number][] = [];
   const beforeRelease: HostLifecycle["beforeRelease"][number][] = [];
   const personWait: NonNullable<HostLifecycle["personWait"]>[number][] = [];
   const releaseCut: NonNullable<HostLifecycle["releaseCut"]>[number][] = [];
+  const settle: SettleHook[] = [];
   return {
-    onConversation, beforeResume, beforeRelease, releaseCut, personWait,
+    onConversation, beforeResume, beforeRelease, releaseCut, personWait, settle,
     register: {
       onConversation: (write) => void onConversation.push(write),
       beforeResume: (settle) => void beforeResume.push(settle),
       beforeRelease: (stop) => void beforeRelease.push(stop),
       releaseCut: (book) => void releaseCut.push(book),
       personWait: (hold) => void personWait.push(hold),
+      // A computer's settle runs among the beforeRelease hooks, where it was registered (after its final sync, before
+      // the tool hosts registered later), at a park, a shutdown or a lost claim; once the run's end began (its `ending`),
+      // it is skipped there and runs after the project capture (loop/release.ts hooksFor "settle").
+      settle: (hook) => {
+        let ending = false;
+        settle.push({ ending: () => ((ending = true), hook.ending()), settle: () => hook.settle() });
+        beforeRelease.push(() => (ending ? undefined : hook.settle()));
+      },
     },
   };
 }
 
 /** What the loop lends the spec for one Session: the run's Harness (pi adds its turns to it). */
 export type AdapterRun = PiRun & {
+  readonly falDelivery?: FalDelivery;
   /** The run's one cap's handles, made before the spec is (so a tool host binds them at its bind): its decisions, its
    *  paid calls (a charge outside any call, a browser release's, books here too) and its proxied models by label (a
    *  learned workflow's model nodes). Read from the spec's runCap once the spec is known. */
@@ -557,6 +574,25 @@ export function pendingPauseOf(entries: readonly { readonly kind?: string; reado
  *  (ModelPort.noteReturned): this is only the backstop for a path that never does. A proxy's token count and admission
  *  take well under it. Once admitted, the request holds the note until it ends, however long it streams. */
 const WRAP_UP_OFFER_MS = 30_000;
+/** How long past its abort the run's end waits for a project capture to stop. A capture that reads its signal stops
+ *  within it; one whose backend ignores cancellation is left running and its answer dropped, so it never holds the end
+ *  (and the computer's metered time) past the capture's own time and this. */
+const CAPTURE_ABORT_MARGIN_MS = 5_000;
+/** `work`'s answer, or a rejection with `signal`'s reason once it has aborted and `marginMs` more have passed with no
+ *  answer. Its timer and listener go when either comes first. */
+function answeredByAbort<T>(work: Promise<T>, signal: AbortSignal, marginMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    onAbort = () => void (timer = setTimeout(() => reject(signal.reason), marginMs));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([work, gaveUp]).finally(() => {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
 /** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
  *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
 type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
@@ -793,20 +829,44 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  already under way when the shutdown comes (one a run began in the close's drain) takes both from then: its cut is set
    *  again by the window, and its commits, the cut's charge and record among them, are taken through the seal the
    *  shutdown makes. */
-  const releaseHost = async (on: Harness | undefined): Promise<void> => {
+  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true } = {}): Promise<void> => {
     try {
-      await releaseHostNow(on);
+      await releaseHostNow(on, how);
     } finally {
       releaseWindow.releaseHold?.();
     }
   };
-  const releaseHostNow = async (on: Harness | undefined): Promise<void> => {
+  /** Whether the computers' settle is still owed: the run's end let the tool hosts go and left it for after the project
+   *  capture (settleHost). A release that comes first (the end path cut, a shutdown, a lost claim) runs it then. */
+  let settleOwed = false;
+  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();
-    if (hostReleased || !on) return;
+    if (!on) return;
+    if (hostReleased) {
+      if (!how.end) await settleHostNow(on);
+      return;
+    }
     hostReleased = true;
-    const release = releaseWindow.hooksFor(on);
+    if (how.end) settleOwed = true;
+    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
     const journal = gate;
     await (journal ? journal.through(release, shutDown) : release());
+  };
+  /** The computers' settle the run's end left owed (releaseHost's `end`): their time booked up to now, under the same
+   *  bound and through the same gate as the tool hosts' release. Once. */
+  const settleHostNow = async (on: Harness): Promise<void> => {
+    if (!settleOwed) return;
+    settleOwed = false;
+    const settle = releaseWindow.hooksFor(on, "settle");
+    const journal = gate;
+    await (journal ? journal.through(settle, shutDown) : settle());
+  };
+  const settleHost = async (on: Harness): Promise<void> => {
+    try {
+      await settleHostNow(on);
+    } finally {
+      releaseWindow.releaseHold?.();
+    }
   };
   const projectWork = new ProjectDrain();
   /** Aborted when the run's end begins (writeEnd), after a stop that kept the computer has waited out its hold: an owner's
@@ -1561,7 +1621,29 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const journalHost = harness;
+        const falDelivery = new FalDelivery({
+          run: claim.runId, epoch: claim.epoch, now,
+          signal: AbortSignal.any([deps.signal, stopAbort.signal, ...(deps.pastDeadline ? [deps.pastDeadline] : [])]),
+          current: async () => {
+            if (passGate.sealed || (deps.stillHolds && !await deps.stillHolds())) return false;
+            // The local lease may not have noticed a takeover yet. Even an empty commit checks the
+            // store's epoch and expiry. Deliver a cancel queued during the preceding GET before the next.
+            await passGate.journal.commit([], () => {}, context);
+            await deps.deliverNow?.();
+            return !passGate.sealed && !loopStop.snapshot.reason;
+          },
+          // The claim releases its slot and key. A computer kept or billed during the wait shortens it.
+          shortWait: () => !!(specNow?.computer || specNow?.scriptComputer || heldNow || specNow?.keptWords?.()),
+          write: async (receipt, summary) => {
+            await journalHost.commit(async (tx) => {
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FAL_DELIVERY, data: receipt });
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } });
+            }, context);
+            await deps.flush();
+          },
+        });
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2753,6 +2835,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
@@ -3202,6 +3285,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         let failedWith: string | undefined;
+        /** pi's model error its turn failed on, for the end's trace alone: pi's end says only that the run gave no
+         *  answer, its model error the journal's alone (loop-trace.ts withModelError). */
+        let modelError: string | undefined;
         /** The ask_person call the run parks on, its turn ended on it and no wait in the claim holding (parkOnAsk). */
         let parkOn: string | undefined;
         /** The ask_person call the run waits on in its claim, while it does. */
@@ -3327,6 +3413,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // refusedForItsWindow). Neither limit asked a provider.
             const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
+            // pi's: the newest answer's error, the one the run read serves (store-view.ts endErrorOf), held for the trace.
+            const answer = !said && spec.record !== "loop" ? (settledEntries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined).at(-1) : undefined;
+            if (answer?.stopReason === "error" && typeof answer.errorMessage === "string") modelError = answer.errorMessage;
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -3440,6 +3529,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // No turn is sent after this one: a message from here on waits for the run's end (steer).
         turnsOver = true;
         if (parkOn !== undefined) return await parkOnAsk(harness, root, gate, parkOn);
+        const delivering = falDelivery.outstanding && data.state === "ended" && !lookingBack && !feedbackNow && !loopStop.snapshot.reason;
         // A person who holds the run's desktop or phone keeps it (#2134): the run's end, and its computer's release after
         // it, wait for the hand-back or the hold's idle bound, the Timeline saying why. A stop ends the run stopped at
         // once, and a lost claim or a closing runner leaves it for the next claim, as during the end-of-run step.
@@ -3447,7 +3537,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           // Until the run returns: a steer after the hand-back would start a turn its end then cuts, too.
           handingBack = true;
-          await computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const handBack = computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          if (delivering && spec.computer?.hold && spec.computer.hold.state() !== "agent") await falDelivery.duringHold(paidUnder, handBack);
+          else await handBack;
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -3459,7 +3551,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (heldNow) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           handingBack = true;
-          const waited = await heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const release = heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const waited = delivering && heldNow.state() !== "released" ? await falDelivery.duringHold(paidUnder, release) : await release;
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
@@ -3468,6 +3561,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // this end, which is the stop's own: with the turn's failure the end, its row would be handed on and never taken.
         const failingStop = data.state === "failed" ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
+        // The turn is complete. Leave its answer in place while this run collects outstanding files.
+        if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
+          const wakeAt = await falDelivery.finish(paidUnder);
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+          if (wakeAt !== undefined) {
+            await releaseHost(harness);
+            await drainParkAdmissions(bookingPass);
+            const summary = "Collecting fal output";
+            // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
+            parked.catch(() => undefined);
+            await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+            await parked;
+            gate.seal(new Parked());
+            return { state: "parked", wakeAt, again: true };
+          }
+        }
         // The end-of-run step, once, before the end: its rows ride in the end commit. A stop or a lost claim during it
         // writes no end of the job's (a person's stop ends the run stopped; a lost claim leaves it for the next claim).
         // The run's status is how its job's own turn ended (`data`), whatever the step spends after it: learning spend that
@@ -3481,9 +3593,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A stop or cancel the runner took during the step (one that raced the read refusing it, its row written while the
         // run still read as going on) cuts the look-back alone: the run ends on its job's end, the row taken by that end.
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
-        if (step.kind === "stopped") return await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt);
+        if (step.kind === "stopped") return withModelError(await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt), modelError);
         if (step.kind === "interrupted") return await interrupted(loopStop.snapshot.reason?.kind ?? "its claim's signal aborted");
-        return await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt);
+        return withModelError(await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt), modelError);
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
@@ -4059,8 +4171,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutCalls = commands.liveCalls > 0;
     callsEnd.abort(new Error("the run ended before the call did"));
     // The end is the run's release: nothing of this claim lands after it, so the tool host is let go first (its writes in
-    // their own commits, the end's patch reading the cost they book), and its requests' bookings come first.
-    await releaseHost(on);
+    // their own commits, the end's patch reading the cost they book), and its requests' bookings come first. Its
+    // computers' meters stop ticking now, their settle left for after the project capture (settleHost, below).
+    await releaseHost(on, { end: true });
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled(modelPass);
@@ -4074,10 +4187,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       try {
         await projectWork.close(signal);
         // A channel call the end cut may still be writing on the computer: its outcome is unknown, so no snapshot.
-        // Abort asks the bounded backend operations to stop; it is not evidence that they stopped. Keep the actual
-        // capture promise through its cleanup before teardown/end. A capability that ignores cancellation leaves
-        // this claim unresolved, never a published candidate or a falsely completed release.
-        projectCheckpoint = cutCalls ? project.uncertain() : await project.capture(signal);
+        // Abort asks the bounded backend operations to stop; it is not evidence that they stopped. The capture is
+        // waited for through its cleanup up to its time and CAPTURE_ABORT_MARGIN_MS more; one whose backend ignores
+        // cancellation is left behind and the project is uncertain: its late answer is dropped, never a published
+        // candidate, and it never holds the end, the claim or the computer's metered time.
+        projectCheckpoint = cutCalls ? project.uncertain() : await answeredByAbort(project.capture(signal), signal, CAPTURE_ABORT_MARGIN_MS);
         signal.throwIfAborted();
       } catch { projectCheckpoint = project.uncertain(); }
     }
@@ -4088,6 +4202,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
     // stop that comes while it closes is this end's; what its close writes (a turn it halts) lands above the end.
     if (cliRecord) await closeCliSession();
+    // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
+    // before the end's patch reads the cost (releaseHost's `end` left it owed).
+    await settleHost(on);
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };

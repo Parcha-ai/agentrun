@@ -84,6 +84,8 @@ export type McpQuote = {
   requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
+  /** The units a single job's own input pins it at, in the unit its price states (an exact quote alone). */
+  units?: number;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a

@@ -1,5 +1,5 @@
 // A route of this server called in process, as the caller's own request would call it: the MCP endpoint's tools
-// (mcp.ts) and the held computers' routes (computers-held.ts) each call the /v2 routes this way, with the caller's
+// (mcp.ts), held computers and media programs each call the /v2 routes this way, with the caller's
 // Authorization, Host and scheme, so a route checks and answers exactly as it does over HTTP and its refusal is theirs.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable, Writable } from "node:stream";
@@ -8,16 +8,18 @@ import type { Agentless } from "./computer-held.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { type Answered, type Call, MAX_ANSWER } from "./mcp-tool.js";
 
-/** On a request made here, never one off the wire: its POST /runs makes a computer held with no agent (runs-over-store.ts
- *  StartOptions.agentless), with its cap where it has one. A symbol, so no client's header or body can say it; set only on
- *  a route's own call that asks for it (Call.agentless: the held computers' start, computers-held.ts), never on an MCP
- *  tool's. */
+export type AgentlessStart = Agentless | { readonly media: true };
+
+/** On a request made here, never one off the wire: a held computer or a server-built media run.
+ *  A symbol, so no client's header or body can say it. Set only on a route's own in-process request
+ *  (Call.agentless), never on an MCP tool's. */
 export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
 /** The `external.source` of a held computer's inline run (computers-held.ts attemptBody). */
 export const HELD_SOURCE = "computers";
+export const MEDIA_SOURCE = "media";
 /** Every `external.source` this server's own in-process starts use. A scoped request may not name one
  *  (routes/run-create.ts): a workspace that took such a reference first would own the server's shared agent. */
-export const SERVER_SOURCES: ReadonlySet<string> = new Set([HELD_SOURCE]);
+export const SERVER_SOURCES: ReadonlySet<string> = new Set([HELD_SOURCE, MEDIA_SOURCE]);
 
 /** On a route's own call in process (`where` "request"), never one off the wire or an MCP tool's: the call is part of the
  *  request that made it, so load shedding (load-shed.ts) counts that request alone, not its calls again. */
@@ -26,8 +28,14 @@ export const ROUTE_CALL: unique symbol = Symbol("agentrun.route-call");
 /** Whether `req` is a route's own call in process (ROUTE_CALL). */
 export const routeCall = (req: IncomingMessage): boolean => (req as IncomingMessage & { [ROUTE_CALL]?: true })[ROUTE_CALL] === true;
 
-/** The computer held with no agent `req`, one of this process's own calls, makes (AGENTLESS); undefined for any other. */
-export const agentlessCall = (req: IncomingMessage): Agentless | undefined => (req as IncomingMessage & { [AGENTLESS]?: Agentless })[AGENTLESS];
+/** The server-built start carried by this in-process request, where it has one. */
+export const agentlessCall = (req: IncomingMessage): AgentlessStart | undefined => (req as IncomingMessage & { [AGENTLESS]?: AgentlessStart })[AGENTLESS];
+
+/** A media start has its own replay namespace, even inside the same workspace. */
+export const inlinePath = (req: IncomingMessage): string => {
+  const start = agentlessCall(req);
+  return start && "media" in start ? "/runs/media" : "/runs";
+};
 
 /** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
 export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
