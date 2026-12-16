@@ -96,8 +96,18 @@ function answeredAs(answer: Answered, names: Readonly<Record<string, string>>): 
   const body = json(answer);
   const error = body.error;
   if (!isObject(error) || !Array.isArray(error.fields)) return resultOf(answer);
-  const fields = error.fields.map((one) => (isObject(one) && typeof one.field === "string" && names[one.field] !== undefined ? { ...one, field: names[one.field]! } : one));
+  const fields = error.fields.map((one) => {
+    const field = isObject(one) && typeof one.field === "string" ? toolField(one.field, names) : undefined;
+    return field === undefined ? one : { ...one, field };
+  });
   return ownResult({ ...body, error: { ...error, fields } }, true);
+}
+
+/** A route's field as the tool names it: an exact name, or a part of one (`needs.gpu[1].count` is `gpu[1].count`). */
+function toolField(field: string, names: Readonly<Record<string, string>>): string | undefined {
+  if (names[field] !== undefined) return names[field];
+  const prefix = Object.keys(names).filter((name) => field.startsWith(name + "[") || field.startsWith(name + ".")).sort((a, b) => b.length - a.length)[0];
+  return prefix === undefined ? undefined : names[prefix] + field.slice(prefix.length);
 }
 
 /** The providers whose required keys this server has not saved (GET /v2/computers: a provider's `required` secrets, each
