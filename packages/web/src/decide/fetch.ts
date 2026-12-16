@@ -28,7 +28,7 @@ export const FOUND_CHUNKS = 8;
 /** A chunk of a page an objective shows: where it starts in the page (web_fetch's offset), and its text. */
 export type FoundChunk = { offset: number; relevance?: number; text: string };
 /** A page as an objective answers it: the chunks most likely to hold what the agent wants from it, in page order. */
-export type FoundPage = Pick<Page, "ok" | "url" | "status" | "title" | "original_chars" | "beyond_read" | "html_chars" | "cut_bytes"> & Pick<WebPage, "via" | "parallel"> & { found: FoundChunk[]; sift: string };
+export type FoundPage = Pick<Page, "ok" | "url" | "status" | "title" | "original_chars" | "beyond_read" | "html_chars" | "cut_bytes" | "cut_reset"> & Pick<WebPage, "via" | "parallel"> & { found: FoundChunk[]; sift: string };
 
 /** The `found` chunks of the whole page `read` most likely to hold `need` (what the agent wants from it), in page
  *  order: its text cut into at most FIND_CHUNKS_MAX chunks, each judged by `decider` with `need` as the task (its judge
@@ -54,6 +54,7 @@ export async function findInPage(decider: WebDecider, url: string, read: WebRead
     // The page's text was cut before it was read: its chunks are of the start alone (webFetchText says so).
     ...(read.html_chars === undefined ? {} : { html_chars: read.html_chars }),
     ...(read.cut_bytes === undefined ? {} : { cut_bytes: read.cut_bytes }),
+    ...(read.cut_reset ? { cut_reset: true as const } : {}),
     found: shown.map((i) => ({ offset: spans[i]![0], ...relevanceOf(scored[i]!.score), text: chunks[i]! })),
     via: read.via,
     ...(read.parallel ? { parallel: read.parallel } : {}),

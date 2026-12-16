@@ -49,3 +49,10 @@ test("a template eval's web fake keeps its results to after: a known earlier dat
   assert.equal(kept.after, "2026-12-11");
   assert.equal(fakeSearch(fake, { objective: "news" }, "parallel").results.length, 3, "no after: every result");
 });
+
+test("a template eval's web fake counts what after left out of the n results a provider gives, as a provider's are counted", () => {
+  const hit = (i, published) => ({ url: `https://example.com/${i}`, title: `Hit ${i}`, snippet: `snippet ${i}`, published });
+  const fake = { search: { answers: [], default: { results: [hit(1, "2026-11-01"), hit(2, "2026-11-02"), hit(3, "2026-11-03"), hit(4, "2026-12-12")] } }, fetch: { answers: [], default: { error: "fetch failed" } } };
+  const one = fakeSearch(fake, { objective: "news", n: 1, after: "2026-12-11" }, "parallel");
+  assert.deepEqual([one.results, one.dropped], [[], 1]);
+});

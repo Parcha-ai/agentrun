@@ -56,6 +56,8 @@ export function utf8BytesByUnit(text: string): number {
 }
 
 export function json(text: string): Obj | undefined {
+  // Only objects survive obj(). Avoid a parse exception for every plain-text tool result in a long run.
+  if (!/^[ \t\r\n]*\{/.test(text)) return undefined;
   try {
     return obj(JSON.parse(text));
   } catch {

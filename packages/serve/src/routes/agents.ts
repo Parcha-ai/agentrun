@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
+import { decodeRouteParam } from "../http-request.js";
 import { agentPackage, type ExportInput } from "../agent-package.js";
 import type { Revision } from "../agent-rows.js";
 import { type AgentEntry, type AgentsStore, agentRevisions, agentView, definitionOf, etagOf, ownedElsewhere, revisionView } from "../agents-store.js";
@@ -14,8 +16,7 @@ import { toolingOf } from "../tools.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
-import { archivedParam } from "./run-read.js";
+import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 
 interface AgentReadDeps {
   readonly store: AgentsStore & {
@@ -36,18 +37,11 @@ interface AgentReadDeps {
   metaSeen(): ReadonlyMap<string, { readonly tools: readonly McpTool[] }>;
   shellOfRevision(revision: Revision): Promise<ShellPlace>;
   runBlockersOf(entry: AgentEntry): Promise<{ message: string; fields: InputIssue[] } | null>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
-}
-
-function pageOf(url: URL) {
-  const limit = limitOf(url.searchParams.get("limit"));
-  const offset = cursorOf(url.searchParams.get("cursor"));
-  return { limit, offset };
 }
 
 export function agentReadRoutes({
   store, list, settings, getEnv, getCaps, needAgent,
-  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
   triggers, registry, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -90,7 +84,7 @@ export function agentReadRoutes({
   async function getRevisionSkills(res: ServerResponse, id: string, second: string | undefined) {
     // Only the named revision is needed: the full agent view and numbered history load every skill bundle.
     if (!ID.test(id) || !await store.agents.get(id)) throw new ApiError("not_found", `no agent ${id}`);
-    const selected = await store.agents.revision(decodeURIComponent(second!));
+    const selected = await store.agents.revision(decodeRouteParam(second!, "getRevisionSkills"));
     if (!selected || selected.agentId !== id) throw new ApiError("not_found", "no such revision for this agent");
     // The complete immutable file map is needed before replacing skills in a definition edit. Native discovery
     // metadata is separate: this read never follows a connection to its source machine or filesystem.

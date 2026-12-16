@@ -25,7 +25,7 @@
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, rateWaitOf, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -34,6 +34,7 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
+import { permissionKeys } from "../tool-gate.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
@@ -67,6 +68,15 @@ export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly str
     const row = at && monidWebOf(at.provider, at.endpoint);
     return !(row && on.includes(row.tool));
   });
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
+
+/** `pin` less each endpoint a grant its run's start left out offers (`leftOut`, its launch's tools_left_out: a monid
+ *  grant with no key here, runnable.ts), so the run has none of them; the same pin where it left none out. */
+export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly { readonly tool: string }[] | undefined): MonidPinBody | undefined {
+  const out = new Set(leftOut?.map((one) => one.tool));
+  if (!pin || !out.size) return pin;
+  const kept = Object.entries(pin).filter(([endpoint]) => !permissionKeys(endpoint).some((key) => out.has(key)));
   return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
 }
 
@@ -246,7 +256,8 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
   const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
+    // A run monid gave no charge for keeps its run's id as its receipt (monidReceipt), beside its unknown figure.
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true, awaitingCharge: monidReceipt }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       if (repriced(outcome.result)) return GIVEN_BACK;
       const usd = chargeOf(outcome.result);

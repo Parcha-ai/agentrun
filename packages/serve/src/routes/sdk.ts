@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { send } from "../http-reply.js";
+import { decodeRouteParam } from "../http-request.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AgentEntry } from "../agents-store.js";
 import type { CliConnection, CliLearningConnections } from "../cli-learning/connections.js";
@@ -24,7 +26,6 @@ type Start = Parameters<SdkRuns["start"]>;
 
 interface SdkDeps<Broker extends Connections> {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   needAgent(id: string): Promise<AgentEntry>;
   servesOthers(): boolean;
   linkOrigin(req: IncomingMessage): string;
@@ -47,13 +48,13 @@ interface SdkDeps<Broker extends Connections> {
 }
 
 export function sdkRoutes<Broker extends Connections>({
-  bodyOf, send, needAgent, servesOthers, linkOrigin, learning, learningModel, pinnedOf, idempotent,
+  bodyOf, needAgent, servesOthers, linkOrigin, learning, learningModel, pinnedOf, idempotent,
   connections, cliAuth, cliRuns, sdkRuns, start, readLaunch, readRunLearning, observations,
   mayCapture, grantLocal, grantSync, sweepLocalSources,
 }: SdkDeps<Broker>) {
   async function startCliLearningRun(req: IncomingMessage, res: ServerResponse, found: Match, path: string) {
     if (servesOthers() || !loopbackAddress(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
-    const connectionId = decodeURIComponent(found.pattern.exec(path)![1]!);
+    const connectionId = decodeRouteParam(found.pattern.exec(path)![1]!, found.name);
     const broker = connections();
     const connection = await broker.authenticate(connectionId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
     if (!req.headers["idempotency-key"]) throw new ApiError("bad_request", "A CLI prompt window requires Idempotency-Key.");
@@ -84,7 +85,7 @@ export function sdkRoutes<Broker extends Connections>({
   }
 
   async function cliLearningRun(req: IncomingMessage, res: ServerResponse, found: Match, path: string) {
-    const runId = decodeURIComponent(found.pattern.exec(path)![1]!);
+    const runId = decodeRouteParam(found.pattern.exec(path)![1]!, found.name);
     const authentication = cliAuth();
     await authentication.authenticate(runId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
     const launch = (await readLaunch(runId)).body as unknown as RunLaunch;
@@ -102,7 +103,7 @@ export function sdkRoutes<Broker extends Connections>({
   }
 
   async function sdkRun(req: IncomingMessage, res: ServerResponse, found: Match, path: string) {
-    const runId = decodeURIComponent(found.pattern.exec(path)![1]!);
+    const runId = decodeRouteParam(found.pattern.exec(path)![1]!, found.name);
     const sdk = sdkRuns();
     await sdk.authenticate(runId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
     if (found.name === "sdkRunEvents") return send(res, 200, await sdk.events(runId, await bodyOf(req)));

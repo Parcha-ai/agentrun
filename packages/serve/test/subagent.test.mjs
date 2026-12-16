@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { agent, follow, runRecordOf, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, runRecordOf, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { chosenTools } = await import("../dist/runner/subagent.js");
@@ -49,7 +49,7 @@ async function setup(t, { mcp = false, sandbox, runner = true, strong = "faux-st
   };
   /** A new agent `id` (its definition's `extra` beside the suite's) started on `content`: its run's id. */
   const start = async (id, extra, content, { max_cost_usd, operator_system } = {}) => {
-    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", ...extra }));
+    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", tool_settings: NO_WEB, ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, operator_system, ...(max_cost_usd ? { max_cost_usd } : {}) });
     assert.equal(started.status, 202, JSON.stringify(started.body));

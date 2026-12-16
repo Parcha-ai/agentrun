@@ -9,6 +9,8 @@ import { randomUUID } from "node:crypto";
 import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
+import { amendment, overHold } from "./kernel/cap/ledger.js";
+import { reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -73,9 +75,10 @@ export type BeforeRequest = (request: {
    *  tool call it was booked under, `charged_by`, who charges for it, and `tool`/`tag`, the tool it is and its session,
    *  all written on its runner.request. `owed`: money already owed at its provider, held and booked, never refused.
    *  `hold`: a hold-only step, given back on a lost claim; `pending`: a step that may settle after its call returns, held
-   *  and never waited on, booked at its hold when cut (PENDING_AT_HOLD); `ref`: the one booking it names; `under`: the model session
+   *  and never waited on. A cut keeps the price unless the hold is an estimate (`pendingEstimate`).
+   *  `ref`: the one booking it names; `under`: the model session
    *  whose tool call it runs in, whose requests in flight it never waits on (ModelRequest.paid). */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; least?: { usd: number; basis: string } };
   /** A side call (ModelRequest.side): on another model than the session's (a client's), or the host's own (`host`). */
   side?: true;
   /** A request on the session's model that is no answer of the turn (ModelRequest.unanswered: a title, a summary, a
@@ -149,7 +152,7 @@ export type InFlight = { turn: number; model: string; inputTokensMax?: number; o
  *  allowance. `noUsageUsd`: what the request is booked at if it ends with no usage reported (no cost, a cut, a loss, a
  *  stop), at most, where that is below `holdUsd` (a model whose ceiling was raised: CapModel.baseCeiling); written on its
  *  runner.request, so a later process that books it cut books it so too. Absent: its hold, as ever. */
-export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string; noUsageUsd?: number };
+export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string; noUsageUsd?: number };
 
 /** An admission as a host gives it: with `free` when the request is on a free model (its known price is $0 for every
  *  token, with no fee beside), so it costs nothing however it ends: booked a known $0 (booking.ts), its own cost 0, its
@@ -298,6 +301,7 @@ export type RateOf = (provider: string | undefined) => number;
  *  provider is named for at `rateOf(undefined)`. Never written and never reported: what is booked stays its provider's
  *  dollars, and only the cap's readers (ratedSessions) read these. */
 export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, servedBy?: (host: string) => string | undefined): SessionRecord[] {
+  records = reportedTurns(records);
   const chargers = chargersOf(records, servedBy);
   const numbered = new Map<SessionRecord, number>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
@@ -319,6 +323,8 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
 
 /** A session's booking of paid model requests: the adapter's model port, and what it has counted. */
 export interface ModelBooking {
+  /** A provider's first report for an already settled, unpriced paid step. */
+  amend: AmendCharge;
   /** The port the adapter's session reports every paid request to (`SessionIO.models`). */
   readonly models: ModelPort;
   /** The host is going to send a request admitted with deferRequestReady. */
@@ -368,6 +374,7 @@ export async function modelPortFor(writer: SessionWriter, options: ModelPortOpti
  *  one charged has no figure. `openHolds`: the hold-only steps still open; `pending`: the pending paid steps still open
  *  (ModelRequest.paid.pending: their call returned, a later call settles them), each counted in `spentUsd` at its hold. */
 export function sessionSpendOf(records: readonly SessionRecord[]): { turns: number[]; held: Map<number, number>; hosts: Map<number, string>; answered: Set<number>; openHolds: Set<number>; pending: Set<number>; spentUsd: number | null; chargedUsd: number | null; figures: { turn: number; usd: number | null }[]; cost: SessionCost } {
+  records = reportedTurns(records);
   const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown; reserve?: unknown; pending?: unknown });
   const turns = requests.map((data, i) => data.turn ?? i + 1);
   // Hold-only steps (ModelRequest.paid.hold): money reserved, never spent. One still open is no spend here: the process
@@ -486,10 +493,7 @@ export const CUT_AT_HOLD = "cut";
  *  unknown, as it read then. */
 export const STOPPED_RULE = "stopped";
 
-/** The rule (runner.turn `rule`) of a pending paid step (ModelRequest.paid.pending: one that settles after its call
- *  returns, by a later call that names it) an earlier process left open: no later call settled it, so bookCut books it at
- *  the figure it was held at, a known cost, never unknown (a fal job submitted and never seen to end: fal's price for the
- *  units it was held at). */
+/** A priced pending step left open by a lost claim is booked at its price. Estimates never take this rule. */
 export const PENDING_AT_HOLD = "pending";
 
 /** Whether a runner.request (its `data`) is billed to a person's plan (Admitted.plan, its record's `plan`): $0 to the run
@@ -588,7 +592,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (figure !== undefined) unmetered.set(data.turn, figure);
   }
   /** What the host counts each request of this process at if its client stops it part way (Admission.stoppedUsd). */
-  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number>();
   /** The host's record of a note each request of this process carries (Admission.note), for its runner.turn. */
   const notes = new Map<number, { [key: string]: JsonValue }>();
   /** The requests of this process on a free model (Admitted.free): each booked a known $0 however it ends. */
@@ -598,7 +602,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   /** Each request of this process whose runner.turn write failed, as its afterRequest read it as admitted, and the figure
    *  it counted in `spentUsd`: an afterRequest asked again on the same ticket (a paid step's settle asked again) books it
    *  as that one would have, its spend counted once, at the figure it is booked at. */
-  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
+  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
   const answered = read.answered;
   let spentUsd: number | null = read.spentUsd;
   // The cap's reading of the same (capSpentUsd, capHeldUsd): on a run with rates, each request at the rate of the
@@ -733,7 +737,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // hold is its fee as admitted, never a bound on what its provider charged (bookCut).
     // `at`: when it left, so a reader shows a request still in flight from its start (a run page's live row), and
     // `inputTokensMax`, the input it was admitted with, beside it.
-    await write([{ kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } }]);
+    await write([{ kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } }]);
     turns = turn;
     if (host !== undefined) hosts.set(turn, host);
     if (hold !== undefined) held.set(turn, hold);
@@ -862,6 +866,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
+      if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
+      if (usage.awaitingCharge && paidTurns.has(turn) && usage.usd === null && !booking) data.awaitingCharge = usage.awaitingCharge;
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
       if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
@@ -981,15 +987,21 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       return data.owed === true && data.hold !== true ? [inherited[i]!] : [];
     }));
     const owed = left.filter((t) => !read.openHolds.has(t) && owedTurns.has(t) && (held.get(t) ?? 0) > 0);
-    // A pending step (one that settles after its call returns, by a later call that names it: a fal job its submit left
-    // running) an earlier process left open: the call that would have settled it never came on that claim, so it is
-    // booked at the figure it was held at (PENDING_AT_HOLD), a known cost, never as an unknown cut. One held at no figure
-    // (no cap, no price) keeps the rule below.
+    // A pending step held at its price keeps that price. An estimate only reserves room.
+    // Keep it unknown even if the process died before the provider supplied a receipt.
+    const estimates = new Set<number>();
+    const receipts = new Map<number, AwaitingCharge>();
+    for (const row of options.records) {
+      if (row.kind !== "runner.pending") continue;
+      const data = row.data as { turn?: number; awaitingCharge?: AwaitingCharge } | null;
+      if (typeof data?.turn === "number" && data.awaitingCharge?.key) receipts.set(data.turn, data.awaitingCharge);
+    }
     const pendingTurns = new Set(options.records.filter((r) => r.kind === RUNNER_RECORDS.request).flatMap((r, i) => {
-      const data = (r.data ?? {}) as { pending?: unknown; hold?: unknown; owed?: unknown };
+      const data = (r.data ?? {}) as { pending?: unknown; hold?: unknown; owed?: unknown; pendingEstimate?: unknown };
+      if (data.pendingEstimate === true) estimates.add(inherited[i]!);
       return data.pending === true && data.hold !== true && data.owed !== true ? [inherited[i]!] : [];
     }));
-    const pending = left.filter((t) => !read.openHolds.has(t) && !owed.includes(t) && pendingTurns.has(t) && (held.get(t) ?? 0) > 0);
+    const pending = left.filter((t) => !read.openHolds.has(t) && !owed.includes(t) && pendingTurns.has(t) && (estimates.has(t) || (held.get(t) ?? 0) > 0));
     // A request on a free model (its runner.request says `freeRequest`, or `localRequest` for a local one, as the run's cap
     // admitted it) an earlier process left open costs nothing whatever reached the provider: booked cut at a known $0 and
     // marked `free`, as this process books its own (bookRequest's free), never unknown. Any other keeps the rule below.
@@ -1012,11 +1024,17 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       }
     }
     if (pending.length) {
-      await book(pending.map((turn) => ({ kind: RUNNER_RECORDS.turn, data: { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD } })));
+      await book(pending.map((turn) => {
+        const receipt = receipts.get(turn);
+        const data: SessionRecord["data"] = estimates.has(turn)
+          ? { turn, usd: null, ...(receipt ? { awaitingCharge: receipt } : {}) }
+          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD };
+        return { kind: RUNNER_RECORDS.turn, data };
+      }));
       for (const turn of pending) {
         answered.add(turn);
         const hosted = hosts.get(turn);
-        emit({ type: "request_end", turn, usage: { input: 0, output: 0, cacheRead: 0, usd: held.get(turn)!, estimated: true }, ...(hosted === undefined ? {} : { host: hosted }) });
+        emit({ type: "request_end", turn, usage: { input: 0, output: 0, cacheRead: 0, usd: estimates.has(turn) ? null : held.get(turn)!, estimated: true }, ...(hosted === undefined ? {} : { host: hosted }) });
       }
     }
     // A cut request whose response had begun carries the ids it gave: the provider saw it, under them. One with none may
@@ -1028,7 +1046,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // One billed to a person's plan (its runner.request's `plan`) costs the run $0 however it ended: booked cut at $0,
     // marked as the plan's (`billing`), a known figure, never an unknown that blanks the run's cost.
     // Each request left open is in exactly one class, taken in this order: given back (an open hold-only step), owed (its
-    // figure settled at admission), pending (at its hold, PENDING_AT_HOLD), free (`freeRequest`: a known $0, `free`), then `numbers`, where a plan request books $0
+    // figure settled at admission), pending (price or unknown), free (`freeRequest`: a known $0, `free`), then `numbers`, where a plan request books $0
     // billing "plan" and any other at its hold (`atMost`) or unknown. A request is never both free and plan: the cap marks
     // a plan request `plan` before it looks at free, and freeModel refuses a plan model, so no plan request is admitted
     // `freeRequest`.
@@ -1093,8 +1111,45 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     const holds = open.filter((flight) => !flight.stays).map((flight) => flight.holdUsd! * rate(flight.turn));
     return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
   };
+  // Claims fence writers. Within a claim, serialize two collectors of the same receipt
+  // and read the durable answer before changing the running totals.
+  let reporting = Promise.resolve();
+  const amend: AmendCharge = (key, price) => {
+    const report = reporting.then(async () => {
+      const records = reportedTurns(await writer.read());
+      for (const record of records) {
+        if (record.kind !== RUNNER_RECORDS.turn) continue;
+        const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | null;
+        if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
+        const turn = data.turn;
+        if (!paidTurns.has(turn) || data.usd !== null) return;
+        const previous = held.get(turn);
+        // The rate calculation may be a callback across the runner channel.
+        const amount = await price(data.awaitingCharge.unitUsd);
+        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
+        if (!report) return;
+        const { usd } = report;
+        const update = { kind: "runner.charge", data: { turn, key, ...report } };
+        await append([update]);
+        if (previous === undefined) {
+          // An uncapped step may have no hold. Re-read its previously unknown total.
+          const settled = [...records, update];
+          spentUsd = sessionSpendOf(settled).chargedUsd;
+          if (rateOf) capSpentUsd = sessionSpendOf(ratedRecords(settled, rateOf, options.servedBy)).chargedUsd;
+        } else {
+          if (spentUsd !== null) spentUsd += usd - previous;
+          if (capSpentUsd !== null) capSpentUsd += (usd - previous) * rateFor(turn);
+        }
+        await writer.sync();
+        return usd;
+      }
+    });
+    reporting = report.then(() => {}, () => {});
+    return report;
+  };
   return {
     models,
+    amend,
     requestReady: (turn) => { pending.delete(turn); },
     withdrawRequest,
     async withdrawPending() {

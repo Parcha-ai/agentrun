@@ -15,7 +15,8 @@ import type { BoxOffer } from "./place-offers.js";
 import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
-import { capAloneKeepsOut, DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import type { LeftOut } from "./default-tools.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
@@ -46,8 +47,10 @@ export type RevisionShape =
  *  `short`: a save's cap below what its model needs for one more step and an answer, a warning alone (cap-short.ts).
  *  `model`: an agentic revision's model is the blocker (no key for it, its harness refusing it or unavailable here for
  *  want of a model key alone, no price under a cap): a held run's create defers it to the run's start (server.ts
- *  runnable, computer-held.ts). */
-export type Blocker = InputIssue & { host: boolean; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
+ *  runnable, computer-held.ts). `leftOut`: a tool the revision names that its run starts without, and why, never a
+ *  refusal of its start: the run's tools_left_out says it (an agent's: its run has no such tool; a workflow's model nodes':
+ *  each call of it answers why it does not run here). A save warns of it, with or without a default cap. */
+export type Blocker = InputIssue & { host: boolean; leftOut?: LeftOut; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
 
 /**
  * The model `harness` runs an agentic revision on here: `ref`, its own `provider/model-id`, or with none this host's
@@ -122,23 +125,37 @@ export function harnessDrops(env: NodeJS.ProcessEnv, harness: string | undefined
  *  which can't mount Archil; `asker`, whose shape that refusal is in (a template package's apply names agent.md's
  *  `computer`). `capUsd`: a save's cap (with `capped`), whose shortfall for one more step and an answer is a warning of
  *  its own (`short`, cap-short.ts); a run's check never names one. */
-export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, mcpUrl, mcpPinned = false, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness, pane = false }: { capped?: boolean; capUsd?: number; pane?: boolean; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; mcpUrl?: (server: string) => string | undefined; mcpPinned?: boolean; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
+export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, mcpUrl, mcpPinned = false, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; mcpUrl?: (server: string) => string | undefined; mcpPinned?: boolean; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
-  /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
-   *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. Nor is an agent's
-   *  tool its cap alone keeps out (capAloneKeepsOut): its run starts with the tool left out, saying why
-   *  (default-tools.ts capLeftOut), as a default is. A pane's start leaves nothing out (runs-over-store.ts: no default
-   *  tools, and its CLI is offered the server's web tools whatever it grants), so for a pane (`pane`) it still refuses. */
-  const unavailable = (field: string, tools: readonly string[], tool: string) => {
+  /** A web tool or the browser its run would resolve unavailable (tool-plane.ts), never another provider in its place:
+   *  a warning at save. One set to deny is not: its run starts, and the gate refuses each call. `leftOut` holds why alone,
+   *  for its caller to say whose tool it is (named, nodeTool): a run starts without it. planeFor never resolves settings
+   *  that could not be read (SETTINGS_NOT_READ): only a claim does (claimPlane), where the capability runs nothing; a
+   *  start over a row that does not read takes every default (tool-settings-store.ts). */
+  const unavailable = (field: string, tools: readonly string[], tool: string): Blocker | undefined => {
     const tooling = { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) };
     const resolved = planeFor(env, tooling, settings, { capped })[tool as Pickable];
-    if (capped && !pane && revision.kind === "agentic" && capAloneKeepsOut(env, tooling, settings, tool as Pickable) !== undefined) return;
-    if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}) });
+    if (!isUnavailable(resolved) || resolved === DENIED) return undefined;
+    const why = whyUnavailable(resolved);
+    return { field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${why}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}), leftOut: { tool, why } };
   };
-  /** A bound tool whose variables this host does not set: a warning at save, a 409 at a run. */
-  const unset = (field: string, tool: string) => {
+  /** A bound tool whose variables this host does not set: a warning at save; `leftOut` as unavailable's. */
+  const unset = (field: string, tool: string): Blocker | undefined => {
     const vars = missingEnv(toolOf(tool)!, env);
-    if (vars.length) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${needsWords(toolOf(tool), vars)}.`, host: true, missing: { tool, vars } });
+    if (!vars.length) return undefined;
+    const needs = needsWords(toolOf(tool), vars);
+    return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${needs}.`, host: true, missing: { tool, vars }, leftOut: { tool, why: `it needs ${needs}` } };
+  };
+  /** Whether `tool` is set to deny for this revision (its own settings over the server's): a tool that does not run here
+   *  but is denied is no pick its run leaves out, as unavailable's DENIED is not; its run keeps it and the gate refuses
+   *  each call, saying it is denied. */
+  const deniedTool = (tool: string) => permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "deny";
+  /** `blocker` of a tool this agent names, pushed: one whose run starts without the tool (`leftOut`) says so, in its
+   *  warning and in the run's tools_left_out; one set to deny is neither (deniedTool). */
+  const ownTool = (blocker: Blocker | undefined) => {
+    if (!blocker || (blocker.leftOut && deniedTool(blocker.leftOut.tool))) return;
+    const { leftOut } = blocker;
+    out.push(leftOut ? { ...blocker, message: `${blocker.message} A run starts without it.`, leftOut: { tool: leftOut.tool, why: `${leftOut.tool} is one of this agent's tools, and this run has none: ${leftOut.why}` } } : blocker);
   };
   const harness = revision.harness ?? DEFAULT_HARNESS;
   const allOffers = offers ?? (await harnessOffers(env));
@@ -267,7 +284,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     });
     if (dropped.length) return refused([...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its endpoints are refused too.`] : [])].join(" "));
     // After the harness's check: a pin carried with the key gone is still held to the harness it would run on.
-    if (isMonid && !env[MONID_KEY_ENV]?.trim()) return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded([MONID_KEY_ENV])}.`, host: true, missing: { tool, vars: [MONID_KEY_ENV] } };
+    // A run starts without it (ownTool: the only kind that gets here, a workflow's being refused above).
+    if (isMonid && !env[MONID_KEY_ENV]?.trim()) return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded([MONID_KEY_ENV])}.`, host: true, missing: { tool, vars: [MONID_KEY_ENV] }, leftOut: { tool, why: `it needs ${keyNeeded([MONID_KEY_ENV])}` } };
     if (!named) return undefined;
     const declared = listedTool?.inputSchema ? mcpHeaderProblem(listedTool.inputSchema) : undefined;
     if (declared) return refused(`The MCP server ${named.server}'s tool ${named.tool} declares a header it cannot send: ${declared}.`);
@@ -279,8 +297,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     if (!revision.instructions.trim()) out.push({ field: "definition.instructions", reason: "too_short", message: "definition.instructions is empty: an agentic revision needs instructions.", host: false });
     (revision.tools ?? []).forEach((tool, index) => {
       if (isCatalogName(tool)) {
-        const blocker = catalogGrant(`definition.tools[${index}]`, tool);
-        if (blocker) out.push(blocker);
+        ownTool(catalogGrant(`definition.tools[${index}]`, tool));
         return;
       }
       // Capabilities lists these two kinds with the server's tools, flagged (`meta`, `call_only`), and no agent names
@@ -300,12 +317,13 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
       // Another harness gets the host tools (host-tools.ts: the file tools, ask_person, web_fetch and web_search) and the
       // browser (tool-list.ts adapterBinds): any other tool this host binds for an agent (subagent) is pi's here and
       // refuses the run, never runs without it. pdf_pages and llm are call-only, refused above.
-      else if (onAdapter(env, harness) && !adapterBinds(tool)) out.push({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: `${tool} runs on pi here; on ${harness} it is not bound yet.`, host: true, tool });
+      // Its run starts without it (ownTool).
+      else if (onAdapter(env, harness) && !adapterBinds(tool)) ownTool({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: `${tool} runs on pi here; on ${harness} it is not bound yet.`, host: true, tool, leftOut: { tool, why: `${tool} runs on pi here; on ${harness} it is not bound yet` } });
       else {
-        unset(`definition.tools[${index}]`, tool);
+        ownTool(unset(`definition.tools[${index}]`, tool));
         // The browser of an agent whose computer is a browser is that computer (tools.ts browserComputer), on the keys
         // saved for it in Settings → Computers and checked as its readiness above: the tool plane's vendor is not asked.
-        if (!(tool === "browser" && browserComputer)) unavailable(`definition.tools[${index}]`, revision.tools ?? [], tool);
+        if (!(tool === "browser" && browserComputer)) ownTool(unavailable(`definition.tools[${index}]`, revision.tools ?? [], tool));
       }
     });
     // The model is chosen for `modelHarness` where the run's model is another harness's (a Codex pane on an agent of
@@ -386,9 +404,28 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     else if (permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "ask") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's call node calls ${tool}, which is set to ask, and a workflow's call node can't wait for an approval: set it to allow for this agent.`, host: true, asks: tool });
     else if (permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "deny") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's call node calls ${tool}, which is set to deny ${denyPlace(permissionFrom(tool, settings as never, (revision.toolSettings ?? {}) as never).from)}.`, host: true, denied: tool });
   }
+  // A tool that does not run here, by the nodes the definition has (never the path a run takes): one a call node calls
+  // refuses the run, naming that node, since a call's result is the next node's input and an error is no input; one only
+  // model nodes take is left out (nodeTool), and each call of it from them answers why it does not run here.
+  const labelsOf = (tool: string, call: boolean) => nodes.filter((node) => (call ? node.node === "call" && node.via === "tool" && node.tool === tool : node.node !== "call" && Array.isArray(node.tools) && node.tools.includes(tool))).map((node) => String(node.label));
+  const nodesWords = (labels: readonly string[]) => `${labels.length === 1 ? "node" : "nodes"} ${labels.join(", ")}`;
+  /** `blocker` of a tool of this workflow's nodes, pushed: refusing where a call node calls it, else left out. */
+  const nodeTool = (blocker: Blocker | undefined, tool: string) => {
+    if (!blocker) return;
+    const { leftOut, ...refusing } = blocker;
+    const calls = labelsOf(tool, true);
+    const why = leftOut?.why;
+    if (why === undefined) out.push(blocker);
+    else if (calls.length) out.push({ ...refusing, message: `This workflow's call ${nodesWords(calls)} ${calls.length === 1 ? "calls" : "call"} ${tool}, which does not run here on ${harness}: ${why}. A call's result is the next node's input, so the run does not start.` });
+    else {
+      const labels = labelsOf(tool, false);
+      const models = nodesWords(labels);
+      out.push({ ...blocker, message: `${blocker.message} A run starts, and when ${models} ${labels.length === 1 ? "calls" : "call"} it, the call answers that it does not run here.`, leftOut: { tool, why: `${tool} is a tool of this workflow's ${models}, and this run has none: ${why}` } });
+    }
+  };
   for (const tool of new Set([...named.nodes.filter((name) => allows(NODE_TOOLS, name)), ...named.calls.filter((name) => allows(CALL_TOOLS, name))])) {
-    unset("definition.workflow", tool);
-    unavailable("definition.workflow", granted, tool);
+    nodeTool(unset("definition.workflow", tool), tool);
+    nodeTool(unavailable("definition.workflow", granted, tool), tool);
   }
   const tiers = llmTiers(nodes, nodeTiers(nodes));
   for (const tier of tiers) {

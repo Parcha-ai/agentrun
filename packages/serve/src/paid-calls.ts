@@ -19,7 +19,7 @@
 // tool books without the ledger passed down to it.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context } from "@earendil-works/chord/context";
-import type { Refusal } from "@parcha/agentrun-kernel";
+import type { AmendCharge, AwaitingCharge, Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { type Charge, type Fee, PaidRefused, type Sent } from "@parcha/agentrun-web";
 import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
@@ -83,6 +83,8 @@ const refusedOf = (error: unknown, call: string, by: string): PaidCallRefused =>
 };
 /** The kernel cap's booking of a run's paid calls (RunTools), as a paid request uses it. */
 export type PaidBooking = {
+  amend?: AmendCharge;
+  rememberCharge?(id: string, receipt: AwaitingCharge): Promise<void>;
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
    *  whose requests in flight it is judged beside and never waits on. `reported`: it settles at the provider's own figure
@@ -94,10 +96,21 @@ export type PaidBooking = {
    *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
-  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
+  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
-  settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<unknown>;
+  settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
+/** The provider can charge above its admission hold. Keep that excess on the
+ *  original booking, including when a later poll settles the step. */
+export function trackOverage(paid: PaidBooking): PaidBooking {
+  return {
+    amend: async (key, price) => paid.amend?.(key, price),
+    rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
+    admit: (request) => paid.admit(request),
+    settle: (id, usd, options) => paid.settle(id, usd, { ...options, trackOverage: true }),
+  };
+}
+
 const ledgers = new AsyncLocalStorage<Ledger>();
 
 /** What a paid call whose hold the run's ledger could not keep tells the model: `name` was not sent, and why. */
@@ -162,7 +175,19 @@ export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}), ...(ledger.raises ? { raises: ledger.raises } : {}), ...(ledger.refused ? { refused: ledger.refused } : {}) };
+  const { paid, call, pause, raises, refused } = ledger;
+  return {
+    call,
+    ...(paid ? { paid: {
+      admit: (request) => paid.admit(request),
+      settle: (id, usd, options) => paid.settle(id, usd, options),
+      amend: async (key, price) => paid.amend?.(key, price),
+      rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
+    } } : {}),
+    ...(pause ? { pause } : {}),
+    ...(raises ? { raises } : {}),
+    ...(refused ? { refused } : {}),
+  };
 };
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a
@@ -211,11 +236,11 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  the agent's own refused for room pauses nothing, answers in unraisedRefusal's words, and is told to `refused` (the
  *  caller's, else the call's ledger's, Ledger.refused); an owed one pauses as ever. A
  *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
-    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
+    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
     // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
     // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
@@ -247,7 +272,8 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   // Left open by its call: its caller settles it (a pending step's, PaidBooking.settle with this id). A run that threw
   // answers no caller who could: settled here, at its hold.
   if (charge === LEFT_OPEN && fee.pending && !("thrown" in outcome)) return { ...outcome, open: id };
-  const landed = await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge === LEFT_OPEN ? null : charge)).then(() => true, () => false);
+  const awaitingCharge = charge === null && "result" in outcome ? fee.awaitingCharge?.(outcome.result) : undefined;
+  const landed = await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge === LEFT_OPEN ? null : charge, awaitingCharge ? { awaitingCharge } : undefined)).then(() => true, () => false);
   if ("thrown" in outcome) throw outcome.thrown;
   return landed ? outcome : { ...outcome, unsettled: true as const };
 }

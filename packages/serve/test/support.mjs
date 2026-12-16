@@ -778,6 +778,10 @@ export async function answered(call, status) {
   return answer;
 }
 
+/** Tool settings that turn off the web tools every agentic run gets by default (default-tools.ts): for a test whose caps
+ *  or prompts are sized to a request without their schemas and the # Web section, or whose agent must lack them. */
+export const NO_WEB = Object.freeze({ web_search: { permission: "deny" }, web_fetch: { permission: "deny" } });
+
 export const agent = (id, extra = {}) => ({ definition: { id, version: 1, name: id, instructions: "Answer.", skills: [], tools: [], ...extra } });
 
 /** A workflow of one model node: `answer` extracts `{answer: number}` from the input's `question`. */
@@ -924,6 +928,31 @@ export async function startRun(api, id, content, extra = {}, skills) {
   assert.equal((await api("POST", "/agents", { ...agent(id, extra), ...(skills ? { skills } : {}) })).status, 201);
   const run = await api("POST", `/agents/${id}/runs`, { input: { content } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
+  return run.body;
+}
+
+/** The words a run's launch gives for a web_search picked on Parallel with no Parallel key here, after its lead-in. */
+export const PARALLEL_KEYLESS = "parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)";
+
+/** A run of agent `name` started though its tool `tool` cannot run here: 202, its launch's tools_left_out names `tool`
+ *  and says why (`why`, the words after the agent's lead-in: text, or a pattern), and `tool` is not among the run's tools.
+ *  The run is cancelled at once. Returns the start's answer. */
+export async function startedWithout(api, store, name, tool, why, body = { input: { content: "hi" } }) {
+  const { runRevision } = await import("../dist/default-tools.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  const run = await api("POST", `/agents/${name}/runs`, body);
+  assert.equal(run.status, 202, `${name}: a run starts without ${tool}: ${JSON.stringify(run.body)}`);
+  const { body: launch } = await store.runs.launch(run.body.run_id);
+  await api("POST", `/runs/${run.body.run_id}/cancel`, {});
+  const out = (launch.tools_left_out ?? []).find((one) => one.tool === tool);
+  assert.ok(out, `${name}: the launch says ${tool} is left out: ${JSON.stringify(launch.tools_left_out)}`);
+  const lead = `${tool} is one of this agent's tools, and this run has none: `;
+  assert.ok(out.why.startsWith(lead), out.why);
+  if (typeof why === "string") assert.equal(out.why.slice(lead.length), why);
+  else assert.match(out.why.slice(lead.length), why);
+  const { definition } = (await api("GET", `/agents/${name}`)).body;
+  const tools = runRevision({ body: { tools: definition.tools } }, readLaunchBody(launch)).body.tools;
+  assert.ok(definition.tools.includes(tool) && !tools.includes(tool), `${name}: ${tool} is not among the run's tools: ${JSON.stringify(tools)}`);
   return run.body;
 }
 

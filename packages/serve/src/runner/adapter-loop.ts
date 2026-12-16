@@ -18,10 +18,10 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type ApprovalPrice, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
@@ -35,10 +35,12 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createApprovalReads } from "./loop/approval-reads.js";
+import { createApprovalAnswers } from "./loop/approval-answers.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
 import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_REQUEST, continueRan, continueWritten, continued, outputRetried, outputRetryWritten } from "./loop/turn-replay.js";
+import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
@@ -74,10 +76,10 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
 import { createReleaseWindow } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
-import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
+import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
@@ -153,9 +155,6 @@ export type RaiseCheck =
  *  learned workflow's MCP actions; `because`, why a call its setting allows asks anyway, its ask's own field and never
  *  one of the call's arguments), or refuse it (with the words the model reads, or generic ones). */
 export type GateAnswer = "allow" | "ask" | "deny" | { readonly deny: string } | { readonly ask: Readonly<Record<string, unknown>>; readonly because?: string };
-
-/** A call put to a person: its card's input, and the gate's reason when a call its setting allows asks anyway. */
-type AskedCall = PreIntentCall & { readonly because?: string };
 
 /** An asked call's card: the gate's own fields (`shown`) first, so a card cut at its preview's bound (ARGS_PREVIEW_BYTES)
  *  still names them whatever the input's size, then the call's input, which the model wrote, without any field of
@@ -668,408 +667,6 @@ function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
 /** A host check's refusal as the cap's rule reads it (AdapterRunSpec.cap.park). */
 const refusalOf = (refusal: Refusal) => ({ message: refusal.refuse, forGood: refusal.forGood ?? true, ...(refusal.figures ? { figures: refusal.figures } : {}) });
 
-/** The run's visible record, as the loop keeps it for a harness whose own records are resume log only (record: "loop"):
- *  the KINDS entries the one reader reads, on the run's root conversation, each its own commit through the run's Harness
- *  (so the claim fences it like every journal write). */
-interface CliRecord {
-  /** The adapter's event: text accumulates; a call's start and the turn's end write what was said so far. */
-  onEvent(event: Parameters<PiSessionIO["onEvent"]>[0]): void;
-  /** What the model said since the last boundary, written now. */
-  flushText(): Promise<void>;
-  /** The same, only when there is text to show (a whitespace-only gap between two requests stays with what follows). */
-  flushSaid(): Promise<void>;
-  /** The person's input, written once for the run (a resumed claim that finds it writes it again never). */
-  person(text: string, opens?: boolean): Promise<void>;
-  /** The first input when someone other than the person wrote it (a trigger's): the host's input entry with its origin, as
-   *  pi's steer writes one, once for the run like the person's. Both open a turn (KINDS.turnStart) unless `opens` is false:
-   *  an input a stopped run's follow-up carries into its one request, which is the follow-up's turn. */
-  input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
-  /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string): Promise<void>;
-  /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
-   *  before it is written now, and what the harness says from here to the turn's end is no model's
-   *  (Claude Code writes the proxy's 400 as an assistant message), so it is never written. The turn's end carries `stop`. */
-  refusedRequest(stop: TurnStop): Promise<void>;
-  /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
-  openTurn(): boolean;
-  /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
-   *  input entry with its origin when someone other than the person wrote it, carrying the request id, once per request
-   *  id (a claim taken over after it was written writes none). Its commit is the one the follow-up's command row is taken
-   *  in, as pi's submission is. */
-  followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
-  /** A message the run took after its first input (one a CLI harness could not take mid-turn, sent as a turn of its own
-   *  once the turn in flight ended): the person's message, or, with `origin`, the host's input entry naming who wrote it.
-   *  Written every time, never once for the run as the first input is. */
-  message(text: string, origin?: MessageOrigin): Promise<void>;
-  /** A message steered into the turn in flight, once the model took it (its adapter's message_taken): the person's steer
-   *  entry, or, with `origin`, the host's input entry naming who wrote it, carrying the request id, once per request id. Its
-   *  commit is the one the steer's command row is taken in. It opens a turn on the record only when none is open (a steer
-   *  placed as the turn ended, which its adapter sent as the next turn). */
-  steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
-  /** A message taken mid-turn is about to be sent as a turn of its own (sendAfterTurn): its intent mark (KINDS
-   *  messageSending, by its command row's id), in its own commit, for the flush before the send. A row that already has
-   *  one was sent by a runner lost before its row was taken, so this send is a second turn the model may read twice: a
-   *  phase row says so (MESSAGE_SENT_AGAIN), and this gives true. */
-  sending(commandId: number): Promise<boolean>;
-  /** A call's start, before it runs (once per call id). A call parked at its gate (park) gets its sent mark here instead,
-   *  committed before the send: only a parked call with that mark may have been sent. `nests`: a tool that only nests
-   *  calls (tools_call, codemode), whose start a crash leaves open, since it runs again whole. */
-  start(callId: string, tool: string, input: unknown, replaySafe: boolean, nests?: true): Promise<void>;
-  /** A call its tool bridge's gate asks about: its start, marked parked (nothing sent until start() writes its sent mark),
-   *  so it shows on the record while it waits (once per call id). */
-  park(callId: string, tool: string, input: unknown, replaySafe: boolean): Promise<void>;
-  /** A call its tool bridge's gate refused (a deny set, no one to approve, or a person's deny of its ask): its start and
-   *  its end, refused in the gate's words, in one commit, as pi writes a refused call and its error result (once per call
-   *  id). The same entries a parked call refused ends with (park, then end refused), with no wait between. */
-  refused(callId: string, tool: string, input: unknown, replaySafe: boolean, words: string): Promise<void>;
-  /** The call `callId` runs inside the harness's own call `parent` (SessionIO.ownCalls.nestedIn): its start, written after
-   *  this, names it (CallStartData.parent). */
-  nestedIn(callId: string, parent: string): void;
-  /** The calls parked at their gate and never sent, still with no end: what a stop withdraws on the record. */
-  unsentParked(): string[];
-  /** The calls started with no end, an unsent park aside (the stop refuses those): what a run's end closes, interrupted,
-   *  a call that only nests calls (its start marked `nests`: Codex's `exec`) after the rows of the calls it made. None on
-   *  a record whose harness says each call's end itself (`endsItsCalls`). */
-  openCalls(): string[];
-  /** An end written elsewhere in a commit of the loop's own (the stop's withdrawal, in its end's commit): kept as this
-   *  record's. */
-  noteEnd(callId: string, status: CallStatus, output?: string): void;
-  /** The end the record holds for a call, if any: a call issued again under its id is answered from it, never run. */
-  endOf(callId: string): { status: CallStatus; output?: string } | undefined;
-  /** A started call's end (once). */
-  end(callId: string, status: CallStatus, output?: string): Promise<void>;
-  /** The end-of-run turn starts: what the model says from now on is that turn's answer, never a message on the record;
-   *  and its prompt is written now (once per `requestId`), so the run reads as looking back while the turn runs
-   *  (end-of-run.ts reflectRanges), as a pi run's placed input does. */
-  answering(requestId: string, prompt: string, keep?: EndOfRunKept): Promise<EndOfRunKept | undefined>;
-  /** What the end-of-run turn `requestId` kept as it was first asked (answering's `keep`), this claim's or an earlier one's. */
-  keptOf(requestId: string): EndOfRunKept | undefined;
-  /** Whether the session's last turn is an end-of-run turn with no submission: its prompt the last turn the record opened
-   *  (no job turn, follow-up or message after it), sent on this claim or an earlier one and never seen to end (a crash or
-   *  a lost claim cut it). An older one a person stopped, with a turn of the job's after it, is not. */
-  lookingBack(): Promise<boolean>;
-  /** The end-of-run turn ended (`status`, its turn's): its prompt and answer as the submission `requestId` names, the same
-   *  record pi's adapter writes (done with its answer entry, or unanswered with why), written once. */
-  answered(requestId: string, prompt: string, status: string): Promise<void>;
-}
-
-/** The record on `root` of the run's Harness: what the journal holds already read once, and every call a crash or a
- *  fault left with a start and no end ended interrupted (the CLI never runs it again: its own resume says so). Each entry
- *  it writes carries when it was written (`at`, ms, from the loop's clock `now`), as pi's own entries carry their
- *  message's timestamp: the Timeline dates its rows by them. `endsItsCalls`: a harness that says each call's end itself
- *  (pi, of the calls its tools nest: it reruns a replay-safe one a crash cut), so none is ended interrupted here.
- *  `rerunsSafe`: a CLI whose resume runs a replay-safe call a crash or a lapse cut again (its facts do not say
- *  rerunsStarted false: resumeUnstartedCalls), so that call's end is its run's, never interrupted here. */
-async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false): Promise<CliRecord> {
-  const root = await harness.root(context);
-  const append = async (kind: string, data: CallStartData | CallEndData | MessageData): Promise<void> => {
-    await harness.commit((tx) => tx.appendEntry(root.id, { kind, data: { ...data, at: now() } as unknown as JsonValue }), context);
-  };
-  /** A message that starts a turn: its entry and the turn's start (KINDS.turnStart), one commit, so the turn is open from
-   *  the commit that holds its message. `entry` is the whole message entry when it is the host's input (with its origin). */
-  const startsTurn = async (message: { kind: string; data: CallStartData | CallEndData | MessageData } | { entry: Record<string, unknown> }): Promise<void> => {
-    await harness.commit(async (tx) => {
-      await tx.appendEntry(root.id, ("entry" in message ? message.entry : { kind: message.kind, data: { ...message.data, at: now() } as unknown as JsonValue }) as never);
-      await tx.appendEntry(root.id, { kind: KINDS.turnStart, data: { at: now() } as unknown as JsonValue });
-    }, context);
-    turnsOpen += 1;
-    lastAsked = undefined;
-  };
-  // Each call started on the record: whether it has its end; and each end, by call id.
-  const started = new Map<string, boolean>();
-  const ends = new Map<string, { status: CallStatus; output?: string }>();
-  // A call parked at its gate (its start marked parked) and its sent mark: one parked and never marked never left, so it
-  // is never ended interrupted; it waits for its answer, which ends it (run once, refused, or withdrawn).
-  const parked = new Set<string>();
-  const sent = new Set<string>();
-  // A call of a tool that only nests calls (its start marked `nests`): never ended interrupted at a record's open, as it
-  // runs again whole; only the run's end ends it (openCalls).
-  const nesting = new Set<string>();
-  // A replay-safe call (its start marked replaySafe), on a CLI that reruns one (rerunsSafe): never ended interrupted at a
-  // record's open either. Its kernel effect, cut before its end, was released to run again (kernel.retry), and the CLI's
-  // resume runs it again through its tool bridge (resumeUnstartedCalls), so its end is that run's; one never run again
-  // is ended by the run's end (openCalls).
-  const safe = new Set<string>();
-  // The calls still open: no end, and not parked unsent. None for a harness that says each call's end (endsItsCalls).
-  const openNow = (): string[] => (endsItsCalls ? [] : [...started].filter(([callId, ended]) => !ended && !(parked.has(callId) && !sent.has(callId))).map(([callId]) => callId));
-  // The call of the harness's own each call runs inside (nestedIn), named on the call's start.
-  const parents = new Map<string, string>();
-  const parentOf = (callId: string): { parent: string } | Record<string, never> => {
-    const parent = parents.get(callId);
-    return parent === undefined ? {} : { parent };
-  };
-  // The command rows a message was about to be sent for (their intent marks): one sent again is a retry.
-  const sending = new Set<number>();
-  let personWritten = false;
-  // The turns the record opened (KINDS.turnStart) and has not ended (KINDS.turnEnd): what the journal says on open, then kept.
-  let turnsOpen = 0;
-  // The request ids of the follow-ups written (followUp): each is written once.
-  const followUps = new Set<string>();
-  // Each end-of-run turn's prompt the record wrote as it asked the turn, by its request id: a turn asked again (a later
-  // claim, after a crash in the turn) reuses it, never writes a second. And what each kept as it was first asked.
-  const askedAt = new Map<string, EntryId>();
-  const askedKept = new Map<string, EndOfRunKept>();
-  // The end-of-run turn asked last, while no turn of the job's (its input, a message, a follow-up) opened after it.
-  let lastAsked: string | undefined;
-  for (const entry of await entriesOf(journal, root.id, context)) {
-    const data = (entry.data ?? {}) as { callId?: unknown; role?: unknown; status?: CallStatus; output?: unknown; parked?: unknown; nests?: unknown; replaySafe?: unknown; requestId?: unknown; commandId?: unknown };
-    if (entry.kind === KINDS.messageSending && typeof data.commandId === "number") sending.add(data.commandId);
-    lastAsked = replayCliAsk(entry, askedAt, askedKept, lastAsked);
-    if (entry.kind === KINDS.callEnd && typeof data.callId === "string") ends.set(data.callId, { status: data.status ?? "done", ...(typeof data.output === "string" ? { output: data.output } : {}) });
-    if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.parked === true) parked.add(data.callId);
-    if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.nests === true) nesting.add(data.callId);
-    if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.replaySafe === true) safe.add(data.callId);
-    if (entry.kind === KINDS.callSent && typeof data.callId === "string") sent.add(data.callId);
-    if (entry.kind === KINDS.callStart && typeof data.callId === "string") started.set(data.callId, started.get(data.callId) ?? false);
-    else if (entry.kind === KINDS.callEnd && typeof data.callId === "string") started.set(data.callId, true);
-    else if ((entry.kind === KINDS.message && data.role === "person") || entry.kind === KINDS.input) personWritten = true;
-    if (entry.kind === KINDS.turnStart) turnsOpen += 1;
-    else if (entry.kind === KINDS.turnEnd && turnsOpen > 0) turnsOpen -= 1;
-    if ((entry.kind === KINDS.message || entry.kind === KINDS.input) && typeof data.requestId === "string") followUps.add(data.requestId);
-  }
-  for (const callId of openNow()) {
-    if (nesting.has(callId) || (rerunsSafe && safe.has(callId))) continue;
-    await append(KINDS.callEnd, { callId, status: "interrupted" });
-    started.set(callId, true);
-    ends.set(callId, { status: "interrupted" });
-  }
-  let text = "";
-  /** The host refused a request of the model's in this turn (refusedRequest): the turn's stop. A refusal parks the run or
-   *  ends it, so none of the turn's requests is admitted after it. */
-  let stopped: TurnStop | undefined;
-  /** A model message was written at a request's start (flushSaid) and no other flush has come since. */
-  let flushedAtRequest = false;
-  /** The end-of-run turn's answer while that turn runs (answering), else undefined: its last message, as pi's answer is,
-   *  the text since the turn's last message boundary. */
-  let answer: string | undefined;
-  /** A message boundary (text_end, a call) came in the end-of-run turn: its next text starts the answer anew. A partial
-   *  stream the CLI asked again for whole is never read with the whole answer after it. */
-  let answerCut = false;
-  /** Whether the turn in flight was cut at its model's output limit (its turn_end's stop reason "length"): kept on the
-   *  turn's end (TurnRecordData.cut), where a turn that said nothing has no model message to carry it. */
-  let turnCut = false;
-  /** What the turn in flight's cut said of itself (its turn_end's outputTokens and capCut), kept on the turn's end beside the
-   *  cut: a turn cut before it said anything has no model message to carry them, and its cut may be the cap's. */
-  let turnCutSaid: { outputTokens?: number; capCut?: { capUsd: number; raiseToUsd: number } } = {};
-  // One write at a time, in the order they were asked for, a failed one never stopping the next.
-  let chain: Promise<void> = Promise.resolve();
-  const inTurn = (work: () => Promise<void>): Promise<void> => (chain = chain.then(work, work));
-  /** What was said since the last boundary as a model message; at a turn's end, with the cut its adapter reported. */
-  const flushText = (cut?: { stopReason?: "length"; outputTokens?: number; capCut?: { capUsd: number; raiseToUsd: number } }, atRequest = false) => {
-    // Taken at the boundary, not when its write's turn comes: text said after it is the next message's.
-    const said = text;
-    text = "";
-    return inTurn(async () => {
-      if (said === "") return;
-      // Whitespace after a message flushed at the request before it joined that message's row, as the turn's text up to its
-      // call always has: it is no message of its own.
-      const joined = flushedAtRequest && said.trim() === "";
-      flushedAtRequest = atRequest;
-      if (joined) return;
-      const length = cut?.stopReason === "length" ? { stopReason: "length" as const, ...(cut.outputTokens === undefined ? {} : { outputTokens: cut.outputTokens }), ...(cut.capCut === undefined ? {} : { capCut: { capUsd: cut.capCut.capUsd, raiseToUsd: cut.capCut.raiseToUsd } }) } : {};
-      await append(KINDS.message, { role: "model", text: said, ...length });
-    });
-  };
-  return {
-    onEvent(event) {
-      if (event.type === "text") {
-        if (answer === undefined) {
-          if (stopped === undefined) text += event.delta;
-        }
-        else {
-          if (answerCut) answer = "";
-          answerCut = false;
-          answer += event.delta;
-        }
-      } else if (event.type === "tool_start" || event.type === "text_end") {
-        if (answer !== undefined) answerCut = true;
-        void flushText().catch(() => undefined);
-      }
-      else if (event.type === "turn_end") {
-        turnCut = event.stopReason === "length";
-        turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: { capUsd: event.capCut.capUsd, raiseToUsd: event.capCut.raiseToUsd } }) } : {};
-        void flushText(event).catch(() => undefined);
-      }
-      else if (event.type === "notice") {
-        // The adapter's own words (the ACP mirror past its budget): a phase row after what the model said before it.
-        void flushText().catch(() => undefined);
-        void inTurn(async () => {
-          await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: event.text, at: now() } as unknown as JsonValue }), context);
-        }).catch(() => undefined);
-      }
-    },
-    flushText,
-    flushSaid: () => (answer === undefined && text.trim() !== "" ? flushText(undefined, true) : Promise.resolve()),
-    refusedRequest: (stop) => {
-      // What was said is taken now (flushText reads it at once), so the harness's words after this are never in it.
-      const said = flushText();
-      stopped = stop;
-      return said.catch(() => undefined);
-    },
-    person: (input, opens = true) =>
-      inTurn(async () => {
-        if (personWritten) return;
-        if (opens) await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
-        else await append(KINDS.message, { role: "person", text: input });
-        lastAsked = undefined;
-        personWritten = true;
-      }),
-    input: (input, origin, opens = true) =>
-      inTurn(async () => {
-        if (personWritten) return;
-        const entry = { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] };
-        if (opens) await startsTurn({ entry });
-        else await harness.commit((tx) => tx.appendEntry(root.id, entry as never), context);
-        lastAsked = undefined;
-        personWritten = true;
-      }),
-    followUp: (input, requestId, origin) =>
-      inTurn(async () => {
-        if (followUps.has(requestId)) return;
-        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, requestId } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
-        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, requestId } as MessageData });
-        followUps.add(requestId);
-        personWritten = true;
-      }),
-    steered: (input, requestId, origin) =>
-      inTurn(async () => {
-        if (followUps.has(requestId)) return;
-        const entry = origin
-          ? { entry: { kind: KINDS.input, data: { origin, requestId, at: now() } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } }
-          : { kind: KINDS.message, data: { role: "steer", text: input, requestId } as MessageData };
-        if (turnsOpen === 0) await startsTurn(entry);
-        else if ("entry" in entry) await harness.commit((tx) => tx.appendEntry(root.id, entry.entry as never), context);
-        else await append(entry.kind, entry.data);
-        followUps.add(requestId);
-      }),
-    message: (input, origin) =>
-      inTurn(async () => {
-        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
-        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
-      }),
-    turnEnded: (status, error) => {
-      // Taken now, as the turn ends: a request admitted after this is the next turn's.
-      const stop = stopped;
-      stopped = undefined;
-      const cut = turnCut;
-      const cutSaid = turnCutSaid;
-      turnCut = false;
-      turnCutSaid = {};
-      return inTurn(async () => {
-        if (turnsOpen === 0) return;
-        const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}) } as unknown as JsonValue }), context);
-        turnsOpen -= 1;
-      });
-    },
-    openTurn: () => turnsOpen > 0,
-    async sending(commandId) {
-      let again = false;
-      await inTurn(async () => {
-        again = sending.has(commandId);
-        if (again) await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: MESSAGE_SENT_AGAIN, at: now() } as unknown as JsonValue }), context);
-        else await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.messageSending, data: { commandId, at: now() } as unknown as JsonValue }), context);
-        sending.add(commandId);
-      });
-      return again;
-    },
-    async start(callId, tool, input, replaySafe, nests) {
-      await flushText();
-      await inTurn(async () => {
-        if (started.has(callId)) {
-          // Parked at its gate and now sent: its mark first, in its own commit (the flush before the send makes it last).
-          if (parked.has(callId) && !sent.has(callId) && started.get(callId) === false) {
-            await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.callSent, data: { callId } as unknown as JsonValue }), context);
-            sent.add(callId);
-          }
-          return;
-        }
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, ...(nests ? { nests } : {}), ...parentOf(callId), ...(cwd ? { cwd } : {}) });
-        started.set(callId, false);
-        if (nests) nesting.add(callId);
-      });
-    },
-    async park(callId, tool, input, replaySafe) {
-      await flushText();
-      await inTurn(async () => {
-        if (started.has(callId)) return;
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, parked: true, ...parentOf(callId), ...(cwd ? { cwd } : {}) });
-        started.set(callId, false);
-        parked.add(callId);
-      });
-    },
-    async refused(callId, tool, input, replaySafe, words) {
-      await flushText();
-      await inTurn(async () => {
-        if (started.get(callId) === true) return;
-        const at = now();
-        const start: CallStartData = { callId, tool, input, replaySafe, ...parentOf(callId), at };
-        const end: CallEndData = { callId, status: "refused", output: words, at };
-        await harness.commit(async (tx) => {
-          if (!started.has(callId)) await tx.appendEntry(root.id, { kind: KINDS.callStart, data: start as unknown as JsonValue });
-          await tx.appendEntry(root.id, { kind: KINDS.callEnd, data: end as unknown as JsonValue });
-        }, context);
-        started.set(callId, true);
-        ends.set(callId, { status: "refused", output: words });
-      });
-    },
-    nestedIn: (callId, parent) => void parents.set(callId, parent),
-    unsentParked: () => [...parked].filter((callId) => !sent.has(callId) && started.get(callId) === false),
-    openCalls: () => openNow().sort((a, b) => Number(nesting.has(a)) - Number(nesting.has(b))),
-    noteEnd(callId, status, output) {
-      started.set(callId, true);
-      ends.set(callId, { status, ...(output === undefined ? {} : { output }) });
-    },
-    endOf: (callId) => ends.get(callId),
-    end: (callId, status, output) =>
-      inTurn(async () => {
-        if (started.get(callId) !== false) return;
-        await append(KINDS.callEnd, { callId, status, ...(output === undefined ? {} : { output }) });
-        started.set(callId, true);
-        ends.set(callId, { status, ...(output === undefined ? {} : { output }) });
-      }),
-    answering: async (requestId, prompt, keep) => {
-      answer = "";
-      answerCut = false;
-      await inTurn(async () => {
-        if (askedAt.has(requestId)) return;
-        await harness.commit(async (tx) => {
-          if (await tx.submissionByRequest(root.id, requestId)) return;
-          // What the step keeps as the turn is first asked, with its prompt: durable before the turn's first request leaves
-          // (that request's flush), so a later claim that asks the turn again reads the first ask's, never its own.
-          const asked = await tx.appendEntry(root.id, { kind: KINDS.endOfRunTurn, data: { role: "person", text: prompt, requestId, ...(keep ? { kept: keep } : {}) }, model: [{ role: "user", content: prompt, timestamp: now() }] as never });
-          askedAt.set(requestId, asked.id);
-          lastAsked = requestId;
-          if (keep) askedKept.set(requestId, keep);
-        }, context);
-      });
-      return askedKept.get(requestId);
-    },
-    keptOf: (requestId) => askedKept.get(requestId),
-    async lookingBack() {
-      const requestId = lastAsked;
-      return requestId !== undefined && !(await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
-    },
-    answered: (requestId, prompt, status) =>
-      inTurn(async () => {
-        const said = answer ?? "";
-        answer = undefined;
-        await harness.commit(async (tx) => {
-          if (await tx.submissionByRequest(root.id, requestId)) return;
-          // The prompt answering wrote as the turn was asked, else written now.
-          const written = askedAt.get(requestId);
-          const asked = written !== undefined ? { id: written } : await tx.appendEntry(root.id, { kind: KINDS.endOfRunTurn, data: { role: "person", text: prompt, requestId }, model: [{ role: "user", content: prompt, timestamp: now() }] as never });
-          if (status !== "completed") {
-            await tx.createSubmission({ type: "input", conversationId: root.id, requestId, status: "unanswered", entry: asked.id, reason: `the end-of-run turn ended ${status}` });
-            return;
-          }
-          const answered = await tx.appendEntry(root.id, { kind: KINDS.endOfRunTurn, data: { role: "model", text: said }, model: [{ role: "assistant", content: [{ type: "text", text: said }], timestamp: now() }] as never });
-          await tx.createSubmission({ type: "input", conversationId: root.id, requestId, status: "done", entry: asked.id, answer: answered.id });
-        }, context);
-      }),
-  };
-}
-
 /** Loops for runs on the adapter contract: `spec(claim, run)` gives each Session what it runs. */
 export function createAdapterLoop(spec: (claim: Claim, run: AdapterRun) => AdapterRunSpec | Promise<AdapterRunSpec>, options: AdapterLoopOptions = {}): LoopFactory {
   return (deps) => adapterLoop(spec, options, deps);
@@ -1356,9 +953,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  too, and the timeline says so once a pass (connectedLaterWords). */
   let phaseNow: ((summary: string) => void) | undefined;
   let leftForNextTurn = false;
-  /** The calls of this run a person was asked about (their ask in the journal, on this claim or read on a resume), set as
-   *  the ask is read: one of them the gate lets through was let through by a person's answer. */
-  const askedCalls = new Set<string>();
+  const { askedCalls, answerOf, allowedBySetting, deniedBySetting } = createApprovalAnswers({
+    inbox, inboxAnswer, isoNow, closeParkAdmission, claimPhase,
+    get harness() { return harness; },
+    get gate() { return gate; },
+    get context() { return context; },
+    get mcp() { return mcp.current; },
+    get delivery() { return deps.delivered; },
+    get delivered() { return delivered; },
+    get refusals() { return refusals; },
+    get reason() { return loopStop.snapshot.reason; },
+    set wakeInbox(wake: () => void) { wakeInbox = wake; },
+  });
 
   /** Marks the raise's follow-up the server's (MESSAGE_ORIGIN, timeline/origin.ts) before it is sent: its own commit, the
    *  input's user entry left as pi writes it (its submission, which a re-claim answers from, unchanged), so the Timeline
@@ -1912,6 +1518,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             capHeldUsd: (flying) => decisionsReady?.capHeldUsd(flying) ?? 0,
           },
           paid: {
+            rememberCharge: async (id, receipt) => (await paidOf()).rememberCharge?.(id, receipt),
+            amend: async (key, price) => {
+              const amount = await (await paidOf()).amend?.(key, price);
+              if (amount !== undefined) absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
+              return amount;
+            },
             admit: async (request) => {
               const admission = await (await paidOf()).admit(request);
               if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
@@ -2049,6 +1661,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const holds = new Map<string, number>();
         let overran = false;
         const paidUnder: PaidBooking = {
+          rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
+          amend: async (key, price) => {
+            const amount = await paid.amend?.(key, price);
+            if (amount !== undefined) {
+              const over = await overCap({ settled: true });
+              if (over) await stopRunWith(ledger.pause)(over);
+            }
+            return amount;
+          },
           admit: async (request) => {
             const admitted = await paid.admit({ ...request, under: spec.session.key });
             if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, request.holdUsd);
@@ -4016,104 +3637,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  alone. */
   function cardedOf(spec: AdapterRunSpec, tool: string): (callId: string, reasoned?: boolean) => Promise<boolean> {
     return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool));
-  }
-
-  /** An ask's answer: one in the journal stands; else the approve or deny the runner hands over on a resume; else ask and
-   *  park (the ask entry with the run parked, in one commit). The ask is main's approval card: the call's input, when it
-   *  was asked and its `price`; asked again on a resume, it is the same request. */
-  async function answerOf(call: AskedCall, price: ApprovalPrice | null, asked: string = call.tool, destructive = mcp.current?.effectOf(asked) === "destructive"): Promise<AnswerData | "park"> {
-    const [on, theGate] = [harness!, gate!];
-    const conversation = await on.root(context);
-    const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const first = findData<AskData>(entries, KINDS.ask, (data) => data.callId === call.callId);
-    if (first) askedCalls.add(call.callId);
-    const known = findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === call.callId);
-    if (known) return known;
-    // The ask names the call as the person is asked about it (`asked`: its settings key), so every reader of the ask (the
-    // run's pending approval, its approval row, an "always" answer pinned by it) has the one name main gives it.
-    // An MCP tool its run's pin marks destructive (ClaimMcp.effectOf), or a call whose allow covers one (`destructive`):
-    // its card asks a second confirm of an allow.
-    const ask: AskData = first ?? { callId: call.callId, tool: asked, args: call.args ?? null, ...(call.because !== undefined ? { because: call.because } : {}), requestedAt: isoNow(), price, ...(destructive ? { destructive: true as const } : {}) };
-    const parkLands = () => {
-      closeParkAdmission(theGate);
-      return landEntry(conversation, KINDS.ask, ask, { run: { state: "parked" } }, on, theGate);
-    };
-    if (first === undefined) {
-      // Asked and parked; or held as the parked call is, when another call of the round parked the run first.
-      if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
-      return "park";
-    }
-    for (;;) {
-      const row = inboxAnswer(call.callId);
-      if (row) {
-        inbox.splice(inbox.indexOf(row), 1);
-        const approved = row.kind === "approve";
-        const data: AnswerData = { callId: call.callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
-        if (!(await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate))) return "park";
-        return data;
-      }
-      if (loopStop.snapshot.reason) return "park";
-      // No answer for this call came with the claim's first delivery (a steer woke the run, or the row that woke it named
-      // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
-      // holding the claim while it reads running.
-      if (delivered || refusals > 0) {
-        if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
-        return "park";
-      }
-      await new Promise<void>((resolve) => (wakeInbox = resolve));
-    }
-  }
-
-  /** Commits the root's entry of `kind`, staging `staged` with it. False when the journal is sealed first (another call
-   *  of the round parked the run): nothing landed, and the expectation's failure is no one's to wait on. */
-  async function landEntry(conversation: { readonly id: ConversationId }, kind: string, data: AskData | AnswerData, staged: Parameters<Gate["expect"]>[1], on = harness!, theGate = gate!): Promise<boolean> {
-    const landed = theGate.expect(writesEntry(kind, (entry) => entry.callId === data.callId), staged);
-    // A seal while the commit is in flight fails it before it is awaited: handled here, read by the await below.
-    landed.catch(() => undefined);
-    try {
-      await on.commit((tx) => tx.appendEntry(conversation.id, { kind, data: data as unknown as JsonValue }), context);
-      await landed;
-      return true;
-    } catch (error) {
-      if (theGate.sealed) return false;
-      throw error;
-    }
-  }
-
-  /** The answer to an ask a person was shown and has not answered, once its tool's setting reads allow: the setting
-   *  answers it. The ask closes with an allow row of its own (by "setting": "Allowed by the tool's setting"), the call
-   *  runs, and the person is never asked again. A person's answer already in the inbox for the call stands over it when it
-   *  is a deny; an allow of theirs is taken with the setting's answer, so no row is left untaken. */
-  async function allowedBySetting(call: AskedCall, price: ApprovalPrice | null, asked: string): Promise<AnswerData | "park"> {
-    // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
-    // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
-    await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call.callId);
-    if (row?.kind === "deny") return answerOf(call, price, asked);
-    const conversation = await harness!.root(context);
-    const data: AnswerData = { callId: call.callId, approved: true, decision: "allow", answeredAt: isoNow(), by: "setting" };
-    if (row) inbox.splice(inbox.indexOf(row), 1);
-    if (!(await landEntry(conversation, KINDS.answer, data, { take: row ? [row.id] : [] }))) return "park";
-    // A call whose ask stands (askStands): a person was asked about it.
-    askedCalls.add(call.callId);
-    return data;
-  }
-
-  /** The answer to an ask a person was shown and has not answered, once its tool's setting reads deny: the deny answers it
-   *  (by "setting"), so its rows say it was refused for that deny and the run's end never reads it withdrawn. A person's
-   *  allow already in the inbox for the call is taken with it and kept as the allow the deny overrode (`superseded`); a
-   *  deny of theirs stands, answered as any (answerOf). */
-  async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
-    // As allowedBySetting: decided only once the claim's stored commands are with the loop.
-    await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call.callId);
-    if (row?.kind === "deny") return answerOf(call, null, asked);
-    const conversation = await harness!.root(context);
-    const answeredAt = isoNow();
-    const data: AnswerData = { callId: call.callId, approved: false, decision: "deny", answeredAt, by: "setting", ...(row ? { superseded: { decision: "allow" as const, answeredAt } } : {}) };
-    if (row) inbox.splice(inbox.indexOf(row), 1);
-    if (!(await landEntry(conversation, KINDS.answer, data, { take: row ? [row.id] : [] }))) return "park";
-    return data;
   }
 
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read

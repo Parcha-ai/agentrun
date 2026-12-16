@@ -50,7 +50,7 @@ packages() {
 	case "$sum" in unpinned) echo "archil ${ARCHIL_VERSION} for $arch has no pinned sha256 yet: set ARCHIL_SHA256_$(echo "$arch" | tr a-z A-Z) to the package's sum" >&2; exit 1 ;; esac
 	apt-get update -qq
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-		git curl ca-certificates xz-utils ripgrep fuse3 nftables >/dev/null
+		git gh curl ca-certificates xz-utils ripgrep fuse3 nftables >/dev/null
 	if [ "$(/usr/local/bin/node --version 2>/dev/null)" != "v$NODE_VERSION" ]; then
 		curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
 		echo "$node_sum  /tmp/node.tar.xz" | sha256sum -c -
@@ -256,7 +256,7 @@ checked() {
 	rm -rf /etc/sudoers /etc/sudoers.d
 	chown root:root "$HELPER" "$DIAL"
 	chmod 0755 "$HELPER" "$DIAL"
-	for x in /usr/bin/archil /usr/bin/awk /usr/bin/realpath /usr/bin/mount /usr/bin/chown /usr/bin/find /usr/bin/id /usr/bin/ls /usr/bin/curl /usr/bin/setsid /usr/bin/sha256sum /usr/bin/date; do
+	for x in /usr/bin/git /usr/bin/gh /usr/bin/archil /usr/bin/awk /usr/bin/realpath /usr/bin/mount /usr/bin/chown /usr/bin/find /usr/bin/id /usr/bin/ls /usr/bin/curl /usr/bin/setsid /usr/bin/sha256sum /usr/bin/date; do
 		[ -x "$x" ] || { echo "the image has no $x" >&2; exit 1; }
 	done
 	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }

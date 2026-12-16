@@ -37,7 +37,7 @@ import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ATTACH_PATH, AttachHub, type HostedDial } from "@parcha/agentrun-computer";
-import { type AttachTiming, bearerOf, createAttachRoutes, sha256Hex } from "./computer-attach.js";
+import { type AttachTiming, bearerOf, createAttachRoutes, denyAttach as deny, sha256Hex } from "./computer-attach.js";
 import { isTokenSha256, LOOPBACK, relayCheckOf, RELAY_TOKEN_HEADER, relayProofs, runnerLiveOf } from "./live-reach.js";
 import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
@@ -208,10 +208,6 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
   // The server's public keys where this runner has them (AGENTRUN_RELAY_PUBLIC_KEY), and then no HMAC proof: else the HMAC
   // under the seal key, as a runner older than the signed proofs checks it.
   const proven = relayProofs(relayCheckOf(options.env, options.sealKey), now);
-  const deny = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {
-    const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
-  };
   // Nothing but the attach upgrade, and that only with the server's proof for its token, this runner and incarnation.
   const server = createServer((_req, res) => void res.writeHead(404, { "content-length": "0" }).end());
   server.on("upgrade", (req, socket: Duplex, head: Buffer) => {

@@ -30,7 +30,8 @@
 /** How a request ended, as its path saw it. `label` names the case for the record (`rule`); it changes no figure but
  *  `answered`'s `filtered` (a content-filter end: its reported usage, else the hold, as any answer). An answer's
  *  `tableUsd`: beside a figure the provider reported (`usd`), the price table's for the same usage. A refusal's or an
- *  error's `reason`: the provider's own words, the credential cut. */
+ *  error's `reason`: the provider's own words, the credential cut. A stop's `cachedInput`, with no `input`: of its
+ *  input bound, what its provider was expected to read from its cache as it left, priced at the cache-read rate. */
 /** The input a request's answer reported before it was cut (Anthropic's message_start, Gemini's usageMetadata): its
  *  uncached input, what was read from the cache, and what was written to it, in tokens. A stop priced by it counts its
  *  input as the provider bills it, never the whole input bound uncached. */
@@ -42,13 +43,13 @@ export type Ended =
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
-  | { end: "stopped"; streamedTokens: number; input?: InputRead; seenOnly?: true };
+  | { end: "stopped"; streamedTokens: number; input?: InputRead; seenOnly?: true; cachedInput?: number };
 
 /** What a path prices a request with: what its cap held for it, and what it counts at when stopped having streamed
  *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price; `seenOnly`: no
  *  allowance, only what was seen). `free`: its model's known price is $0 for every token, with no fee beside
  *  (runner.ts Admitted.free). */
-export type StoppedPrice = (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number;
+export type StoppedPrice = (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number;
 /** `noUsage`: what its host books it at, at most, when it ends with no usage reported (Admission.noUsageUsd: a model
  *  whose ceiling was raised, booked at the output it was held at before), below `hold`. Absent: the hold. */
 export type Priced = { hold?: number; stoppedPrice?: StoppedPrice; free?: boolean; noUsage?: number };
@@ -99,7 +100,7 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       return { usd: unmetered ?? null, rule };
     case "stopped": {
       const streamed = figure(ended.streamedTokens);
-      const stopped = unmetered !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input), ended.seenOnly === true)) : undefined;
+      const stopped = unmetered !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input), ended.seenOnly === true, figure(ended.cachedInput))) : undefined;
       if (unmetered === undefined) return { usd: null, rule };
       return stopped !== undefined && stopped < unmetered ? { usd: stopped, rule } : { usd: unmetered, rule, atMost: true };
     }

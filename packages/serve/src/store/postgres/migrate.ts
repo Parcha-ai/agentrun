@@ -395,6 +395,8 @@ export const VALIDATED_AT_OPEN: readonly { readonly table: string; readonly name
   { table: "run_attempts", name: "run_attempts_died_check" },
   // 0042_run_attempts_fault.sql
   { table: "run_attempts", name: "run_attempts_fault_check" },
+  // 0046_runner_relay_pair.sql
+  { table: "runners", name: "runners_relay_pair" },
 ];
 
 /** SQLSTATE of a lock not granted within lock_timeout, and of a statement its role may not run (VALIDATE CONSTRAINT

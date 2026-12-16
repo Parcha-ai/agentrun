@@ -140,9 +140,12 @@ test("agent detail reads the pin or the saved listing, and refreshes tool settin
   // calls it a write. Only the agent without a pin uses that listing.
   const settings = { "mcp:fixture/*": { allow_reads: true }, web_search: { provider: "parallel" } };
   assert.equal((await api("PUT", "/settings/tools", settings)).status, 200);
-  const selected = await alpha("83e37796eeec8283323d2396543812acba4b3fca8e3c0619ac0770d838a84c4b");
+  const selected = await alpha("11fa9100dcc2a5eea6313e758ea01247e1de03996a1149fc9d6d8aedcc9057a8");
   assert.equal(selected.tools.find((v) => v.name === tool).permission, "allow");
-  assert.match(selected.run_blockers.message, /Parallel key/);
+  // A run starts without a Parallel pick it has no key for, its launch saying why, so nothing refuses one: run_blockers
+  // stays null, and the page reads why web_search does not run here from the tool's own resolution.
+  assert.equal(selected.run_blockers, null);
+  assert.equal(selected.tools.find((v) => v.name === "web_search").resolved, "unavailable: parallel picked, no PARALLEL_API_KEY");
   const live = await read("/bravo", 200, "d586572a911fd3ac8a14fdab9908e0daa600284dee8a8f7c7f107090fa790a41",
     ["get bravo", "get bravo", "revisions bravo"], '"b1"');
   assert.deepEqual(live.tools.map((v) => [v.name, v.permission]), [[tool, "ask"], [inspect, "allow"]]);

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AgentEntry } from "../agents-store.js";
 import { runComputerRead } from "../computer-held-routes.js";
@@ -8,8 +9,59 @@ import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { ListedFilter, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
-import { runListFilters, runsOnly } from "./run-read.js";
+import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
+import { labelFilter } from "../run-labels.js";
+import { isRunStatus, STATUSES } from "../run-status.js";
+import { utcOf } from "../stats.js";
+import { ID } from "../validate.js";
+
+/** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
+function sourceParam(url: URL): string | undefined {
+  const given = url.searchParams.getAll("source");
+  if (given.length === 0) return undefined;
+  if (given.length > 1 || !/^[a-z][a-z0-9-]{0,31}$/.test(given[0]!)) throw new ApiError("bad_request", "source is one source's name (claude-code, codex, ...), or live; once");
+  return given[0];
+}
+
+/** GET /runs' `from` and `to`, each once: ISO instants with a zone (the server reads no time zone of its own), the window
+ *  [from, to) of the runs' starts, in ms. Either one alone; a `from` after `to` is 400, one equal to it an empty window. */
+function windowParams(url: URL): { startedFrom?: number; startedBefore?: number } {
+  const instant = (name: "from" | "to"): number | undefined => {
+    const given = url.searchParams.getAll(name);
+    if (given.length === 0) return undefined;
+    // As the analytics' bounds read (stats.ts utcOf): an RFC 3339 date-time that exists, to the ms.
+    const iso = given.length === 1 ? utcOf(given[0]!) : undefined;
+    if (iso === undefined) throw new ApiError("bad_request", `${name} is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once`);
+    return Date.parse(iso);
+  };
+  const from = instant("from"), to = instant("to");
+  if (from !== undefined && to !== undefined && from > to) throw new ApiError("bad_request", "from is at or before to: the window [from, to) of the runs' starts");
+  return { ...(from !== undefined ? { startedFrom: from } : {}), ...(to !== undefined ? { startedBefore: to } : {}) };
+}
+
+/** GET /runs' `model`, once: a model as a run's metrics name it, `provider/model`. */
+function modelParam(url: URL): string | undefined {
+  const given = url.searchParams.getAll("model");
+  if (given.length === 0) return undefined;
+  if (given.length > 1 || !/^[^\u0000-\u001f\u007f]{1,256}$/.test(given[0]!)) throw new ApiError("bad_request", "model is one model as a run's metrics name it (provider/model); once");
+  return given[0];
+}
+
+/** GET /runs' own filters: `source`, the window (`from`, `to`) and `model`. */
+function runsOnly(url: URL): Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> {
+  const source = sourceParam(url), model = modelParam(url);
+  return { ...(source !== undefined ? { source } : {}), ...windowParams(url), ...(model !== undefined ? { model } : {}) };
+}
+
+function runListFilters(url: URL, filter: { agent?: string; revision?: string }) {
+  const status = url.searchParams.get("status");
+  if (status !== null && !isRunStatus(status)) throw new ApiError("bad_request", `status is one of ${STATUSES.join(", ")}`);
+  for (const [key, value] of Object.entries(filter)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
+  const archived = archivedParam(url);
+  // `label=<key>:<value>`, once: only the runs holding it (run-labels.ts), filtered in the store.
+  const labels = labelFilter(url.searchParams.getAll("label"));
+  return { status, archived, labels };
+}
 
 /** The most rows a status-filtered list reads at once (runsPage): each read is the rows up to its page's end and the one
  *  match past it, at most this many. */
@@ -26,11 +78,10 @@ interface RunListDeps {
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
-  send(res: ServerResponse, status: number, body: unknown): void;
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
+  store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
 }: RunListDeps) {
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. */
   async function runsPage(url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
@@ -65,8 +116,7 @@ export function runListRoutes({
       }
       return runs;
     });
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
     // ordered and cut to the page in one query, so a list costs the same at ten runs and at thousands, however long their
@@ -133,8 +183,7 @@ export function runListRoutes({
     if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
       throw new ApiError("bad_request", "view is light, with status=working, and takes no other filter but limit and cursor; each once");
     }
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
     const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };

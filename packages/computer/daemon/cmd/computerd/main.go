@@ -208,6 +208,23 @@ func main() {
 		}
 		os.Exit(runInit(opts, daemon.Isolation{OwnNetwork: true, StartedIn: args[1]}, args[2:], logger))
 	case "probe":
+		// A port open runs this as the program user, inside its network. Never connect to the application.
+		if len(os.Args) == 4 && os.Args[2] == "--listening" {
+			port, err := portrelay.PortOf(os.Args[3])
+			if err != nil {
+				logger.Print(err)
+				os.Exit(2)
+			}
+			up, err := portrelay.Listening("/proc", port)
+			if err != nil {
+				logger.Print(err)
+				os.Exit(4)
+			}
+			if !up {
+				os.Exit(3)
+			}
+			return
+		}
 		if diagnose, ok := diagnoseOf(logger, os.Args[2:]); !ok {
 			os.Exit(2)
 		} else if diagnose {

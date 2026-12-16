@@ -14,7 +14,13 @@ import { test } from "node:test";
 import { stores } from "./runner-support.mjs";
 import { agent, builtConsole, call, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
 
-const { defaultTools, runRevision } = await import("../dist/default-tools.js");
+const { defaultTools: allDefaults, runRevision } = await import("../dist/default-tools.js");
+/** The browser's part of a run's default tools: web_search and web_fetch are on by default too (web-default.test.mjs). */
+const defaultTools = (...args) => {
+  const { granted, leftOut } = allDefaults(...args);
+  return { granted: granted.filter((tool) => tool === "browser"), leftOut: leftOut.filter((one) => one.tool === "browser") };
+};
+const browserOnly = (list) => (list ?? []).filter((one) => (one.tool ?? one) === "browser");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
 const { deniesNotHeld, readRunToolSettings, runDeniedWords, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
@@ -146,7 +152,7 @@ test("through the API: a run that denies the browser starts without it, its reco
   await follow(api, started.body.run_id, ["completed", "failed"]);
   const { body } = await store.runs.launch(started.body.run_id);
   assert.deepEqual(body.tool_settings, DENY_BROWSER, "its launch keeps the deny, for every claim of it");
-  assert.equal(body.default_tools, undefined, "no default browser");
+  assert.deepEqual(browserOnly(body.default_tools), [], "no default browser");
   assert.equal(body.plane?.browser, undefined, "none in its plane");
   assert.deepEqual(body.tools_left_out, [{ tool: "browser", why: RUN_DENIED }]);
   const browser = await call(port, { path: `/v2/runs/${started.body.run_id}/browser`, headers: { cookie: cookieOf(made) } });
@@ -158,7 +164,7 @@ test("through the API: a run that denies the browser starts without it, its reco
   assert.equal(next.status, 202, JSON.stringify(next.body));
   await follow(api, next.body.run_id, ["completed", "failed"]);
   const nextLaunch = (await store.runs.launch(next.body.run_id)).body;
-  assert.deepEqual(nextLaunch.default_tools, ["browser"]);
+  assert.deepEqual(browserOnly(nextLaunch.default_tools), ["browser"]);
   assert.equal(nextLaunch.tool_settings, undefined);
 
   // Nothing was written into the agent: the same definition and current revision, no revision made.
@@ -172,7 +178,7 @@ test("through the API: a run that denies the browser starts without it, its reco
   assert.equal(inline.status, 202, JSON.stringify(inline.body));
   await follow(api, inline.body.run_id, ["completed", "failed"]);
   const inlineLaunch = (await store.runs.launch(inline.body.run_id)).body;
-  assert.deepEqual([inlineLaunch.tool_settings, inlineLaunch.default_tools, inlineLaunch.tools_left_out], [DENY_BROWSER, undefined, [{ tool: "browser", why: RUN_DENIED }]]);
+  assert.deepEqual([inlineLaunch.tool_settings, browserOnly(inlineLaunch.default_tools), inlineLaunch.tools_left_out], [DENY_BROWSER, [], [{ tool: "browser", why: RUN_DENIED }]]);
 
   // The run read serves its denies, as its tool quotas are served; a run with none has no field.
   assert.deepEqual((await api("GET", `/runs/${started.body.run_id}`)).body.tool_settings, DENY_BROWSER, "the run read serves its denies");
@@ -194,13 +200,15 @@ test("through the API: a run that denies the browser starts without it, its reco
   assert.notEqual(plainBrowser.json?.state, "off", `without the deny the named browser is the run's: ${plainBrowser.text}`);
 });
 
-test("through the API: an agent that names the browser on a server with no browser key is refused (409), and starts under the run's deny, as under its definition's", { timeout: 90_000 }, async (t) => {
+test("through the API: an agent that names the browser on a server with no browser key starts without it, saying why, and under the run's deny starts with it denied, as under its definition's, never left out", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, KEYS);
   const { api, store } = await serve(t);
   await runnerAtFloor(store);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("named", { instructions: "Answer.", tools: ["read", "browser"] })))).status, 201);
-  const refused = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  const keyless = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
+  assert.equal(keyless.status, 202, JSON.stringify(keyless.body));
+  assert.match((await store.runs.launch(keyless.body.run_id)).body.tools_left_out?.find((one) => one.tool === "browser")?.why ?? "", /^browser is one of this agent's tools, and this run has none: it needs a Browserbase key/);
+  await api("POST", `/runs/${keyless.body.run_id}/cancel`, {});
   const started = await api("POST", "/agents/named/runs", { input: { content: "Say hello." }, tool_settings: DENY_BROWSER });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   // It runs to its end: no browser or key refusal fails it.

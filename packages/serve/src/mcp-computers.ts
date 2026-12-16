@@ -37,6 +37,7 @@ import { MAX_ASKED_NAME } from "./volume-owner.js";
  *  an exec.run's timeoutMs (and its default: the computer refuses an exec.run without one), a process.wait's, the timed
  *  actions of an input.actions batch, and a ui.act's steps, settle and expect together (actBudget). */
 export const EXEC_MS = WAIT_MS;
+const CALL_GUIDANCE = `Short calls only (up to ${MCP_TIMING.answerMs / 1000} s). For longer commands use computers_exec: a client with MCP Tasks follows its task with tasks/get; any other client waits with process.wait and reads with process.read.`;
 /** How long exec.run's guard waits after SIGTERM before SIGKILL (computerd's execrun.KillGrace). */
 const KILL_GRACE_S = 2;
 /** Whether a run's status says it ended (run-status.ts). */
@@ -623,8 +624,11 @@ const publicArchive: Download = async (url, signal) => {
   return file.bytes;
 };
 
-/** computers_push's archive: tar_base64's bytes, or url's downloaded (one of the two). */
-async function archiveOf(args: Json, download: Download, signal: AbortSignal | undefined): Promise<Buffer> {
+/** computers_push's archive: tar_base64's bytes, or url's downloaded (one of the two). A download that failed as a read
+ *  to make again (pi-browser's BrowserFailureError, retryable: the archive cut on its way) is not the archive's fault:
+ *  it comes back as the tool's answer (`again`), unavailable and retryable, with `requestId`. Any other failure is a
+ *  refusal on url. */
+async function archiveOf(args: Json, download: Download, signal: AbortSignal | undefined, requestId: string): Promise<Buffer | { again: Json }> {
   const { tar_base64: given, url } = args;
   if ((given === undefined) === (url === undefined)) throw new ArgumentError(given === undefined ? "tar_base64" : "url", given === undefined ? "missing" : "wrong_type", "give the archive as tar_base64 or as url, one of the two");
   if (given !== undefined) {
@@ -636,7 +640,12 @@ async function archiveOf(args: Json, download: Download, signal: AbortSignal | u
     return Buffer.from(await download(url, signal));
   } catch (error) {
     if (error instanceof ArgumentError) throw error;
-    throw new ArgumentError("url", "wrong_type", `the archive at url was not downloaded: ${error instanceof Error ? error.message : String(error)}`);
+    const words = error instanceof Error ? error.message : String(error);
+    const { BrowserFailureError } = await import("@parcha/pi-browser");
+    if (error instanceof BrowserFailureError && error.failure.retryable === true) {
+      return { again: ownResult({ error: { code: "unavailable", message: `the archive at ${url} was not downloaded: ${words}; call computers_push again`, retryable: true, request_id: requestId } }, true) };
+    }
+    throw new ArgumentError("url", "wrong_type", `the archive at url was not downloaded: ${words}`);
   }
 }
 
@@ -686,8 +695,8 @@ function routeTools(download: Download): Tool[] {
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       outputSchema: COMPUTER_OUTPUT.call,
-      description: `Sends a held computer one protocol call and answers {ok: true, value} or {ok: false, error}: exec.run {argv, timeoutMs} (${EXEC_MS} ms at most; stdout and stderr as text), files.read/write/list, process.start/read/wait/signal, screen.shot, input.actions, ui.act. Longer work: computers_exec. On denial, name the host (e.g. download.blender.org) and check network.hosts (80/443 only).`,
-      docs: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again. If denied, name the blocked host (for example, download.blender.org), check network.hosts and ask the operator for approval.`,
+      description: `${CALL_GUIDANCE} Returns {ok: true, value} or {ok: false, error}. Methods include exec.run {argv, timeoutMs} (max ${EXEC_MS} ms), files.read/write/list, process.start/read/wait/signal, screen.shot, input.actions, ui.act. On denial, name the host (e.g. download.blender.org) and check network.hosts (80/443 only).`,
+      docs: `${CALL_GUIDANCE} Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again. If denied, name the blocked host (for example, download.blender.org), check network.hosts and ask the operator for approval.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -758,7 +767,8 @@ function routeTools(download: Download): Tool[] {
       run: async (args, context) => {
         const computerId = text(args, "id");
         const to = text(args, "to");
-        const bytes = await archiveOf(args, download, context.signal);
+        const bytes = await archiveOf(args, download, context.signal, context.requestId);
+        if (!Buffer.isBuffer(bytes)) return bytes.again;
         if (args.ignore !== undefined && (!Array.isArray(args.ignore) || !args.ignore.every((one) => typeof one === "string" && one !== "" && !one.includes(",")))) throw new ArgumentError("ignore", "wrong_type", "ignore is a list of name patterns, none with a comma");
         if (args.force !== undefined && typeof args.force !== "boolean") throw new ArgumentError("force", "wrong_type", "force is true or false");
         const query = { to, ...(args.ignore === undefined || args.ignore.length === 0 ? {} : { ignore: args.ignore.join(",") }),...(args.force === true ? { force: "true" } : {}) };
@@ -784,7 +794,7 @@ function routeTools(download: Download): Tool[] {
     {
       name: "computers_port", title: "Open a port of a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       outputSchema: COMPUTER_OUTPUT.port,
-      description: "Opens a port a program on a held computer listens on (a model server on 8000) to the internet through its provider's own tunnel; nothing passes through this server. Answers {url, auth}: send auth.header: auth.value on every request (401 without). The value is a credential. Closes on release.",
+      description: "Start the server first. Opens a listening TCP port on the held computer to the internet through the provider's tunnel. Returns {url, auth}. Send auth.header with auth.value on each request (401 without it). Keep the value secret. The tunnel closes on release.",
       inputSchema: {
         type: "object", required: ["id", "port"],
         properties: {

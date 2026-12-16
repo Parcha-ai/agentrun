@@ -40,6 +40,23 @@ export type BookedSpend = { readonly usd: number | null; readonly known: number;
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
 
+/** A batch has an independent booking per submitted job. Count its call once, keeping the
+ *  separate requests for pricing, including each job whose cost is still unknown. */
+export function extraBatchItems(entries: readonly EntryLike[]): number {
+  const calls = new Set<string>();
+  const items = new Map<string, string>();
+  for (const entry of entries) {
+    const data = entry.data as { tool?: unknown; call?: unknown; givenBack?: boolean; unsent?: boolean } | undefined;
+    if (entry.kind === RUNNER_RECORDS.request && data?.tool === "fal.submit_jobs" && typeof data.call === "string") {
+      items.set(turnOf(entry), data.call);
+    } else if (entry.kind === RUNNER_RECORDS.turn && (data?.givenBack || data?.unsent)) {
+      items.delete(turnOf(entry));
+    }
+  }
+  for (const call of items.values()) calls.add(call);
+  return items.size - calls.size;
+}
+
 /** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
  *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
 export const END_CUT_FIELD = "endCut";
