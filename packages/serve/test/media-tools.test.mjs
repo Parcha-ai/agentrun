@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { driveMediaJob } from "../dist/runner/media-job.js";
+import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
 
@@ -10,7 +10,7 @@ async function fixture(t) {
   const preflights = [], assessments = [], sends = [], delivered = [], settlements = [], bookings = [];
   let prior;
   const signal = new AbortController().signal;
-  const event = (c, name) => ({ ...request(name), call_id: c.call_id, decision_id: c.decision_id,
+  const event = (c, name) => ({ ...request(name), ...(name === "stale_unsent" ? { record_id: `fal:${c.decision_id}:unsent` } : {}), call_id: c.call_id, decision_id: c.decision_id,
     quote_id: c.quote_id, claim_epoch: c.claim_epoch });
   const adapter = {
     async preflight(k, model, input) {
@@ -111,7 +111,7 @@ test("a changed price needs acknowledged unsent proof and a new decision on the 
     if (f.sends.length > 1) { forwarded++; return accepted; }
     const { host_scope, run_id, turn_id, call_id, decision_id, claim_epoch, input_digest, quote_id } = c;
     return [{ host_scope, run_id, turn_id, call_id, decision_id, claim_epoch, input_digest, quote_id,
-      outcome: "unsent", billable: false, reason: "stale_quote", record_id: "stale" }];
+      outcome: "unsent", billable: false, reason: "stale_quote", record_id: `fal:${decision_id}:unsent` }];
   };
   const { toolOutcome } = f.tools.host;
   f.tools.host.toolOutcome = async () => { throw new Error("ack lost"); };
@@ -219,4 +219,128 @@ test("an estimate cannot enter a keyed route that requires an exact price", asyn
   f.adapter.preflight = async (...args) => ({ ...await preflight(...args), estimated: true });
   await assert.rejects(f.run(), /binding/);
   assert.equal(f.sends.length, 0);
+});
+
+const proof = c => ({ ...request("stale_unsent"), call_id: c.call_id, decision_id: c.decision_id,
+  quote_id: c.quote_id, claim_epoch: c.claim_epoch, reason: "unavailable", record_id: `fal:${c.decision_id}:unsent` });
+
+test("an intent binds both the issuing turn and its dispatch decision across reclaims", async t => {
+  const f = await fixture(t);
+  await f.run();
+  const [c] = f.sends;
+  assert.equal(f.prior().turn_id, c.turn_id);
+  assert.equal(f.prior().decision_id, c.decision_id);
+  await f.reopen();
+  f.tools.key.turn_id = "different";
+  f.tools.read = async () => ({ ...await read(), turnId: "different" });
+  f.job.input = async () => ({ size: 64 });
+  await assert.rejects(f.run(), /turn|binding/);
+  assert.equal(f.preflights.length, 1);
+});
+
+test("a lost submit accepts only the authorized proxy proof and a live recovery fence", async t => {
+  const f = await fixture(t);
+  const dispatch = f.adapter.dispatchTool;
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("timeout"); };
+  await assert.rejects(f.run(), /timeout/);
+  const [c] = f.sends;
+  assert.equal(f.delivered[0].record_id, `fal:${c.decision_id}:uncertain`);
+  for (const patch of [{ record_id: "other" }, { reason: "wrong" }, { billable: true }, { provider_request_id: "unexpected" }]) {
+    f.adapter.lookup = async () => [{ ...proof(c), ...patch }];
+    await assert.rejects(f.run(), /proof|binding/);
+    assert.equal((await f.tools.journal.lookup(c)).state, "uncertain");
+  }
+  await f.reopen();
+  await assert.rejects(f.tools.journal.record(proof(c)), /fenced|proof/i);
+  f.adapter.lookup = async () => [proof(c)];
+  f.adapter.dispatchTool = dispatch;
+  f.job.input = async () => ({ size: 64 });
+  const later = "2026-01-01T00:05:00Z";
+  f.tools.read = async () => ({ ...await read(), validUntil: later });
+  const { preflight } = f.adapter;
+  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), valid_until: later });
+  const assess = f.tools.host.assessTool;
+  f.tools.host.assessTool = async c => ({ ...await assess(c), valid_until: later });
+  await f.run();
+  assert.deepEqual(f.delivered.map(e => e.outcome), ["uncertain", "unsent", "accepted"]);
+  assert.notEqual(f.sends[1].decision_id, c.decision_id);
+});
+
+test("a delayed submit that won before retirement stays uncertain and lookup can recover it", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); return [proof(c)]; };
+  const send = f.tools.host.toolOutcome;
+  f.tools.host.toolOutcome = async () => { throw Object.assign(new Error("conflict"), { status: 409 }); };
+  await assert.rejects(f.run(), /conflict|unknown/);
+  assert.equal((await f.tools.journal.lookup(f.sends[0])).state, "uncertain");
+  f.tools.host.toolOutcome = send;
+  f.adapter.lookup = async c => [f.event(c, "accepted")];
+  await f.run();
+  assert.equal(f.prior().request_id, "provider-01");
+  assert.equal(f.sends.length, 1);
+});
+
+test("trusted metering is bounded, unique and credits cannot exceed the actual", async t => {
+  const f = await fixture(t);
+  await f.run();
+  const [c] = f.sends;
+  const meter = f.event(c, "metered");
+  const record = event => f.tools.journal.record({ ...event, sequence: undefined });
+  for (const actual_provider_micros of [null, c.provider_micros + 1]) {
+    await assert.rejects(record({ ...meter, actual_provider_micros }), /receipt/);
+  }
+  await record(meter);
+  await assert.rejects(record({ ...meter, record_id: "another" }), /receipt/);
+  const credit = { ...f.event(c, "credit"), actual_provider_micros: null };
+  await record(credit);
+  await assert.rejects(record({ ...credit, record_id: "more" }), /receipt/);
+  const { lookupMedia } = await import("../dist/media-tools.js");
+  assert.equal((await lookupMedia(f.tools, c.operation, f.prior().step, f.job.signal)).usd, 0.012);
+});
+
+test("unknown keyed price and an acceptance without a handle cannot pass", async t => {
+  const f = await fixture(t);
+  const { preflight } = f.adapter;
+  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), quote_basis: "unknown", provider_micros: null });
+  await assert.rejects(f.run(), /binding/);
+  assert.equal(f.assessments.length, 0);
+  f.adapter.preflight = preflight;
+  f.adapter.dispatchTool = async c => [{ ...f.event(c, "accepted"), provider_request_id: undefined }];
+  await assert.rejects(f.run(), /receipt/);
+  assert.deepEqual(f.delivered.map(e => e.outcome), ["uncertain"]);
+});
+
+const interrupted = c => {
+  const rows = [{ kind: "runner.request", data: { turn: 1, model: "paid:fal", paid: true, call: c.call_id, on_model_key: true } }];
+  return { rows, key: "tools", read: async () => [...rows], append: async added => { rows.push(...added); }, sync: async () => {} };
+};
+
+test("recovering a metered gateway turn closes the local hold at zero", async t => {
+  const f = await fixture(t);
+  await f.run();
+  const writer = interrupted(f.sends[0]);
+  await recoverMediaTurn(writer, f.job, { ...f.prior(), usd: 0.25 });
+  assert.equal(writer.rows[1].data.usd, 0);
+});
+
+test("an unused ready generation releases its interrupted local turn for replacement", async t => {
+  const f = await fixture(t);
+  const item = { ...call, call_id: "media-interrupted" };
+  const { candidate } = await f.tools.journal.begin(item, read);
+  await f.tools.journal.decide(candidate, { ...response("equality"), call_id: item.call_id, decision_id: candidate.decision_id });
+  const writer = interrupted(candidate);
+  await f.reopen();
+  const intent = { step: "interrupted", model: call.operation, turn_id: call.turn_id, decision_id: candidate.decision_id };
+  assert.equal(await recoverMediaTurn(writer, f.job, intent), undefined);
+  assert.equal(writer.rows[1].data.usd, 0);
+});
+
+test("a collection receipt outage parks the existing job for redelivery", async t => {
+  const f = await fixture(t);
+  await f.run();
+  f.adapter.lookup = async c => [f.event(c, "metered")];
+  f.tools.host.toolOutcome = async () => { throw new Error("temporary"); };
+  assert.equal((await f.run()).state, "parked");
+  assert.equal(f.sends.length, 1);
+  assert.equal((await f.tools.journal.pending(f.tools.key)).length, 1);
 });
