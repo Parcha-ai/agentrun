@@ -5428,7 +5428,8 @@ ids of the tokens whose every request must carry it (comma-separated): such a to
 backend that forgot the header is refused rather than handed every tenant's rows. A request with no header is served
 as before.
 
-A request in a workspace is served only: the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
+A request in a workspace can start a run inline (`POST /runs` with `external`). The other operations it is served are
+the runs' reads and lists (`GET /runs`, `/runs/{id}`, its timeline, files,
 export, usage, graph and trace), a run's message, stop, cancel, cap raise, pause, resume, archive, unarchive, grade, held start
 and purge (`DELETE /runs/{id}`); the agents' list, read, create, revisions, definition and current revision,
 archive, unarchive, delete and package, a revision's skills, its home's list, reads and removals (not a write: nothing
@@ -5453,7 +5454,10 @@ another workspace (or of none)
 answers the same `404` as an id no row has, and every list holds the workspace's rows alone, paged within them; bundled
 template packages are every workspace's. What it makes is the workspace's: an agent (made or applied), an imported
 package (its name is the workspace's own: another workspace imports the same name as its own package), a file. A run is its agent's workspace's,
-whoever started it, so a run a request with no header starts on that agent is the workspace's too. A run's `file_ids`
+whoever started it, so a run a request with no header starts on that agent is the workspace's too. A scoped inline
+start records the workspace on the run and on the agent it makes. An `external` reference (source, kind and id) names
+one agent across the server. If that agent belongs to another workspace or to none, the scoped start gets
+`404 not_found` and writes no version or run. A run's `file_ids`
 take the workspace's files alone: one out of it reads as no file. An `Idempotency-Key` is the workspace's own: the same
 key in another workspace starts afresh. A trigger is its agent's workspace's: another's answers the same `404` as an id
 no trigger has, and a new one naming another workspace's agent or run is refused in the words an unknown one gets. A
