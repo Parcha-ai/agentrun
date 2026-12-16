@@ -229,6 +229,8 @@ for (const [what, price] of [["priced by the runner", () => 1.5], ["the runner h
   await both.settle(A, null, { awaitingCharge: { key: A } });
   await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
   await both.settle(C, 2);
+  // A settle's write lands after it returns: wait for it, so the claim's release follows it.
+  await stale.spentUsd();
   await store.release(claim, { cut: "drain" });
   const next = await store.claim(runId, "successor", { leaseMs: 60_000 });
   const holder = runnerLedger(store, next, 40);
