@@ -122,6 +122,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   const load = (): Promise<Row> => (loading ??= (async () => {
     const was = (await store.settings.get(key)) as Row | undefined;
     if (was !== undefined && (typeof was !== "object" || was === null || typeof was.epoch !== "number" || typeof was.settled !== "number" || typeof was.open !== "object" || was.open === null)) throw new Error("the runner's ledger of this run does not read");
+    // On the store, Settings.replaceIf already refuses a superseded claim's write inside its transaction (the claim
+    // fence). This guard is what refuses it on settings with no such fence.
     if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
     stored = was;
     let settled = was?.settled ?? 0;

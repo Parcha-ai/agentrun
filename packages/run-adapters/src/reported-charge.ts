@@ -3,6 +3,10 @@
  *  settled at a known charge keeps a receipt only with `ceilingUsd`, that charge: its
  *  report can lower it once, never raise it (delivered below what was charged). */
 export type AwaitingCharge = { key: string; unitUsd?: number; ceilingUsd?: number };
+/** A receipt on a turn reportedTurns folded: never stored. A priced one names the charge
+ *  it lowered, `loweredFromUsd` (its ceiling), so a reader that has to fold the turn
+ *  again from its own figure (a usage read setting aside a misdirected report) can. */
+export type FoldedReceipt = Omit<AwaitingCharge, "ceilingUsd"> & { loweredFromUsd?: number };
 export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
 
 /** Whether `receipt` is one a step settled at the known charge `usd` may keep: its ceiling is that charge. */
@@ -46,7 +50,8 @@ export class PendingCharges {
  *  charge. No new request or turn, and no edits to the append-only journal. A folded
  *  turn keeps its receipt's key (a usage read matches it to the runner's ledger) but
  *  not its ceiling, so folding again changes nothing, whatever a reader has since
- *  multiplied its figure by (ratedRecords). */
+ *  multiplied its figure by (ratedRecords). A priced one keeps the charge it lowered as
+ *  `loweredFromUsd` (FoldedReceipt). */
 type RecordLike = { readonly kind: string; readonly data?: unknown };
 export function reportedTurns<T extends RecordLike>(records: T[]): T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[];
@@ -67,7 +72,8 @@ export function reportedTurns<T extends RecordLike>(records: readonly T[]): read
     if (folded.has(data.turn) || settled.awaitingCharge?.key !== data.key) continue;
     if (settled.usd !== null && !(pricedReceipt(settled.awaitingCharge, settled.usd) && data.usd < settled.usd!)) continue;
     folded.add(data.turn);
-    const { overHoldUsd: _was, awaitingCharge: { ceilingUsd: _done, ...receipt }, ...kept } = settled as typeof settled & { awaitingCharge: AwaitingCharge };
+    const { overHoldUsd: _was, awaitingCharge: { ceilingUsd, ...key }, ...kept } = settled as typeof settled & { awaitingCharge: AwaitingCharge };
+    const receipt: FoldedReceipt = ceilingUsd === undefined ? key : { ...key, loweredFromUsd: ceilingUsd };
     out[at] = { ...original, data: { ...kept, usd: data.usd, awaitingCharge: receipt, ...(data.overHoldUsd ? { overHoldUsd: data.overHoldUsd } : {}) } };
   }
   return out;

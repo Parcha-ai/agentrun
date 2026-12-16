@@ -148,3 +148,43 @@ for (const [scenario, childUsd, expected] of [
       ...(redirected && childUsd !== 1.5 ? { report: digest(JSON.stringify([observed, childUsd])) } : {}) })));
   }
 });
+
+// A fal job charged at its quote keeps a priced receipt (its ceiling is the charge). Another receipt's report that lands on
+// it (a child answering on the wrong receipt) is set aside by the usage read: the job is read again from its own charge, or
+// its own lower report, never as unpriced, and the usage counts what the run's cap and the runner's ledger count.
+for (const [order, ownFirst] of [["a misdirected report before the job's own", false], ["the job's own report before a misdirected one", true]]) test(`a priced fal job as the destination of another receipt's report: ${order}`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const ledger = runnerLedger(store, claim, 20, () => {});
+  const both = ledger.over(paid);
+  const priced = "priced-receipt";
+  await both.admit({ id: key, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await both.settle(key, null, { awaitingCharge: { key } });
+  await both.admit({ id: priced, name: "fal fal-ai/flux/schnell", basis: "quote", holdUsd: 2, chargedBy: "fal" });
+  await both.settle(priced, 2, { awaitingCharge: { key: priced, unitUsd: 2 / 764, ceilingUsd: 2 } });
+  const own = () => both.amend(priced, (_unit, _receipt, ceiling) => (ceiling === undefined ? undefined : 0.5));
+  const wrong = ledger.over({ ...paid, amend: (_, price) => paid.amend(priced, async (unit, matched, ceiling) => { await price(unit, matched, ceiling); return 1.5; }) });
+  if (ownFirst) assert.equal(await own(), 0.5);
+  await wrong.amend(key, () => 1.5);
+  if (!ownFirst) await own();
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const row of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...await sessions.read(TOOL_SESSION)]) {
+    const conversationId = row.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...row } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lines } = await runUsageOverStore(store, runId);
+  const fal = lines.find((line) => line.charged_by === "fal");
+  // Its own report first lowers it to 0.5, and the misdirected one then finds it lowered. A misdirected one first takes
+  // the job's single lowering, so its own later report changes nothing: it stays at its charge.
+  assert.deepEqual([fal.usd, fal.billable, fal.absorbed], [ownFirst ? 0.5 : 2, true, undefined]);
+  const counted = lines.reduce((sum, line) => sum + (line.usd ?? line.held_usd), 0);
+  assert.ok(Math.abs(counted - paid.spentUsd()) < 1e-9, `usage ${counted}, the run's cap ${paid.spentUsd()}`);
+  assert.ok(Math.abs(counted - await ledger.spentUsd()) < 1e-9, `usage ${counted}, the runner's ledger ${await ledger.spentUsd()}`);
+});

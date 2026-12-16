@@ -848,7 +848,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   }
   return entries.map((entry) => {
     if (Number(entry.conversationId) !== conversation || entry.kind !== RUNNER_RECORDS.turn) return entry;
-    const data = entry.data as { turn?: number; awaitingCharge?: { key?: string } } | undefined;
+    const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: { key?: string; ceilingUsd?: number; loweredFromUsd?: number } } | undefined;
     if (typeof data?.turn !== "number" || typeof data.awaitingCharge?.key !== "string") return entry;
     const key = data.awaitingCharge.key;
     const receipt = receiptDigest(key);
@@ -870,7 +870,11 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
       misplaced.set(digest, remaining - 1);
       return false;
     });
-    const original = { ...entry, data: { ...data, usd: null } };
+    // From the turn's own figure: null for an unknown one; for a known charge with a priced receipt, that charge (a
+    // folded one names it as loweredFromUsd), so a misdirected report never leaves it unpriced.
+    const { loweredFromUsd, ceilingUsd, ...kept } = data.awaitingCharge;
+    const charge = loweredFromUsd ?? ceilingUsd;
+    const original = { ...entry, data: { ...data, usd: charge ?? null, awaitingCharge: charge === undefined ? kept : { ...kept, ceilingUsd: charge } } };
     return reportedTurns([original, ...own])[0]!;
   });
 }
