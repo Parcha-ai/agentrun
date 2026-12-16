@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { fetch as post } from "undici";
 import { signedRequest } from "./standard-webhooks.js";
 import { launchHookFrom, LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
-import type { ToolHost } from "./tool-admission.js";
+import { isDeepStrictEqual } from "node:util";
+import type { Coverage, ToolHost } from "./tool-admission.js";
 import type { Candidate, Receipt } from "./store/tool-admission.js";
 
 /** A trusted install supplies the endpoint. No redirects, implicit retries or
@@ -38,7 +39,15 @@ export function toolHost(config: LaunchHook, fetch = post, now = Date.now): Tool
     }
   }
   return {
-    assessTool: (c, signal) => request("assessTool", c, signal),
+    async assessTool(c, signal) {
+      type Retired = { retired: true; replayed: true; decision_id: string; call_id?: string; call_ids?: string[] };
+      const reply = await request<Coverage | Retired>("assessTool", c, signal);
+      if (!("retired" in reply)) return reply;
+      const bound = "items" in c ? !("call_id" in reply) && isDeepStrictEqual(reply.call_ids, c.items.map(i => i.call_id))
+        : !("call_ids" in reply) && reply.call_id === c.call_id;
+      if (!bound || reply.decision_id !== c.decision_id || reply.retired !== true || reply.replayed !== true) throw new Error("invalid retirement");
+      return { decision_id: c.decision_id, coverage_status: "retired", replayed: true } as const;
+    },
     toolOutcome: (event, signal) => request("toolOutcome", event, signal),
   };
 }
