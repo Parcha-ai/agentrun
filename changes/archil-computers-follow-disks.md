@@ -7,7 +7,9 @@ pane repository mirrors use the disk's region. Single-account servers keep the e
 With placement rules configured, GET and POST `/v2/workspace/disk` report the disk's
 stored region in `workspace_disk.region`, even after placement changes.
 In Mode 2 with an explicit workspace placement rule, a pane needs a ready workspace disk. Create it with
-`POST /v2/workspace/disk` before starting the pane. A run that resumes in a different region gets a fresh box.
+`POST /v2/workspace/disk` before starting the pane. Even after the rule is removed, a configured regional key
+keeps pane admission and the runner on the ready workspace disk. An expired claim cannot replace its pin.
+A run that resumes in a different region gets a fresh box.
 At run end, cleanup checks both the current box region and any earlier parked box's region, including
 after a stand-alone region change.
 Cleanup in a region with a missing key stays pending for a later sweep.

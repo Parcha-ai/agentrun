@@ -79,6 +79,22 @@ test("Mode 1 pane admission ignores workspace placement while Archil storage is 
   assert.equal((await store.runs.launch(started.body.run_id)).body.archil_disk, undefined);
 });
 
+test("with regional keys alone pane readiness and the launch use the workspace disk over the default agent disk", async t => {
+  const key = "fake-east-account", region = "aws-us-east-1", diskId = "dsk-00000000000000ab";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY_AWS_US_EAST_1: key },
+    ["AGENTRUN_ARCHIL_PLACEMENT", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const { api, store } = await serve(t, { runner: false });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await store.settings.put("archil.agent.notes", { diskId: "dsk-00000000000000ac" });
+  await store.settings.put("archil.workspace-disk", { diskId, region, scope: { kind: "workspace", id: null } });
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, pane: "codex" });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  assert.deepEqual((await store.runs.launch(start.body.run_id)).body.archil_disk, { disk_id: diskId, kind: "workspace", region });
+  const other = await api("POST", "/agents/notes/runs", { input: { content: "Hi" } });
+  assert.equal(other.body.error?.code, "agent_not_runnable", "a headless run still needs the GCP agent disk");
+});
+
 test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
     AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-placement-key" },

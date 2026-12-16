@@ -2058,6 +2058,9 @@ Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement 
 `POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
 `false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
 Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
+When a placement rule or regional key is set, Serve checks the pane's computer against the ready
+workspace disk and records its region at admission. If that disk becomes ready later, the current
+claim can record it. An expired claim cannot change the run's disk pin.
 
 The disk's region determines where the runner reads files, mints the mount credential and runs Archil commands.
 An AWS workspace disk supports an Archil box and the pane's repository mirror even when the server defaults to

@@ -2474,11 +2474,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
     // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
     // agent's, as the run's row reads it after (Runs.workspace).
-    archilPlacement: archilPlacementEnabled(process.env),
+    archilRegions: archilRegionsEnabled(process.env),
     paneDiskOf: async (agentId) => {
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilRegionsEnabled(process.env));
       const missing = panePlacementRefusal(disk, process.env);
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
