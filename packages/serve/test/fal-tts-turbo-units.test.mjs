@@ -74,7 +74,9 @@ async function falRun({ model = TURBO, route = "gateway", text = CLIP, input = {
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model, request_id: REQ }, collectDeps));
   };
   const charges = async () => (await store.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge");
-  return { answer, paid, open, collect, charges, store, calls };
+  /** fal's listed price from now on (a price that moved after the submit). */
+  const reprice = (to) => { routes[`GET ${pricing}`] = priceOf(model, to, unit); };
+  return { answer, paid, open, collect, charges, reprice, store, calls };
 }
 
 /** What feeds the bill for a run whose paid steps are in `store`: the run's cost (`usd`), its fal lines on the model key,
@@ -172,6 +174,34 @@ test("code mode: a parked job collected on its wake is lowered once to $0.0017",
   await collect("0.034");
   near(paid.spentUsd(), 0.0017, "a second wake takes no second report");
   assert.equal((await charges()).length, 1);
+});
+
+test("code mode: a receipt parked across the deploy, with no listed rate in it, keeps $0.05 on its wake, and the run's own view bills nothing on this side", async () => {
+  const { answer, store, collect } = await falRun({ step: createHash("sha256").update("run-1 1").digest("hex") });
+  assert.equal(answer.pending, true, JSON.stringify(answer));
+  // The rows as a submit that kept no listed rate wrote them: the same records, read back as stored, those fields left out.
+  const unlisted = (data) => JSON.parse(JSON.stringify(data, (field, value) => (field === "listedUsd" || field === "listedUnit" ? undefined : value)));
+  const parked = memorySessionStore();
+  await (await parked.open(TOOL_SESSION)).append((await store.read(TOOL_SESSION)).map((record) => ({ ...record, data: unlisted(record.data) })));
+  const paid = await runCap({ sessions: parked, capUsd: () => 10, modelOf: () => undefined }).tools(await parked.open(TOOL_SESSION));
+  near(paid.spentUsd(), 0.05, "charged at its quote while parked");
+  const woke = await collect("0.034", paid);
+  assert.equal(woke.ok, true, JSON.stringify(woke));
+  near(paid.spentUsd(), 0.05, "the charge, with no listed rate to match");
+  assert.equal((await parked.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 0, "no report");
+  const bill = await billOf(parked);
+  assert.deepEqual([bill.keyed, bill.toolsUsd], [[0.05], 0], "its on_model_key line kept, tools_usd 0: the key's meter carries the one correction");
+});
+
+test("controls: a stale price, $0.0500001 listed at the submit and $0.05 by the wake, keeps the same rounded $0.05 charge", async () => {
+  const { answer, paid, collect, charges, reprice } = await falRun({ rate: 0.0500001, step: createHash("sha256").update("run-1 1").digest("hex") });
+  assert.equal(answer.pending, true, JSON.stringify(answer));
+  near(paid.spentUsd(), 0.05, "charged at its quote while parked");
+  reprice(0.05);
+  const woke = await collect("0.034");
+  assert.equal(woke.ok, true, JSON.stringify(woke));
+  near(paid.spentUsd(), 0.05, "the charge, judged by the price at its submit");
+  assert.equal((await charges()).length, 0, "no report");
 });
 
 test("the MCP route books a completed job at the 0.034 units fal billed: $0.0017", async () => {
