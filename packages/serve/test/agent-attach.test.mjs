@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { codexPolicy } from "@parcha/agentrun-harness-codex";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 import { WebSocket } from "ws";
@@ -712,6 +712,15 @@ test("the session's front answers /model's list with the session's model alone, 
   second.send({ id: 2, method: "model/list", params: { cursor: "bad" } });
   await second.until(() => second.got.some((m) => m.id === 2));
   assert.deepEqual(second.got.find((m) => m.id === 2).error, { code: -32602, message: "invalid cursor" });
+});
+
+test("attach refuses an empty bare model before starting the pane", async (t) => {
+  for (const model of ["", "provider/", "provider/  "]) {
+    await assert.rejects(startCodexAttach({
+      model: { model, origin: "https://model.example" }, claim: { signal: t.signal },
+      get binary() { assert.fail("looked up the CLI before checking the model"); },
+    }), /non-empty model id/);
+  }
 });
 
 test("the pane keeps the configured model across a Luna override and refuses a conflicting write before dispatch", async (t) => {

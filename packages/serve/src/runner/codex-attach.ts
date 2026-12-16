@@ -577,6 +577,8 @@ const STOP_DRAIN_MS = 5_000;
 const STOP_KILL_MS = 3_000;
 
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
+  const model = bareModel(opts.model.model);
+  if (!model.trim()) throw new Error("A Codex pane requires a non-empty model id.");
   // The app-server alone gets this claim's bridge key, separate from the front, MCP and model keys.
   const bridgeToken = randomBytes(32).toString("base64url");
   const redact = heldRedactor(opts.redact ?? keepText);
@@ -806,7 +808,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       upstream,
       token,
       bind,
-      model: bareModel(opts.model.model),
+      model,
       effort: opts.effort,
       cwd: BOX_CWD,
       home,
