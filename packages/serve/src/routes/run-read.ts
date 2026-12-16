@@ -18,7 +18,7 @@ import { StoreLaunchMissing, type Store } from "../store/store.js";
 import { UsageCutUnavailable } from "../store/usage-snapshots.js";
 import { turnBudget, usageUnavailable } from "../turn-budget.js";
 import { privateBudget } from "../turn-limits.js";
-import { hostScopeOf } from "../run-launch.js";
+import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
 
@@ -107,43 +107,49 @@ export function runReadRoutes({
   };
 
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
+    let host_scope: HostScope | undefined;
     if (trusted) {
       const row = await readSources.store.runs.launch(id).catch(error => {
         if (!(error instanceof StoreLaunchMissing)) throw error;
         return undefined;
       });
       if (isObject(row?.body) && row.body.host_scope !== undefined) {
-        const host_scope = hostScopeOf(row.body.host_scope);
+        host_scope = hostScopeOf(row.body.host_scope);
         if (!host_scope) throw new ApiError("unavailable", "The stored host scope is invalid.", { details: { reason: "invalid_host_scope" } });
-        // Kept answers are shared with delegated callers. Attach the reference only to this response.
-        const usage = readSources.store.usageSnapshots;
-        try {
-          const head = await usage.head(id);
+      }
+    }
+    if (host_scope) {
+      // A turn budget moves with each cut, so it is read live, never from kept answers.
+      const usage = readSources.store.usageSnapshots;
+      try {
+        const head = await usage.head(id);
+        if (head?.turnBudgetV1) {
           const run = await runRead(id, origin);
           if (!run) throw new ApiError("not_found", `no run ${id}`);
-          if (!head?.turnBudgetV1) return send(res, 200, { ...run, host_scope });
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
           const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
           const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
           return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending) });
-        } catch (error) {
-          if (error instanceof UsageCutUnavailable) throw usageUnavailable();
-          throw error;
         }
+      } catch (error) {
+        if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+        throw error;
       }
     }
     if (ended) {
-      return sendJson(res, 200, await keptAnswers.read(id, `run ${origin}`, async (from) => {
+      const kept = await keptAnswers.read(id, `run ${origin}`, async (from) => {
         const run = await runRead(id, origin, from);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
         return { body: run, final: run.poll_after_ms === 0 };
-      }));
+      });
+      // The kept bytes are shared with delegated callers. Add scope only to this response.
+      return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
     }
     const run = await runRead(id, origin);
     if (!run) throw new ApiError("not_found", `no run ${id}`);
-    return send(res, 200, run);
+    return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 
   async function getRunGraph(res: ServerResponse, id: string) {

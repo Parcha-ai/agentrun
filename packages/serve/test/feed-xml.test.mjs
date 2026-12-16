@@ -2,7 +2,8 @@
 // external SYSTEM entity) is refused in words, quickly and small, and a trigger reading one says so and stays on; only
 // the five XML references (&amp; &lt; &gt; &quot; &apos;) and numeric character references decode, each once, in text
 // and in attributes, never inside CDATA; and a feed with thousands of escaped references (HTML content, as Statuspage
-// serves it) is read whole.
+// serves it) is read whole. RSS and Atom read into every item field; malformed XML is refused in words; and an element
+// named __proto__, constructor or prototype is read past.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseFeed } from "../dist/feed/parse.js";
@@ -117,4 +118,56 @@ test("an Atom entry's xhtml content reads as its summary, its text in the order 
   const parsed = parseFeed(atom);
   assert.equal(parsed.title, "Status of things");
   assert.deepEqual(parsed.items.map((one) => one.summary), ["Service restored at 09:30.\nAPI\nConsole\nNo data lost & nothing queued <anywhere>.", "Service restored"]);
+});
+
+test("an RSS 2.0 feed and an Atom feed read into every field of their items, in the order served", () => {
+  const blog = parseFeed(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel><title>Example Blog</title><link>https://blog.example/</link><atom:link href="https://blog.example/feed.xml" rel="self"/>
+<item><title>Second &amp; last</title><link>https://blog.example/2</link><guid isPermaLink="false">post-2</guid><pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate><dc:creator>Ann Example</dc:creator><category>news</category><category>  </category><category>release</category><description><![CDATA[<p>Two <b>things</b> shipped.</p><p>More soon.</p>]]></description></item>
+<item><title>First</title><guid>https://blog.example/1</guid><pubDate>Sun, 31 May 2026 09:00:00 GMT</pubDate><author>ann@blog.example (Ann)</author><content:encoded>&lt;p&gt;Hello&lt;/p&gt;</content:encoded></item>
+</channel></rss>`);
+  assert.deepEqual(blog, {
+    list: false,
+    title: "Example Blog",
+    items: [
+      { key: "post-2", id: "post-2", link: "https://blog.example/2", title: "Second & last", published: Date.parse("2026-06-01T10:00:00Z"), updated: null, author: "Ann Example", summary: "Two things shipped.\nMore soon.", categories: ["news", "release"] },
+      { key: "https://blog.example/1", id: "https://blog.example/1", link: "https://blog.example/1", title: "First", published: Date.parse("2026-05-31T09:00:00Z"), updated: null, author: "ann@blog.example (Ann)", summary: "Hello", categories: [] },
+    ],
+  });
+  const status = parseFeed(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Example Status</title><id>tag:status.example,2026:feed</id><updated>2026-06-01T12:00:00Z</updated>
+<entry><id>tag:status.example,2026:incident-2</id><title type="html">Degraded &lt;em&gt;API&lt;/em&gt;</title><link rel="self" href="https://status.example/api/2"/><link rel="alternate" href="https://status.example/incidents/2"/><published>2026-06-01T11:00:00Z</published><updated>2026-06-01T12:00:00Z</updated><author><name>Status Team</name></author><category term="api"/><category term="latency"/><summary>Slower than usual.</summary></entry>
+<entry><id>tag:status.example,2026:incident-1</id><title>Resolved</title><link href="https://status.example/incidents/1"/><updated>2026-05-30T08:00:00Z</updated><content type="text">All clear.</content></entry>
+</feed>`);
+  assert.deepEqual(status, {
+    list: false,
+    title: "Example Status",
+    items: [
+      { key: "tag:status.example,2026:incident-2", id: "tag:status.example,2026:incident-2", link: "https://status.example/incidents/2", title: "Degraded API", published: Date.parse("2026-06-01T11:00:00Z"), updated: Date.parse("2026-06-01T12:00:00Z"), author: "Status Team", summary: "Slower than usual.", categories: ["api", "latency"] },
+      { key: "tag:status.example,2026:incident-1", id: "tag:status.example,2026:incident-1", link: "https://status.example/incidents/1", title: "Resolved", published: null, updated: Date.parse("2026-05-30T08:00:00Z"), author: null, summary: "All clear.", categories: [] },
+    ],
+  });
+});
+
+test("malformed XML is refused in words, naming the line: an unclosed element, text that is no XML; a root that is no feed says so", () => {
+  const unclosed = read(`<?xml version="1.0"?>\n<rss version="2.0"><channel><title>Cut</title>\n<item><guid>cut-1</guid><title>Half</title>\n</channel></rss>`);
+  assert.equal(unclosed.feed, undefined);
+  assert.match(unclosed.refused, /^it is not well-formed XML \(line 4: .*item/);
+  const prose = read("Service Unavailable");
+  assert.equal(prose.feed, undefined);
+  assert.match(prose.refused, /^it is not well-formed XML \(line 1: /);
+  const page = read(`<html><head><title>Not a feed</title></head><body><p>Hi</p></body></html>`);
+  assert.equal(page.refused, "it is not RSS, Atom, JSON Feed or a JSON list");
+});
+
+test("an element named __proto__, constructor or prototype is read past, never refusing the feed, and pollutes nothing", () => {
+  const { feed: parsed, refused } = read(rss("Odd", "&lt;p&gt;Body&lt;/p&gt;", `<__proto__><polluted>yes</polluted></__proto__><constructor>c</constructor><x:prototype xmlns:x="urn:x">p</x:prototype><hasOwnProperty>h</hasOwnProperty>`));
+  assert.equal(refused, undefined, refused);
+  assert.deepEqual([parsed.items.length, parsed.items[0].title, parsed.items[0].summary], [1, "Odd", "Body"]);
+  assert.equal({}.polluted, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  const atom = read(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>A</title><entry><id>e-1</id><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">Kept <constructor>too</constructor></div></title><updated>2026-06-01T00:00:00Z</updated></entry></feed>`);
+  assert.equal(atom.refused, undefined, atom.refused);
+  assert.equal(atom.feed.items[0].title, "Kept too");
 });
