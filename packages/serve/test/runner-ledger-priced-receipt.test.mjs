@@ -147,3 +147,16 @@ test("a lost acknowledgement after the runner committed is delivered by the next
   assert.equal(await next.booking.amend("receipt", delivered(4)), undefined);
   assert.equal((await charges()).length, 1);
 });
+
+// Settings here have no claim fence (the store's replaceIf has one): the ledger's own later-claim check is what refuses
+// a superseded claim whose first read of the ledger comes after the next claim's.
+test("a superseded claim's first read after the next claim's is refused: the next claim's ledger stands and it lowers once", async () => {
+  const { claim, row } = await run();
+  const stale = await claim(1);
+  const holder = await claim(2);
+  near(await holder.own.spentUsd(), CHARGE, "the next claim holds the ledger at the charge");
+  await assert.rejects(stale.own.spentUsd(), /a later claim of this run holds its ledger/);
+  assert.equal(row().epoch, 2, "the ledger still names the next claim");
+  assert.equal(await holder.booking.amend("receipt", delivered(16)), 0.048);
+  near(await holder.own.spentUsd(), 0.048, "lowered once");
+});
