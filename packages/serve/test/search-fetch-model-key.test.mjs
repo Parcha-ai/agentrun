@@ -12,7 +12,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, PARALLEL_KEYLESS, scratch, serve, startedWithout, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import { forgetHolds } from "../dist/web-holds.js";
@@ -74,8 +74,9 @@ test("with only model keys: native search on claude-agent and codex, and auto's 
   assert.deepEqual(await resolves(api), { web_search: NATIVE, web_fetch: each("parallel") }, "native picked: each harness's own, Claude's among them; Parallel's key held for the fetch alone");
   assert.equal((await api("GET", "/capabilities")).body.features.tool_permissions, true);
 
-  // claude-agent and codex: each its own search, on the adapter it was opened with, and no web_search host tool.
-  for (const [harness, option, tools] of [["claude-agent", { webSearch: true, webSearchAllowance: 200_000 }, ["web_fetch", "write", "codemode"]], ["codex", { webSearch: "live" }, ["web_fetch", "write"]]]) {
+  // claude-agent and codex: each its own search, on the adapter it was opened with, and no web_search host tool. Both have
+  // codemode: Codex's (its code mode runs this model) takes Python alone beside its own exec.
+  for (const [harness, option, tools] of [["claude-agent", { webSearch: true, webSearchAllowance: 200_000 }, ["web_fetch", "write", "codemode"]], ["codex", { webSearch: "live" }, ["web_fetch", "write", "codemode"]]]) {
     const before = (await seen()).opened.length;
     const run = await research(api, `on-${harness}`, { harness, instructions: HARNESS_RESEARCH });
     const opened = (await seen()).opened.slice(before);
@@ -102,7 +103,7 @@ test("with only model keys: native search on claude-agent and codex, and auto's 
     const run = await research(api, `parallel-${harness}`, { harness, instructions: HARNESS_RESEARCH });
     const opened = (await seen()).opened.slice(before);
     assert.deepEqual(opened.filter((line) => line.harness), [{ harness, options: {} }], `${harness}: its own search off`);
-    assert.deepEqual(opened.filter((line) => line.tools).map((line) => line.tools), [["web_search", "web_fetch", "write", ...(harness === "codex" ? [] : ["codemode"])]], `${harness}: web_search a host tool`);
+    assert.deepEqual(opened.filter((line) => line.tools).map((line) => line.tools), [["web_search", "web_fetch", "write", "codemode"]], `${harness}: web_search a host tool`);
     assert.match(run.results.web_fetch, /"via":"parallel"/);
   }
   calls = await seen();
@@ -177,9 +178,9 @@ test("a capped claude-agent run on auto never sends Claude's own search: it reso
   }
 });
 
-test("a pi run whose model goes through a gateway searches keyless Exa, as claude-agent on auto does; a pick of Parallel without its key is unavailable, and refused", { timeout: 60_000 }, async (t) => {
+test("a pi run whose model goes through a gateway searches keyless Exa, as claude-agent on auto does; a pick of Parallel without its key is unavailable, and a run starts without it, saying why", { timeout: 60_000 }, async (t) => {
   const { seen } = await setting(t, { AGENT_MODEL_BASE_URL: "https://gateway.example/v1" });
-  const { api } = await serve(t, FAUX);
+  const { api, store } = await serve(t, FAUX);
   assert.deepEqual((await resolves(api)).web_search, each("firecrawl-keyless"));
   // Keyless Firecrawl's fake is not named here, so under --faux it is never asked: keyless Exa behind it answers.
   const run = await research(api, "gateway-pi", {});
@@ -191,9 +192,9 @@ test("a pi run whose model goes through a gateway searches keyless Exa, as claud
 
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "parallel" } })).status, 200);
   assert.deepEqual((await resolves(api)).web_search, each("unavailable: parallel picked, no PARALLEL_API_KEY"));
-  const refused = await api("POST", "/agents/gateway-pi/runs", { input: { content: "Research widgets on the web and write report.md." } });
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details?.missing], [409, "agent_not_runnable", { web_search: ["PARALLEL_API_KEY"] }]);
-  assert.match(refused.body.error.message, /web_search\ does\ not\ run\ here\ on\ pi:\ parallel\ is\ picked,\ and\ it\ needs\ a\ Parallel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ PARALLEL_API_KEY\ where\ the\ server\ starts\)/);
+  const asked = (await seen()).parallel.length;
+  await startedWithout(api, store, "gateway-pi", "web_search", PARALLEL_KEYLESS, { input: { content: "Research widgets on the web and write report.md." } });
+  assert.equal((await seen()).parallel.length, asked, "no request reached Parallel");
 });
 
 test("a pi run with no key behind a gateway searches and reads through keyless Firecrawl (the server's fake, handed to the run): no key sent, keyless Exa never asked, the page never fetched directly", { timeout: 60_000 }, async (t) => {

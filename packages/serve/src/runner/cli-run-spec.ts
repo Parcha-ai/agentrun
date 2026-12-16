@@ -105,9 +105,10 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { besideBuiltInWeb, builtInWebOn, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
+import { besideBuiltInWeb, builtInWebOn, pinLessLeftOut, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
+import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
 
@@ -1013,7 +1014,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb): a
   // harness's own search counts, as it searches in web_search's place.
   const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
-  const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const monid = monidWhereHeld(besideBuiltInWeb(pinLessLeftOut(revisionRow.monidPin ?? undefined, launch.toolsLeftOut), webOn), { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
   // live search) is not handed the host's web_search beside it.
@@ -1028,12 +1029,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   /** The browser's prompt text for the session's tool names (browserHostTools `section`): none without the browser. */
   let browserText: (tools: readonly string[]) => string | undefined = () => undefined;
   let life: ReturnType<typeof hostLifecycle> | undefined;
-  // The claim's computers' time booked up to now before the run's end or park is written (compute-cost.ts), so the end's
-  // cost holds it: the release that deletes them comes after the end.
-  const settleComputers = computer.settle;
-  if (settleComputers) {
+  // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
+  // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
+  // holds the time. The release that deletes them comes after the end.
+  if (computer.finalSync || computer.settle) {
     life = hostLifecycle();
-    life.register.beforeRelease(() => settleComputers());
+    registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log });
   }
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
@@ -1125,7 +1126,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // The gate asks a learned_workflow call about its workflow's MCP nodes (adapterRunGate); they run through the run's
       // own MCP as the loop wraps it. Its model nodes run on the session's one model: what each node's trace says it ran on.
       gate.learn(workflows);
-      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
+      learnedTool = await learnedWorkflowHostTool({ run, operatorSystem: launch.operatorSystem, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
     }
   }
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call
@@ -1146,7 +1147,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.

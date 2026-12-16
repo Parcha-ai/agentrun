@@ -266,7 +266,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
     const given = out[d.callId];
     if (given && !((decision === "withdrawn" || decision === "canceled") && d.superseded)) continue;
     // The answer it overrode: one given before it, or, for a deny its tool's setting gave over a person's allow taken with
-    // it (adapter-loop.ts deniedBySetting), the allow its entry keeps.
+    // it (runner/loop/approval-answers.ts deniedBySetting), the allow its entry keeps.
     const superseded = given ? { superseded: { decision: given.decision, answered_at: given.answered_at, ...(given.note !== undefined ? { note: given.note } : {}), ...(given.by ? { by: given.by } : {}) } } : d.superseded ? { superseded: { decision: d.superseded.decision, answered_at: d.superseded.answeredAt ?? "" } } : {};
     // A deny a person's message gave keeps that it was (`by`): its row reads "Declined by your message"; so does an answer
     // the tool's setting gave (an allow, or a deny set since the call asked).
@@ -316,6 +316,9 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   }
   return park;
 }
+
+/** The committed cancellation phase, shared by the renderer and the timeline cursor. */
+export const CANCEL_PHASE_ID = "run:cancelled";
 
 /** The server's row of a run's pause at its cap, and its waiting row while it stands paused: the pause's own words are
  *  its pending budget's `said`, which a client shows once as its banner, so these rows say no more (#1768). */
@@ -392,6 +395,8 @@ export type RunViewMeta = {
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
+  /** A media program takes no user or model turns, including while waiting on a receipt. */
+  mediaProgram?: boolean;
   id: string;
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
@@ -578,6 +583,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
   // runner's claim, queued.
@@ -854,7 +860,7 @@ export function outcomeShows(tool: string, answer: { decision: string; by?: stri
   return rest.trim() ? `${head} Its result:\n${rest}` : `${head} Its result: (no output)`;
 }
 
-/** A call refused by a deny its tool's setting gained while it waited (adapter-loop.ts deniedBySetting), as its outcome
+/** A call refused by a deny its tool's setting gained while it waited (runner/loop/approval-answers.ts deniedBySetting), as its outcome
  *  says it: that the person allowed it first, when they did (the allow the deny overrode). */
 const deniedSince = (tool: string, answer: { superseded?: { decision: string } }): string =>
   answer.superseded?.decision === "allow" ? `You allowed ${tool}, but it is now set to deny on this server, so it was not run` : `${tool} was not run: it is now set to deny on this server`;

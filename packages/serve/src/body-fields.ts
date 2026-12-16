@@ -8,13 +8,13 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd"] as const;
+export const RUN_FIELDS = ["input", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd", "media_program"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode"] as const;
+export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;

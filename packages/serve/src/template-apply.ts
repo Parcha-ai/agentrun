@@ -1,12 +1,14 @@
+import { becameAgentic } from "./agent-edits.js";
 import type { AgentEntry } from "./agents-store.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { logLine } from "./print.js";
 import { NOT_SET_UP } from "./runnable.js";
 import type { TemplatePackage, TriggerRow } from "./store/store.js";
 import { appPermissionWarnings, type Held } from "./template-github-permissions.js";
+import { unpinnedWarnings } from "./template-prepare.js";
 import {
   type compiled, type McpServed, NOT_GRANTED, type Package, type serversFor,
-  type COMPOSIO_TRIGGER_FIX, type composioTriggerSkipped, type githubTriggerUnconnected, type githubTriggerWords, type feedTriggerEmpty, type notSetUpYet,
+  COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, githubTriggerUnconnected, githubTriggerWords, feedTriggerEmpty, notSetUpYet,
 } from "./templates.js";
 import { mcpToolName } from "./tool-names.js";
 import type { Source } from "./trigger-adapter.js";
@@ -44,30 +46,21 @@ interface TemplateApplyDeps {
   prepareApply(template: Package, body: Json, options: { plan: false }): Promise<PreparedApply>;
   twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
-  becameAgentic(entry: AgentEntry, definition: Json): boolean;
   createAgentOf(body: Json, origin: TemplatePackage, options: { toolsUnnamed: boolean }): Promise<Saved>;
   reviseAgentOf(entry: AgentEntry, body: Json, options: { template: TemplatePackage; fromPackage: true; ifCurrent: string | null; toolsUnnamed: boolean }): Promise<Saved>;
   readonly triggers: Pick<Triggers, "sourceAsKept" | "update" | "remove" | "create" | "agentArchived">;
   told(error: ApiError): ApiError;
   log?: (line: string) => void;
-  unpinnedWarnings(unpinned: PreparedApply["made"]["unpinned"]): InputIssue[];
   onGitHubApp(server: string, workspace: string | null | undefined): boolean;
   installationPermissions(): Promise<Held>;
   givenSecret(source: unknown): GivenSecret | undefined;
   withSecretOf(view: { id: string; source: { kind: string } }): unknown;
-  readonly COMPOSIO_TRIGGER_FIX: typeof COMPOSIO_TRIGGER_FIX;
-  readonly composioTriggerSkipped: typeof composioTriggerSkipped;
-  readonly githubTriggerUnconnected: typeof githubTriggerUnconnected;
-  readonly githubTriggerWords: typeof githubTriggerWords;
-  readonly feedTriggerEmpty: typeof feedTriggerEmpty;
-  readonly notSetUpYet: typeof notSetUpYet;
 }
 
 /** One update queue per agent on this server, shared by suggestions and HTTP applies. */
 export function templateApply({
-  prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
-  told, log, unpinnedWarnings, onGitHubApp, installationPermissions, givenSecret, withSecretOf,
-  COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, githubTriggerUnconnected, githubTriggerWords, feedTriggerEmpty, notSetUpYet,
+  prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
+  told, log, onGitHubApp, installationPermissions, givenSecret, withSecretOf,
 }: TemplateApplyDeps) {
   /** A template package applied: its parameters and the owner's grants checked (422), then the secrets and required MCP
    *  servers it names (409, nothing made; an MCP server it can do without is skipped, with a warning), then its

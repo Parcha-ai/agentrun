@@ -704,38 +704,95 @@ export const keptSecrets = (values: readonly string[], env: NodeJS.ProcessEnv): 
 
 const CUT = "[redacted]";
 
+/** Code units the header cut compares (cutHeld), counted for its work bound: each value's table and each value's scan
+ *  of the text compare at most twice their length. */
+export const otlpCutWork = { compared: 0 };
+
+/** The places `value` stands in `text`, each `[start, end)`, found by one left-to-right scan (Knuth, Morris and Pratt):
+ *  each code unit of `text` and of `value` is compared at most twice, so a value that repeats a short pattern
+ *  (`a@a@...a`) costs no more than any other. Every place is found, an overlapping one too. */
+function placesOf(value: string, text: string, into: Int32Array): void {
+  const length = value.length;
+  // back[i]: the length of the longest proper prefix of value[0..i] that is also its suffix.
+  const back = new Int32Array(length);
+  for (let i = 1, k = 0; i < length; i++) {
+    while (k > 0 && value.charCodeAt(i) !== value.charCodeAt(k)) {
+      k = back[k - 1]!;
+      otlpCutWork.compared++;
+    }
+    otlpCutWork.compared++;
+    if (value.charCodeAt(i) === value.charCodeAt(k)) k++;
+    back[i] = k;
+  }
+  for (let i = 0, k = 0; i < text.length; i++) {
+    while (k > 0 && text.charCodeAt(i) !== value.charCodeAt(k)) {
+      k = back[k - 1]!;
+      otlpCutWork.compared++;
+    }
+    otlpCutWork.compared++;
+    if (text.charCodeAt(i) === value.charCodeAt(k)) k++;
+    if (k === length) {
+      const start = i - length + 1;
+      if (i + 1 > into[start]!) into[start] = i + 1;
+      k = back[k - 1]!;
+    }
+  }
+}
+
+/** `text` with every place each of `values` stands put as "[redacted]": at each code unit, the longest value starting
+ *  there (the place's end, kept in `ends`) is found without being taken, so a value starting inside another is found
+ *  too, and the places, in order, are merged where they overlap or touch and each run cut as one "[redacted]". Its work
+ *  grows with the text's length times the number of values, never with a value's length times the text's (otlpCutWork).
+ *  Should anything in the cut throw, the whole text is "[redacted]": no line goes out uncut. */
+export function cutHeld(values: readonly string[]): (text: string) => string {
+  const needles = [...new Set(values)].filter((value) => value.length > 0);
+  return (text) => {
+    if (!text) return text;
+    try {
+      const ends = new Int32Array(text.length).fill(-1);
+      for (const value of needles) if (value.length <= text.length) placesOf(value, text, ends);
+      let out = "";
+      let from = 0;
+      let run = -1;
+      let runEnd = -1;
+      for (let start = 0; start < text.length; start++) {
+        const end = ends[start]!;
+        if (end < 0) continue;
+        if (run >= 0 && start <= runEnd) {
+          if (end > runEnd) runEnd = end;
+          continue;
+        }
+        if (run >= 0) {
+          out += `${text.slice(from, run)}${CUT}`;
+          from = runEnd;
+        }
+        run = start;
+        runEnd = end;
+      }
+      if (run >= 0) {
+        out += `${text.slice(from, run)}${CUT}`;
+        from = runEnd;
+      }
+      return out + text.slice(from);
+    } catch {
+      return CUT;
+    }
+  };
+}
+
 /** Text with every OTLP credential `env` names (otlpValues: its header values, a cut-only header's too, its endpoints'
  *  user, password and key parameters) put as "[redacted]", at any length: the one cut without the MIN_SECRET floor.
  *  The tracer's own lines take it, after the runner's redactor (otel/tracer.ts saidOf), since they are where one can
  *  show: an exporter's error may quote a header it sent or the URL it posted to, and a run's process never holds one.
  *  Every other cut keeps the floor on purpose: a needle of a few characters in every redactor would cut ordinary text
- *  everywhere. Each value is matched exactly as held, and the cut is the union of every place each one stands: at each
- *  character, the longest value (or a "[redacted]" already in the text) starting there is found without being taken,
- *  so a value starting inside another is found too, and the places, which come in order, are merged where they overlap
- *  or touch and each run cut as one "[redacted]". So no character of any held value is left, whichever of two
- *  overlapping values starts first or is longer (the SDK's reading `api_key=<key>` and a key `<key;rest>` quoted as
- *  `api_key=<key;rest>`), and a "[redacted]" already in the text is left whole. One pass over the text, one merge. */
+ *  everywhere. Each value is matched exactly as held, and the cut is the union of every place each one stands (cutHeld),
+ *  a "[redacted]" already in the text among them so it is left whole. So no character of any held value is left,
+ *  whichever of two overlapping values starts first or is longer (the SDK's reading `api_key=<key>` and a key
+ *  `<key;rest>` quoted as `api_key=<key;rest>`). Its work is linear in the text for any value's length or shape. */
 export function otlpHeaderCut(env: NodeJS.ProcessEnv): (text: string) => string {
-  const values = [...new Set([CUT, ...otlpValues(env, false)])].sort((a, b) => b.length - a.length);
+  const values = [...new Set([CUT, ...otlpValues(env, false)])];
   if (values.length === 1) return (text) => text;
-  const needle = new RegExp(`(?=(${values.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}))`, "g");
-  return (text) => {
-    if (!text) return text;
-    const spans: [number, number][] = [];
-    for (const found of text.matchAll(needle)) {
-      const [start, end] = [found.index, found.index + found[1].length];
-      const last = spans.at(-1);
-      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
-      else spans.push([start, end]);
-    }
-    let out = "";
-    let from = 0;
-    for (const [start, end] of spans) {
-      out += `${text.slice(from, start)}${CUT}`;
-      from = end;
-    }
-    return out + text.slice(from);
-  };
+  return cutHeld(values);
 }
 
 /** Every header value of `credentials`: what a secret scan refuses. */

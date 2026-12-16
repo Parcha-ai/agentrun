@@ -89,6 +89,18 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
 });
 
+test("a run whose provider refused it in the runner's own store-fault words: its error serves the class its end kept, model_error, not the words' platform", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { log: (line) => lines.push(line) });
+  const { storeRefused } = await import("../dist/runner/run-death.js");
+  const words = storeRefused("the provider wrote this");
+  const { line, error } = await failed(server, lines, "store-words", `Fail in these words: ${words}`);
+  assert.equal(line.cause, "model_error", JSON.stringify(line));
+  assert.equal(error.message, words, JSON.stringify(error));
+  // The class the run's end kept comes first; the runner's end words are read for a class only when its end kept none.
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
+});
+
 test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
@@ -97,6 +109,36 @@ test("a run whose Claude Code turn refused its input as too long for its window:
   assert.equal(line.cause, "limit", JSON.stringify(line));
   assert.match(error.message, /Prompt is too long/, JSON.stringify(error));
   assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
+});
+
+// A Claude Code run whose CLI refused its input itself, before any request (its own "Prompt is too long"): its adapter
+// keeps the CLI's error out of what the model said, so the run shows no model message, booked nothing and spent $0,
+// known: never unknown, as a model message with no request booked reads. What a person sees still says why, once: the
+// run's error on its read, one error row on its timeline. Before, the adapter wrote the CLI's words as the model's answer
+// first (the echo case): that answer with no request booked read as the model at work past its proxy, cost unknown.
+test("a Claude Code run whose CLI refused its input itself, before any request: $0 known, no model message, the reason said once as the run's error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const read = async (id, instructions) => {
+    const { line, error } = await failed(server, lines, id, "hi", { harness: "claude-agent", instructions });
+    const run = line.run;
+    const view = (await server.api("GET", `/runs/${run}`)).body;
+    const usage = (await server.api("GET", `/runs/${run}/usage`)).body;
+    const rows = (await server.api("GET", `/runs/${run}/timeline`)).body.rows;
+    return { line, error, view, usage, said: rows.filter((row) => JSON.stringify([row.summary, row.text]).includes(TOO_LONG)) };
+  };
+  const TOO_LONG = "Prompt is too long";
+  const refused = await read("refused-locally", `Refuse locally with: ${TOO_LONG}`);
+  assert.equal(refused.line.cause, "limit", JSON.stringify(refused.line));
+  assert.equal(refused.view.cost.usd, 0, `nothing was spent, and that is known: ${JSON.stringify(refused.view.cost)}`);
+  assert.equal(refused.view.cost.tokens?.requests ?? 0, 0, `no request was sent: ${JSON.stringify(refused.view.cost)}`);
+  assert.deepEqual([refused.usage.reason, refused.usage.lines, refused.usage.total], [null, [], { usd: 0 }], `its usage: nothing, known: ${JSON.stringify(refused.usage)}`);
+  assert.match(refused.error.message, /Prompt is too long/, "the run's error says why");
+  assert.deepEqual(refused.said.map((row) => row.kind), ["error"], `the reason once on its timeline, as its error row, never as the model's answer: ${JSON.stringify(refused.said)}`);
+  // The same refusal with the CLI's words written as the model's answer first, as before: the run reads cost unknown.
+  const echoed = await read("echoed-locally", `Echo and refuse locally with: ${TOO_LONG}`);
+  assert.equal(echoed.view.cost.usd, null, `the echo reads as the model at work with no request booked: ${JSON.stringify(echoed.view.cost)}`);
+  assert.ok(echoed.said.length > 1, "and says the reason twice, once as the model's answer");
 });
 
 // A CLI harness's turn that ended on its model request's failed status, as each one words it: run_ended says

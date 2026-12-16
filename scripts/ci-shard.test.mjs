@@ -61,7 +61,7 @@ const repo = (name, files, stallScript = "node --test 'test/*.test.mjs'") => {
 const start = (t, root, name, env) => {
   // A run of its own, not one nested in this file's (node --test skips a run it finds inside another). CI_AFFECTED_BASE comes
   // from `env` alone: a pull request's CI sets it for the shard that runs this file, and a test that passes none means none.
-  const { NODE_TEST_CONTEXT: _nested, CI_AFFECTED_BASE: _base, ...outer } = process.env;
+  const { NODE_TEST_CONTEXT: _nested, CI_AFFECTED_BASE: _base, CI_ANY_PLAN: _plan, GITHUB_OUTPUT: _output, ...outer } = process.env;
   const run = spawn(process.execPath, [script, name], { cwd: root, env: { ...outer, npm_config_update_notifier: 'false', ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   let output = '';
   run.stdout.on('data', (chunk) => { output += chunk; });
@@ -210,7 +210,7 @@ const pullRequests = (root) => {
   };
 };
 
-test("a selection that cannot be worked out fails the affected shard before anything runs; without CI_AFFECTED_BASE the same shard runs every test", { timeout: 90_000 }, async (t) => {
+test("a selection that cannot be worked out fails the affected shard before anything runs; the plan job can fall back for all workers", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'unselectable');
   // A whole suite whose runner cannot list its files: the selection reads that list, the plan of every test does not.
   write(join(root, 'package.json'), { name: 'unselectable', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
@@ -224,12 +224,15 @@ test("a selection that cannot be worked out fails the affected shard before anyt
   assert.equal(failed.status, 1, failed.output);
   assert.match(failed.output, /^ci-shard: the tests the changes since HEAD\^1 reach cannot be worked out: w: `node run\.mjs --list` exited 1/m, failed.output);
   assert.doesNotMatch(failed.output, /::group::|every test runs/, 'it neither ran a test nor fell back to every test');
-  const every = await shard(t, root, 'any-1', {});
+  const fallback = await shard(t, root, '--matrix', { CI_AFFECTED_BASE: 'HEAD^1' });
+  assert.equal(fallback.status, 0, fallback.output);
+  assert.match(fallback.output, /^any_plan=full$/m);
+  const every = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'HEAD^1', CI_ANY_PLAN: 'full' });
   assert.equal(every.status, 0, every.output);
   for (const command of ['npm run test -w w', 'release/ok.test.mjs']) assert.match(every.output, new RegExp(`^::group::.*${command.replaceAll('.', '\\.')}`, 'm'), every.output);
 });
 
-test("on a pull request an affected pool's shards run only the tests the changes since CI_AFFECTED_BASE reach, a shard left with none passing; a shared root runs every test", { timeout: 90_000 }, async (t) => {
+test("the matrix and workers agree on a narrow pull request and fall back together on a shared root", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'affected');
   write(join(root, 'package.json'), { name: 'affected', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
   write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
@@ -241,23 +244,36 @@ test("on a pull request an affected pool's shards run only the tests the changes
   const merge = pullRequests(root);
   merge('packages/p/src/one.mjs', 'export const one = 2;\n');
   const env = { CI_AFFECTED_BASE: 'HEAD^1' };
-  const first = await shard(t, root, 'any-1', env);
+  const matrix = async (env) => {
+    const output = join(scratch, 'matrix-output');
+    write(output, '');
+    const run = await shard(t, root, '--matrix', { ...env, GITHUB_OUTPUT: output });
+    assert.equal(run.status, 0, run.output);
+    return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
+  };
+  const narrow = await matrix(env);
+  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'packages', 'source', 'any-1']);
+  const first = await shard(t, root, 'any-1', { ...env, CI_ANY_PLAN: narrow.any_plan });
   assert.equal(first.status, 0, first.output);
   assert.match(first.output, /^ {2}packages\/p\/src\/one\.mjs: 1 by import$/m, first.output);
   assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite these changes reach, not every one; the merge queue runs every test$/m, first.output);
   assert.match(first.output, /^::group::npm exec -w p -c "node --test --test-timeout=\d+ test\/one\.test\.mjs"$/m, first.output);
   assert.equal([...first.output.matchAll(/^::group::npm /gm)].length, 1, first.output);
-  const second = await shard(t, root, 'any-2', env);
-  assert.equal(second.status, 0, second.output);
-  assert.match(second.output, /^ci-shard: any-2 has nothing to run: the plan gave it none of the tests these changes reach$/m, second.output);
-  assert.doesNotMatch(second.output, /::group::npm /, second.output);
+  const drift = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'missing', CI_ANY_PLAN: narrow.any_plan });
+  assert.equal(drift.status, 1, drift.output);
+  assert.match(drift.output, /disagrees with the plan/);
+  assert.doesNotMatch(drift.output, /::group::npm /);
+  const queue = await matrix({});
+  assert.deepEqual(JSON.parse(queue.test_shards), ['checks', 'packages', 'source', 'any-1', 'any-2']);
+  assert.deepEqual(await matrix({ CI_AFFECTED_BASE: 'missing' }), queue);
   // A shared root: every test, shared between the two shards as on main.
   merge('.github/workflows/ci.yml', 'on: push\n');
+  assert.deepEqual(await matrix(env), queue);
   const full = [await shard(t, root, 'any-1', env), await shard(t, root, 'any-2', env)];
   for (const run of full) {
     assert.equal(run.status, 0, run.output);
     assert.match(run.output, /^ci-shard: every test runs: \.github\/workflows\/ci\.yml is a shared root, which any suite may read$/m, run.output);
   }
-  const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].map((m) => m[1])).join('\n');
-  for (const file of ['test/one.test.mjs', 'test/two.test.mjs', 'release/ok.test.mjs']) assert.ok(ran.includes(file), `${file} ran: ${ran}`);
+  const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].flatMap((m) => m[1].match(/[\w/]+\.test\.mjs/g)));
+  assert.deepEqual(ran.sort(), ['release/ok.test.mjs', 'test/one.test.mjs', 'test/two.test.mjs']);
 });

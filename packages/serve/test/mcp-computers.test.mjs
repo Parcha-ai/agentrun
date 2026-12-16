@@ -167,7 +167,7 @@ test("the computer tools are listed with their hints, and computers_providers ra
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
   const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((one) => one.name).slice(10), COMPUTER_TOOLS);
+  assert.deepEqual(tools.map((one) => one.name).filter((name) => name.startsWith("computers_")), COMPUTER_TOOLS);
   const hints = Object.fromEntries(tools.slice(10).map((one) => [one.name, one.annotations]));
   assert.equal(hints.computers_providers.readOnlyHint, true);
   assert.equal(hints.computers_list.readOnlyHint, true);
@@ -507,4 +507,38 @@ test("computers_push's url is downloaded (https only) and sent as the push's bod
   const refused = recording();
   await assert.rejects(failing.find((one) => one.name === "computers_push").run({ id: "run-1", to: "/app", url: "https://10.0.0.1/a.tar" }, refused.context), (error) => (assert.equal(error.field, "url"), assert.match(error.message, /the host is private/), true));
   assert.deepEqual(refused.sent, []);
+});
+
+test("computers_push's url cut on its way is the tool's answer, unavailable and retryable, with the request's id; any other failure is still the refusal on url", async () => {
+  const { BrowserFailureError } = await import("@parcha/pi-browser");
+  const failure = (retryable, message) => new BrowserFailureError({ ok: false, code: retryable ? "command_failed" : "refused", retryable, effect: "none", message });
+  const push = (error) => computerTools(async () => { throw error; }).find((one) => one.name === "computers_push");
+  const url = "https://bucket.test/code.tar.gz";
+  // A read to make again: answered, not thrown, so tools/call hands it to the model as the tool's result.
+  const cut = recording();
+  const answer = await push(failure(true, "the file ended before its gzip stream did")).run({ id: "run-1", to: "/app", url }, cut.context);
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structuredContent, { error: { code: "unavailable", message: `the archive at ${url} was not downloaded: the file ended before its gzip stream did; call computers_push again`, retryable: true, request_id: "req_test" } });
+  assert.deepEqual(JSON.parse(answer.content[0].text), answer.structuredContent);
+  assert.deepEqual(cut.sent, [], "nothing sent");
+  // The same tool's request id, whichever request it is.
+  const other = recording();
+  const again = await push(failure(true, "the file ended before its last chunk")).run({ id: "run-1", to: "/app", url }, { ...other.context, requestId: "req_other" });
+  assert.equal(again.structuredContent.error.request_id, "req_other");
+  // Not a read to make again (a refusal, a failure that says it is not retryable, any other error): the refusal on url.
+  for (const error of [failure(false, "refused: the file is over 512 MiB"), new BrowserFailureError({ ok: false, code: "command_failed", retryable: false, effect: "none", message: "no" }), new Error("the host answered 404")]) {
+    const refused = recording();
+    await assert.rejects(push(error).run({ id: "run-1", to: "/app", url }, refused.context), (thrown) => (assert.equal(thrown.field, "url"), assert.equal(thrown.reason, "wrong_type"), assert.equal(thrown.message, `the archive at url was not downloaded: ${error.message}`), true), error.message);
+    assert.deepEqual(refused.sent, []);
+  }
+});
+
+test("over MCP, computers_push's refusal on url is still the 422 input_invalid", async (t) => {
+  // The server's own download refuses an http address before it reads anything: the tool's 422, not a JSON-RPC error.
+  const { mcp } = await onServer(t);
+  const answer = (await mcp.request("tools/call", { name: "computers_push", arguments: { id: "run-1", to: "/app", url: "https://127.0.0.1/a.tar" } })).result;
+  assert.equal(answer.isError, true);
+  assert.equal(answer.structuredContent.error.code, "input_invalid");
+  assert.equal(answer.structuredContent.error.retryable, false);
+  assert.equal(answer.structuredContent.error.fields[0].field, "url");
 });

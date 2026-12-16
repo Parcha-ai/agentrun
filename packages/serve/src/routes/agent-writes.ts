@@ -1,12 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { RunOrigin } from "../agent-rows.js";
-import { type AgentEntry, type AgentsStore, type agentRevision, agentView, etagOf, type pastVersion, type refuseExternal, type setCurrentRevision } from "../agents-store.js";
+import { type AgentEntry, type AgentsStore, type agentRevision, agentView, etagOf, pastVersion, refuseExternal, setCurrentRevision } from "../agents-store.js";
 import { apiOnlyTurnsOn } from "../api-only.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { harnessOfBody } from "../harness.js";
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED } from "../native/binding.js";
 import { sdkOf } from "../sdk/runs.js";
+import type { signInsOverStore } from "../sign-ins-store.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { cliLearningOf } from "../store/agent-body.js";
 import type { Triggers } from "../triggers.js";
@@ -18,12 +19,11 @@ type Saved = { entry: AgentEntry; warnings: InputIssue[] };
 interface AgentWriteDeps {
   readonly store: AgentsStore;
   readonly triggers: Pick<Triggers, "agentArchived" | "agentUnarchived">;
-  readonly pastVersion: typeof pastVersion;
-  readonly refuseExternal: typeof refuseExternal;
-  readonly setCurrentRevision: typeof setCurrentRevision;
   revisionOf(id: string, revision: string): ReturnType<typeof agentRevision>;
   restoreTriggers(): boolean;
+  readonly editing: WeakMap<IncomingMessage, AgentEntry>;
   needAgent(id: string): Promise<AgentEntry>;
+  signIns: Pick<ReturnType<typeof signInsOverStore>, "forget">;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   deleteAgentInTurn(id: string): Promise<void>;
   dropRemovedUploads(): Promise<void>;
@@ -39,8 +39,9 @@ interface AgentWriteDeps {
 }
 
 export function agentWriteRoutes({
-  store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf, restoreTriggers,
-  needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
+  store, triggers, revisionOf, restoreTriggers,
+  editing, needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
+  signIns,
   reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, idempotent, send,
 }: AgentWriteDeps) {
   async function createAgent(req: IncomingMessage, res: ServerResponse) {
@@ -56,6 +57,7 @@ export function agentWriteRoutes({
 
   async function updateDefinition(req: IncomingMessage, res: ServerResponse, id: string) {
     const entry = await needAgent(id);
+    editing.set(req, entry);
     const match = req.headers["if-match"];
     if (match !== undefined && match !== etagOf(entry)) throw new ApiError("precondition_failed", `If-Match is ${match}, and the agent's current revision is ${etagOf(entry)}`);
     const body = await bodyOf(req);
@@ -150,5 +152,16 @@ export function agentWriteRoutes({
     return send(res, 200, { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), triggers_off: triggersOff }, { etag: etagOf(entry) });
   }
 
-  return { createAgent, updateDefinition, setCurrent, deleteAgent, archiveAgent };
+  async function forgetSignIn(res: ServerResponse, id: string, second: string | undefined) {
+    await needAgent(id);
+    let key: string;
+    try {
+      key = decodeURIComponent(second!);
+    } catch {
+      throw new ApiError("bad_request", "the sign-in's key is not a valid path segment");
+    }
+    return send(res, 200, await signIns.forget(id, key));
+  }
+
+  return { createAgent, updateDefinition, setCurrent, deleteAgent, archiveAgent, forgetSignIn };
 }

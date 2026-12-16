@@ -82,6 +82,7 @@ __all__ = [
     "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
     "CapabilitiesModels",
+    "CapabilitiesPageGuard",
     "CapabilitiesPlaces",
     "CapabilitiesPlacesBoxesItem",
     "CapabilitiesPlacesDefaultPlace1",
@@ -867,6 +868,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
@@ -1228,6 +1230,7 @@ __all__ = [
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
+    "RunCreateInlineMediaProgram",
     "RunCreateInlineToolQuotasItem",
     "RunCreateInlineToolSettingsValue",
     "RunCreateLearning",
@@ -1235,6 +1238,7 @@ __all__ = [
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateMediaProgram",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
     "RunCreateTriggerFiring",
@@ -1529,6 +1533,7 @@ __all__ = [
     "TimelineRowComputerCallsItemStepsItemOn",
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
+    "TimelineRowMediaJob",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -4125,7 +4130,7 @@ class RunError(_RunErrorRequired, total=False):
     limit: Literal["usd", "requests"]
 
 
-RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\", \"harness_not_allowed\", \"code_nodes_off\", \"code_node_failed\"]"
+RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\", \"harness_not_allowed\", \"code_nodes_off\", \"code_node_failed\", \"media_failed\"]"
 
 
 NextAction: TypeAlias = "RequestAction | PersonAction"
@@ -4898,12 +4903,18 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     state: Literal["starting", "waiting", "ended"]
     ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
     until: str | None
+    image: ListHeldComputersResponseComputersItemImage | None
     size: ListHeldComputersResponseComputersItemSize | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
     expires_at: str | None
     age_s: int | None
     gpu_seconds: int
+
+
+class ListHeldComputersResponseComputersItemImage(TypedDict):
+    ref: str
+    id: str | None
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
@@ -7301,6 +7312,7 @@ class _RunRequired(TypedDict):
 
 class Run(_RunRequired, total=False):
     effort: Effort
+    completed_turn: str
     existing: Literal[True]
     pane: Literal["codex", "pi", "claude", "agy"]
     sdk: RunSdk | RunSdk2
@@ -9372,7 +9384,7 @@ class _GetObservationsResponseSessionsItemRequired(TypedDict):
     connector_id: str
     source_id: str
     external_session_id: str
-    harness: Literal["claude", "codex"]
+    harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
     activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     reported_activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     connection_state: Literal["online", "offline", "disconnected"]
@@ -9393,7 +9405,7 @@ class GetObservationsResponseSessionsItem(_GetObservationsResponseSessionsItemRe
     project_name: str
 
 
-class GetObservationsResponseSessionsItemUsage(TypedDict):
+class _GetObservationsResponseSessionsItemUsageRequired(TypedDict):
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int | None
@@ -9402,6 +9414,10 @@ class GetObservationsResponseSessionsItemUsage(TypedDict):
     cache_hit_rate: float | None
     overflow: bool
     status: Literal["reported", "unavailable"]
+
+
+class GetObservationsResponseSessionsItemUsage(_GetObservationsResponseSessionsItemUsageRequired, total=False):
+    cost_usd: float
 
 
 class _GetObservationsResponseSessionsItemLearningRequired(TypedDict):
@@ -9415,7 +9431,7 @@ class GetObservationsResponseSessionsItemLearning(_GetObservationsResponseSessio
     mode: Literal["off", "notes", "corrections", "workflows"]
 
 
-class GetObservationsResponseUsage(TypedDict):
+class _GetObservationsResponseUsageRequired(TypedDict):
     input_tokens: int | None
     output_tokens: int | None
     cache_read_tokens: int | None
@@ -9428,7 +9444,11 @@ class GetObservationsResponseUsage(TypedDict):
     daily: list[GetObservationsResponseUsageDailyItem]
 
 
-class GetObservationsResponseUsageModelsItem(TypedDict):
+class GetObservationsResponseUsage(_GetObservationsResponseUsageRequired, total=False):
+    cost_usd: float
+
+
+class _GetObservationsResponseUsageModelsItemRequired(TypedDict):
     input_tokens: int | None
     output_tokens: int | None
     cache_read_tokens: int | None
@@ -9437,6 +9457,10 @@ class GetObservationsResponseUsageModelsItem(TypedDict):
     cache_hit_rate: float | None
     overflow: bool
     model: str
+
+
+class GetObservationsResponseUsageModelsItem(_GetObservationsResponseUsageModelsItemRequired, total=False):
+    cost_usd: float
 
 
 class GetObservationsResponseUsageDailyItem(TypedDict):
@@ -9595,6 +9619,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
+    media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -9620,6 +9646,12 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
+
+
+class RunCreateInlineMediaProgram(TypedDict):
+    version: Literal[1]
+    language: Literal["javascript", "python"]
+    code: str
 
 
 class _RunCreateInlineLimitsRequired(TypedDict):
@@ -10126,6 +10158,8 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    follow_up_after: str
+    resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
@@ -10240,6 +10274,8 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
+    media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
@@ -10260,6 +10296,12 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
+
+
+class RunCreateMediaProgram(TypedDict):
+    version: Literal[1]
+    language: Literal["javascript", "python"]
+    code: str
 
 
 class _RunCreateLimitsRequired(TypedDict):
@@ -10415,6 +10457,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     trigger: TimelineRowTrigger
     learned_nodes: list[TimelineRowLearnedNodesItem]
     computer_calls: list[TimelineRowComputerCallsItem]
+    media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
     tool_result_text: str | None
@@ -10492,6 +10535,19 @@ class _TimelineRowComputerCallsItemStepsItemOnRequired(TypedDict):
 
 class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemStepsItemOnRequired, total=False):
     name: str
+
+
+class _TimelineRowMediaJobRequired(TypedDict):
+    index: int
+    model: str
+    status: Literal["running", "completed", "refused", "failed", "stopped", "unknown"]
+    meter: Literal["metered", "pending", "unknown", "none"]
+
+
+class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
+    reason: str
+    outputs: int
+    runner_metered_usd: float | None
 
 
 class TimelineRowLearning(TypedDict):
@@ -10606,7 +10662,8 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race"]
+    absorbed: Literal["create_race", "cut_unpriced"]
+    held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
     unpriced: int
@@ -10857,6 +10914,7 @@ class _CapabilitiesRequired(TypedDict):
     features: Features
     regions: list[Region]
     limits: Limits
+    page_guard: CapabilitiesPageGuard
     budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
     learning: CapabilitiesLearning
@@ -10928,6 +10986,8 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    operator_system: bool
+    media_program: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -10976,6 +11036,8 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_follow_up: bool
+    durable_steer: bool
     said: bool
     learn: bool
     expect_mode: bool
@@ -11049,6 +11111,8 @@ class _FeaturesMcpClientRequired(TypedDict):
 class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
     composio_max_tools: int
+    server_grant: bool
+    server_grant_leaves_out_retyped: bool
 
 
 class _FeaturesWebhooksRequired(TypedDict):
@@ -11147,6 +11211,7 @@ class _LimitsRequired(TypedDict):
 
 
 class Limits(_LimitsRequired, total=False):
+    fal_quote_max_body_bytes: int
     free_model_requests: int
 
 
@@ -11156,6 +11221,11 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesPageGuard(TypedDict):
+    mode: Literal["off", "warn", "shadow", "gate"]
+    route: Literal["direct", "unavailable"]
 
 
 class CapabilitiesSignIn(TypedDict):

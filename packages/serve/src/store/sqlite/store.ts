@@ -15,10 +15,11 @@ import { commandMove, remoteCommandOf } from "../../native/remote-command-state.
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
+import { commitReceipt, messageScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { AGENT_ATTACHES, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { AGENT_ATTACHES, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type AttemptFault, type Claim, type Command, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
@@ -29,7 +30,7 @@ import {
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
-  KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { COMPUTER_LEASES } from "../schema.js";
@@ -57,9 +58,11 @@ import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
+import { keeperImporter } from "../lease-import.js";
+import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
+import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -238,21 +241,40 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
  *  An untaken stop or cancel row is its own branch, outside the pin: a person's stop never waits on a pin, and any
  *  runner claims the run at once to end it (runner.ts claimMore ends it without a loop, never taking the kept machine).
  *  The SQL tells the branches apart by place: the stop/cancel EXISTS is OR'ed beside a parenthesis holding the wake and
- *  the answer, and only that parenthesis carries `AND NOT keptElsewhere`. */
+ *  the answer, and only that parenthesis carries `AND NOT keptElsewhere`.
+ *  With `claimer` too, a running run its runner handed back for its drain is left out while drainHeld says so: to a
+ *  claimer of that claim's build, while a runner of another build is there (DRAIN_HAND_BACK_HELD_MS). */
 const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; params: SqliteValue[] } => {
   const pin = claimer === undefined ? undefined : keptElsewhere(d, n, claimer);
+  const held = claimer === undefined ? undefined : drainHeld(d, n, claimer);
   return {
     sql: `(state = 'queued'
-  OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (backoff_until IS NULL OR backoff_until <= ${n.sql}))
+  OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (backoff_until IS NULL OR backoff_until <= ${n.sql})${held ? `
+    AND NOT ${held.sql}` : ""})
   OR (state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
-    params: [...n.params, ...n.params, ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
   };
 };
+/** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
+ *  one behind, so no lease that ran out or later claim reads so) within DRAIN_HAND_BACK_HELD_MS of the hand-back, and
+ *  `claimer` is a runner of that claim's build (both runners rows' version, the claim's kept on its attempt), while a
+ *  runner of another build is there (its row seen within RUNNER_STALE_MS, claiming) and the run has no untaken stop or
+ *  cancel. In a roll, the claimer may be the next runner of the build being replaced to drain: the run waits for one of
+ *  the build that replaces it. A null build on either side (a claim or row an earlier build wrote) holds nothing, and
+ *  with no runner of another build there nothing is held, so no run waits on a runner that is not coming. */
+const drainHeld = (d: Dialect, n: StoreNow, claimer: string): { sql: string; params: SqliteValue[] } => ({
+  sql: `EXISTS (SELECT 1 FROM run_attempts drained JOIN runners me ON me.runner = ? AND me.version = drained.version
+      WHERE drained.run_id = runs.id AND drained.epoch = runs.epoch - 1 AND drained.cut = 'drain'
+        AND EXISTS (SELECT 1 FROM hand_backs back WHERE back.run_id = runs.id AND back.epoch = drained.epoch AND back.at > ${n.sql} - ${d.bigintParam})
+        AND EXISTS (SELECT 1 FROM runners other WHERE other.version <> drained.version AND other.refused IS NULL AND other.seen_at >= ${n.sql} - ${d.bigintParam})
+        AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel')))`,
+  params: [claimer, ...n.params, DRAIN_HAND_BACK_HELD_MS, ...n.params, RUNNER_STALE_MS],
+});
 /** The run's computer is kept at its park (its KEPT_PREFIX row) pinned to a runner other than `claimer` that is still
  *  there (KEPT_PREFIX says what that means: its runners row seen within RUNNER_STALE_MS at the deadlines' clock `n`,
  *  under the incarnation the row names) and claiming (refused NULL); the keep neither ending nor ended, and its `until`
@@ -480,6 +502,8 @@ export const SQLITE_RUNNER_NEEDS: readonly { readonly table: string; readonly co
   { table: "run_attempts", columns: ["died"], why: "keep each run process's death on its claim's attempt (run_attempts.died)" },
   // A store fault's hand-back writes it, and each claim counts its turn's (run_attempts.fault). The server adds it at its start.
   { table: "run_attempts", columns: ["fault"], why: "keep each store fault's hand-back on its claim's attempt (run_attempts.fault)" },
+  // Each claim says its runner's build, which the claim rule reads on a run handed back for a drain (run_attempts.version).
+  { table: "run_attempts", columns: ["version"], why: "keep each claim's runner build on its attempt (run_attempts.version)" },
   // A run's end writes its ledger row and spend rows (run-patch.ts applyRunPatch) in its own transaction.
   { table: "learning_ledger", columns: ["run_id", ...Object.keys(LEARNING_LEDGER_ADDED)], why: "write each run's learning ledger row and spend at its end (learning_ledger, learning_spend)" },
   { table: "learning_spend", columns: ["run_id"], why: "write each run's learning ledger row and spend at its end (learning_ledger, learning_spend)" },
@@ -729,6 +753,11 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     if (role === "runner" && !(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('run_attempts')")).some((column) => column.name === "fault")) {
       throw new StoreAwaitsServer("keep each store fault's hand-back on its claim's attempt (run_attempts.fault)");
     }
+    // Each claim says its runner's build on its attempt, which the claim rule reads on a drain's hand-back (schema.ts
+    // RUN_ATTEMPTS_VERSION): a runner waits for the server that adds the column.
+    if (role === "runner" && !(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('run_attempts')")).some((column) => column.name === "version")) {
+      throw new StoreAwaitsServer("keep each claim's runner build on its attempt (run_attempts.version)");
+    }
     // A run's end writes its ledger row and spend rows (schema.ts LEARNING_LEDGER, LEARNING_SPEND) in its own transaction:
     // a runner waits for the server that adds the tables (STORE_DDL at its start) and their columns (LEARNING_LEDGER_ADDED).
     // The `epoch` version 15 kept on the ledger, which this build's end does not write, is the version's: a runner
@@ -828,6 +857,10 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
       // Nor any store fault's hand-back (schema.ts RUN_ATTEMPTS_FAULT): added, every claim before it read as none.
       if (!(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('run_attempts')")).some((column) => column.name === "fault")) {
         await connection.write([{ sql: RUN_ATTEMPTS_FAULT }], { full: true });
+      }
+      // Nor any claim's runner build (schema.ts RUN_ATTEMPTS_VERSION): added, every claim before it read as no build.
+      if (!(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('run_attempts')")).some((column) => column.name === "version")) {
+        await connection.write([{ sql: RUN_ATTEMPTS_VERSION }], { full: true });
       }
       // A learning_ledger an earlier build of this version made keeps no calls (schema.ts LEARNING_LEDGER_ADDED): added
       // where missing, its rows' calls none until their run's next end. Before the open's backfill (backfillLedger below),
@@ -1023,6 +1056,7 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
+  await tx.run("DELETE FROM idempotency WHERE scope = ?", messageScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
@@ -1082,7 +1116,7 @@ function markScrub(path: string): void {
 
 /** The store's domain code, written once for both databases: its SQL takes `?` parameters, and what a database says
  *  differently, or must lock where SQLite's one writer serializes, is the connection's Dialect (store/dialect.ts). */
-class SqliteStore implements Store {
+class SqliteStore implements Store, LeaseStore {
   readonly agents: Agents;
   readonly templates: Templates;
   readonly triggers: Triggers;
@@ -1096,6 +1130,8 @@ class SqliteStore implements Store {
   readonly nativeCommands: NativeCommands;
   readonly sealedKeys: SealedKeys;
   readonly computerLedger: ComputerLedger;
+  readonly importKeptLeases: ReturnType<typeof keeperImporter>;
+  readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
   readonly pairedComputers: PairedComputers;
@@ -2294,7 +2330,7 @@ class SqliteStore implements Store {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, firing } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2304,25 +2340,45 @@ class SqliteStore implements Store {
           if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // A follow-up's conversation still reaching this run, read under that lock: a trigger moved since forgot it.
           if (firing?.conversation !== undefined) await refuseConversationMoved(tx, firing.triggerId, firing.conversation, runId);
-          // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
-          // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
-          const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
-          const reopened = await tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(d)}${at.sql}`, runId, ...at.params);
+          // Resolution, purge and command admission share this lock. Check the winner
+          // before testing the turn, which may already have completed again.
+          // Every reopen takes the command lock before updating the run, including
+          // legacy callers that can race a guarded send during a rolling deploy.
+          await lockCommandsOf(tx, runId);
+          if (receipt) await reserveReceipt(tx, receipt, now);
+          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
-          await lockCommandsOf(tx, runId);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
+          if (receipt) await commitReceipt(tx, receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
             await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
           return commandOf(row!);
-        });
+        }, { full: true });
         wakeCommands(this.where, { runId, what: "written" });
         return command;
+      },
+      cancelStopped: async (runId) => {
+        return await db.transaction(async (tx) => {
+          // One conditional write: a message reopening the run (reopen) or another cancel that commits first leaves no row
+          // that matches, and this writes nothing.
+          // Its end is the cancel's, at this commit's time, as a message's reopen clears the stop's and the next end writes
+          // its own: the stop was a wait, not the end. The end's time is its notice's marker too (run.ended), so a stop
+          // cancelled long after it is still told.
+          const ended = await tx.runCounted(`UPDATE runs SET outcome = 'cancelled', summary = 'cancelled', ended_at = ? WHERE id = ? AND ${idleStoppedTurn}`, now(), runId);
+          if (ended === 0) return false;
+          // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
+          // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
+          // On Postgres under the lock that trigger takes, so the feed's seq still follows commit order.
+          if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
+          await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
+          return true;
+        });
       },
       wake: async (runId) => {
         // On the deadlines' clock (the database's on Postgres), as the claimable rule reads wake_at.
@@ -2346,17 +2402,7 @@ class SqliteStore implements Store {
           const ended = await db.transaction(async (tx) => {
             await d.lockRow(tx, "runs", "id", id, "update");
             const at = now();
-            const n = storeNow(d, () => at);
-            const row = await tx.get<RunRecord>(
-              `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
-              summary, at, ...n.params, id,
-            );
-            if (!row) return false;
-            // Its ledger row, as an end writes one (applyRunPatch).
-            await recordLedger(tx, runOf(row), at);
-            // As an end does: its untaken commands refused, its launch's secrets erased, in this same commit.
-            await refuseLeftovers(tx, id, "failed", at, d);
-            return true;
+            return transitionRunIn(tx, { kind: "failUnclaimed", id, summary, at });
           });
           if (!ended) continue;
           failed.push(id);
@@ -2369,6 +2415,22 @@ class SqliteStore implements Store {
         const row = await db.get<{ epoch: number | string }>(`SELECT epoch FROM runs WHERE id = ? AND runner IS NOT NULL AND claimed_until >= ${n.sql}`, runId, ...n.params);
         return row === undefined ? undefined : Number(row.epoch);
       },
+      withBridgeClaim: (claim, operation) => db.transaction(async (tx) => {
+        // As in underClaim, lock before reading the deadline. Release, termination and takeover
+        // require the conflicting update lock. SQLite's BEGIN IMMEDIATE holds every writer, so
+        // bound the whole wait well below the lease renewal deadline, including time in the queue.
+        await tx.run(`SELECT 1 FROM runs WHERE id = ?${d.shareLock}`, claim.runId);
+        const check = async () => {
+          const fence = claimFence(claim, clock());
+          const held = await tx.get(`SELECT 1 FROM runs WHERE ${fence.where} AND runner = ? AND state = 'running'`, ...fence.params, claim.runner);
+          if (!held) throw new Fenced(claim.runId, claim.epoch);
+        };
+        await check();
+        const result = await operation();
+        // The lock excludes reassignment but time still passes while awaiting the computer.
+        await check();
+        return result;
+      }, { deadlineMs: 3_000, fromCall: true }),
       claimsOf: async (runner) => {
         const n = clock();
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
@@ -3034,6 +3096,8 @@ class SqliteStore implements Store {
       all: async () => (await db.all<SealedKeyRecord>("SELECT name, sealed, updated_at FROM sealed_keys ORDER BY name")).map(sealedKeyOf),
     };
 
+    this.moveComputerLease = computerLeaseWriter(db);
+    this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));
     this.computerLedger = {
       put: async (provider, sessionId, labels, detail) => {
         await db.write([{ sql: "INSERT INTO computer_ledger (provider, session_id, labels, detail, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, session_id) DO UPDATE SET labels = excluded.labels, detail = excluded.detail, updated_at = excluded.updated_at", params: [provider, sessionId, JSON.stringify(labels), JSON.stringify(detail), now()] }]);
@@ -3603,6 +3667,8 @@ class SqliteStore implements Store {
       `SELECT run_id, count(*) FILTER (WHERE died IS NOT NULL) AS deaths, count(*) FILTER (WHERE fault IS NOT NULL) AS faults, count(*) FILTER (WHERE cut = 'retry' AND died IS NULL AND fault IS NULL) AS closes FROM run_attempts a WHERE run_id IN (${marks}) AND (died IS NOT NULL OR fault IS NOT NULL OR cut = 'retry') AND turn = (SELECT max(turn) FROM run_attempts b WHERE b.run_id = a.run_id) GROUP BY run_id`, ...ids,
     )).map((row) => [row.run_id, { deaths: Number(row.deaths), faults: Number(row.faults), closes: Number(row.closes) }]));
     const next = new Map((await tx.all<{ run_id: string; next_id: string }>(`SELECT run_id, next_id FROM pi_metadata WHERE run_id IN (${marks})`, ...ids)).map((row) => [row.run_id, Number(row.next_id)]));
+    // The claimer's build, as its runners row says it (schema.ts RUN_ATTEMPTS_VERSION): none with no row saying one.
+    const version = (await tx.get<{ version: string | null }>("SELECT version FROM runners WHERE runner = ?", runner))?.version ?? null;
     const rows: SqliteValue[][] = [];
     for (const claim of claims) {
       const prev = before.get(claim.runId);
@@ -3614,10 +3680,10 @@ class SqliteStore implements Store {
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
       const counted = redone ? counts.get(claim.runId) : undefined;
       out.set(claim.runId, { turn, attempt, deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
-      rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
+      rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, version, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
     }
     await tx.run(
-      `INSERT INTO run_attempts (run_id, epoch, turn, attempt, cause, runner, from_state, journal_from, claimed_at) VALUES ${rows.map(() => `(?, ?, ?, ?, ?, ?, ?, ?, ${stamp.sql})`).join(", ")} ON CONFLICT (run_id, epoch) DO NOTHING`,
+      `INSERT INTO run_attempts (run_id, epoch, turn, attempt, cause, runner, version, from_state, journal_from, claimed_at) VALUES ${rows.map(() => `(?, ?, ?, ?, ?, ?, ?, ?, ?, ${stamp.sql})`).join(", ")} ON CONFLICT (run_id, epoch) DO NOTHING`,
       ...rows.flatMap((row) => [...row, ...stamp.params]),
     );
     return out;
@@ -3838,9 +3904,29 @@ class SqliteStore implements Store {
     this.#keepLanding(key);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {
+  // A host resolving a lost send on an ended turn must never send to the next turn. Serialize
+  // absence with admission itself. A delayed writer will see the refusal and roll back.
+  async fenceMessage(runId: string, key: MutationKey) {
+    return this.#db.transaction(async (tx) => {
+      await lockCommandsOf(tx, runId);
+      const saved = await readReceipt(tx, key, this.#now);
+      if (saved) return saved;
+      if (await tx.get(`SELECT id FROM runs WHERE id = ? AND purged_at IS NULL${tx.dialect.shareLock}`, runId)) {
+        await reserveReceipt(tx, key, this.#now);
+        await commitReceipt(tx, { ...key, answer: { status: 412, body: null } }, null, this.#now);
+      }
+      return undefined;
+    }, { full: true });
+  }
+
+  mutationReceipt(key: MutationKey) {
+    return readReceipt(this.#db, key, this.#now);
+  }
+
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt }: CommandWrite = {}): Promise<Command> {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
+      if (receipt) await reserveReceipt(tx, receipt, this.#now);
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       if (after) {
         // Number: Postgres answers a bigint as text.
@@ -3850,14 +3936,15 @@ class SqliteStore implements Store {
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
         params: [kind, json(body), this.#now(), runId],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+      if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
-    });
+    }, receipt ? { full: true } : {});
     wakeCommands(this.where, { runId, what: "written" });
     return commandOf(result.rows[0] as CommandRecord);
   }

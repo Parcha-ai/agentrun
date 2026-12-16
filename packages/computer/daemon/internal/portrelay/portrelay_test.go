@@ -269,3 +269,78 @@ func TestPortOf(t *testing.T) {
 		}
 	}
 }
+
+func TestInNamesTheClosedPortOnlyForHTTP(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0") // key-gate: loopback-rule test listener freed after opening the relays
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(l.Addr().(*net.TCPAddr).Port)
+	address := relays(t, dir(t), port, os.Getuid())
+	_ = l.Close()
+	for _, method := range []string{"GET", "HEAD"} {
+		got, err := ask(t, address, method+" /frame.png HTTP/1.1\r\nHost: example.test\r\n\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, body, ok := strings.Cut(got, "\r\n\r\n")
+		if !ok || !strings.HasPrefix(head, "HTTP/1.1 502 ") || !strings.Contains(head, "Cache-Control: no-store") {
+			t.Fatalf("missing gateway refusal: %q", got)
+		}
+		want := fmt.Sprintf("Nothing is listening on port %d. Start the server first.\n", port)
+		if !strings.Contains(head, fmt.Sprintf("Content-Length: %d", len(want))) {
+			t.Fatalf("wrong length: %q", head)
+		}
+		if method == "HEAD" {
+			want = ""
+		}
+		if body != want {
+			t.Fatalf("got %q, want %q", body, want)
+		}
+	}
+	for _, input := range []string{"", "non-http\r\n", "GETTING", "GET / nope\r\n", "\x16\x03\x01\x00"} {
+		if got, _ := ask(t, address, input); got != "" {
+			t.Fatalf("unexpected HTTP reply: %q", got)
+		}
+	}
+}
+
+func TestListeningOnlyWhereTheRelayCanConnect(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, addr, state string
+		port                     int
+		want                     bool
+	}{
+		{"wildcard", "tcp", "00000000", "0A", 8080, true},
+		{"v4 loopback", "tcp", "0100007F", "0A", 8080, true},
+		{"v6 wildcard", "tcp6", strings.Repeat("0", 32), "0A", 8080, true},
+		{"v6 loopback", "tcp6", strings.Repeat("0", 24) + "01000000", "0A", 8080, true},
+		{"other address", "tcp", "0200007F", "0A", 8080, false},
+		{"other port", "tcp", "00000000", "0A", 8081, false},
+		{"established", "tcp", "0100007F", "01", 8080, false},
+		{"datagram", "udp", "00000000", "07", 8080, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := t.TempDir()
+			dir := filepath.Join(proc, "net")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, table := range []string{"tcp", "tcp6", "udp"} {
+				text := "sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode\n"
+				if table == tc.table {
+					text += fmt.Sprintf("0: %s:%04X 00000000:0000 %s 0:0 00:0 0 1000 0 11\n", tc.addr, tc.port, tc.state)
+				}
+				if err := os.WriteFile(filepath.Join(dir, table), []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := portrelay.Listening(proc, 8080); err != nil || got != tc.want {
+				t.Fatalf("listening = %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	if up, err := portrelay.Listening(t.TempDir(), 8080); up || err == nil {
+		t.Fatal("missing tables should fail verification")
+	}
+}

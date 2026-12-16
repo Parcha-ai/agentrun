@@ -32,8 +32,8 @@ import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
-import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
-import { type KeeperLine, RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine, shipLine } from "../line-out.js";
+import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
@@ -74,7 +74,7 @@ import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
-import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { gaugeWriter, keeperLine, metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
@@ -380,7 +380,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // The presence first, then the relay says where it answers on the presence's row.
     // Its row says this build's version and the most runs it holds (its loops), for the server's capacity read.
     const incarnation = randomUUID();
-    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS });
+    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS, settings: store.settings, env });
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });
@@ -490,14 +490,6 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     close,
   };
 }
-
-/** The keeper's lines (renew-keeper.ts): `runner_renew_keeper` with what it did, a warning when it renewed in the held
- *  loop's place (`kept`, with how long the loop had been held) or failed (`error`). */
-const keeperLine = (runner: string) => (line: KeeperLine): void => {
-  if (line.kind === "ready") return outLine(logLine("runner_renew_keeper", { runner, state: "ready" }), "info");
-  if (line.kind === "kept") return outLine(logLine("runner_renew_keeper", { runner, state: "kept", claims: line.claims, renewed: line.renewed, fenced: line.fenced, busy: line.busy, held_ms: line.heldMs }), "warn");
-  outLine(logLine("runner_renew_keeper", { runner, state: "error", error: line.message }), "warn");
-};
 
 /** The least time between two reads of the runner floor that the store's hints ask for (Store.watchSchema): a busy
  *  store's file changes at each commit, this runner's own included, so its hints are read at most once a second. */
@@ -904,11 +896,13 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     events,
     onRead: oomKillTeller({ runner: started.runner.name, write: (line) => outLine(line, "warn") }),
   });
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: gaugeWriter(), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
   // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
-  // memory before and after the hold. AGENTRUN_STALL_PROFILE=0 turns it off.
-  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot }) : undefined;
+  // memory before and after the hold, and how many values its redactor holds then (held_values, a count). A hold still under way when its profile ends is said by the watch's worker itself,
+  // straight to stdout (heldFd), before a supervisor that reads the stale heartbeat kills the process. AGENTRUN_STALL_PROFILE=0
+  // turns it off.
+  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: () => heldSnapshot(started.runner.heldValueCount), heldFd: 1, shipped: (line) => shipLine(line, "warn") }) : undefined;
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));

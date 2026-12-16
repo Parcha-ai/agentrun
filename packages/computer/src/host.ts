@@ -175,6 +175,8 @@ export interface MachineHost {
 	pause?(id: string, ctx: HostCall): Promise<void>;
 	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
 	resume?(id: string, ctx: HostCall): Promise<void>;
+	/** With facts.keeps "pause": give an agent's running machine a fresh backstop when a claim takes it. */
+	backstop?(id: string, at: string, ctx: HostCall): Promise<void>;
 	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
@@ -300,6 +302,8 @@ export interface MachineRequest {
 	labels: Record<string, string>;
 	/** The spec's lifetime: the vendor's timer (facts.lifetime "vendor"); a janitor's host may leave it. */
 	lifetimeMs: number;
+	/** An agent's own machine: a backstop pauses it with its processes kept. Absent for a run's machine. */
+	kept?: true;
 	/**
 	 * An ISO time a margin past the most the machine's deadline may reach: create + maxLifetimeMs + BACKSTOP_MARGIN_MS. A
 	 * janitor's host whose vendor has a delete or stop timer of its own sets it here, so the machine still ends when the
@@ -453,4 +457,6 @@ export interface HostFacts {
 	 * none.
 	 */
 	parks?: "pause";
+	/** With parks "pause" alone: keeps an agent's own machine across runs, paused at detach and at its backstop. */
+	keeps?: "pause";
 }

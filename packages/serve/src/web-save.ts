@@ -34,13 +34,19 @@ export const WORDS_MAX_CHARS = 2_000;
 export const LENGTH_TYPES = "mp3, wav, mp4 or m4a";
 /** `duration_s`: an audio or video file's length in seconds (to the millisecond), when its bytes give it (LENGTH_TYPES);
  *  absent for any other file, so an agent can time a cut or price a job billed by length. */
-export type Saved = { ok: true; path: string; bytes: number; content_type: string; duration_s?: number; url: string };
+/** `overruled`: with `bySignature`, the types the path's extension and the host's Content-Type said that the bytes are not,
+ *  for the caller's log; never on a save without it. */
+export type Saved = { ok: true; path: string; bytes: number; content_type: string; duration_s?: number; url: string; overruled?: { path: string; host: string } };
 export type Unsaved = { ok: false; url: string; path?: string; refused: string } | { ok: false; url: string; path?: string; error: string };
 /** The guard's resolver and fetch (a test's, or the fakes'), the caller's signal, a lower cap, other slots than the
  *  server's (a test's), and `admit`, asked with the URL before it is downloaded and with each redirect's target on a host
  *  not asked about yet in this download before it is dialled: words refuse the download, nothing more sent (the run's
  *  robots.txt check, web-run.ts robotsOf). */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined> };
+/** `bySignature`: the extensions of the media types whose byte signature decides the save (signatureOf), for a caller that
+ *  named the path itself from a type someone else declared (fal's outputs), never for a path a person chose: bytes of one
+ *  of those types save under its extension whatever the path's extension or the host's Content-Type said. Unset (web_save,
+ *  and every other caller): the path's and the host's types are checked against the bytes, and a disagreement refused. */
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
 
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
@@ -114,6 +120,25 @@ const bare = (type: string | undefined): string => {
   return ALIASES.get(plain) ?? plain;
 };
 
+/** The ftyp major brands of ISO files that are not MP4 or M4A: HEIF and AVIF images and sequences, QuickTime, 3GPP (its extended, general, streaming and progressive-download brands too: 3ge, 3gg, 3gs, 3gr) and 3GPP2. */
+const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egrs])/;
+
+/** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
+const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));
+
+/** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
+ *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
+ *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */
+export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>, ...preferred: string[]): { type: string; extension: string; types: readonly string[] } | undefined {
+  const kind = MEDIA.find((one) => one.test(bytes));
+  if (!kind || notMp4(bytes)) return undefined;
+  for (const type of [...preferred.filter((one) => kind.types.includes(one)), ...kind.types]) {
+    const extension = extensionOf(type);
+    if (extension && allowed.has(extension)) return { type, extension, types: kind.types };
+  }
+  return undefined;
+}
+
 /** The type `bytes` are saved as at `path`, the host having declared `declared`, or why they are refused. */
 export function typeFor(bytes: Uint8Array, declared: string, path: string): { type: string } | { refused: string } {
   if (declared.length > TYPE_MAX_CHARS) return { refused: `refused: the host's Content-Type is longer than ${TYPE_MAX_CHARS} characters` };
@@ -156,7 +181,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   if (url.length > URL_MAX) return { ok: false, url: shown, error: `url is longer than ${URL_MAX.toLocaleString("en-US")} characters` };
   if (typeof path !== "string" || path === "") return { ok: false, url: shown, error: "path is required: where in the run's folder to save the file (a bare name goes under media/)" };
   if (path.length > PATH_MAX_CHARS) return { ok: false, url: shown, error: `path is longer than ${PATH_MAX_CHARS.toLocaleString("en-US")} characters` };
-  const at = savePath(path);
+  let at = savePath(path);
   const failed = (error: unknown): Unsaved => {
     const words = workspaceErrorWords(error);
     if (words) return isWorkspaceError(error, "ESCAPE") || isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "EXISTS") ? { ok: false, url: shown, path: at, refused: clip(`refused: ${words}`, WORDS_MAX_CHARS) } : { ok: false, url: shown, path: at, error: clip(words, WORDS_MAX_CHARS) };
@@ -170,7 +195,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, ...guard } = options;
   // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
@@ -216,7 +241,21 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     }
     const final = clip(file.url, URL_MAX);
     if (file.bytes === null) return { ok: false, url: final, path: at, error: `the host answered ${file.status}` };
-    const typed = typeFor(file.bytes, file.contentType, at);
+    // With bySignature, bytes of an allowed media type are what they are: saved under that type's extension, whatever the
+    // path's extension or the host's Content-Type said (each told back as overruled). Any other bytes: checked as always.
+    const named = typeOf(at) === undefined ? "none" : bare(typeOf(at));
+    const host = bare(file.contentType) || "none";
+    // A type the path or the host said that the bytes may be is kept (an audio-only ISO file named .m4a stays one).
+    // An ISO file of a brand no saved type is (a HEIF or AVIF image, QuickTime, 3GPP) shares MP4's signature but plays as
+    // none: refused, never saved as an .mp4, whatever was declared.
+    if (bySignature && notMp4(file.bytes)) return { ok: false, url: final, path: at, refused: "refused: the bytes are a HEIF, AVIF, QuickTime or 3GPP file, a type the run's files don't take" };
+    const signed = bySignature ? signatureOf(file.bytes, bySignature, named, host) : undefined;
+    let overruled: Saved["overruled"];
+    if (signed) {
+      if (!signed.types.includes(named) || (!signed.types.includes(host) && !UNTYPED.has(host))) overruled = { path: named, host };
+      at = `${at.slice(0, at.length - extname(at).length)}.${signed.extension}`;
+    }
+    const typed = signed ? { type: signed.type } : typeFor(file.bytes, file.contentType, at);
     if ("refused" in typed) return { ok: false, url: final, path: at, refused: clip(typed.refused, WORDS_MAX_CHARS) };
     try {
       // Again with the write: a file made at the path while the download ran is kept, not replaced, and of this run's
@@ -229,7 +268,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       return { ...failed(error), url: final };
     }
     const seconds = lengthOf(file.bytes, typed.type);
-    return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final };
+    return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
   } finally {
     release();
   }

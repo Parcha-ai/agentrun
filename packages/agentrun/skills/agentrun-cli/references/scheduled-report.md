@@ -28,11 +28,11 @@ On AgentRun Cloud, start with its tool catalogue: every tool Cloud hosts, each w
 agentrun api GET '/tools/catalog?source=composio&q=slack'
 ```
 
-`source` takes a comma list of `builtin`, `monid`, `fal` and `composio`, and `q` searches; `limit` (1 to 100) and
-`cursor` page through it. A Composio entry says whether the person's own account is `connected`, and points at the
-connect route of step 3 when it is not. A Monid endpoint and a fal model carry their price where one is published; the
-others carry none, and say why. A fal model's entry grants `fal`, and its `setting` names where its model id goes
-(`tool_settings.fal.models`).
+`source` takes a comma list of `builtin`, `monid`, `fal`, `composio`, `contextforge` and `custom`, and `q` searches;
+`limit` (1 to 100) and `cursor` page through it. A Composio entry says whether the person's own account is `connected`,
+and points at the connect route of step 3 when it is not. A Monid endpoint and a fal model carry their price where one
+is published; the others carry none, and say why. A fal model's entry grants `fal`, and its `setting` names where its
+model id goes (`tool_settings.fal.models`).
 
 To find a fal model by name, search the catalogue with `source=fal&q=<words>`, or, on any server,
 `agentrun local list-fal-models --q '<words>'` (`--category` narrows it, such as `text-to-image`), which lists the
@@ -48,9 +48,11 @@ hasn't confirmed either way. `null` blocks nothing: its endpoints are listed as 
 one the server can't run is refused, naming it. An MCP client gets the same list from the
 `tools_catalog` tool. The catalogue is Cloud's alone; `agentrun server capabilities` does not include it.
 
-`agentrun mcp-servers list` lists the MCP servers already saved, with their tools. Slack, Gmail and many other apps
-come from Composio. List the toolkits Composio offers, then one toolkit's actions. The body goes on stdin: these routes
-also take a Composio key, so the CLI refuses a body on the command line.
+On AgentRun Cloud, the person adds a custom MCP server in the console's Connections; Cloud's API offers no save. Once
+they have, `agentrun api GET '/tools/catalog?source=custom'` lists its tools, each with the `mcp:<server>/<name>` that
+grants it. On a server of your own, `agentrun mcp-servers list` lists the MCP servers already saved, with their tools.
+Slack, Gmail and many other apps come from Composio. List the toolkits Composio offers, then one toolkit's actions. The
+body goes on stdin: these routes also take a Composio key, so the CLI refuses a body on the command line.
 
 ```sh
 echo '{}' | agentrun api POST /settings/mcp-servers/composio/toolkits --body -

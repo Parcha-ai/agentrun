@@ -27,10 +27,11 @@ test("the store catalogs have no outstanding differences", () => {
   assert.deepEqual(KNOWN_DIFFERENCES, []);
 });
 
-test("intended differences identify refusal collations, runner widths, journal index and firing tie key", () => {
+test("intended differences identify refusal collations, runner widths and relay check, journal index and firing tie key", () => {
   assert.deepEqual(labeledPaths(INTENDED_DIFFERENCES), [
     ["D1", "minted_tokens.columns.refused.collation"],
     ["D10", "trigger_firings.columns.ord"],
+    ["D11", "runners.checks"],
     ["D2", "runners.columns.refused.collation"],
     ["D3", "runners.columns.port.type"],
     ["D4", "runners.columns.slots.type"],

@@ -882,7 +882,10 @@ test("the room count takes a firing both mid-hand and in the store's runs in pro
 
 /** Two host starts of firing a (a host's retry), the second's read of a run under a's key made before the first wrote
  *  its run and answered only once the first has started a with it (`sent`: a's host took it with no run; else a waits on
- *  its retry after its hook timed out). The second answers the first's run, replayed, and writes none. */
+ *  its retry after its hook timed out). The second answers the first's run, replayed, and writes none. The held read is
+ *  armed only once the engine's own turn on a has ended: its hand reads under a's key again after writing a sent, and
+ *  on Postgres that write can show to the test before the engine's await of it returns, so armed at sent, the engine's
+ *  read could take it and the second start would read unheld. */
 async function repeatedStart(t, sent) {
   const on = await shared(t, "2026-06-01T00:00:00Z");
   const stale = { next: null, entered: false };
@@ -900,7 +903,8 @@ async function repeatedStart(t, sent) {
     return found ? { run_id: found.runId } : null;
   };
   const host = await heldHost(t);
-  const { store, triggers } = await engine(t, { launchHook: host.launchHook, runOf }, { on });
+  const said = [];
+  const { store, triggers } = await engine(t, { launchHook: host.launchHook, runOf, say: (fields) => said.push(fields) }, { on });
   const made = await triggers.create({ ...hookBody, max_active_runs: 1 });
   let a;
   if (sent) {
@@ -908,7 +912,8 @@ async function repeatedStart(t, sent) {
     a = firingKey("webhook", made.id, "evt-a");
     await until(() => host.open.length === 1, "the host has a's POST");
     host.open[0].writeHead(200).end();
-    await until(async () => (await store.triggers.firing(made.id, a)).status === "sent", "a's host took it with no run");
+    await until(() => said.some((fields) => fields.condition === "trigger_handed" && fields.firing === a), "a's hand has ended: its host took it with no run");
+    assert.equal((await store.triggers.firing(made.id, a)).status, "sent");
   } else a = await timedOut(triggers, store, host, made.id, "evt-a");
 
   const read = held();
@@ -2254,7 +2259,14 @@ test("a reply received while its conversation's opener is starting its run is he
 
 test("a conversation whose opener failed with no run is none: a reply that may not open it is skipped, and a mention opens it again over the failed opener", async (t) => {
   let starts = 0;
-  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => { if (++starts === 1) throw new ApiError("not_found", "no agent a"); } });
+  // The mention's run start is held until the opener is read: its run's write clears the opener, so the read must come first.
+  const mentionStarting = held();
+  const mentionEntered = held();
+  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => {
+    if (++starts === 1) throw new ApiError("not_found", "no agent a");
+    mentionEntered.resolve();
+    await mentionStarting.promise;
+  } });
   const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C11:1.0", opens: true });
   const failed = await settledFiring(opener.firing.key);
   assert.deepEqual([failed.status, failed.runId], ["failed", null]);
@@ -2262,7 +2274,9 @@ test("a conversation whose opener failed with no run is none: a reply that may n
   const reply = await triggers.receive(hook.id, "msg_2", "Thanks", undefined, { key: "C11:1.0", opens: false });
   assert.deepEqual([reply.settled, reply.firing.status, reply.firing.reason], [true, "skipped", "no conversation"]);
   const mention = await triggers.receive(hook.id, "msg_3", "Try again", undefined, { key: "C11:1.0", opens: true });
+  await mentionEntered.promise;
   assert.equal((await store.triggers.conversation(hook.id, "C11:1.0")).opener, mention.firing.key, "the mention is its opener now");
+  mentionStarting.resolve();
   const started = await settledFiring(mention.firing.key);
   assert.deepEqual([started.status, started.runId, sent.length], ["started", "run-1", 0]);
   assert.deepEqual([(await store.triggers.conversation(hook.id, "C11:1.0")).runId, (await store.triggers.conversation(hook.id, "C11:1.0")).opener], ["run-1", null]);

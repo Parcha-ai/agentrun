@@ -262,16 +262,69 @@ test("a run at work says so with no lines and no end; an unknown run is undefine
   assert.equal(await runUsageOverStore(snapshotStore(undefined).store, "run_nope"), undefined);
 });
 
-test("not_booked: an imported run and an SDK run, whose figure is their harness's, never split into lines", async () => {
+test("not_booked: an imported run, an SDK run and a native run, whose figure is their harness's, never split into lines", async () => {
   const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  // A native binding the launch reader keeps (native/binding.ts nativeBindingOf); one it rejects would read as no launch.
+  const native = { runtime: "claude-code", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  const nativeLaunch = { place: { mode: "runner" }, native };
+  assert.equal(readLaunchBody(nativeLaunch)?.native?.runtime, "claude-code", "the binding is read back, so the case below is a native run");
+  // Its record is a CLI harness's with the model's answer and no request booked: what a managed CLI run past its proxy
+  // reads as lines (below). A native run's figure is its own CLI's, so it reads not_booked all the same.
+  const cliPastProxy = [...keys(), e(5, "agentrun.message", { role: "model", content: [{ type: "text", text: "Done." }] })];
   const cases = [
     snapshotStore(ended({ importedFrom: { harness: "claude-code", session: "s" } })),
     snapshotStore(ended(), { launch: { place: { mode: "runner" }, sdk: { runtime: "claude-agent-sdk", instructions: "" } } }),
+    snapshotStore(ended(), { entries: cliPastProxy, launch: nativeLaunch }),
   ];
   for (const { store } of cases) {
     const read = await runUsageOverStore(store, "run_1");
     assert.deepEqual([read.lines, read.total, read.reason, read.ended_at], [null, null, "not_booked", "2026-11-19T10:00:00.000Z"]);
   }
+});
+
+// A CLI run whose model answered past its proxy (store-reads/cap.ts unbookedCli): no model request booked, so its model's
+// cost is unknown. Its paid calls and computers were booked here all the same, so it has lines (runusage/11): those, and
+// one `tokens` line for its model with no figure. Before, it read `not_booked` with no lines, and a host that bills a
+// run's tools and computer time from them waited for a figure that never came.
+const CLI_LAUNCH = { place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } };
+/** The model's answer in a CLI harness's record, with no request booked for it. */
+const pastProxy = () => [e(5, "agentrun.message", { role: "model", content: [{ type: "text", text: "Done." }] })];
+const unknownModel = { meter: "tokens", model: "claude-sonnet-5-5", provider: "anthropic", charged_by: "anthropic", quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, requests: 0 };
+
+test("an ended CLI run whose model went past its proxy, with no paid call and no computer: lines, its model's alone and unknown; no tools or computer time, so both are $0", async () => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { store } = snapshotStore(ended(), { entries: [...keys(), ...pastProxy()], launch: CLI_LAUNCH });
+  const read = await runUsageOverStore(store, "run_1");
+  assert.equal(read.reason, null, "it has lines, so no reason for none");
+  assert.equal(read.ended_at, "2026-11-19T10:00:00.000Z");
+  assert.deepEqual(read.lines, [unknownModel], "its model's line, unknown; no tools or compute_time line: it used none");
+  assert.deepEqual(read.total, { usd: null, so_far_usd: 0, unpriced: 1 }, "unknown, as its usage row says it, never $0");
+  assert.deepEqual([read.computer_intervals, read.browser_sessions, read.infra_usd], [[], [], 0], "no computer made, no browser, nothing redone");
+});
+
+test("an ended CLI run whose model went past its proxy, with paid calls and a computer: their booked lines as any run's, beside its model's unknown one", async () => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  // Two monid calls at $0.003; a sandbox with 2 vCPUs and 4 GiB that lived 1,000 s, 600 s of it booked: $0.012 of vCPU and
+  // $0.0048 of memory (the compute test above works the same figures).
+  const computeStep = (turn, tag, usd) => paid(turn, "compute", "e2b", usd, { tool: "compute", tag, owed: true });
+  const entries = [...keys(), ...pastProxy(), ...paid(1, "monid:faux/person/enrich", "monid", 0.003), ...paid(2, "monid:faux/person/enrich", "monid", 0.003), ...computeStep(3, "vcpu", 0.012), ...computeStep(4, "memory", 0.0048)];
+  const intervals = [interval("sbx-1", { cpus: 2, memoryMb: 4096, startedAt: ENDED - 1_000_000, endedAt: ENDED, bookedMs: 600_000 })];
+  const { store } = snapshotStore(ended(), { entries, launch: CLI_LAUNCH, intervals });
+  const read = await runUsageOverStore(store, "run_1");
+  assert.equal(read.reason, null);
+  assert.deepEqual(read.lines[0], unknownModel, "its model's line first, unknown");
+  assert.deepEqual(line(read.lines, "tools", "monid"), { meter: "tools", model: null, provider: "monid", charged_by: "monid", quantity: 2, unit: "call", basis: "estimate", attempt: null, billable: true, usd: 0.006 });
+  assert.deepEqual(read.lines.filter((one) => one.meter === "compute_time").map((one) => [one.resource, one.quantity, one.usd]), [["vcpu", 2000, 0.012], ["memory", 4000, 0.0048]]);
+  assert.equal(read.computer_intervals.length, 1, "the computer it made");
+  assert.deepEqual(read.total, { usd: null, so_far_usd: 0.0228, unpriced: 1 }, "unknown with its model, beside the $0.0228 its calls and computer booked");
+});
+
+test("a CLI run whose model went past its proxy, still at work: running, with no lines, as any run at work", async () => {
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { store } = snapshotStore({ id: "run_1", state: "running", endedAt: null, importedFrom: null }, { entries: [...keys(), ...pastProxy()], launch: CLI_LAUNCH });
+  const read = await runUsageOverStore(store, "run_1");
+  assert.deepEqual([read.reason, read.lines, read.total, read.ended_at], ["running", null, null, null]);
 });
 
 test("reopened: a learning run a follow-up opened again has every round's job and follow-up lines, each round's learning turn left out", async () => {

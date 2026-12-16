@@ -333,9 +333,8 @@ listing needs. Any other answer fails create `timeout`.
 
 **`delete(id, ctx)`** deletes a machine and answers once your API accepts the delete. A machine that is already gone is
 fine. AgentRun then waits until `get` answers `undefined` (or `not_found`), twice running: a machine `get` still reads
-`gone`, one your API is still deleting, holds the wait. Delete is the only release: AgentRun never stops a
-machine and keeps it. So a host never declares `persistence` today, even where your vendor can stop and resume:
-`src/hosted/provider.ts` refuses `release` `stop` and `detach` in words.
+`gone`, one your API is still deleting, holds the wait. A host takes delete alone unless it declares `parks`
+or also `keeps` (below).
 
 ```ts
 	async delete(id: string, ctx: HostCall): Promise<void> {
@@ -414,6 +413,13 @@ your vendor's attached connections close, the stdio bridge with them, and `get` 
 `resume(id, ctx)` runs it again. The adapter then takes release `stop` (a run's park) as a pause and resumes a parked
 machine at attach; one stopped otherwise is gone to attach, so a run's claim replaces it. Archil's conformance module
 checks the pair live (`archil.pause-resume`, `src/conformance/archil-sandbox.ts`).
+
+**Keeping an agent's computer.** A host that parks by pause can also declare `keeps: "pause"`. Give its
+configuration `persistence: { keepsState: true, resume: true }` and its descriptor `ledger: { option: "ledger" }`
+so the server keeps the current claim and detach time. For a request with `kept: true`, have the vendor pause the
+machine at its backstop. If that timer needs resetting, give `backstop(id, at, ctx)` to set it again at attach,
+once the machine runs. The adapter takes `spec.owner` without a run deadline or mount, pauses at `detach`, and
+fences a delete under a claim against the ledger. See `src/archil.ts` and `test/archil-provider.test.mjs`.
 
 **A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
 0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
@@ -1020,8 +1026,8 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   Every refusal uses the codes above, and `vendor` carries your API's own words.
 - **A proxy for your vendor calls.** Behind a corporate proxy or a gateway that holds one allowlist, set the standard
   `HTTPS_PROXY` (or `HTTP_PROXY`) and `NO_PROXY` where the server and the runner start. `agentrun-serve` installs them
-  once for the process (Node's `http.setGlobalProxyFromEnv`), which covers `fetch`, Node's global `WebSocket` and
-  `https.request`; gRPC (Modal's and boxd's SDKs) gets the same values as its own `grpc_proxy` and `no_grpc_proxy`; E2B's
+  once for the process: Node's `http.setGlobalProxyFromEnv` for `https.request`, and its own undici as the global
+  dispatcher for `fetch` and Node's global `WebSocket`. Each reads the variables as its Node counterpart does: `https.request` as Node's `https.request` (an empty lowercase value passed over, a `*` anywhere in `NO_PROXY` sending every host direct), `fetch` and `WebSocket` as Node's `fetch` (an empty lowercase value kept, `*` sending every host direct only as the whole of `NO_PROXY`); gRPC (Modal's and boxd's SDKs) gets the same values as its own `grpc_proxy` and `no_grpc_proxy`; E2B's
   SDK, whose fetch is its own undici Agent, is handed the proxy as its `proxy` option, one for all its hosts, so only an
   entry covering the whole domain (`.e2b.app`) sends E2B direct; Morph's SSH gateway goes through
   the proxy's CONNECT tunnel (the proxy must allow CONNECT to port 22). Loopback and the server's own public address

@@ -18,13 +18,15 @@ export type Clamp = { tokens: number; leftUsd: number; capUsd: number };
 /** A journal row decoded for the meter. A missing charge is unknown, while a pending charge has its own event. */
 export type RequestCostEvent =
   | { kind: "paid_hold"; call: string | undefined }
-  | { kind: "paid_cost"; call: string | undefined; tag: string | undefined; usd: number | undefined }
+  | { kind: "paid_cost"; call: string | undefined; tag: string | undefined; usd: number | undefined; perJob: boolean }
   | { kind: "unmetered_tool" | "pending_price" | "compaction" | "continuation_mark" | "continued" | "recorded_call" }
   | { kind: "late_price" | "side_cost"; usd: number | undefined; tokens: Tokens | undefined }
   | { kind: "side_start"; summary: boolean }
   | { kind: "side_end"; unsent: boolean }
   | { kind: "refusal_mark"; category: "cap" | "unsent" }
   | { kind: "refusal_answer"; category: "cap" | "unsent" | "proxy_cap" }
+  | { kind: "proxy_unsent_mark"; status: number | undefined; words: string }
+  | { kind: "proxy_unsent_answer"; at: number }
   | { kind: "model_start"; clamp: Clamp | undefined }
   | { kind: "model_end"; unsent: boolean; price: RequestPrice }
   | { kind: "assistant_answer"; aborted: boolean; usd: number | undefined; tokens: Tokens | undefined; model: string | undefined };

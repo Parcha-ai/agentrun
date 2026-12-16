@@ -1,23 +1,33 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
+import { decodeRouteParam } from "../http-request.js";
+import { agentPackage, type ExportInput } from "../agent-package.js";
 import type { Revision } from "../agent-rows.js";
-import { type AgentEntry, type AgentsStore, type agentRevisions, agentView, etagOf, type revisionView } from "../agents-store.js";
+import { type AgentEntry, type AgentsStore, agentRevisions, agentView, definitionOf, etagOf, ownedElsewhere, revisionView } from "../agents-store.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { McpTool } from "../mcp-probe.js";
+import type { Store } from "../store/store.js";
+import type { TemplateRegistry } from "../templates.js";
 import { pinnedEffect, toolEffect } from "../tool-gate.js";
 import { mcpNameOf as mcpToolOf } from "../tool-names.js";
 import { agentTools, type ToolSettingsMap } from "../tool-plane.js";
 import { toolingOf } from "../tools.js";
-import { ID } from "../validate.js";
+import type { Triggers } from "../triggers.js";
+import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
-import { archivedParam } from "./run-read.js";
+import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 
 interface AgentReadDeps {
-  readonly store: AgentsStore;
+  readonly store: AgentsStore & {
+    readonly triggers: Pick<Store["triggers"], "list">;
+    readonly signIns: Pick<Store["signIns"], "list">;
+  };
+  readonly triggers: Pick<Triggers, "list">;
+  readonly registry: Pick<TemplateRegistry, "get">;
+  metaPackaged(): ExportInput["servers"];
+  packageNow(): number;
   list(options: { archived: boolean }): Promise<AgentEntry[]>;
-  readonly agentRevisions: typeof agentRevisions;
-  readonly revisionView: typeof revisionView;
   readonly settings: { get(): ToolSettingsMap };
   getEnv(): NodeJS.ProcessEnv;
   getCaps(): { readonly tools: readonly { name: string }[] };
@@ -27,18 +37,12 @@ interface AgentReadDeps {
   metaSeen(): ReadonlyMap<string, { readonly tools: readonly McpTool[] }>;
   shellOfRevision(revision: Revision): Promise<ShellPlace>;
   runBlockersOf(entry: AgentEntry): Promise<{ message: string; fields: InputIssue[] } | null>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
-}
-
-function pageOf(url: URL) {
-  const limit = limitOf(url.searchParams.get("limit"));
-  const offset = cursorOf(url.searchParams.get("cursor"));
-  return { limit, offset };
 }
 
 export function agentReadRoutes({
-  store, list, agentRevisions, revisionView, settings, getEnv, getCaps, needAgent,
-  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+  store, list, settings, getEnv, getCaps, needAgent,
+  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
+  triggers, registry, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
     const { limit, offset } = pageOf(url);
@@ -80,12 +84,38 @@ export function agentReadRoutes({
   async function getRevisionSkills(res: ServerResponse, id: string, second: string | undefined) {
     // Only the named revision is needed: the full agent view and numbered history load every skill bundle.
     if (!ID.test(id) || !await store.agents.get(id)) throw new ApiError("not_found", `no agent ${id}`);
-    const selected = await store.agents.revision(decodeURIComponent(second!));
+    const selected = await store.agents.revision(decodeRouteParam(second!, "getRevisionSkills"));
     if (!selected || selected.agentId !== id) throw new ApiError("not_found", "no such revision for this agent");
     // The complete immutable file map is needed before replacing skills in a definition edit. Native discovery
     // metadata is separate: this read never follows a connection to its source machine or filesystem.
     return send(res, 200, { revision: selected.id, skills: selected.skills ?? {} });
   }
 
-  return { listAgents, getAgent, listRevisions, getRevisionSkills };
+  async function getAgentPackage(res: ServerResponse, id: string) {
+    const entry = await needAgent(id);
+    const { agent, revision } = entry;
+    // An agent whose source is somewhere else has no package here: its project or application holds it.
+    const body = (revision?.body ?? {}) as Json;
+    const elsewhere = ownedElsewhere(agent) ? "another system's agent, which that system defines" : body.native ? "a native agent, which its project on its own machine defines" : body.cli_learning ? "a CLI learning agent, which its CLI's sessions define" : body.sdk ? "an SDK agent, which its application's code defines" : undefined;
+    if (elsewhere) throw new ApiError("not_exportable", `The agent ${id} is ${elsewhere}: export it from there.`);
+    if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and an export writes an agentic package only: a workflow template's agent is its template, applied again" : "has no revision to export"}.`);
+    // Its triggers: those that start its runs and those that message one of them (each row names the agent it runs as).
+    const own = new Set((await store.triggers.list(id)).map((row) => row.id));
+    const views = (await triggers.list()).triggers.filter((view) => own.has(view.id)) as unknown as Json[];
+    const answer = agentPackage({
+      agent: { id, name: agent.name, description: agent.description ?? null },
+      definition: definitionOf(agent, revision, entry.version),
+      skills: (isObject(revision.skills) ? revision.skills : {}) as Record<string, string>,
+      template: entry.template ? { id: entry.template.id, version: entry.template.version, ...(entry.template.secrets ? { secrets: entry.template.secrets } : {}) } : null,
+      // The package of its template id in the agent's own workspace, whoever exports it.
+      origin: entry.template ? registry.get(entry.template.id, (await store.agents.workspace(id)) ?? null) : undefined,
+      servers: metaPackaged(),
+      triggers: views,
+      signIns: await store.signIns.list(id),
+      now: packageNow(),
+    });
+    return send(res, 200, answer);
+  }
+
+  return { listAgents, getAgent, listRevisions, getRevisionSkills, getAgentPackage };
 }

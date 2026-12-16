@@ -19,7 +19,7 @@ export const PANE_TURN = "agentrun.pane.turn";
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
-/** The phase row before a message a CLI run sends again (adapter-loop.ts CliRecord.sending): its runner was lost after
+/** The phase row before a message a CLI run sends again (runner/loop/cli-record.ts CliRecord.sending): its runner was lost after
  *  sending it, before the message was recorded, so the model may read it twice, and the turn it starts is paid like any
  *  other. */
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
@@ -492,6 +492,10 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
+   *  cancel of a stopped turn. Older ends keep their original timeline. */
+  readonly cancelPhase?: true;
+  readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;

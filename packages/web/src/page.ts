@@ -6,9 +6,10 @@ import { linksOf } from "./text-urls.js";
  *  is the whole text's length when known; `beyond_read` marks the last part of a page longer than PAGE_READ_MAX_CHARS.
  *  The first part carries the links (`links_omitted` counts what the caps left out; `links_truncated` means the reader
  *  stopped resolving links early). `html_chars` and `cut_bytes` mark a page cut before reading (its HTML, or its body
- *  past PAGE_MAX_BYTES), so its parts are only the page's start. `converted: "text"` means markdown conversion timed out
+ *  past PAGE_MAX_BYTES), so its parts are only the page's start; `cut_reset`, a page whose host reset the connection
+ *  before closing it, so it may end early. `converted: "text"` means markdown conversion timed out
  *  and the text is plain. */
-export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; links_truncated?: true; refused?: string; refused_code?: RefusedCode; error?: string };
+export type Page = { ok: boolean; withheld?: true; retryable?: true; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; cut_reset?: true; converted?: "text"; links: string[]; links_omitted?: number; links_truncated?: true; refused?: string; refused_code?: RefusedCode; error?: string };
 /** Why a page was refused, typed, where a next step follows from it: `pdf`, a PDF (by its type or its bytes) web_fetch
  *  can't read as text; `not_text`, any other body that is not text. */
 export type RefusedCode = "pdf" | "not_text";
@@ -137,7 +138,7 @@ export function linksWithin(links: Iterable<string>): Pick<Page, "links" | "link
 
 /** A page read once, before any part is taken. `written`, for markdown from a reading service, is every link its text
  *  writes, so a part lists only the links its own text does not. */
-export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; links_truncated?: true; html_chars?: number; cut_bytes?: number; converted?: "text"; written?: readonly string[] } & Text;
+export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; links_truncated?: true; html_chars?: number; cut_bytes?: number; cut_reset?: true; converted?: "text"; written?: readonly string[] } & Text;
 /** A Page that was not read, saying why. */
 export type Unread = Page & { ok: false };
 

@@ -21,7 +21,7 @@
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { HOST_PHASE, SECRET_AUDIT } from "../timeline/index.js";
+import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -107,9 +107,9 @@ export const MIRROR_MS = 2_000;
 const SESSIONS = "sessions";
 
 /** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
-const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> => ({
+const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): NonNullable<PaneMcpOptions["web"]> => ({
   web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
-  web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal),
+  web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal, redact),
 });
 
 /** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
@@ -185,6 +185,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     const stop = new LoopStop("latest");
+    const stopping = new AbortController();
     let wake: (() => void) | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
@@ -197,6 +198,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
       },
       stop: async (reason) => {
         stop.move({ type: "stop", reason });
+        stopping.abort();
         wake?.();
         const { settled } = stop.snapshot;
         await settled?.catch(() => undefined);
@@ -641,7 +643,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, mountCheckOf(live)), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
+              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
               // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
@@ -703,7 +705,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const keyOf = (e: { kind: string; data?: unknown }) => (e.kind === KINDS.sessionKey ? (e.data as { key?: unknown; conversation?: unknown } | undefined) : undefined);
             const earlierPaid = booked.find((e) => keyOf(e)?.key === TOOL_SESSION);
             let paidConversation: string | undefined = earlierPaid ? String(keyOf(earlierPaid)?.conversation) : undefined;
-            const recordsIn = (conversation: string) => booked.filter((e) => String(e.conversationId) === conversation && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
+            const recordsIn = (conversation: string) => booked.filter((e) => String(e.conversationId) === conversation && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn || e.kind === "runner.charge")).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
             const paneSessions: RunSessions = {
               keys: () => (paidConversation === undefined ? [PANE_SESSION] : [PANE_SESSION, TOOL_SESSION]),
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
@@ -714,7 +716,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number>();
             // What each request is booked at, at most, if it ends with no usage reported (Admission.noUsageUsd: a raised
             // gateway model's input and its base ceiling's output), by its turn: below its hold, else absent.
             const noUsages = new Map<number, number>();
@@ -751,6 +753,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               throw error;
             }));
             panePaid = {
+              rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
+              amend: async (key, price) => (await openTools()).amend?.(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -900,10 +904,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             const common = {
               runId: claim.runId,
+              claim: {
+                signal: AbortSignal.any([deps.signal, stopping.signal]),
+                underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
+              },
               ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
               hooks,
+              // A request its proxy refused unsent, journaled as such: the CLI's error for it is no request and no cost.
+              refused: ({ status, message }: { readonly status: number; readonly message: string }) => {
+                append(MODEL_REQUEST_UNSENT, { status, message: redact(message), at: Date.now() }).catch((error: unknown) => paneLog(`a refused request could not be journaled: ${(error as Error)?.message ?? error}`));
+              },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,
@@ -912,9 +924,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
               log: paneLog,
-              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository,
+              // The operator and agent instructions, then what the claim made of its repository,
               // then the sections the runner's sources generate for this claim (pane-instructions.ts).
               instructions: composePaneInstructions({
+                operatorSystem: launch.operatorSystem,
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.

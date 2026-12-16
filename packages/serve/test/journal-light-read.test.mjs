@@ -394,3 +394,59 @@ test("a private key block in a call's long input, longer than either end a light
   assert.deepEqual(previews(light), previews(whole), "a light read: as a whole read");
   for (const line of body.split("\n").filter((line) => line.length === 64)) assert.equal(JSON.stringify(light).includes(line), false, "no line of the key's body in a light read's rows");
 });
+
+test("a light text read skips encoding plain results and preserves the input cuts for escaped kinds", (t) => {
+  const text = "inventory ".repeat(1200);
+  const result = JSON.stringify({ kind: "pi.tool-result", model: [{ text }] });
+  const encode = t.mock.method(Buffer, "from");
+  const unchanged = lightRecord(result, 128);
+  encode.mock.restore();
+  assert.equal(unchanged, result);
+  assert.equal(encode.mock.callCount(), 0, "the result never becomes a second byte buffer");
+  for (const [kind, field] of [["pi.tool", "input"], [KINDS.callStart, "data"]]) {
+    const call = JSON.stringify({ [field]: { text }, kind });
+    const escaped = call.replace(".", "\\u002e");
+    const other = JSON.stringify({ kind: "pi.tool-result", nested: { kind }, [field]: { text } });
+    const expected = JSON.parse(lightRecord(Buffer.from(call), 128));
+    assert.ok(partsOf(expected[field].text));
+    for (const raw of [call, escaped]) assert.deepEqual(JSON.parse(lightRecord(raw, 128)), expected);
+    assert.equal(lightRecord(other, 128), other);
+  }
+});
+
+test("a read-only scan gives pending timers a turn before parsing a large record and keeps page order", async () => {
+  const { RunStorage } = await import("../dist/store/index.js");
+  const text = "row\n".repeat(1024 * 1024);
+  const rows = [1, 2, 3].map((id) => ({ record: JSON.stringify({ id, text: id === 2 ? text : "small" }) }));
+  let fired = false;
+  const db = {
+    async all() {
+      setTimeout(() => { fired = true; }, 0);
+      return rows;
+    },
+  };
+  const journal = new RunStorage(db, { runId: "large-read", epoch: 0 });
+  const page = await journal.scanTasks({}, 3, undefined, context);
+  assert.ok(fired, "a timer queued when the store returned its page has run");
+  assert.deepEqual(page.items.map((item) => item.id), [1, 2, 3]);
+  assert.equal(page.items[1].text, text);
+});
+
+test("the turn comes before parsing, and only readers yield for a large record", async () => {
+  const { RunStorage } = await import("../dist/store/index.js");
+  const malformed = " ".repeat(4 * 1024 * 1024) + "{";
+  for (const epoch of [0, 1]) {
+    let fired = false;
+    let timer;
+    const db = {
+      async all() {
+        timer = setTimeout(() => { fired = true; }, 0);
+        return [{ record: malformed }];
+      },
+    };
+    const journal = new RunStorage(db, { runId: "large-read", epoch });
+    await assert.rejects(journal.scanTasks({}, 1, undefined, context), SyntaxError);
+    clearTimeout(timer);
+    assert.equal(fired, epoch === 0);
+  }
+});

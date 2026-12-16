@@ -1,4 +1,5 @@
 /** Resolve source requirements against this server's ordinary model, tool and execution registries. */
+import { BY_DEFAULT } from "../default-tools.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
 import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
@@ -95,7 +96,10 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   if (!box) return refused("execution_environment", "Set up an AgentRun sandbox with the network access this source requires.");
   const names = [...tools].sort();
   return { source: policy, tools: names, approvals: "ask" as const, place: { mode: "sandbox", box: box.id } as Place,
-    toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) };
+    // A tool every agentic run gets by default (default-tools.ts) that the source does not have is denied: the move
+    // never widens what the source could do through a host default.
+    toolSettings: { ...Object.fromEntries(BY_DEFAULT.filter(name => !tools.has(name)).map(name => [name, { permission: "deny" as const }])),
+      ...Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) } };
 }
 
 export function destinationPreparation(store: Store, agentId: string, options: {

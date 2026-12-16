@@ -17,12 +17,13 @@ export type StartMark = {
   readonly refused?: true;
 };
 /** A step's end: what it was booked at (null: unknown), and the booking rule that gave it. */
-export type EndMark = { readonly kind: "end"; readonly id: string; readonly at: number; readonly usd: number | null; readonly rule?: string };
+export type EndMark = { readonly kind: "end"; readonly id: string; readonly at: number; readonly usd: number | null; readonly rule?: string; readonly receiptKey?: string };
 /** The wrap-up told, in the answered request `id`: once per run. */
 export type ToldMark = { readonly kind: "told"; readonly id: string; readonly at: number; readonly words: string; readonly leftUsd: number };
 /** A step that waits for a raise, by its path. */
 export type WaitMark = { readonly kind: "wait"; readonly path: string; readonly at: number };
-export type CapMark = StartMark | EndMark | ToldMark | WaitMark;
+export type ChargeMark = { readonly kind: "charge"; readonly id: string; readonly at: number; readonly receiptKey: string; readonly usd: number; readonly overHoldUsd?: number };
+export type CapMark = ChargeMark | StartMark | EndMark | ToldMark | WaitMark;
 
 export interface CapMarks {
   /** Writes `mark` durably (the journal: in the step's own commit). Rejects when it could not be written. */

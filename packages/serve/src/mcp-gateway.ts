@@ -16,8 +16,8 @@
 //    run's tool cost (paid-calls.ts paidStep): refused unsent when the cap cannot take it, or when no ledger books it. A
 //    tool with no price runs, marked "not metered" on the run's root (TOOL_UNMETERED), outside the run's cost.
 //  - A server with a meter (McpMeter; fal's, fal-price.ts) prices each billed call itself before it leaves: held and
-//    booked the same way, at the meter's quote. A call it cannot price is refused unsent under a spend cap, and with
-//    none runs booked as an unknown charge. A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
+//    booked the same way, at the meter's quote. A partial quote holds the priced jobs and leaves the rest unknown.
+//    A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
 //    scoped to the run on every call of its server as it leaves, and read back as the agent's own in what the model reads.
 //  - A call leaves only once its server's host has room in the per-host budget web_fetch counts on (`admit`,
 //    fetch-budget.ts runnerWait: the run's, and its workspace's or fetch group's runs' together). One over a minute's
@@ -26,25 +26,28 @@
 //    beforeCall, then what refuses a call unsent) before its approval is spent: an App disconnected, a server removed or
 //    a credential dropped meanwhile refuses it unsent, and its count is given back.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
+import type { AwaitingCharge, McpCallResult, McpTool } from "@parcha/agentrun-kernel";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
-import { type FalMeterName, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { sendFalBatch } from "./fal-batch.js";
+import type { FalBatchItem } from "./fal-price.js";
+import { reportedJobCost, falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
-import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
+import { MCP_ARGS_TOO_DEEP, sendableJson } from "./json-sendable.js";
+import { LEFT_OPEN, paidLedger, paidStep, trackOverage, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
-import { metaToolOf } from "./mcp-meta.js";
+import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
-import { mcpNameOf, mcpToolName } from "./tool-names.js";
+import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
 import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
 
 /** The longest answer the model reads whole; past it, the rest is filed in the run's work/ as lines read pages through
@@ -73,9 +76,16 @@ export interface McpServerSource {
  *  (`unpriceable`, in words; the hold then covers only what could be), and what it charged, by the server's reply
  *  (none: no reply came back). Null: unknown. */
 export type McpQuote = {
+  batch?: readonly FalBatchItem[];
   holdUsd: number;
   basis: string;
   unpriceable?: string;
+  unpricedJobs?: number;
+  requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
+  /** Per-unit price for a single job when its result states billable units. */
+  unitUsd?: number;
+  /** Holds based on estimated settings. A final charge still needs a report. */
+  estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
@@ -111,6 +121,10 @@ export interface McpMeter {
    *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
   ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
+  /** Explicit exclusions for a metered call, independent of the price read. */
+  refused?(tool: string, args: Record<string, unknown>): string | undefined;
+  /** The arguments to price and forward for a billed call, including one with a fixed price. */
+  prepare?(tool: string, args: Record<string, unknown>, run?: string): Record<string, unknown>;
   quote(tool: string, args: Record<string, unknown>, ask: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>, signal: AbortSignal): Promise<McpQuote>;
 }
 
@@ -169,17 +183,65 @@ export function mcpHeaderProblem(inputSchema: unknown): string | undefined {
   return undefined;
 }
 
-/** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing). Keyed by
- *  server name with no prototype, as every map of names here is: a server named `constructor` is a server like any
- *  other. A granted tool that cannot be pinned (its server not saved, a tool it does not list, a header declaration it
- *  cannot send) throws, naming it and why: the save is refused, never kept without it. */
-export function mcpPinOf(names: readonly string[], source: McpServerSource): McpPin {
+/** Why no grant can carry `tool` of a server at `url`, in words after "can't be granted: " (a name outside
+ *  mcp:<server>/<tool>'s grammar, a malformed resource operation, a meta tool, a header declaration it cannot send);
+ *  undefined when one can. A tool its reader already marked (`grantable: false`, a meta tool at the URL it was pinned on
+ *  or the server's now) is one too, for its reason. */
+export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable?: boolean; readonly reason?: string }): string | undefined {
+  if (tool.grantable === false) return tool.reason ?? META_REASON;
+  // A name outside mcp:<server>/<tool>'s grammar can't be granted, called or gated by its catalog name.
+  if (!MCP_TOOL_NAME.test(tool.name)) return "its name is not one a grant can name (letters, digits, _ and -, at most 64)";
+  const resourceProblem = resourceToolProblem(tool);
+  if (resourceProblem) return resourceProblem;
+  const meta = metaToolOf(url, tool.name);
+  if (meta) return meta.reason;
+  const declared = mcpHeaderProblem(tool.inputSchema);
+  return declared ? `it declares a header it cannot send: ${declared}` : undefined;
+}
+
+/** A server carried from an earlier pin (`kept`), its tools as that pin holds them, a meta tool marked (`grantable: false`)
+ *  at the URL it was pinned on or at the server's URL now (`now`): a server moved to a meta host since keeps no meta tool,
+ *  though it could not be listed. What a save checks a carried server's grants on and pins a wildcard of it from. */
+export function carriedTools(kept: McpPin[string], now: string | undefined): (McpTool & { readonly grantable?: false; readonly reason?: string })[] {
+  return kept.tools.map((tool) => {
+    const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now, tool.name) : undefined);
+    return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool;
+  });
+}
+
+/** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing), and for
+ *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (mcpUngrantable: a name outside the
+ *  grammar, a meta tool, a header it cannot send, a malformed resource operation are left out), each tool once. Keyed by
+ *  server name with no prototype,
+ *  as every map of names here is: a server named `constructor` is a server like any other. A tool granted by name that
+ *  cannot be pinned (its server not saved, a tool it does not list, one no grant carries), or a wildcard of a server not
+ *  saved or listing nothing a grant carries, throws, naming it and why: the save is refused, never kept without it.
+ *  `leaveOut`: what a wildcard leaves out besides, a tool whose input the revision's harness would drop or retype
+ *  (runnable.ts harnessDrops); a tool granted by name is never left out (the save refuses that grant). */
+export function mcpPinOf(names: readonly string[], source: McpServerSource, leaveOut?: (server: string, tool: McpTool) => boolean): McpPin {
   const pin: McpPin = Object.create(null);
+  const add = (server: string, saved: NonNullable<ReturnType<McpServerSource["server"]>>, tool: McpTool) => {
+    const meter = meterNamed(saved.url, saved.meter ?? saved.toolkit);
+    if (!Object.hasOwn(pin, server)) pin[server] = { url: saved.url, tools: [], ...(meter ? { meter } : {}) };
+    const pinned = pin[server]!;
+    if (pinned.tools.some((one) => one.name === tool.name)) return;
+    pinned.tools.push(tool);
+    const price = saved.prices && Object.hasOwn(saved.prices, tool.name) ? saved.prices[tool.name] : undefined;
+    // Keyed by a tool's name, which may be an object's own property (`__proto__`): no prototype to fall into.
+    if (price !== undefined) (pinned.prices ??= Object.create(null) as Record<string, number>)[tool.name] = price;
+  };
   for (const name of names) {
-    const parsed = mcpNameOf(name);
-    const saved = parsed && source.server(parsed.server);
-    const tool = saved?.tools.find((t) => t.name === parsed!.tool);
-    if (!parsed) continue;
+    const parsed = parseToolName(name);
+    if (parsed?.kind !== "mcp" && parsed?.kind !== "mcp-server") continue;
+    const saved = source.server(parsed.server);
+    if (parsed.kind === "mcp-server") {
+      if (!saved) throw new Error(`The MCP tools ${name} cannot be pinned: no MCP server ${parsed.server} is saved.`);
+      const carried = saved.tools.filter((tool) => mcpUngrantable(saved.url, tool) === undefined && !leaveOut?.(parsed.server, tool));
+      if (!carried.length) throw new Error(`The MCP tools ${name} cannot be pinned: the MCP server ${parsed.server} lists no tool a grant can carry.`);
+      for (const tool of carried) add(parsed.server, saved, tool);
+      continue;
+    }
+    const tool = saved?.tools.find((t) => t.name === parsed.tool);
     // Gone since the save's check (deleted, or the server stopped listing the tool): the save is refused.
     if (!saved) throw new Error(`The MCP tool ${name} cannot be pinned: no MCP server ${parsed.server} is saved.`);
     if (!tool) throw new Error(`The MCP tool ${name} cannot be pinned: the MCP server ${parsed.server} does not list ${parsed.tool}.`);
@@ -190,15 +252,24 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
     if (meta) throw new Error(`${name} can't be granted: ${meta.reason}`);
     const declared = mcpHeaderProblem(tool.inputSchema);
     if (declared) throw new Error(`The MCP tool ${name} declares a header it cannot send: ${declared}.`);
-    const meter = meterNamed(saved.url, saved.meter ?? saved.toolkit);
-    if (!Object.hasOwn(pin, parsed.server)) pin[parsed.server] = { url: saved.url, tools: [], ...(meter ? { meter } : {}) };
-    const pinned = pin[parsed.server]!;
-    pinned.tools.push(tool);
-    const price = saved.prices && Object.hasOwn(saved.prices, tool.name) ? saved.prices[tool.name] : undefined;
-    // Keyed by a tool's name, which may be an object's own property (`__proto__`): no prototype to fall into.
-    if (price !== undefined) (pinned.prices ??= Object.create(null) as Record<string, number>)[tool.name] = price;
+    add(parsed.server, saved, tool);
   }
   return pin;
+}
+
+/** `grants` with each server's wildcard (`mcp:<server>/*`) as the tools `pin` holds of that server, by name, in the pin's
+ *  order: what the wildcard grants a run, the tools its save pinned (mcpPinOf). Every name once, in the order first
+ *  given; any other name as given, and a wildcard of a server the pin does not hold too, for its reader's refusal. */
+export function expandMcpGrants(grants: readonly string[], pin: McpPin | undefined): string[] {
+  const out = new Set<string>();
+  for (const name of grants) {
+    const parsed = parseToolName(name);
+    const server = parsed?.kind === "mcp-server" ? parsed.server : undefined;
+    const at = server !== undefined && pin && Object.hasOwn(pin, server) ? pin[server] : undefined;
+    if (!at) out.add(name);
+    else for (const tool of at.tools) out.add(formatToolName({ kind: "mcp", server: server!, tool: tool.name }));
+  }
+  return [...out];
 }
 
 /** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */
@@ -279,7 +350,7 @@ export interface McpGatewayOptions {
    *  admitted here, nor a server's listing. A call that waited is checked again (beforeCall, then what refuses a call
    *  unsent) before it leaves: one refused then gives its count back (`release`). */
   admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }>;
-  /** Whether the run has a spend cap: under one, a metered call that cannot be priced is refused unsent. None: it has. */
+  /** Whether the run has a spend cap, for unpriced admission holds. */
   capped?: boolean;
   /** Reads a metered job's input media, for one priced by its length. None: such a job cannot be priced. */
   media?: MediaReader;
@@ -593,7 +664,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"]): Promise<McpCallResult> => {
+  type Project = (reply: Record<string, unknown>) => Record<string, unknown>;
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], project?: Project): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -621,9 +693,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       // The pinned definition, so the SDK mirrors its x-mcp-header parameters into Mcp-Param-* headers on a 2026-07-28
       // server, as its own listing would have it do.
-      const result = await answeredBy.run(answered, async () => operation
+      const received = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
         : (await upstream.callTool({ name: sentName, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
+      const result = project ? project(received) : received;
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
@@ -707,7 +780,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
 
   /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
-  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
+  const receiptKey = (server: string, id: string) => createHash("sha256").update(JSON.stringify(["fal-mcp", options.run, server, id])).digest("hex");
+  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
   /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
@@ -719,7 +793,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
     const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
-    step.settling = step.paid.settle(step.id, total).then(() => true, () => false).then((landed) => {
+    step.settling = step.paid.settle(step.id, total, total === null && step.receipt ? { awaitingCharge: step.receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
@@ -730,15 +804,20 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return step.settling;
   };
   /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry (the first
-   *  answer that says so; a later one changes nothing), the step settled once all its jobs are. An id no open step
-   *  names, or one already settled, is passed over. */
+   *  answer that says so), the step settled once all its jobs are. Later answers can resolve
+   *  an unknown booking only by its original receipt, including on a fresh claim. */
   const settleFrom = async (name: string, tool: string, raw: Record<string, unknown> | undefined) => {
     const ended = raw ? meters.get(name)?.ended?.(tool, raw) : undefined;
     if (!ended?.length) return;
     const touched = new Set<OpenStep>();
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
-      if (!held || held.step.settled) continue;
+      if (!held || held.step.settled) {
+        if (entry.status === "completed" && entry.submission_replayed !== true) {
+          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
+        }
+        continue;
+      }
       const job = held.step.jobs[held.at]!;
       if ("requestId" in job && held.step.charges[held.at] === undefined) held.step.charges[held.at] = job.chargeOf(entry);
       touched.add(held.step);
@@ -746,10 +825,18 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const step of touched) await settleStep(step);
   };
   /** A step `stepped` left open (paidStep's `open`), its jobs by `openOf` the reply: kept until its jobs end. */
-  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[]) => {
-    const step: OpenStep = { server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
+  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[], receipt?: AwaitingCharge) => {
+    const step: OpenStep = { ...(receipt ? { receipt } : {}), server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
     for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
-    await settleStep(step);
+    // A later claim can see a poll without seeing this submit again. Keep the
+    // receipt before returning the reply, but leave this claim's step open.
+    if (receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null)) {
+      const remember = async () => paid.rememberCharge?.(id, receipt);
+      // An accepted job must still return its id and let the batch save the other
+      // receipts. A live claim can still settle this one from its open step.
+      await remember().catch(remember).catch(() => console.warn("[fal] Could not save a pending receipt for recovery."));
+    }
+    if (!(await settleStep(step)) && jobs.every((job) => "charge" in job)) await settleStep(step);
   };
 
   /** Whether a call to `url` may leave now (`admit`): after waiting for its host's room, or refused in words. Its wait is
@@ -787,7 +874,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
-    const keys = meters.get(server)?.keys;
+    const serverMeter = meters.get(server);
+    const keys = serverMeter?.keys;
     const keyless = keys?.refused?.(tool, args);
     if (keyless) return said(`${mcpToolName(server, tool)} was not sent: ${keyless}. Nothing was sent.`, true);
     const { url, prices, tools: pinnedTools } = pins.get(server)!;
@@ -795,10 +883,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Whether the call left for the server: only then is it booked, at its price or as not metered.
     let went = false;
     let raw: Record<string, unknown> | undefined;
-    // The server's keys scoped to the run as the call leaves (fal's submission keys): its price is read from the call as
-    // the agent made it. A meter's quote can name the arguments that leave (McpQuote.args); the keys are scoped after.
-    let leaving = args;
-    const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
+    // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
+    const meter = serverMeter?.bills(tool) ? serverMeter : undefined;
+    let leaving = meter?.prepare?.(tool, args, options.run) ?? args;
+    const call = async (unpricedJobs?: number, project?: Project) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
@@ -819,11 +907,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         }
         outcome.waitedMs = admitted.waitedMs;
         // Refused here (its approval not given, or not saved): unsent, and the count it took given back.
-        const refused = await mark();
+        const refused = await sending?.();
         went = refused === undefined;
         if (!went) release?.();
+        else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
         return refused;
-      }, outcome, keys?.back);
+      }, outcome, keys?.back, project);
       // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
       // given back.
       if (outcome.unsent) {
@@ -839,8 +928,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const name = mcpToolName(server, tool);
     const label = { tool: name, charged_by: server, call: callId };
     const commit = options.commit?.();
+    const excluded = meter?.refused?.(tool, leaving);
+    if (excluded) return said(`${name} was not sent: ${excluded}. Nothing was sent.`, true);
     const price = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
-    const meter = price === undefined && meters.get(server)?.bills(tool) ? meters.get(server) : undefined;
     if (price === undefined && !meter) {
       const result = await call();
       if (commit && went) await record(commit, TOOL_UNMETERED, label).catch(() => undefined);
@@ -851,6 +941,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // price once it left (nothing when it never left), in place of this process's spend and the root's marks.
     const onLedger = paidLedger();
     if (!onLedger) return said(`${name} was not sent: this call has no run to book its price under.`, true);
+    // Before its hold: arguments nested too deeply to write as JSON would throw in the SDK's send, after the call is
+    // marked as sending, and be booked with nothing sent. Refused here instead, unsent and unbooked, as the caller's.
+    const tooDeep = () => (sendableJson(leaving) === undefined ? said(`${name} was not sent: ${MCP_ARGS_TOO_DEEP}`, true) : undefined);
+    const deep = tooDeep();
+    if (deep) return deep;
     if (price !== undefined) {
       const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: price, basis: `the price its owner set for ${name}`, by: label.charged_by }, () => call(), () => (went ? price : 0));
       await readEndings();
@@ -862,22 +957,49 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       await forward(server, url, credentials.get(server)?.headers ?? {}, { name: asked, inputSchema: { type: "object" } }, input, signal, undefined, outcome);
       return outcome.raw;
     };
-    const quote = await meter!.quote(tool, args, ask, signal);
-    if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
-    if (quote.args) leaving = quote.args;
+    const quote = await meter!.quote(tool, leaving, ask, signal);
+    if (quote.args) {
+      leaving = quote.args;
+      const deepQuoted = tooDeep();
+      if (deepQuoted) return deepQuoted;
+    }
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
     // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).
     let jobs: McpOpenJob[] | undefined;
-    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(), () => {
+    const fee = falAdmission(quote.holdUsd, quote.basis, options.capped === false ? 0 : quote.unpricedJobs);
+    const unknown = (quote.unpricedJobs ?? 0) + (quote.estimates ?? 0);
+    let receipt: AwaitingCharge | undefined;
+    const metered = trackOverage(onLedger);
+    if (quote.batch) {
+      const result = await sendFalBatch({
+        items: quote.batch, args: leaving, paid: metered, name, by: server, call: callId ?? name, capped: options.capped !== false, fee,
+        sent: () => went,
+        send(args, count, project) {
+          leaving = args;
+          return call(count, project);
+        },
+        async book(id, item, reply) {
+          const request = reply?.request_id;
+          const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
+            ? { key: receiptKey(server, request), ...(item.unitUsd === undefined ? {} : { unitUsd: item.unitUsd }) }
+            : undefined;
+          await keepOpen(server, id, metered, [item.result(reply)], awaiting);
+        },
+      });
+      return "refused" in result ? said(result.refused, true) : result;
+    }
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
+      const request = quote.requestOf?.(raw);
+      if (request) receipt = { key: receiptKey(server, request), ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }) };
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
     if ("refused" in stepped) return said(stepped.refused, true);
     // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.
     await readEndings();
-    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, onLedger, jobs);
+    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, metered, jobs, receipt);
     return stepped.result;
   };
 

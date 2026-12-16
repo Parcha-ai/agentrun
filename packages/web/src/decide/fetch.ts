@@ -4,7 +4,7 @@ import type { WebPage, WebRead, WebUnread } from "../fetch.js";
 import { clip, type Page } from "../page.js";
 import { QUERY_MAX } from "../search.js";
 import type { Verdict, WebDecider } from "./decider.js";
-import type { PageGuard, Warned } from "./page-guard.js";
+import { type PageGuard, type Warned, withheldLine } from "./page-guard.js";
 import { passagesOf } from "./passages.js";
 import { bounded, byScore, decisionPay, type DecisionRecord, failed, type FailedRecord, ran, relevanceOf, type Scored, type Sift, type Sifted, since, skipped, type StepOptions } from "./record.js";
 
@@ -28,7 +28,7 @@ export const FOUND_CHUNKS = 8;
 /** A chunk of a page an objective shows: where it starts in the page (web_fetch's offset), and its text. */
 export type FoundChunk = { offset: number; relevance?: number; text: string };
 /** A page as an objective answers it: the chunks most likely to hold what the agent wants from it, in page order. */
-export type FoundPage = Pick<Page, "ok" | "url" | "status" | "title" | "original_chars" | "beyond_read" | "html_chars" | "cut_bytes"> & Pick<WebPage, "via" | "parallel"> & { found: FoundChunk[]; sift: string };
+export type FoundPage = Pick<Page, "ok" | "url" | "status" | "title" | "original_chars" | "beyond_read" | "html_chars" | "cut_bytes" | "cut_reset"> & Pick<WebPage, "via" | "parallel"> & { found: FoundChunk[]; sift: string };
 
 /** The `found` chunks of the whole page `read` most likely to hold `need` (what the agent wants from it), in page
  *  order: its text cut into at most FIND_CHUNKS_MAX chunks, each judged by `decider` with `need` as the task (its judge
@@ -54,6 +54,7 @@ export async function findInPage(decider: WebDecider, url: string, read: WebRead
     // The page's text was cut before it was read: its chunks are of the start alone (webFetchText says so).
     ...(read.html_chars === undefined ? {} : { html_chars: read.html_chars }),
     ...(read.cut_bytes === undefined ? {} : { cut_bytes: read.cut_bytes }),
+    ...(read.cut_reset ? { cut_reset: true as const } : {}),
     found: shown.map((i) => ({ offset: spans[i]![0], ...relevanceOf(scored[i]!.score), text: chunks[i]! })),
     via: read.via,
     ...(read.parallel ? { parallel: read.parallel } : {}),
@@ -66,18 +67,23 @@ export async function findInPage(decider: WebDecider, url: string, read: WebRead
 export type FetchAnswer = (((WebPage | Page) & Sift) | FoundPage) & Warned;
 /** How a fetch is decided: `find`, the call's objective (none: it asked for a part), and `ignored`, the bounds of the
  *  part it gave beside one ("offset", "max_chars"), which found chunks do not keep to; `chunks`, how many a find shows;
- *  the step's bounds, `pay` and the call's `fees` (FeeLedger); and `guard`, the run's page guard for this read (absent
- *  when it is off). */
-export type FetchStep = Pick<StepOptions, "signal" | "ms"> & { find?: string | undefined; ignored: readonly string[]; chunks?: number | undefined; pay: Pay; fees: FeeLedger; guard?: ((options: StepOptions) => Promise<PageGuard>) | undefined };
+ *  the step's bounds, `pay` and the call's `fees` (FeeLedger). A warning checks the page while ranking runs.
+ *  A gate checks the selected answer, including any fallback part. */
+export type FetchStep = Pick<StepOptions, "signal" | "ms"> & {
+  find?: string | undefined; ignored: readonly string[]; chunks?: number | undefined; pay: Pay; fees: FeeLedger;
+  guard?: ((options: StepOptions) => Promise<PageGuard>) | undefined;
+  gate?: ((answer: FetchAnswer, options: StepOptions) => Promise<PageGuard>) | undefined;
+};
 
 /** A fetch decided: with `find` and a decider, what findInPage finds in the whole page, its sift line naming the part's
  *  bounds it left aside (or the part, saying the objective was not applied, where the step fails); else the part, as
- *  read; and the page guard asked beside either, its warning added and its fee lines put after the step's once both
- *  have settled. With no decider the part is the answer, its sift line saying an objective given was not applied. */
+ *  read. The page guard can add a warning or replace the answer with a refusal.
+ *  Its fees follow the step's. With no decider the part's sift line explains any skipped objective. */
 export async function decideFetch(decider: WebDecider | undefined, url: string, whole: WebRead | WebUnread, part: WebPage, options: FetchStep): Promise<{ answer: FetchAnswer; classifier: DecisionRecord | "off"; guard?: PageGuard }> {
   const step: StepOptions = { signal: options.signal, ms: options.ms, pay: decisionPay(options.pay, options.fees) };
   const guardFees = new FeeLedger();
-  const guarding = whole.ok && whole.text ? options.guard?.({ ...step, pay: decisionPay(options.pay, guardFees) }) : undefined;
+  const check = { ...step, pay: decisionPay(options.pay, guardFees) };
+  const guarding = whole.ok && whole.text ? options.guard?.(check) : undefined;
   const need = options.find ? clip(options.find.trim(), QUERY_MAX) : "";
   const notApplied = (why: string) => ({ ...part, sift: `objective not applied (${why}); this part is in page order` });
   let answer: FetchAnswer = part;
@@ -91,8 +97,11 @@ export async function decideFetch(decider: WebDecider | undefined, url: string, 
     classifier = found.classifier;
   } else if (decider) classifier = skipped(decider, "fetch", part.ok && part.text ? "no task" : "no page", part.ok && part.text ? passagesOf(part.text).length : 0);
   else if (need && whole.ok && whole.text) answer = notApplied("no classifier in this run");
-  const guard = await guarding;
+  const guard = await (options.gate ? options.gate(answer, check) : guarding);
   options.fees.add(guardFees.lines());
-  if (guard?.warning) answer = { ...answer, warning: guard.warning };
+  if (guard?.withheld) {
+    const retryable = guard.injection === "unjudged";
+    answer = { ok: false, withheld: true, ...(retryable ? { retryable: true } : {}), url: part.url, status: part.status, title: "", text: "", links: [], refused: withheldLine(part.url, retryable) };
+  } else if (guard?.warning) answer = { ...answer, warning: guard.warning };
   return { answer, classifier, ...(guard ? { guard } : {}) };
 }

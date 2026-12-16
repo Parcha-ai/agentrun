@@ -89,13 +89,13 @@ import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
-import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder } from "./synced-folder.js";
+import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, syncedWithin } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
 import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
-import { ownedVolumes, type VolumeOwner } from "../volume-owner.js";
+import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
 
 /** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
@@ -352,6 +352,11 @@ export interface ClaimComputer {
   settle?(): Promise<void>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
+  /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
+   *  spec's beforeRelease, runner/final-sync.ts), under the live claim: what it wrote after that claim was lost is refused
+   *  by the fence, as any write. Its answer; undefined when the claim's computer was let go already (nothing to sync).
+   *  The release after it makes none. Absent: the claim's computer holds no synced folder. */
+  readonly finalSync?: { readonly provider: string; sync(): Promise<Result<void> | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -1746,7 +1751,7 @@ export async function computerForClaim(
     if (from === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
     if (image === undefined) await keptStarted(from);
     // The run's own size (its setting's, resolve-computer.ts) over the operator's for every computer (dockerLimitsOf).
-    return { ...asked, image: from, labels: claimLabels(launch), ...(gpu ? { gpu } : {}), ...(volumes ? { volumes: { ...volumes } } : {}), ...(size?.cpus === undefined ? {} : { cpus: size.cpus }), ...(size?.memoryMb === undefined ? {} : { memoryMb: size.memoryMb }) };
+    return { ...asked, image: from, labels: labelsOfLaunch(), ...(gpu ? { gpu } : {}), ...(volumes ? { volumes: { ...volumes } } : {}), ...(size?.cpus === undefined ? {} : { cpus: size.cpus }), ...(size?.memoryMb === undefined ? {} : { memoryMb: size.memoryMb }) };
   };
   /** How a sandbox of `provider` this claim holds is started again once its provider lost it (lostAware): made from
    *  `specNow` (the lost one's spec, or for one taken back from the park this claim's own, read when it is needed), under
@@ -1773,7 +1778,7 @@ export async function computerForClaim(
         mount = await deps.workspace.mountSpec();
       }
       const call = deps.signal ? { signal: deps.signal } : {};
-      const labels = claimLabels(launch);
+      const labels = labelsOfLaunch();
       // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
       const { ref, connected, ended, tripwire } = await noteStart((async () => {
         const ahead = await meter?.before(entry.id, figuresOf(spec));
@@ -1882,7 +1887,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys, volumes })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: claimLabels(launch) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), startNote(entry, "sandbox", signal));
+            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: labelsOfLaunch() }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), startNote(entry, "sandbox", signal));
             fresh = launched;
             // The image it started from, a stale pin's rebuild where the start healed one: a new one in its place too.
             spec = withImage(spec, launched.startedFrom);
@@ -2172,7 +2177,7 @@ export async function computerForClaim(
         // end: a server's stop). The journal is read before anything is rented, so a read that fails leaves nothing to let
         // go. A paired computer is the same one at every claim, and is no computer of the run's own.
         const journalSays = !pairedRow && launch.epoch > 1 && (await hadOne());
-        const creating = pairedRow ? spec : { ...spec, labels: claimLabels(launch) };
+        const creating = pairedRow ? spec : { ...spec, labels: labelsOfLaunch() };
         const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(sweptFirst !== undefined ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
@@ -2235,6 +2240,11 @@ export async function computerForClaim(
     return { computer: undefined, off: true, release: noop };
   }
   const setting = await settingOf(launch, store);
+  // The run row is authoritative even when all tenants share the same inline agent. Never send its raw workspace
+  // name to a vendor. The claim's existing unique identity still controls recovery and release on every adapter.
+  const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
+  if (owner === undefined) throw unavailable("The held computer's owner could not be read. No computer was started.");
+  const labelsOfLaunch = () => ({ ...claimLabels(launch), ...(owner === null ? {} : { "agentrun.workspace": ownerTag(owner) }) });
   // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
   // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).
   if (namesPaired(setting) && typeof (await claimWorkspaceOf(launch, store)) === "string") throw unavailable(scopedPairedWords(setting.provider));
@@ -2342,6 +2352,8 @@ export async function computerForClaim(
   // a caller arriving after a leave or park has published its close joins that
   // same promise, including a failure.
   const closing = new ClaimRelease();
+  /** The final sync made before the run's end or park (finalSync), once asked: whether it has answered, and how. */
+  let finalTaken: FinalTaken | undefined;
   const release = (why: ViewEnd = "released"): Promise<void> =>
     closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
@@ -2380,7 +2392,15 @@ export async function computerForClaim(
     closing.reserve(async () => {
       const keeps = closing.available(keepsNow());
       if (!keeps || !settings) return undefined;
-      if (started.sync && !(await started.sync()).ok) return undefined;
+      // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
+      // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
+      // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
+      if (finalTaken && finalTaken.answered !== "ok") return undefined;
+      // A synced folder's own sync at the keep (what was written since its final sync landed; `final` is a synced
+      // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
+      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
+      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
+      if (started.sync && !(started.final ? await syncedWithin(started.sync, FINAL_SYNC_MS) : (await started.sync()).ok)) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();
@@ -2410,6 +2430,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
     release,
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf(started.final, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -2511,6 +2532,27 @@ export async function computerForClaim(
       }, Math.max(0, localUntil - now()));
       timer.unref?.();
       return true;
+    },
+  };
+}
+
+/** A final sync made before the run's end or park, as a park reads it: "pending" until it answers. */
+type FinalTaken = { answered: "pending" | "ok" | "failed" };
+
+/** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
+ *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
+function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+  let made: FinalTaken | undefined;
+  return {
+    provider,
+    async sync() {
+      if (!closing.available(final)) return undefined;
+      if (!made) {
+        const state: FinalTaken = (made = { answered: "pending" });
+        taken(state);
+        void final().then((synced) => void (state.answered = synced.ok ? "ok" : "failed"), () => void (state.answered = "failed"));
+      }
+      return final();
     },
   };
 }

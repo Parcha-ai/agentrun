@@ -456,13 +456,15 @@ export class FakeArchilDisk {
 
   async grep(request) {
     this.#record({ op: "grep", ...request });
-    const { directory, pattern, recursive, maxResults, maxDurationSeconds, globs } = request;
+    const { directory, within, pattern, recursive, maxResults, maxDurationSeconds, globs } = request;
     try {
       new RegExp(pattern);
     } catch (error) {
-      throw new FakeDiskError(400, "ValidationError", `bad pattern: ${error.message}`);
+      throw new seam.GrepPatternRefused(`bad pattern: ${error.message}`);
     }
-    const base = directory === "" ? "" : `${directory}/`;
+    // The folder searched: `within` the folder mounted, as the real seam's ripgrep searches ./<within>.
+    const searched = within === undefined || within === "" ? directory : `${directory}/${within}`;
+    const base = searched === "" ? "" : `${searched}/`;
     const files = [...this.files.entries()]
       .filter(([key]) => key.startsWith(base) && (recursive || !key.slice(base.length).includes("/")))
       .filter(([key]) => !globs?.length || globs.some((glob) => globMatches(glob, key.slice(base.length))))

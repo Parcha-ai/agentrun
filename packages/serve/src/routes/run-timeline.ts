@@ -1,5 +1,7 @@
 // One timeline reader per server serves both JSON pages and the event stream.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { acceptsEventStream } from "../http-request.js";
+import { abortOnClose, send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
@@ -8,7 +10,7 @@ import { timelineWake } from "../live/timeline-wake.js";
 import { runCutValues } from "../run-cut.js";
 import { runTimelines, type TimelineDeps } from "../run-reads-over-store.js";
 import type { ServedTimelineDeps } from "../run-timeline-served.js";
-import { runEntries } from "../store-reads/journal.js";
+import { runEntries, servedSince } from "../store-reads/journal.js";
 import type { Store } from "../store/store.js";
 import { CALLS_PAGE_ROWS } from "../timeline/index.js";
 import type { ReadSources } from "./run-read.js";
@@ -26,12 +28,10 @@ interface RunTimelineDeps extends Pick<TimelineDeps, "context" | "pollMs" | "tim
   readonly store: Store;
   readonly servedTimelineDeps: ServedTimelineDeps;
   readonly keptAnswers: Pick<KeptAnswers<ReadSources>, "read">;
-  send(res: ServerResponse, status: number, body: unknown): void;
-  sendJson(res: ServerResponse, status: number, json: Buffer): void;
 }
 
 export function runTimelineRoute({
-  store, servedTimelineDeps, keptAnswers, send, sendJson, context, pollMs, timelineRows, runView,
+  store, servedTimelineDeps, keptAnswers, context, pollMs, timelineRows, runView,
 }: RunTimelineDeps) {
   const timelines = runTimelines({
     context,
@@ -41,8 +41,12 @@ export function runTimelineRoute({
     // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
     // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
     // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
-    inFlight: async (forStore, runId, context) => {
-      const entries = await runEntries(forStore, runId, context);
+    inFlight: async (forStore, runId, context, bookings) => {
+      // A writer may have answered while the page rendered. Check the head now, as late as the old
+      // scan, and fall back to a fresh read on any change (including a purge).
+      const current = bookings && await forStore.runs.timelineActivity(runId);
+      const entries = bookings && current && bookings.since === servedSince(forStore) && current.every((value, i) => value === bookings.activity[i])
+        ? bookings.entries : await runEntries(forStore, runId, context);
       if (!decidingNow(entries)) return modelsInFlight(entries);
       const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
       return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
@@ -66,7 +70,7 @@ export function runTimelineRoute({
     // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
     // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
     // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
-    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
+    if (!acceptsEventStream(req)) {
       const pageOf = async (from: Store) => {
         const page = await timelines.page(from, runId, after, waitMs, limit, calls);
         return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
@@ -80,9 +84,8 @@ export function runTimelineRoute({
     let cursor = last !== undefined ? Number(last) : after;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
     const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    const controller = new AbortController();
+    const controller = abortOnClose(res);
     const { signal } = controller;
-    res.once("close", () => controller.abort());
     const wake = timelineWake(store, runId, signal);
     try {
       let seen = await wake.mark();

@@ -9,7 +9,9 @@
 //                                                                         first nested call: the call ran, the script never
 //                                                                         ended)
 // ARGS are the arguments Codex started the host with, handed to the real host as they came.
+// STAND_IN_QUIET, a file: written once the stand-in has gone quiet in MODE's way, so a test moves its clock only from there.
 import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import http2 from 'node:http2';
 import { Duplex } from 'node:stream';
 
@@ -30,6 +32,8 @@ function duplexOf(readable, writable) {
 // Codex gone (its end of the pipe closed): the stand-in goes too, never outliving the test.
 process.stdin.on('end', () => process.exit(0));
 const hang = () => setInterval(() => {}, 1 << 30);
+/** The stand-in has gone quiet in MODE's way: it says so in STAND_IN_QUIET's file, if one is named. */
+const quiet = () => { if (process.env.STAND_IN_QUIET) writeFileSync(process.env.STAND_IN_QUIET, mode); };
 const method = (headers) => String(headers[':path'] ?? '').split('/').pop();
 
 const MODES = ['open-unimplemented', 'open-error', 'open-exit0', 'open-exit1', 'open-hang', 'open-notproto', 'open-ended', 'opened-exit0', 'opened-exit1', 'opened-closeout', 'opened-hang', 'nolimits-hang', 'execute-error', 'execute-exit1', 'execute-kill9', 'started-exit1', 'started-garbage', 'started-stray', 'started-hang'];
@@ -152,14 +156,14 @@ if (mode === 'kill-on-execute' || mode === 'kill-after-call') {
       stream.write(mode === 'nolimits-hang' ? NO_LIMITS : OPENED);
       if (mode === 'opened-exit0') setTimeout(() => process.exit(0), 50);
       if (mode === 'opened-exit1') setTimeout(() => process.exit(1), 50);
-      if (mode === 'opened-closeout') setTimeout(() => { process.stdout.destroy(); hang(); }, 50);
+      if (mode === 'opened-closeout') setTimeout(() => { process.stdout.destroy(); hang(); quiet(); }, 50);
     },
     SubscribeToToolCalls(stream) {
       respond(stream);
     },
     Execute(stream, request) {
       switch (mode) {
-        case 'opened-hang': case 'nolimits-hang': return;
+        case 'opened-hang': case 'nolimits-hang': return quiet();
         case 'execute-error': return refuse(stream, '13', 'stand-in will not run it');
         case 'execute-exit1': return process.exit(1);
         case 'execute-kill9': return process.kill(process.pid, 'SIGKILL');
@@ -170,7 +174,7 @@ if (mode === 'kill-on-execute' || mode === 'kill-after-call') {
         case 'started-exit1': return setTimeout(() => process.exit(1), 50);
         case 'started-garbage': return setTimeout(() => process.stdout.write('garbage-garbage-garbage'), 50);
         case 'started-stray': stream.write(STRAY); return finish(stream);
-        case 'started-hang': return;
+        case 'started-hang': return quiet();
       }
     },
   };

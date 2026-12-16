@@ -347,7 +347,7 @@ test("a run's connected-account check (composioListsAccount) asks Composio nothi
   const account = "ca_runacct01";
   const ask = async (_why, method, path) => {
     asked.push(`${method} ${path}`);
-    return { items: [{ id: account, status: "ACTIVE", user_id: "run-user-1" }, { id: account, status: "ACTIVE", user_id: "" }] };
+    return { items: [{ id: account, status: "ACTIVE", user_id: "run-user-1", toolkit: { slug: "gmail" } }, { id: account, status: "ACTIVE", user_id: "" }] };
   };
   assert.equal(await composioListsAccount(ask, "run-user-1", "gmail", account), "listed", "control: a user id's own ACTIVE account is listed");
   assert.equal(asked.length, 1, "control: Composio was asked once for that user's accounts");

@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { agentFolderOf, homeKey } from "../dist/files.js";
 import { said } from "../dist/learning-words.js";
 import { CORRECTIONS_INTRO, CORRECTIONS_REACH, learningAt, NOTHING_YET, overStore, pinOf, putLearning, savesOf } from "./learn-support.mjs";
-import { agent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const SYSTEM = new URL("./fixtures/faux-system.mjs", import.meta.url).pathname;
@@ -79,7 +79,7 @@ async function learnsNothing(api, data, id, runId, prompt) {
 test("a new agent with learning on: its first run makes its first save, the host's, holding nothing yet, and starts seeded, told under # Learned that nothing is learned yet, as a restarted server reads it too", { timeout: 90_000 }, async (t) => {
   const first = await serve(t, { faux: SYSTEM });
   const { api, data } = first;
-  assert.equal((await api("POST", "/agents", agent("fresh", { learning: true, instructions: "Answer the question." }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("fresh", { learning: true, instructions: "Answer the question.", tool_settings: NO_WEB }))).status, 201);
   const { runId, prompt } = await ran(api, "fresh");
   const init = await newestOf(data, "fresh");
   assert.deepEqual([init.version, init.by, init.items], [1, { host: "init" }, []], "one save, the host's, nothing learned yet");

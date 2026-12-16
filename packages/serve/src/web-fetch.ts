@@ -35,7 +35,7 @@ export async function fetchFor(env: NodeJS.ProcessEnv, url: unknown, options: Fe
  *  any keyed provider web_fetch asks, and writes the run's start line (webOf). `fake`: what reads each page in the
  *  provider's place (a template eval's web fake, web-fake.ts). `save`: the run's tool that keeps a URL whole as a file,
  *  named on a page web_fetch can't read whole (webFetchText). */
-export function webFetchTool(env: NodeJS.ProcessEnv, name = WEB_FETCH_TOOL, fake?: (url: unknown, part: Part & { signal?: AbortSignal }) => Promise<WebPage | Page>, save?: string): ToolRegistration<TSchema, JsonValue> {
+export function webFetchTool(env: NodeJS.ProcessEnv, name = WEB_FETCH_TOOL, fake?: (url: unknown, part: Part & { signal?: AbortSignal }) => Promise<WebPage | Page>, save?: string, redactGuard?: (text: string) => string): ToolRegistration<TSchema, JsonValue> {
   if (!fake) webOf(env);
   return defineTool({
     name,
@@ -45,7 +45,7 @@ export function webFetchTool(env: NodeJS.ProcessEnv, name = WEB_FETCH_TOOL, fake
     execute: async (args, _api, context) => {
       const { url, offset, max_chars, objective } = args as { url?: unknown; offset?: number; max_chars?: number; objective?: unknown };
       const signal = context?.abortSignal ? { signal: context.abortSignal } : {};
-      const page = fake ? await fake(url, { offset, maxChars: max_chars, ...signal }) : await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), ...fetchAskOf({ offset, maxChars: max_chars, objective }), ...signal });
+      const page = fake ? await fake(url, { offset, maxChars: max_chars, ...signal }) : await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), redactGuard, ...fetchAskOf({ offset, maxChars: max_chars, objective }), ...signal });
       // The model reads the text; a script's nested call reads the page itself (TOOL_VALUE, hostToolOf).
       return forModel(webFetchText(page, name, save), { details: valueDetails(page) });
     },
