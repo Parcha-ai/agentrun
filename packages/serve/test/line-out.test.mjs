@@ -306,6 +306,8 @@ test("a runner stopped with its stderr a pipe no one reads still exits once the 
   const notes = letGo(logs.bodies);
   assert.equal(notes.length, 1, JSON.stringify(logs.bodies));
   assert.match(notes[0].body, /^agentrun-serve runner: up to \d+ bytes of stderr unwritten at the close are let go/);
+  // The pipe had three quarters of the bound; the quarter left is the note's, so the close ends within its bound.
+  assert.match(notes[0].body, new RegExp(`its reader had not taken them within ${LINES_FLUSH_MS * 0.75} ms`));
   assert.equal(notes[0].severity, "WARN");
 });
 
@@ -351,6 +353,20 @@ test("a stream's buffer is waited for until it is empty though it never says dra
   assert.deepEqual(["drain", "close", "error"].map((event) => never.stream.listenerCount(event)), [0, 0, 0]);
   // Empty: true at once.
   assert.equal(await streamWritten(held().stream, 0), true);
+});
+
+test("a stream's wait looks again every few ms, so a buffer under its mark that empties ends it long before the bound", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const pending = [];
+  const stream = new Writable({ highWaterMark: 1024 * 1024, write: (chunk, encoding, done) => void pending.push(done) });
+  stream.write("a few bytes");
+  let written;
+  streamWritten(stream, LINES_FLUSH_MS).then((ok) => (written = ok));
+  pending.shift()();
+  assert.equal(stream.writableLength, 0);
+  // No drain comes for a buffer under its mark: the next look, 10 ms on, is what sees it empty.
+  t.mock.timers.tick(10);
+  return settle().then(() => assert.equal(written, true));
 });
 
 test("writers that wait on one stream share one wait, and its listeners are the one wait's", async () => {
