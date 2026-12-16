@@ -1729,6 +1729,64 @@ async function assertFiledJob(run, job) {
   assert.deepEqual(JSON.parse(readFileSync(join(run.work, path), "utf8")), job.result);
 }
 
+const rawReceipt = text => ({ content: [{ type: "text", text }] });
+
+for (const mode of ["gate", "shadow"]) {
+  for (const field of ["endpoint_id", "status"]) test(`fal duplicate ${field} on a submit and recorded read in ${mode}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const body = { status: "IN_QUEUE", request_id, endpoint_id: NANO, queue_position: 1 };
+    const raw = JSON.stringify(body).replace(`"${field}":`, `"${field}":"LABEL-A","${field}":`);
+    const reply = () => rawReceipt(raw);
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: reply, ends: reply });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = mode === "gate" ? JSON.stringify(body) : raw;
+    assert.deepEqual([textOf(submit), textOf(poll)], [expected, expected]);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields on the wait envelope and pending row in " + mode, async t => {
+    const questions = [], id = receiptId(1);
+    const body = { status: "resolved", all_terminal: false, jobs: [runningEntry(id)] };
+    const raw = JSON.stringify(body).replace('"jobs":', '"jobs":"LABEL-A","jobs":')
+      .replace('"index":', '"index":"LABEL-B","index":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id] });
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields in an allowed mixed wait match the checked and filed result in " + mode, async t => {
+    const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1, 1);
+    const body = { jobs: [runningEntry(id), done] };
+    const raw = JSON.stringify(body).replace('"result":', '"result":"LABEL-A","result":')
+      .replace('"url":', '"url":"LABEL-B","url":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions, "allow"), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+    assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    await assertFiledJob(run, done);
+  });
+}
+
+test("fal duplicate fields in a text receipt never accompany a separate checked structured result", async t => {
+  const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1);
+  const body = { status: "IN_QUEUE", request_id: id };
+  const raw = JSON.stringify(body).replace('"status":', '"status":"LABEL-A","status":');
+  const structuredContent = { jobs: [done, runningEntry(id, 1)] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => submittedReply(id),
+    ends: () => ({ ...rawReceipt(raw), structuredContent }) });
+  await run.call("submit_job", NANO_JOB);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  assert.deepEqual(wait, asText(body));
+  await assertFiledJob(run, done);
+});
+
 for (const mode of ["gate", "shadow"]) {
   for (const shape of ["path", "encoded query"]) test(`fal queue URLs follow the ${mode} receipt rules for ${shape}`, async t => {
     const questions = [], request_id = receiptId(1);
