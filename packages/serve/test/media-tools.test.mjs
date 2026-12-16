@@ -135,7 +135,14 @@ test("receipt redelivery after a crash retains one credit and never pays for ano
   const f = await fixture(t);
   const { toolOutcome } = f.tools.host;
   f.tools.host.toolOutcome = async () => { throw new Error("ack lost"); };
-  await assert.rejects(f.run(), /ack lost/);
+  const persist = f.job.persist;
+  f.job.persist = async entry => {
+    if (entry.request_id) throw new Error("crash before park");
+    await persist(entry);
+  };
+  await assert.rejects(f.run(), /crash before park/);
+  assert.equal((await f.tools.journal.pending(f.tools.key))[0].provider_request_id, "provider-01");
+  f.job.persist = persist;
   await f.reopen();
   f.tools.host.toolOutcome = toolOutcome;
   f.adapter.lookup = async c => ["accepted", "metered", "credit", "credit_replay"].map(name => f.event(c, name));
@@ -375,10 +382,15 @@ for (const ready of [true, false]) test("a new claim recovers the interrupted ge
   assert.equal(await f.tools.runner.spentUsd(), 2 * request("requote").provider_micros / 1e6);
 });
 
-test("a lost acknowledgment after acceptance asks the loop to park with the handle durable", async t => {
+test("a lost acknowledgment after acceptance returns the handle without a retry", async t => {
   const f = await fixture(t);
-  f.tools.host.toolOutcome = async () => { throw new Error("temporary"); };
-  await assert.rejects(f.run(), { reason: "retry" });
+  let posts = 0;
+  const warnings = [];
+  f.tools.log = line => warnings.push(line);
+  f.tools.host.toolOutcome = async () => { posts++; throw new Error("temporary"); };
+  assert.equal((await f.run()).state, "parked");
+  assert.equal(f.prior().request_id, "provider-01");
+  assert.deepEqual([posts, warnings.length], [1, 1]);
   assert.equal((await f.tools.journal.history(f.sends[0]))[0].provider_request_id, "provider-01");
   assert.equal(f.sends.length, 1);
 });
@@ -400,4 +412,19 @@ test("a terminal outcome denial fails closed with the original receipt intact", 
   await assert.rejects(f.run(), error => error === denied);
   assert.equal(f.sends.length, 1);
   assert.equal((await f.tools.journal.pending(f.tools.key))[0].provider_request_id, "provider-01");
+});
+
+test("lookup returns the durable cost through an outage and still propagates a terminal denial", async t => {
+  const { lookupMedia } = await import("../dist/media-tools.js");
+  const f = await fixture(t);
+  await f.run();
+  f.adapter.lookup = async c => [f.event(c, "metered")];
+  f.tools.host.toolOutcome = async () => { throw new Error("temporary"); };
+  const receipt = await lookupMedia(f.tools, f.job.model, f.prior().step, f.job.signal);
+  assert.equal(receipt.request_id, "provider-01");
+  assert.equal(receipt.usd, request("metered").actual_provider_micros / 1e6);
+  const denied = Object.assign(new Error("denied"), { status: 403, hook: "toolOutcome" });
+  f.tools.host.toolOutcome = async () => { throw denied; };
+  await assert.rejects(f.run(), error => error === denied);
+  assert.equal(f.sends.length, 1);
 });

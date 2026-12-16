@@ -1,5 +1,5 @@
 import type { Amounts, Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
-import { admitTool, deliverToolOutcomes, type Admission } from "./tool-admission.js";
+import { admitTool, deliverToolOutcomes, flushToolOutcomes, type Admission } from "./tool-admission.js";
 import type { PaidBooking } from "./paid-calls.js";
 
 export type MediaToolKey = ToolKey & { call_id: string; claim_epoch: number };
@@ -25,12 +25,16 @@ export class MediaWait extends Error {
   constructor(readonly reason: "retry" | "pause_budget" | "pause_balance", message: string) { super(message); }
 }
 
-async function deliver(tools: MediaTools, signal: AbortSignal) {
+function terminal(error: unknown) {
+  if (error instanceof Error && "status" in error && error.status === 403) throw error;
+}
+
+async function deliver(tools: MediaTools, signal: AbortSignal, call: string) {
   try {
-    await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal);
+    await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal, [call]);
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof Error && "status" in error && error.status === 403) throw error;
+    terminal(error);
     throw new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
   }
 }
@@ -55,8 +59,7 @@ async function observe(tools: MediaTools, c: MediaCandidate, events: readonly Ob
   }
 }
 
-async function receipt(tools: MediaTools, c: MediaCandidate, signal: AbortSignal) {
-  await deliver(tools, signal);
+async function receipt(tools: MediaTools, c: MediaCandidate) {
   const history = (await tools.journal.history(c)).filter(e => e.decision_id === c.decision_id);
   const accepted = history.find(e => e.outcome === "accepted" && e.provider_request_id);
   if (!accepted) {
@@ -79,16 +82,22 @@ export async function lookupMedia(tools: MediaTools, model: string, step: string
     signal.throwIfAborted();
     return [];
   });
-  await observe(tools, c, events);
-  return receipt(tools, c, signal);
+  try {
+    await observe(tools, c, events);
+  } finally {
+    const failure = await flushToolOutcomes(tools.journal, tools.host, c, signal, tools.log, [c.call_id]);
+    if (failure) terminal(failure.error);
+  }
+  return receipt(tools, c);
 }
 
 export async function submitMedia(tools: MediaTools, model: string, step: string, input: () => Promise<Record<string, unknown>>,
   paid: PaidBooking, signal: AbortSignal, allowRequote = true): Promise<{ request_id: string; usd: number | null }> {
   const { journal, adapter } = tools;
   const key = { ...tools.key, call_id: "media-" + step };
-  await deliver(tools, signal);
-  const saved = await journal.lookup(key);
+  const prior = await journal.lookup(key);
+  if (prior && (prior.state === "unsent" || prior.state === "uncertain")) await deliver(tools, signal, key.call_id);
+  const saved = prior && await journal.lookup(key);
   let replace: string | undefined;
   if (saved) {
     mediaCandidate(saved.candidate, model);
@@ -98,7 +107,7 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
       if (saved.candidate.claim_epoch === key.claim_epoch) throw unknown();
       if (!saved.decision) await journal.cancelAssessment(saved.candidate);
       else await journal.retire(saved.candidate, key.claim_epoch, "stale_claim");
-      await deliver(tools, signal);
+      await deliver(tools, signal, key.call_id);
     } else if (saved.state !== "unsent") {
       try {
         return await lookupMedia(tools, model, step, signal);
@@ -118,7 +127,12 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
       item.route !== "gateway" || item.operation !== model || "items" in item || item.estimated !== false || item.quote_basis === "unknown") throw new Error("Invalid media binding.");
   if (saved && "quote_id" in saved.candidate && saved.candidate.quote_id === item.quote_id && (await journal.history(key)).some(event =>
     event.decision_id === replace && event.outcome === "unsent" && event.reason === "stale_quote")) throw new Error("stale_quote");
-  const answer = await admitTool({ ...tools, paid, signal }, { ...item, ...key }, async (c, booking, d) => {
+  let pending: MediaWait | undefined;
+  const onDeliveryFailure = (error: unknown) => {
+    terminal(error);
+    pending = new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
+  };
+  const answer = await admitTool({ ...tools, paid, signal, onDeliveryFailure }, { ...item, ...key }, async (c, booking, d) => {
     mediaCandidate(c, model);
     if ("items" in d || d.decision !== "allow" || d.call_id !== c.call_id) throw new Error("Invalid media decision.");
     const events = await adapter.dispatchTool(c, { ...d, decision: "allow" }, signal).catch(error => {
@@ -132,13 +146,9 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
       await booking.settle(c.call_id, 0);
     }
     return { c, release: events[0]!.outcome === "unsent" ? booking.release : undefined };
-  }, replace).catch(async error => {
-    await deliver(tools, signal);
-    throw error;
-  });
+  }, replace);
   if (!("result" in answer) || !answer.result) {
     const { decision } = answer;
-    await deliver(tools, signal);
     if (decision.decision === "allow") throw unknown();
     if (decision.decision === "refuse_step") throw new Error("Media submission refused.");
     throw new MediaWait(decision.decision, decision.reason);
@@ -150,9 +160,10 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
     // Unwind the local attempt. Its shared exposure stays live until the
     // host accepts the proposal. A rejected proposal forces lookup.
     await result.release();
-    await deliver(tools, signal);
+    if (pending) throw pending;
+    if ((await journal.lookup(key))?.state !== "unsent") throw unknown();
     if (allowRequote) return submitMedia(tools, model, step, async () => payload, paid, signal, false);
     throw new MediaWait("retry", "Media quote unavailable.");
   }
-  return receipt(tools, result.c, signal);
+  return receipt(tools, result.c);
 }

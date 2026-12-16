@@ -34,6 +34,7 @@ export interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  onDeliveryFailure?: (error: unknown) => void;
   rememberDecision?: (id: string) => Promise<void>;
 }
 
@@ -197,7 +198,8 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     throw error;
   } finally {
     if (owner) owners.delete(c.decision_id);
-    await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    const failure = await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    if (failure) options.onDeliveryFailure?.(failure.error);
   }
 }
 
