@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { Writable } from "node:stream";
 import { test } from "node:test";
 
-const { errRoom, LINE_QUEUE_BYTES, OUTPUT_ROOM_BYTES, lineWriter, runnerLine } = await import("../dist/line-out.js");
+const { errRoom, LINE_QUEUE_BYTES, LINES_FLUSH_MS, OUTPUT_ROOM_BYTES, lineWriter, runnerLine, streamWritten } = await import("../dist/line-out.js");
 
 /** Writes a test answers itself: each write waits in `pending` until answered; writeSync lands at once. */
 function heldWrites() {
@@ -193,6 +193,92 @@ test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwrit
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** A process whose stderr is a pipe its reader does not read: a finished run's output, 22,000 lines (more than the
+ *  kernel's pipe buffer holds), handed to stderr as a runner hands a run's lines on; then SIGTERM, and the runner's close
+ *  as runner/main.ts makes it: flushLines within `boundMs`, then process.exit. The reader starts reading once the child
+ *  says it is stopping when `resume`, else only once it exited. Returns what the child said and every line read. */
+async function stoppedWithAPipeUnread({ boundMs, resume }) {
+  const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
+  const script = `
+    const { errLine, flushLines } = await import(${JSON.stringify(lineOut)});
+    for (let n = 0; n < 22000; n++) errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
+    process.on("SIGTERM", async () => {
+      process.send({ stopping: process.stderr.writableLength });
+      const flushed = await flushLines(${boundMs});
+      process.send({ flushed }, () => process.exit(0));
+    });
+    process.send({ queued: process.stderr.writableLength });
+    setInterval(() => {}, 1 << 30);
+  `;
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe", "ipc"], env });
+  child.stderr.pause();
+  const closed = new Promise((resolve) => child.stderr.on("close", resolve));
+  const said = {};
+  const chunks = [];
+  // A stream paused by hand stays paused when a listener is added: reading starts with resume().
+  const read = () => child.stderr.on("data", (chunk) => void chunks.push(chunk)).resume();
+  child.on("message", (message) => {
+    Object.assign(said, message);
+    if ("queued" in message) child.kill("SIGTERM");
+    if ("stopping" in message && resume) read();
+  });
+  const exit = await new Promise((resolve) => child.on("exit", resolve));
+  if (!resume) read();
+  await closed;
+  return { exit, said, lines: Buffer.concat(chunks).toString().split("\n").filter(Boolean) };
+}
+
+test("a runner stopped with its stderr a pipe its reader paused writes every line it took before it exits, once the reader reads within the close's bound", { timeout: 60_000 }, async () => {
+  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: LINES_FLUSH_MS, resume: true });
+  assert.equal(exit, 0);
+  // More than the kernel's pipe buffer was held in the stream when it was stopped: what a process.exit would drop.
+  assert.ok(said.queued > 64 * 1024 && said.stopping > 64 * 1024, JSON.stringify(said));
+  assert.equal(said.flushed, true);
+  assert.equal(lines.length, 22000);
+  assert.deepEqual([lines[0].slice(0, 10), lines.at(-1).slice(0, 10)], ["line 00000", "line 21999"]);
+});
+
+test("a runner stopped with its stderr a pipe no one reads still exits once the close's bound is over, saying its lines were not all written", { timeout: 60_000 }, async () => {
+  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: 300, resume: false });
+  assert.equal(exit, 0);
+  assert.equal(said.flushed, false);
+  // Nothing read it, so what the pipe could not take went with the process.
+  assert.ok(lines.length < 22000, String(lines.length));
+});
+
+test("a stream's buffer is waited for until it is empty though it never says drain, until it closes, or false at the bound", async () => {
+  const held = () => {
+    const pending = [];
+    const stream = new Writable({ highWaterMark: 1024 * 1024, write: (chunk, encoding, done) => void pending.push(done) });
+    return { stream, pending };
+  };
+  // Under its high-water mark: no drain is said when it empties, and the wait still sees it empty.
+  const under = held();
+  under.stream.write("a few bytes");
+  assert.equal(under.stream.writableNeedDrain, false);
+  let written;
+  const waiting = streamWritten(under.stream, 10_000).then((ok) => (written = ok));
+  await settle();
+  assert.equal(written, undefined);
+  under.pending.shift()();
+  assert.equal(await waiting, true);
+  // A stream that closes with bytes held: nothing more will be written, so the wait is over.
+  const closed = held();
+  closed.stream.write("held");
+  const closing = streamWritten(closed.stream, 10_000);
+  closed.stream.destroy();
+  assert.equal(await closing, true);
+  // Never written: false once the bound is over, and its listeners gone.
+  const never = held();
+  never.stream.write("never written");
+  assert.equal(await streamWritten(never.stream, 30), false);
+  assert.deepEqual(["drain", "close", "error"].map((event) => never.stream.listenerCount(event)), [0, 0, 0]);
+  // Empty: true at once.
+  assert.equal(await streamWritten(held().stream, 0), true);
 });
 
 test("writers that wait on one stream share one wait, and its listeners are the one wait's", async () => {

@@ -336,9 +336,44 @@ export async function flushLogRecords(boundMs: number): Promise<boolean> {
   }
 }
 
+/** How often a wait for a stream's buffer to empty looks again (streamWritten): Node says `drain` only after a write
+ *  that found the buffer past its high-water mark, so a buffer under it empties without a word. */
+const STREAM_LOOK_MS = 10;
+
+/** Resolves true once `stream` (Node's stream: a pipe or a terminal) holds no bytes unwritten, or it closed or failed;
+ *  false `boundMs` from now if it still holds some. A process that exits drops what its stream still holds. */
+export function streamWritten(stream: NodeJS.WritableStream & { writableLength: number; destroyed: boolean }, boundMs: number): Promise<boolean> {
+  if (stream.writableLength === 0 || stream.destroyed) return Promise.resolve(true);
+  const deadline = Date.now() + boundMs;
+  return new Promise((resolve) => {
+    let look: NodeJS.Timeout | undefined;
+    const done = (written: boolean) => {
+      clearTimeout(look);
+      for (const event of ["drain", "close", "error"]) stream.off(event, ended);
+      resolve(written);
+    };
+    const ended = () => done(true);
+    const again = () => {
+      if (stream.writableLength === 0 || stream.destroyed) return done(true);
+      const left = deadline - Date.now();
+      if (left <= 0) return done(false);
+      look = setTimeout(again, Math.min(STREAM_LOOK_MS, left));
+    };
+    for (const event of ["drain", "close", "error"]) stream.once(event, ended);
+    again();
+  });
+}
+
 /** Resolves once every line queued for stdout and stderr is written and every log record shipped is sent
- *  (flushLogRecords), or `boundMs` from now (false) if some still wait. */
+ *  (flushLogRecords), or `boundMs` from now (false) if some still wait. A stdout or stderr that is a pipe or a terminal
+ *  holds its lines in Node's stream, whoever wrote them (errLine, a run's output read through output-lines.ts): those
+ *  are waited for too (streamWritten), so a process.exit after this does not drop them. */
 export async function flushLines(boundMs: number): Promise<boolean> {
-  const flushed = await Promise.all([...[...writers.values()].map((writer) => writer?.flush(boundMs) ?? true), flushLogRecords(boundMs)]);
+  const streams = ([[1, process.stdout], [2, process.stderr]] as const).filter(([fd]) => writerFor(fd) === null).map(([, stream]) => stream);
+  const flushed = await Promise.all([
+    ...[...writers.values()].map((writer) => writer?.flush(boundMs) ?? true),
+    ...streams.map((stream) => streamWritten(stream, boundMs)),
+    flushLogRecords(boundMs),
+  ]);
   return flushed.every(Boolean);
 }
