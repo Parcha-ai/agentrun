@@ -352,7 +352,7 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 	}
 }
 
-// Lower both hard limits only in a disposable child. Check the kernel's answers as well as the parser's.
+// Lower hard limits only in a disposable child. Check the kernel's answers as well as the parser's.
 func TestPaneMemoryLimits(t *testing.T) {
 	mode := os.Getenv("TEST_PANE_LIMITS")
 	if mode == "" {
@@ -375,10 +375,12 @@ func TestPaneMemoryLimits(t *testing.T) {
 	args := []string{"--parent", "1"}
 	as := syscall.Rlimit{Cur: 32 << 30, Max: 32 << 30}
 	data := get(syscall.RLIMIT_DATA)
+	stack := get(syscall.RLIMIT_STACK)
 	if mode != "default" {
 		args = append(args, "--memory", "2199023255552", "--data", "4294967296")
 		as = syscall.Rlimit{Cur: 2 << 40, Max: 2 << 40}
 		data = syscall.Rlimit{Cur: 4 << 30, Max: 4 << 30}
+		stack = syscall.Rlimit{Cur: 8 << 20, Max: 8 << 20}
 	}
 	if mode == "network-only" {
 		args = append(args, "--network-only")
@@ -395,6 +397,9 @@ func TestPaneMemoryLimits(t *testing.T) {
 	}
 	if got := get(syscall.RLIMIT_DATA); got != data {
 		t.Errorf("DATA: %+v, want %+v", got, data)
+	}
+	if got := get(syscall.RLIMIT_STACK); got != stack {
+		t.Errorf("STACK: %+v, want %+v", got, stack)
 	}
 }
 

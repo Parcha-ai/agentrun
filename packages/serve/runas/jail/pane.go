@@ -105,7 +105,10 @@ const (
 	// Only with this reservation allowance does the jail set DATA, bounding private writable mappings.
 	paneCodeMemory = 2 << 40
 	paneCodeData   = 4 << 30
-	paneFiles      = 4096
+	// DATA excludes the growing main stack. App-server and its code-mode host each used a 132 KiB
+	// stack mapping on a first script. Keep the usual 8 MiB allowance as a hard limit too.
+	paneCodeStack = 8 << 20
+	paneFiles     = 4096
 	// Headroom over the uid's tasks at the start: a backstop against a fork bomb, not a count of what it runs.
 	paneThreads = 1024
 	// A runaway write stops here, never at the runner's disk.
@@ -787,6 +790,7 @@ func paneLimits(p panePolicy) (string, error) {
 		value    uint64
 	}{
 		{"DATA", syscall.RLIMIT_DATA, p.data},
+		{"STACK", syscall.RLIMIT_STACK, paneCodeStack},
 		{"AS", syscall.RLIMIT_AS, p.memory},
 		{"CORE", syscall.RLIMIT_CORE, 0},
 		{"FSIZE", syscall.RLIMIT_FSIZE, p.fsize},
@@ -799,7 +803,7 @@ func paneLimits(p panePolicy) (string, error) {
 	}
 	var said []string
 	for _, l := range limits {
-		if l.resource == syscall.RLIMIT_DATA && l.value == 0 {
+		if p.data == 0 && (l.resource == syscall.RLIMIT_DATA || l.resource == syscall.RLIMIT_STACK) {
 			continue
 		}
 		if err := syscall.Setrlimit(l.resource, &syscall.Rlimit{Cur: l.value, Max: l.value}); err != nil {
