@@ -232,3 +232,32 @@ test("two store connections cannot consume the same end cut twice", async (t) =>
   assert.equal(records.find(Boolean).answer.body.turn_budget.turn_id, head.turnId);
   assert.equal((await store.commands(id, 0)).length, 1);
 });
+
+test("a scoped read retries if usage advances between reading its head and returning its budget", async t => {
+  const { openStore } = await import("../dist/store/index.js");
+  let server;
+  const { api, store } = await serve(t, { runner: false,
+    openStore: async options => (server = await openStore(options)),
+  });
+  const { epoch } = await finish(store);
+  const usage = store.usageSnapshots;
+  const first = await evidence(store, id, 5);
+  const cut = server.usageSnapshots.cut;
+  const pin = t.mock.method(server.usageSnapshots, "cut", async (...args) => {
+    const pinned = await cut(...args);
+    assert.equal(await usage.recordTimeSample({ runId: id, turnId: "one", source: "compute_time",
+      claimEpoch: epoch, revision: 6, complete: true, observedThrough: first.observedThrough,
+      lines: [cpu("one", 6_000_000)] }), "stored");
+    return pinned;
+  });
+  const result = await api("GET", "/runs/" + id);
+  assert.equal(pin.mock.callCount(), 1);
+  pin.mock.restore();
+  assert.equal(result.status, 503);
+  assert.equal(result.body.error.retryable, true);
+  assert.equal(result.body.turn_budget, undefined);
+  const retry = await api("GET", "/runs/" + id);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.turn_budget.usage_sequence, 6);
+  assert.equal(retry.body.turn_budget.turn_spent_micros, 6_000_000);
+});

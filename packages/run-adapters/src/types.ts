@@ -293,7 +293,7 @@ export interface ModelRequest {
    *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
    *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
    *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;

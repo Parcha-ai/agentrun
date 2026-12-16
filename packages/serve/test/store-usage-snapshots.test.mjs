@@ -204,3 +204,37 @@ test("a running journal reports the booked model amount once and leaves local fl
   assert.deepEqual(edges.map((_, i) => amounts.get("example/edge-" + i)), [0, 1, 2, 3, 1000003, 125, 124, null]);
   assert.equal(measured.complete, false);
 });
+
+test("only a settled runner booking contributes overlap in the pinned journal, never on the wire", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const paid = (turn, ledgerId) => entry(conversation, "runner.request", {
+    turn, ledgerId, model: "paid:job", heldUsd: 400, paid: true, charged_by: "example",
+  });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation }),
+    await paid(1, "booked-step"),
+    await entry(conversation, "runner.turn", { turn: 1, usd: 400, bookedUsd: 400, rule: "answered" }),
+    await paid(2, "returned-step"),
+    await entry(conversation, "runner.turn", { turn: 2, usd: 0, bookedUsd: 0, givenBack: true }),
+  ], BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.lines[0].providerMicros, 400_000_000);
+  assert.equal(await usage.recordSource(sample), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const base = { runId, turnId, claimEpoch: claim.epoch, source, revision: 2 + i,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    const saved = i < 2 ? await usage.recordSource({ ...base, unmatched: [] }) : await usage.recordTimeSample(base);
+    assert.equal(saved, "stored");
+  }
+  assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
+    { "booked-step": { turnId, micros: 400_000_000 } });
+  assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /ledgerCharges|booked-step/);
+});

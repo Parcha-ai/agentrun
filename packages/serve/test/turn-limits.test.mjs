@@ -134,3 +134,33 @@ test("the runner cannot spend past the guard while current holds are absent from
   turn = { ...turn, turnId: "third", spentUsd: 0, earlierUsd: 1500 };
   await claim(4).admit(step("fresh", 1000));
 });
+
+test("a runner adds new settlements to the cut across claims until the journal proves their inclusion", async () => {
+  for (const cap of [undefined, 1000]) {
+    let row, ledgerId;
+    const settings = {
+      get: async () => row,
+      putIfAbsent: async (_, value) => (row ??= value),
+      replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+    };
+    let turn = { guardUsd: 1000, turnId: "one", spentUsd: 500, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+    const claim = epoch => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
+      cap, undefined, undefined, async () => turn);
+    const step = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+    const ledger = claim(1);
+    const booking = ledger.over({ admit: async request => { ledgerId = request.ledgerId; }, settle: async () => {} });
+    await booking.admit(step("first", 400));
+    await booking.settle("first", 400);
+    await assert.rejects(booking.admit(step("too much", 200)), { name: "CapRefusal" });
+    assert.ok(ledgerId);
+    await ledger.spentUsd();
+    const next = claim(2).over();
+    // Another charge of exactly the same amount is no proof of overlap.
+    turn = { ...turn, ledgerCharges: { other: { turnId: "one", micros: 400_000_000 } } };
+    await assert.rejects(next.admit(step("retry", 200)), { name: "CapRefusal" });
+    turn = { ...turn, spentUsd: 900, ledgerCharges: { [ledgerId]: { turnId: "one", micros: 400_000_000 } } };
+    await next.admit(step("fits", 100));
+    await next.settle("fits", 100);
+    await assert.rejects(next.admit(step("one micro", 0.000001)), { name: "CapRefusal" });
+  }
+});

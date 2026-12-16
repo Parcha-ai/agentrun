@@ -55,6 +55,9 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
     [one.callId, one.reservedProviderMicros! * (rate?.(one.charged_by ?? one.provider ?? undefined) ?? 1) / 1e6]));
   return {
     turnId: head.turnId, heldByFlight,
+    ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
+      turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate?.(charge.provider ?? undefined) ?? 1)),
+    }])) }),
     guardUsd: TURN_GUARD_MICROS / 1e6,
     spentUsd: rated.spentMicros / 1e6,
     heldUsd: (rated.turnMicros - rated.spentMicros) / 1e6,
