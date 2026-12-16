@@ -98,11 +98,8 @@ export type PtyPaneParts = {
 export type PtyPaneJailed = {
   readonly probe: string;
   readonly proc?: string;
-  /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
-   *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
-  readonly unjailed?: string;
   /** How many listening sockets it makes on loopback, where it won't start without them (agy's language server): the
-   *  network-only jail makes them itself, which nothing can connect to (pane-jail.ts PaneJailed.listens). */
+   *  jail makes them itself, which nothing can connect to (pane-jail.ts PaneJailed.listens). */
   readonly listens?: number;
   readonly path: string;
   readonly read: readonly string[];
@@ -131,14 +128,13 @@ export type PtyPaneOptions = PtyPaneCommon & {
  *  uid of its own (tier A), which keeps every other process's /proc (the server's environment) from it. The jail's file
  *  layer can't give /proc/self alone (it would name the jail's own), and under tier B alone /proc is never a pane's:
  *  there it runs without the jail, saying why. */
-export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc" | "unjailed">): PaneIsolation {
-  if (jailed.unjailed && isolation.tier !== "none") return { tier: "none", why: `${jailed.unjailed}; the jail here would give tier ${isolation.tier}` };
+export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc">): PaneIsolation {
   if (!jailed.proc || isolation.tier !== "B") return isolation;
   return { tier: "none", why: `${jailed.proc}, and a pane reads /proc only with a uid of its own (tier A); this host gives tier B alone` };
 }
 
 /** What a CLI reaches in the jail: its own reads (and /proc where it needs it, only ever under tier A), writes and
- *  ports, and the listening sockets the network-only jail makes for it. */
+ *  ports, and the listening sockets the jail makes for it. */
 export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: { readonly write: readonly string[]; readonly connect: readonly number[] }): PtyReach {
   return {
     read: [...jailed.read, ...(jailed.proc && isolation.tier !== "none" && isolation.tier !== "B" ? ["/proc"] : [])],

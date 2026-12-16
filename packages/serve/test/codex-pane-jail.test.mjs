@@ -200,6 +200,28 @@ test("a CLI without the jail: its network held where the network-only jail holds
   const open5 = await holdNetwork(await paneIsolation(noMD5, { ...probe, listens: 2 }), noMD5, { ...probe, listens: 2 });
   assert.ok(!inJail(open5));
   assert.match(paneIsolationLine(open5), /; network: open: gate: a network-only pane's network can't be held here: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT.*nothing ran\)$/);
+  // Only a listening CLI can meet these host or helper limits. Keep the same listener count
+  // when checking whether the network-only jail works on that host.
+  const listening = { ...probe, listens: 2 };
+  for (const [name, reason] of [
+    ["previous-helper", "--listen needs --network-only: a pane at a tier takes no listening socket"],
+    ["no-listener", "gate: listening sockets require loopback confinement: the sockets' listener: EBUSY: device or resource busy"],
+    ["no-md5-tier", "gate: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT: protocol not available"],
+  ]) {
+    const file = script(name, `if [ "$2" = "--network-only" ]; then exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"; fi\necho "agentrun-jail: ${reason}; nothing ran" >&2; exit 126`);
+    const fallback = await holdNetwork(await paneIsolation(file, listening), file, listening);
+    assert.deepEqual(fallback, { tier: "none", why: `${reason}; nothing ran`, network: { held: true } });
+    assert.equal(JSON.parse(readFileSync(join(root, "jail-args.json"), "utf8")).listens, 2);
+    await assert.rejects(paneIsolation(file, probe), /failed its probe/);
+  }
+  for (const [name, message] of [
+    ["listener-failed", "listeners: bind failed"],
+    ["no-memory", "gate: listening sockets require loopback confinement: the sockets' listener: ENOMEM: cannot allocate memory"],
+    ["after-tier", "pane: tier B: ready\nagentrun-jail: gate: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT: protocol not available"],
+  ]) {
+    const failed = script(name, `echo "agentrun-jail: ${message}; nothing ran" >&2; exit 126`);
+    await assert.rejects(paneIsolation(failed, listening), /failed its probe/);
+  }
   // A CLI in the jail at a tier is never asked about its network.
   assert.deepEqual(await holdNetwork({ tier: "B" }, script("never-run-b", "exit 99"), probe), { tier: "B" });
 
@@ -217,10 +239,10 @@ test("the network-only jail's arguments: --network-only, no read or write, its p
   const args = paneJailArgs({ program: "/opt/claude/bin/claude", args: ["--x"], cwd: "/w", env: { PATH: "/usr/bin", SECRET_KEY: "s3cr3t-value" }, read: ["/opt/claude"], write: ["/w"], connect: [41000, 41000, 41001] }, 4242, true);
   assert.deepEqual(args, ["pane", "--network-only", "--parent", "4242", "--connect", "41000", "--connect", "41001", "--keep-env", "PATH", "--keep-env", "SECRET_KEY", "--", "/opt/claude/bin/claude", "--x"]);
   assert.ok(!args.join(" ").includes("s3cr3t-value"));
-  // A CLI that listens: the network-only jail makes its listening sockets; the jail at a tier is never asked to.
+  // A CLI that listens: the jail makes its listening sockets in both modes.
   const listening = { program: "/opt/agy/agy", args: [], cwd: "/w", env: {}, read: ["/opt/agy"], write: ["/w"], connect: [41000], listens: 2 };
   assert.deepEqual(paneJailArgs(listening, 4242, true).slice(0, 6), ["pane", "--network-only", "--parent", "4242", "--listen", "2"]);
-  assert.ok(!paneJailArgs(listening, 4242, false).includes("--listen"));
+  assert.deepEqual(paneJailArgs(listening, 4242, false).slice(0, 5), ["pane", "--parent", "4242", "--listen", "2"]);
 });
 
 test("a CLI whose network is held starts in the network-only jail, with its ports and its environment by name alone", { timeout: 30_000 }, async (t) => {

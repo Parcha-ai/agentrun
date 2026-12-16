@@ -2,10 +2,10 @@
 // pane.go). A pane's CLI is a program of its own on the runner, beside the runner's process, its keys and other runs'
 // folders, so it never runs as the runner does. The jail gives it:
 //   - files: read and run beneath what `read` names (the CLI's own install), read and write beneath what `write` names
-//     (its home, its working folder). Nothing else of the runner's disk: no /usr, no /etc, no /proc;
+//     (its home, its working folder). Nothing else of the runner's disk.
 //   - network: TCP connects to the `connect` ports alone (its model proxy, its environment's bridge, its MCP server, each
-//     on the runner's loopback behind a key of its own), never a port below 1024 (the cloud's metadata service), no
-//     listening socket, no UDP, no DNS;
+//     on the runner's loopback behind a key of its own), never a port below 1024 (the cloud's metadata service), only
+//     the requested private listeners, no UDP, no DNS;
 //   - environment: the names its driver gives it, values passed in the jail's own environment (never on its command line,
 //     which /proc shows), the runner's own never;
 //   - descriptors: its stdio, each a pipe of the runner's, never the runner's own;
@@ -24,7 +24,7 @@
 // --network-only`): its TCP to its own ports on loopback alone, so never the cloud's metadata service, another host or
 // another service on the runner's loopback. Its files and signals stay open then. The log says which, after the why:
 // `network: TCP to its own ports on loopback alone`, or `network: open: <why>`. A CLI that won't start without
-// listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the network-only jail
+// listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the jail
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
 // pane_listen.go).
 import { spawn, type ChildProcess } from "node:child_process";
@@ -66,8 +66,8 @@ export type PaneJailed = {
   readonly read: readonly string[];
   readonly write: readonly string[];
   readonly connect: readonly number[];
-  /** Under the network-only jail, how many listening sockets the jail makes for it (`--listen`): its binds of 127.0.0.1
-   *  are answered with them, and nothing can connect to them. The jail at a tier takes none. */
+  /** How many listening sockets the jail makes for it (`--listen`): its binds of 127.0.0.1
+   *  are answered with them, and nothing can connect to them. */
   readonly listens?: number;
 };
 
@@ -95,10 +95,10 @@ export function portOf(url: string): number {
 
 /** The jail's arguments for `cli`, under `parent` (the process that starts it: the jail ends with it). Every environment
  *  name is kept by name alone: its value is in the jail's environment, never on its command line. `networkOnly`: the
- *  network-only jail, which confines no file, so no read or write, and makes the CLI's listening sockets (`listens`). */
+ *  network-only jail omits file rules. Both modes make the CLI's requested listening sockets. */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
-  if (networkOnly && cli.listens) args.push("--listen", String(cli.listens));
+  if (cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
   for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
   for (const port of new Set(cli.connect)) {
@@ -132,6 +132,15 @@ const PROBE_MS = 15_000;
  *  signalGate), and a server running as root, or root's group (refuseRoot: uid or gid 0, or ids that
  *  disagree), whose CLI would be root's in the jail or out of it. */
 const HOST_CANT = [/^gate: Landlock is not available here\b/, /^gate: a pane's network is held by Landlock's TCP rules\b/, /^gate: a pane's CLI must signal its own processes and no other\b/, /^user: /];
+
+// Older helpers accept --listen in network-only mode. A current helper can also report a
+// missing kernel capability before launching anything. In either case holdNetwork still
+// probes with the requested listeners. A failure creating the actual listeners is fatal.
+const LISTEN_CANT = [
+  /^--listen needs --network-only: a pane at a tier takes no listening socket; nothing ran$/,
+  /^gate: listening sockets require loopback confinement: (?:the sockets' listener|a socket held to loopback): (?:EBUSY|EINVAL|EPERM|EACCES|ENOSYS|ENODEV|ENOPROTOOPT|EAFNOSUPPORT): /,
+  /^gate: a listener no peer connects to: TCP_MD5SIG_EXT: (?:ENOPROTOOPT|EINVAL|EPERM|EACCES|ENOSYS): /,
+];
 
 /** What a probe of the jail ended with: no jail at all (ENOENT), or its status and the last of its words. Rejects, with
  *  the words that fail the pane, for a jail that can't be run or gave no answer in PROBE_MS. */
@@ -175,7 +184,7 @@ const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300
 
 /** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read
  *  and the PATH it starts with): the jail's tier from its own words; none, with why, where the host can't give a pane
- *  the jail (no jail installed, or one of HOST_CANT's refusals). Rejects for anything else (another refusal, a jail
+ *  the jail (no jail installed, a host limit, or missing listener support). Rejects for anything else (another refusal, a jail
  *  that can't be run, a crash, a probe that didn't exit 0, even after its tier was said, no tier said, no answer in
  *  PROBE_MS): the pane fails then, never runs without the jail. */
 export async function paneIsolation(jail: string, probe: PaneProbe): Promise<PaneIsolation> {
@@ -185,7 +194,8 @@ export async function paneIsolation(jail: string, probe: PaneProbe): Promise<Pan
   const { code, signal, said } = end;
   const refused = jailRefusal(code, said);
   if (refused) {
-    if (HOST_CANT.some((fact) => fact.test(refused))) return { tier: "none", why: refused };
+    const unsupported = HOST_CANT.some((fact) => fact.test(refused)) || (probe.listens && LISTEN_CANT.some((fact) => fact.test(refused)));
+    if (unsupported && !/^agentrun-jail: (?:pane|gate): tier (?:A|B)/m.test(said)) return { tier: "none", why: refused };
     throw failed(refused);
   }
   // The jail says its tier at its gate, before the probe runs: a tier counts only from a probe that then ended well.
