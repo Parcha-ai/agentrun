@@ -19,12 +19,12 @@ const flow = {
   ] },
 };
 
-// A faux run has no model key. The host still receives its shadow result check, even with MCP moderation off.
+// A faux run has no model key. The host still receives its shadow result check, even with page and MCP checks off.
 for (const child of [false, true]) {
   for (const workflow of [false, true]) {
     const kind = workflow ? "workflow" : "agent";
     test(`${kind} fetch uses a signed result check with the run's identity in the ${child ? "child" : "local"} runner`, { timeout: 120_000 }, async t => {
-      withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_PAGE_GUARD: "shadow", AGENTRUN_RESULT_GUARD: "off" });
+      withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_PAGE_GUARD: "off", AGENTRUN_RESULT_GUARD: "off" });
       const secret = mintSecret();
       const hook = await hookServer(t, res => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ verdict: "allow" })));
       const { api } = await serve(t, {

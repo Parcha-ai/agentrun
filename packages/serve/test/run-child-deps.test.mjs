@@ -93,6 +93,8 @@ test("no launch hook leaves the web result check disabled on both sides of a cla
   assert.equal(reads, 1);
   const child = depsOf(init);
   assert.equal(await webCheckFor({ ...child, env: {}, store: { settings } }), undefined);
-  assert.equal(await webCheckFor({ ...runner, env: { AGENTRUN_PAGE_GUARD: "off" } }), undefined);
+  const resultCheck = async () => ({ verdict: "allow" });
+  assert.equal(await webCheckFor({ ...runner, resultCheck, env: { AGENTRUN_PAGE_GUARD: "off" } }), resultCheck);
+  assert.equal(await webCheckFor({ ...runner, env: { AGENTRUN_WEB_RESULT_GUARD: "off" } }), undefined);
   assert.equal(reads, 1, "the child and disabled mode make no relay reads");
 });
