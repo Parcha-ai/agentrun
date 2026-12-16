@@ -10662,7 +10662,8 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race"]
+    absorbed: Literal["create_race", "cut_unpriced"]
+    held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
     unpriced: int
@@ -10987,6 +10988,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     operator_system: bool
     media_program: bool
+    inline_media_program: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

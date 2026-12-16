@@ -753,6 +753,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               throw error;
             }));
             panePaid = {
+              rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
               amend: async (key, price) => (await openTools()).amend?.(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts

@@ -449,7 +449,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
 
     // The run's work folder, opened (and its inputs placed) only now, for a claim that goes on: what refuses the claim
     // above (a node tool not bound, its keys, its models) opens nothing, and on Archil takes no Archil step.
-    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
+    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, nodeNames, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -955,6 +955,7 @@ function reservedBooking(held: Reservation): PaidBooking {
       return undefined;
     },
     settle: async (_id, usd, options) => settleReservation(held, usd, options),
+    rememberCharge: async (_id, receipt) => held.paid.rememberCharge?.(held.id, receipt),
     amend: async (key, price) => held.paid.amend?.(key, price),
   };
 }
@@ -1373,12 +1374,7 @@ function tiersOf(workflow: Workflow): Tier[] {
   return tiers.length ? tiers : ["default"];
 }
 
-/** The tools the workflow may call, for the host to register. */
-/** A node naming a tool the runner does not bind for a model node yet (one outside tools.ts NODE_TOOLS: its file tools
- *  are bound from the run's Workspace, which a claim opens for its call nodes and decisions but hands no model node, and
- *  its browser from a computer, which the workflow loop never claims): the run is refused at its claim in these words,
- *  the tool never offered and never silently dropped. A save refuses such a node first, in the same reason
- *  (runnable.ts); this holds a revision stored before that. */
+/** Refuse a stored revision naming an unsupported node tool in the same terms as a save (runnable.ts). */
 export const nodeToolUnboundText = (tool: string): string => `${nodeToolUnbound(tool)}; this run cannot start here.`;
 
 /** Bind the claim's model-node tools through the run's ToolHost, using its keys and tool plane. */
@@ -1477,7 +1473,7 @@ const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
 /** A claim's work folder (workFolderOf): the folder, whether this claim marks the run (Claimed.markOwnFolder), and the run's
  *  own folder under the machine's temporary folder when that is the folder. */
-type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; readonly tempFolder?: string };
+type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; readonly tempFolder?: string; readonly shared?: true };
 
 /**
  * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
@@ -1500,13 +1496,13 @@ type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; 
  */
 async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<WorkFolder> {
   const before = documents ?? deps.oldWorkRoot ?? "/tmp";
-  if (deps.buildBefore) return { workRoot: before, markOwnFolder: false };
+  if (deps.buildBefore) return { workRoot: before, markOwnFolder: false, shared: true };
   const { begun, marked } = await readOwnFolderMark(deps.store, runId);
   const data = deps.data !== undefined && (await loadArchilSettings(deps.store, deps.env)) === undefined ? deps.data : undefined;
-  if (begun && !marked && !(await markedOnDisk(deps, data, agentId, runId, documents))) return { workRoot: before, markOwnFolder: false };
+  if (begun && !marked && !(await markedOnDisk(deps, data, agentId, runId, documents))) return { workRoot: before, markOwnFolder: false, shared: true };
   const markOwnFolder = !marked;
   if (data === undefined) {
-    if (documents !== undefined) return { workRoot: documents, markOwnFolder };
+    if (documents !== undefined) return { workRoot: documents, markOwnFolder, shared: true };
     const tempFolder = await tempWorkFolderOf(deps, runId);
     return { workRoot: tempFolder, markOwnFolder, tempFolder };
   }
@@ -1592,10 +1588,12 @@ type ClaimFolder = Pick<Claimed, ClaimFolderKeys>;
 
 /** The run's work folder for this claim: its folder on the run's Archil disk (diskFolderOf), else the one workFolderOf
  *  gives on this machine, as a Workspace of that folder. */
-async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
+async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, nodeNames: readonly string[], holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
   const disk = await diskFolderOf(deps, claim, read, holds, redact, signal, log);
   if (disk !== undefined) return disk;
-  const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
+  const { workRoot, markOwnFolder, tempFolder, shared } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
+  // Legacy runs can resume in a shared folder. Never hand that folder to a model.
+  if (shared && nodeNames.includes("read")) throw new Error("A workflow read requires the run's own work folder.");
   return { workRoot, work: localWorkspace(workRoot), markOwnFolder, ...(tempFolder !== undefined ? { tempFolder } : {}) };
 }
 

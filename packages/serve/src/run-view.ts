@@ -9,7 +9,8 @@
 import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
-import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
+import { overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
@@ -112,11 +113,6 @@ export function freeOf(rows: readonly TimelineEvent[], usd: number | null): { fr
   return usd === 0 && usageOf(rows)?.usage?.free === true ? { free: true } : undefined;
 }
 
-/** An amount in an over-cap row's or failure's words, to the cent ($0.38020940000000003 is $0.38; $1 is $1), as money
- *  says it; `centsUp` to the cent above, for what a run went over by, so it never reads $0 or under. */
-export const cents = (usd: number): string => money(Math.round(usd * 100) / 100);
-export const centsUp = (usd: number): string => money(Math.ceil(usd * 100 - 1e-9) / 100);
-
 /** The row that says a run's booked spend passed its cap, and by how much, after its usage row: a request's cost is
  *  booked once it answers, never clipped. Each request is held at its worst case, so only a cost its admission never
  *  priced passes the cap: one carrying a native web search is held at an allowance, not a bound, and a provider may bill
@@ -131,9 +127,10 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { co
   // (usageParts) the spend. Past the cap by its exact part: spent, said so; by its holds alone: at most, never "spent".
   const parts = usageParts(rows[at]!.usage);
   const spent = parts?.known ?? usd;
-  // In cents: what it went over by rounded up.
+  // At the cap's decimals (cents for a cap of whole cents, the kernel's overCapFigures): what it went over by rounded up.
+  const [exact, most] = [overCapFigures(spent, cap), overCapFigures(usd, cap)];
   const summary = !costWords ? (spent > cap + FIT_TOLERANCE ? "Over the run's cap" : "Possibly over the run's cap")
-    : spent > cap + FIT_TOLERANCE ? `Spent ${cents(spent)}, ${centsUp(spent - cap)} over the run's cap of ${cents(cap)}` : `At most ${cents(usd)} spent, at most ${centsUp(usd - cap)} over the run's cap of ${cents(cap)}`;
+    : spent > cap + FIT_TOLERANCE ? `Spent ${exact.spent}, ${exact.over} over the run's cap of ${exact.cap}` : `At most ${most.spent} spent, at most ${most.over} over the run's cap of ${most.cap}`;
   const over: TimelineEvent = { ...usage, id: `${usage.id}:over_cap`, kind: "phase", summary, text: null };
   return [...rows.slice(0, at + 1), over, ...rows.slice(at + 1)];
 }
@@ -316,6 +313,9 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   }
   return park;
 }
+
+/** The committed cancellation phase, shared by the renderer and the timeline cursor. */
+export const CANCEL_PHASE_ID = "run:cancelled";
 
 /** The server's row of a run's pause at its cap, and its waiting row while it stands paused: the pause's own words are
  *  its pending budget's `said`, which a client shows once as its banner, so these rows say no more (#1768). */

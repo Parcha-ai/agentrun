@@ -11,6 +11,8 @@ import { nativeOf } from "./native/binding.js";
 import { sdkOf } from "./sdk/runs.js";
 import type { McpTool } from "@parcha/agentrun-kernel";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { ApiError } from "./errors.js";
+import { inListingTurns } from "./mcp-listing-pool.js";
 import type { OAuthNetwork } from "./mcp-oauth.js";
 import { boundTool } from "./mcp-probe.js";
 import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-store.js";
@@ -28,12 +30,16 @@ export interface PinFirstDeps {
    *  own refusal, so the pin is made whole once the server is saved again. */
   saved(server: string): boolean | Promise<boolean>;
   /** The server's listing now, as a save lists it; throws when it can't be listed. */
-  pinListing(server: string): Promise<PinListing>;
+  /** `grants`: the revision's tools, of which the listing keeps the server's own (McpServersOverStore.pinListing). */
+  pinListing(server: string, grants: readonly string[]): Promise<PinListing>;
   /** Agents.pinOnce: `pin` written only while the revision has none; the pin it has then. */
   pinOnce(revisionId: string, pin: McpPin): Promise<unknown>;
   /** What a wildcard leaves out besides (mcpPinOf's leaveOut): a tool whose input the revision's harness would drop or
    *  retype. None: every tool a grant carries. */
   leaveOut?: (server: string, tool: McpTool) => boolean;
+  /** The workspace the servers are listed for (inListingTurns), its turns and checks: the agent's; unscoped, null; not
+   *  given, the request's. */
+  workspace?: string | null;
 }
 
 /** The revision's MCP pin: its own when it has one; else, when every server it grants a tool of is saved here and lists
@@ -57,12 +63,15 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   if (!granted.length) return undefined;
   const listings = new Map<string, NonNullable<PinListing>>();
   try {
-    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
-      const listing = await deps.pinListing(server);
+    // A few servers at a time (inListingTurns), as a save lists them.
+    await inListingTurns([...new Set(granted.map((tool) => mcpServerOf(tool)!))], async (server) => {
+      const listing = await deps.pinListing(server, granted);
       if (!listing) throw new Error(`${server} is no longer saved`);
       listings.set(server, listing);
-    }));
-  } catch {
+    }, deps.workspace);
+  } catch (error) {
+    // The workspace's other listings hold its checks: a start to send again (429, Retry-After), never a run refused.
+    if (error instanceof ApiError && error.code === "rate_limited") throw error;
     return undefined;
   }
   let pin: McpPin;
@@ -92,7 +101,7 @@ export function vaultEnvOf(env: NodeJS.ProcessEnv | undefined): Record<string, s
 
 /** A runner's listing of a server as a save lists it. `vault`: the runner's environment, of which only its 1Password
  *  names (vaultEnvOf) reach the registry, so a reference resolves on its own token where the runner has one. */
-export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault, gatewayBase }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv; gatewayBase?: string } = {}): (server: string, stop?: AbortSignal) => Promise<PinListing> {
+export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault, gatewayBase }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv; gatewayBase?: string } = {}): (server: string, grants: readonly string[], stop?: AbortSignal) => Promise<PinListing> {
   let registry: Promise<McpServersOverStore> | undefined;
   // The listing tokens minted and not yet revoked, and how many listings are under way: no one holds a listing token
   // after its listing (the claim's cleanup reaches only githubTokens' tokens), so once no listing is under way, each is
@@ -113,10 +122,10 @@ export function registryListing(store: Parameters<typeof mcpServersOverStore>[0]
     };
     return opened;
   };
-  return async (server, stop) => {
+  return async (server, grants, stop) => {
     listing += 1;
     try {
-      return await (await (registry ??= open())).pinListing(server, stop);
+      return await (await (registry ??= open())).pinListing(server, grants, stop);
     } finally {
       listing -= 1;
       if (!listing) await Promise.all(minted.splice(0).map((token) => githubApp?.revoke?.(token).catch(() => undefined)));

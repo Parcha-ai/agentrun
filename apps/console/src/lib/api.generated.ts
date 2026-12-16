@@ -735,6 +735,7 @@ export interface components {
     tool_quota_check?: boolean;
     operator_system?: boolean;
     media_program?: boolean;
+    inline_media_program?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1538,6 +1539,30 @@ export interface components {
       permission: "deny";
     }>;
     pane?: "codex" | "pi" | "claude" | "agy";
+  };
+  RunCreateMedia: {
+    run_id: string;
+    input: Record<string, unknown>;
+    media_program: {
+      version: 1;
+      language: "javascript" | "python";
+      code: string;
+    };
+    model_key: string;
+    max_cost_usd: number;
+    labels?: Record<string, string>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: {
+        provider: string;
+        usd: number;
+      }[];
+      rates?: Record<string, number>;
+    };
+    ceiling_usd?: number;
+    cap_pricing?: "expected";
+    raises?: "never";
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -2431,6 +2456,10 @@ export interface operations {
   };
   createInlineRun: {
     body: components["RunCreateInline"];
+    answer: components["Run"];
+  };
+  createMediaRun: {
+    body: components["RunCreateMedia"];
     answer: components["Run"];
   };
   createPairing: {
@@ -4440,7 +4469,8 @@ export interface operations {
         basis: "reported" | "estimate" | "unpriced";
         attempt: number | null;
         billable: boolean;
-        absorbed?: "create_race";
+        absorbed?: "create_race" | "cut_unpriced";
+        held_usd?: number | null;
         on_model_key?: true;
         usd: number | null;
         so_far_usd?: number;

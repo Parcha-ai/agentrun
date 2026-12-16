@@ -43,6 +43,45 @@ test("first use writes the agent by its external reference and the revision by i
   assert.ok(await store.runs.launch(run.id));
 });
 
+test("an inline agent keeps its first workspace, even when two workspaces first name the reference at once", async (t) => {
+  const { store } = await storeOn(t);
+  const start = (workspace, version) => {
+    const args = inline({ version });
+    args.agent.ref = "crm:agent:reader";
+    args.agent.workspace = args.run.workspace = workspace;
+    return store.runs.createInline(args);
+  };
+  const workspaces = ["acme", "other"];
+  const results = await Promise.allSettled(workspaces.map((workspace) => start(workspace, "1")));
+  assert.deepEqual(results.map((one) => one.status).sort(), ["fulfilled", "rejected"]);
+  const winner = results.findIndex((one) => one.status === "fulfilled");
+  const first = results[winner].value;
+  assert.equal(results[1 - winner].reason.name, "ExternalWorkspaceConflict");
+  const again = await start(workspaces[winner], "1");
+  assert.deepEqual([again.agentId, again.revisionId], [first.agentId, first.revisionId]);
+  await assert.rejects(start(workspaces[1 - winner], "2"), { name: "ExternalWorkspaceConflict" });
+  assert.equal(await store.agents.workspace(first.agentId), workspaces[winner]);
+  assert.equal(await store.runs.workspace(first.id), workspaces[winner]);
+  assert.equal((await store.agents.list()).length, 1);
+  assert.equal((await store.agents.revisions(first.agentId)).length, 1);
+  assert.equal((await store.runs.list({})).length, 2);
+});
+
+test("an inline agent made in no workspace stays in none when a workspace names it", async (t) => {
+  const { store } = await storeOn(t);
+  const first = inline();
+  first.agent.ref = "crm:agent:reader";
+  const run = await store.runs.createInline(first);
+  const next = inline({ version: "2" });
+  next.agent.ref = first.agent.ref;
+  next.agent.workspace = next.run.workspace = "acme";
+  await assert.rejects(store.runs.createInline(next), { name: "ExternalWorkspaceConflict" });
+  assert.equal(await store.agents.workspace(run.agentId), null);
+  assert.equal(await store.runs.workspace(run.id), null);
+  assert.equal((await store.agents.revisions(run.agentId)).length, 1);
+  assert.equal((await store.runs.list({})).length, 1);
+});
+
 test("a second run under the same reference and version reuses the agent and revision, adds neither", async (t) => {
   const { store } = await storeOn(t);
   const first = await store.runs.createInline(inline({ id: "42", version: "7", runId: "run-a" }));

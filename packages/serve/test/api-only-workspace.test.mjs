@@ -20,6 +20,7 @@ import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fakeClock, until } from "./trigger-support.mjs";
 
@@ -36,7 +37,7 @@ const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
-const { agentHomeFolder } = await import("../dist/workspace/index.js");
+const { agentHomeFolder, runKey } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
 const { saveSignIn } = await import("../dist/sign-ins-store.js");
@@ -152,6 +153,7 @@ const TABLE = {
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
+  createInlineRun: { made: true },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },
   updateDefinition: { method: "PUT", path: "/v2/agents/{agent}/definition", row: "agent", body: { definition: { version: 1, name: "W2 edit", instructions: "Answer.", skills: [], tools: [] } } },
   setCurrent: { method: "POST", path: "/v2/agents/{agent}/current", row: "agent", body: { revision_id: "rev_none" } },
@@ -225,6 +227,7 @@ const TABLE = {
   ...Object.fromEntries(
     ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
   ),
+  createMediaRun: { apart: "media-inline.test.mjs" },
   // A backend's scripts: a workspace's own alone, another's id read as one no script has (remote-script.test.mjs).
   ...Object.fromEntries(["startScript", "answerScript", "stopScript"].map((name) => [name, { apart: "remote-script.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
@@ -874,6 +877,41 @@ test("workspace-backfill sets agents with no workspace, refuses one in another, 
   assert.equal(await workspaceBackfillMain([], data, "usage", io), 2);
 });
 
+test("workspace-backfill never writes an agent this server owns (source computers): one in no workspace is skipped and stays there, one a workspace holds is named; the others are set and no flag adopts one", async (t) => {
+  const dir = await scratch(t);
+  const data = join(dir, "data");
+  mkdirSync(data, { recursive: true });
+  const file = join(data, "store.sqlite");
+  const store = await openSqliteStore({ file });
+  for (const id of ["a-free", "a-held-computer", "a-crm", "a-placed-computer"]) await store.agents.create({ id, name: id, ...(id === "a-placed-computer" ? { workspace: W2 } : {}) }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } });
+  await store.close();
+  // The references the server's own starts and another system's mirror carry ("<source>:<kind>:<id>").
+  const raw = new DatabaseSync(file);
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("computers:held:browser-local-1", "a-held-computer");
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("crm:agent:a-crm", "a-crm");
+  raw.prepare("UPDATE agents SET external_ref = ? WHERE id = ?").run("computers:held:phone-local-1", "a-placed-computer");
+  raw.close();
+  const map = join(dir, "map.json");
+  writeFileSync(map, JSON.stringify({ "a-free": W1, "a-held-computer": W1, "a-crm": W1, "a-placed-computer": W2 }));
+  const lines = [];
+  const io = { out: (line) => lines.push(line), err: (line) => lines.push(`err ${line}`) };
+  const skipped = "a-held-computer\tskipped: a server-owned agent, shared by every workspace, stays in no workspace";
+  const placed = `a-placed-computer\trefused: a server-owned agent in ${W2}: the server's own starts answer 404 until its workspace is cleared; nothing was written`;
+  assert.equal(await workspaceBackfillMain([map, "--data", data], data, "usage", io), 1);
+  assert.deepEqual(lines, [`a-free\twould be set to ${W1}`, skipped, `a-crm\twould be set to ${W1}`, placed, "nothing was written: run again with --apply to set them"]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply"], data, "usage", io), 1, "a skipped agent is reported as refused ones are");
+  assert.deepEqual(lines, [`a-free\tset to ${W1}`, skipped, `a-crm\tset to ${W1}`, placed]);
+  lines.length = 0;
+  assert.equal(await workspaceBackfillMain([map, "--data", data, "--apply", "--server-agents"], data, "usage", io), 2, "no flag adopts it");
+  assert.match(lines[0], /^err .*server-agents/);
+  const check = await openSqliteStore({ file, role: "runner" });
+  t.after(() => check.close());
+  assert.deepEqual([await check.agents.workspace("a-free"), await check.agents.workspace("a-held-computer"), await check.agents.workspace("a-crm"), await check.agents.workspace("a-placed-computer")], [W1, null, W1, W2]);
+  assert.deepEqual((await backfillWorkspaces(check, { "a-held-computer": W2, "a-placed-computer": W2 }, true)).map((one) => [one.outcome, one.held]), [["server", null], ["server", W2]]);
+  assert.equal(await check.agents.workspace("a-held-computer"), null, "still in none");
+});
+
 /** On Postgres, the server a test starts opens a schema of its own (AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA, as the
  *  server reads them with no launcher), dropped at the test's end; on SQLite, nothing: the server's data directory. */
 async function serverStoreOnTarget() {
@@ -1350,18 +1388,179 @@ test("a launch disk is the first workspace's that names it: another workspace's 
 });
 
 /** A server in Archil mode over a fake control plane holding `disks`, with an agent in W1 and one in W2. */
-async function launchDiskServer(t, disks) {
+async function launchDiskServer(t, disks, makeDisk) {
   const REGION = "aws-us-east-1";
   withEnv(t, { ARCHIL_API_KEY: "fake-test-key" });
   const control = archilControlFetch({ region: REGION, strict: true, disks: disks.map((id, index) => ({ id, name: `customer-${index}` })) });
-  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
+  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
   const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
   const a2 = (await inW2(server, "POST", "/v2/agents", { body: definition("W2 agent") })).body.agent_id;
   const start = (request, agent, disk) => request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: disk } } });
-  return { server, control, a1, a2, start };
+  return { server, control, a1, a2, start, region: REGION };
 }
+
+const inline = (id, version = "1") => ({
+  external: { source: "crm", kind: "agent", id, version },
+  definition: { name: "Reader", instructions: "Answer.", skills: [], tools: [] },
+  input: { content: "Hello." },
+});
+
+test("only a server-built start can use the media source", async (t) => {
+  const server = await scopedServer(t);
+  const body = inline("reserved-media");
+  body.external.source = "media";
+  body.external.kind = "program";
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.error.details.reason, "reserved");
+  const direct = await unscoped(server, "POST", "/v2/runs", { body });
+  assert.equal(direct.status, 403, direct.text);
+  assert.deepEqual(await server.store.agents.list(), []);
+  assert.deepEqual(await server.store.runs.list({}), []);
+});
+
+test("the computers source is reserved for unscoped inline requests", async (t) => {
+  const server = await scopedServer(t);
+  const body = inline("desktop-faux-desktop");
+  body.external.source = "computers";
+  body.external.kind = "held";
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.error.code, "forbidden");
+  assert.equal(refused.body.error.details.reason, "reserved");
+  assert.deepEqual(await server.store.agents.list(), []);
+  assert.deepEqual(await server.store.runs.list({}), []);
+  if (!onPostgres) {
+    const db = await raw(join(server.data, "store.sqlite"), { readOnly: true });
+    t.after(() => db.close());
+    assert.deepEqual(await db.all("SELECT id FROM revisions"), []);
+  }
+  const accepted = await unscoped(server, "POST", "/v2/runs", { body });
+  assert.equal(accepted.status, 202, accepted.text);
+  assert.equal(await server.store.agents.workspace(accepted.body.agent_id), null);
+});
+
+async function checkLaunchDisk({ server, control, region }, started, disk) {
+  const { launchOf } = await import("../dist/handed-values.js");
+  const { runDiskOf } = await import("../dist/workspace/run-disk.js");
+  const { agent_id: agentId, run_id: runId } = started.body;
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${disk}`), { workspace: W1 });
+  const launch = (await launchOf(server.store, runId)).archilDisk;
+  assert.deepEqual(await runDiskOf({
+    store: server.store, agentId, runId, launch,
+    control: { region, key: () => process.env.ARCHIL_API_KEY, baseUrl: control.baseUrl, fetch: control.fetch },
+  }), { kind: "launch", diskId: disk });
+}
+
+test("a scoped inline run names its workspace's launch disk and the claim finds it there", async (t) => {
+  const disk = "dsk-0000000000000a11";
+  const fixture = await launchDiskServer(t, [disk]);
+  const started = await inW1(fixture.server, "POST", "/v2/runs", { body: { ...inline("reader"), archil_disk: { disk_id: disk } } });
+  assert.equal(started.status, 202, started.text);
+  await checkLaunchDisk(fixture, started, disk);
+});
+
+test("a scoped first inline run places its upload on the workspace's launch disk before the claim", async (t) => {
+  const disk = "dsk-0000000000000a13";
+  const disks = new Map();
+  const fixture = await launchDiskServer(t, [disk], ({ disk: id }) => {
+    if (!disks.has(id)) disks.set(id, Object.assign(new FakeArchilDisk(), { id }));
+    return disks.get(id);
+  });
+  const uploaded = await bytes(fixture.server, W1, { path: "note.txt" });
+  assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+  const body = { ...inline("reader"), file_ids: [uploaded.body.file.file_id], archil_disk: { disk_id: disk } };
+  const started = await inW1(fixture.server, "POST", "/v2/runs", { body });
+  assert.equal(started.status, 202, started.text);
+  const key = runKey(started.body.agent_id, started.body.run_id);
+  assert.deepEqual(Buffer.from(disks.get(disk).files.get(`${key}/inputs/note.txt`)), Buffer.from("hello"));
+  await checkLaunchDisk(fixture, started, disk);
+});
+
+test("a scoped inline start makes its agent and run in the workspace, reuses its versions and replays only its own key", async (t) => {
+  const server = await scopedServer(t);
+  const headers = { "idempotency-key": "once" };
+  const start = (request, body, headers) => request(server, "POST", "/v2/runs", { body, headers });
+  const first = await start(inW1, inline("reader"), headers);
+  assert.equal(first.status, 202, first.text);
+  const { agent_id: agent, run_id: run, revision } = first.body;
+  for (const path of [`/v2/agents/${agent}`, `/v2/runs/${run}`]) {
+    for (const read of [inW1, unscoped]) {
+      const answer = await read(server, "GET", path);
+      assert.equal(answer.status, 200, answer.text);
+      assert.equal(answer.body.agent_id, agent);
+    }
+    assert.equal((await inW2(server, "GET", path)).status, 404);
+  }
+  if (!onPostgres) {
+    const db = await raw(join(server.data, "store.sqlite"), { readOnly: true });
+    t.after(() => db.close());
+    assert.equal((await db.get("SELECT workspace FROM runs WHERE id = ?", run)).workspace, W1);
+  }
+  const replay = await start(inW1, inline("reader"), headers);
+  assert.deepEqual([replay.status, replay.body.run_id, replay.headers.get("idempotent-replayed")], [202, run, "true"]);
+  const other = await start(inW2, inline("writer"), headers);
+  assert.equal(other.status, 202, other.text);
+  assert.notEqual(other.body.run_id, run);
+  assert.equal(await server.store.runs.workspace(other.body.run_id), W2);
+  const again = await start(inW1, inline("reader"));
+  assert.deepEqual([again.status, again.body.agent_id, again.body.revision], [202, agent, revision]);
+  assert.notEqual(again.body.run_id, run);
+  const next = await start(inW1, inline("reader", "2"));
+  assert.deepEqual([next.status, next.body.agent_id], [202, agent]);
+  assert.notEqual(next.body.revision, revision);
+  assert.equal((await server.store.agents.revisions(agent)).length, 2);
+});
+
+test("an inline reference in another workspace or in none reads as missing before a version, run or disk binding is written", async (t) => {
+  const disk = "dsk-0000000000000a12";
+  const { server } = await launchDiskServer(t, [disk]);
+  for (const [request, id, owner] of [[unscoped, "free", null], [inW1, "reader", W1]]) {
+    const first = await request(server, "POST", "/v2/runs", { body: inline(id) });
+    assert.equal(first.status, 202, first.text);
+    const agent = first.body.agent_id;
+    const before = await server.store.agents.list();
+    for (const version of ["1", "2"]) {
+      const body = { ...inline(id, version), archil_disk: { disk_id: disk } };
+      body.definition.instructions = "Another answer.";
+      const refused = await inW2(server, "POST", "/v2/runs", { body });
+      assert.deepEqual([refused.status, refused.body.error?.code], [404, "not_found"], refused.text);
+      for (const word of [agent, W1]) assert.ok(!refused.text.includes(word));
+    }
+    assert.deepEqual(await server.store.agents.list(), before);
+    assert.equal(await server.store.agents.workspace(agent), owner);
+    assert.equal((await server.store.agents.revisions(agent)).length, 1);
+    assert.deepEqual((await server.store.runs.list({ agentId: agent })).map((run) => run.id), [first.body.run_id]);
+    assert.equal(await server.store.settings.get(`archil.launch.${disk}`), undefined);
+  }
+});
+
+test("two workspaces first naming the same inline agent get one run and one missing agent", async (t) => {
+  const server = await scopedServer(t);
+  const starts = await Promise.all([inW1, inW2].map((request) => request(server, "POST", "/v2/runs", { body: inline("reader") })));
+  assert.deepEqual(starts.map((one) => one.status).sort(), [202, 404]);
+  assert.equal(starts.find((one) => one.status === 404).body.error.code, "not_found");
+  const winner = starts[0].status === 202 ? W1 : W2;
+  const agents = await server.store.agents.list();
+  assert.equal(agents.length, 1);
+  assert.equal(await server.store.agents.workspace(agents[0].id), winner);
+  const runs = await server.store.runs.list({});
+  assert.equal(runs.length, 1);
+  assert.equal(await server.store.runs.workspace(runs[0].id), winner);
+});
+
+test("a scoped inline agent's first version is checked in its workspace before it is saved", async (t) => {
+  const server = await scopedServer(t);
+  await pairPhone(server, "cmp-pixel");
+  const body = inline("reader");
+  body.definition.computer = { kind: "phone", provider: "cmp-pixel" };
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 422, refused.text);
+  assert.ok(refused.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), refused.text);
+  assert.deepEqual(await server.store.agents.list(), []);
+});
 
 /** Run `id` of `agent` on launch disk `disk`, written to the store as a server that kept no launch disk's workspace wrote
  *  it: the run row (its `disk`) and its launch, and no binding row. */
@@ -1582,6 +1781,8 @@ test("an inline run's new version is checked in its agent's workspace: an extern
   const first = await unscoped(server, "POST", "/v2/runs", { body: inline("1") });
   assert.equal(first.status, 202, first.text);
   const agent = first.body.agent_id;
+  assert.equal(await server.store.agents.workspace(agent), null);
+  assert.equal(await server.store.runs.workspace(first.body.run_id), null);
   assert.deepEqual((await backfillWorkspaces(server.store, { [agent]: W1 }, true)).map((one) => one.outcome), ["set"]);
   const refused = await unscoped(server, "POST", "/v2/runs", { body: inline("2", { kind: "phone", provider: "cmp-pixel" }) });
   assert.equal(refused.status, 422, refused.text);
@@ -1591,6 +1792,9 @@ test("an inline run's new version is checked in its agent's workspace: an extern
   const next = await unscoped(server, "POST", "/v2/runs", { body: inline("3") });
   assert.equal(next.status, 202, next.text);
   assert.equal(next.body.agent_id, agent);
+  assert.equal(await server.store.runs.workspace(next.body.run_id), W1);
+  assert.equal((await inW1(server, "GET", `/v2/runs/${next.body.run_id}`)).status, 200);
+  assert.equal((await inW2(server, "GET", `/v2/runs/${next.body.run_id}`)).status, 404);
 });
 
 test("a scoped request's capabilities count no paired computer's kind; the operator's count it", { timeout: 120_000 }, async (t) => {

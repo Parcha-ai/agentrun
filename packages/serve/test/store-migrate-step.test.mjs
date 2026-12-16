@@ -381,7 +381,11 @@ test("JSON plan names a refusing file without the preflight's row values, and om
 
 test("migrate --json reports incomplete validation after commit and retries with zero pending files even with off", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, SHIPPED.slice(0, 44));
+  // Through 0047, whose column on run_attempts waits on the lock this test holds there (ACCESS EXCLUSIVE, as any ADD
+  // COLUMN takes): the files applied under the lock are the ones after it.
+  const before47 = SHIPPED.findIndex((m) => m.version > 47);
+  const upTo = before47 === -1 ? SHIPPED.length : before47;
+  await migrate(sql, schema, at, SHIPPED.slice(0, upTo));
   const pending = ["run_attempts_died_check", "run_attempts_fault_check"].map((name) => ({ table: "run_attempts", name }));
   const env = { AGENTRUN_MIGRATE: "off", AGENTRUN_STORE_MIGRATION_LOCK_MS: "150" };
   const apply = () => main(t, schema, ["--json"], env);
@@ -389,7 +393,7 @@ test("migrate --json reports incomplete validation after commit and retries with
   t.after(() => holder.end());
   await holder.query(`BEGIN; LOCK TABLE ${schema}.run_attempts IN SHARE UPDATE EXCLUSIVE MODE`);
   try {
-    for (const applied of [SHIPPED.slice(44).map(fileOf), []]) {
+    for (const applied of [SHIPPED.slice(upTo).map(fileOf), []]) {
       const result = await apply();
       assert.equal(result.code, 3, result.err);
       assert.deepEqual(JSON.parse(result.out), { formatVersion: 1, version: KNOWN, build: KNOWN, applied, validationPending: pending });

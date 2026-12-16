@@ -312,11 +312,13 @@ for (const childRuns of [undefined, {}]) {
     assert.equal(view.pending.kind, "budget", "the hold counts toward the next step");
   });
 
-  test(`a fal job priced by its input media's length whose media the guard refuses runs with no cap, booked as an unknown charge, never $0${where}`, { timeout: 120_000 }, async (t) => {
+  test(`a fal job priced by its input media's length whose media the guard refuses runs with no cap, booked as an unknown charge, absorbed at the run's end and never billed at a figure${where}`, { timeout: 120_000 }, async (t) => {
     const { view, sent, asked } = await mediaOnLoopback(t, { childRuns });
     assert.deepEqual(asked, [], "the guard refused the read before it connected");
     assert.equal(sent, 1, "with no cap the job was sent");
     assert.equal(view.status, "completed", JSON.stringify(view.error));
-    assert.equal(view.cost.tools_usd, null, "the run's tool cost reads unknown");
+    assert.equal(view.cost.usd, null, "the run's cost reads unknown");
+    assert.equal(view.cost.tools_usd, 0, "the job has no figure: absorbed (`cut_unpriced`), out of the run's tool cost");
+    assert.equal(view.cost.billable_usd, null, "never billed at a figure");
   });
 }

@@ -1193,3 +1193,30 @@ for (const operation of ["steer", "follow_up"]) test(`two processes share one ${
   await sql(schema, "UPDATE idempotency SET at = at - 6 * 86400000 WHERE scope = $1", slot.scope);
   assert.equal(await store.mutationReceipt(hosted), undefined);
 });
+
+test("a follow-up's reopen waits for the run's command lock before it moves the run, as every write of the run's commands does", { ...ONLY, timeout: 30_000 }, async (t) => {
+  const schema = await freshSchema();
+  const store = await openPostgresStore({ url: PG_URL, schema });
+  const control = await client(schema);
+  t.after(async () => {
+    await control.query("ROLLBACK").catch(() => {});
+    await control.end();
+    await store.close();
+    await dropSchema(schema);
+  });
+  await queued(store, "same");
+  await sql(schema, "UPDATE runs SET state = 'ended', epoch = 4, ended_at = 12345 WHERE id = 'same'");
+  // Another writer of the run's commands, holding their lock in its transaction (as a guarded message does while it
+  // reads the run's turn and writes its row).
+  await control.query("BEGIN");
+  await control.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [schema, "commands:same"]);
+  let reopened = false;
+  const reopening = store.runs.reopen("same", { kind: "steer", body: { message_id: "after" } }, { epoch: 4, endedAt: 12345 }).then((command) => ((reopened = true), command));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(reopened, false, "the reopen waits on the run's command lock");
+  assert.equal((await store.runs.get("same")).state, "ended", "and has not moved the run");
+  await control.query("COMMIT");
+  const command = await reopening;
+  assert.equal(command.kind, "steer");
+  assert.equal((await store.runs.get("same")).state, "running", "the reopen lands once the lock is let go");
+});

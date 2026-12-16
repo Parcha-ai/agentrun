@@ -114,6 +114,11 @@ export interface CodexAdapterOptions {
   /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on, which the test moves instead of waiting
    *  out the minute. Default the real one. */
   clock?: SilenceClock;
+  /** For tests: the clock Codex's own quiet in an open turn (CODEX_IDLE_MS) is timed on, apart from `clock`. Default the
+   *  real one. */
+  idleClock?: SilenceClock;
+  /** How long Codex may go quiet in an open turn with nothing out before the turn fails. Default CODEX_IDLE_MS (10 min). */
+  idleMs?: number;
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
@@ -343,6 +348,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...budget,
         ...(options.log ? { log: options.log } : {}),
         ...(options.clock ? { clock: options.clock } : {}),
+        ...(options.idleClock ? { idleClock: options.idleClock } : {}),
+        ...(options.idleMs ? { idleMs: options.idleMs } : {}),
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),

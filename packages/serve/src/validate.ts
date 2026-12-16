@@ -220,6 +220,15 @@ export function definitionBodyIssues(body: Json, { creating = true, harnesses }:
   return out;
 }
 
+/** Inline runs get their id and version from the external reference. */
+export function inlineDefinitionIssues(body: Json, harnesses: readonly string[]): InputIssue[] {
+  const { definition } = body;
+  return [
+    ...definitionBodyIssues(body, { harnesses }),
+    ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+  ];
+}
+
 /**
  * `{definition, skills?, note?}`, as `POST /agents` and `PUT .../definition` take it. `skills` are the revision's skill
  * files (absent on an edit: the current revision's); `note` says what the revision changes. Throws `422 input_invalid`
@@ -312,7 +321,13 @@ function unresolvedRefs(node: unknown, doc: Json): string | undefined {
   const at = (pointer: string): { found: boolean; value?: unknown } => {
     let here: unknown = doc;
     for (const raw of pointer.split("/").slice(1)) {
-      const part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      // A segment that does not decode (a stray %, a cut UTF-8 sequence) names nothing, as a missing one does.
+      let part: string;
+      try {
+        part = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+      } catch {
+        return { found: false };
+      }
       if (Array.isArray(here) && /^(0|[1-9]\d*)$/.test(part) && Number(part) < here.length) here = here[Number(part)];
       else if (isObject(here) && Object.hasOwn(here, part)) here = here[part];
       else return { found: false };

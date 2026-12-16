@@ -56,7 +56,8 @@ import { loadArchilSettings, providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
-import { deleteUnderHold, ownerGoneOf, serverIdOf, wantsOn } from "./agent-computer.js";
+import type { keeperImporter } from "../store/lease-import.js";
+import { agentLease, deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
 import { archilApiKey } from "./archil-key.js";
 import { removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
@@ -647,6 +648,67 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
         }
       }
     })());
+  const store: JanitorDeps["store"] & {
+    importAgentLeases?: ReturnType<typeof import("../store/lease-import.js").agentImporter>;
+    importKeptLeases?: ReturnType<typeof keeperImporter>;
+  } = deps.store;
+  let agents = { hold: "", record: "" }, after = "", lastCounts = "";
+  type Failures = { invalid: number; conflict: number; failed: number };
+  // Each range can wrap at a different rate. Keep its last complete scan
+  // while the slower ones finish, without pausing any of the copies.
+  function scan() {
+    let invalid = 0, conflict = 0, failed = 0;
+    let complete: Failures | undefined;
+    return {
+      add(counts: Failures, after: string) {
+        invalid += counts.invalid;
+        conflict += counts.conflict;
+        failed += counts.failed;
+        if (!after) {
+          complete = { invalid, conflict, failed };
+          invalid = conflict = failed = 0;
+        }
+      },
+      get complete() { return complete; },
+      reset() { complete = undefined; },
+    };
+  }
+  const holds = scan(), records = scan(), runs = scan();
+  const scans = [...(store.importAgentLeases ? [holds, records] : []), ...(store.importKeptLeases ? [runs] : [])];
+  const error = { invalid: 0, conflict: 0, failed: 1 };
+  const importKeepers = async () => {
+    if (cut.signal.aborted) return;
+    // The agent ranges progress independently. Finish with the run page so
+    // its read remains the last store operation before the janitor is free.
+    if (store.importAgentLeases) {
+      try {
+        const page = await store.importAgentLeases(agents, cut.signal, SERVER_ID_KEY, agentLease);
+        agents = page.after;
+        holds.add(page.hold, agents.hold);
+        records.add(page.record, agents.record);
+      } catch {
+        holds.add(error, "");
+        records.add({ ...error, failed: 0 }, "");
+      }
+    }
+    if (cut.signal.aborted) return;
+    if (store.importKeptLeases) {
+      try {
+        const page = await store.importKeptLeases(after, cut.signal, SERVER_ID_KEY, keptOf);
+        after = page.after;
+        runs.add(page, after);
+      } catch {
+        runs.add(error, "");
+      }
+    }
+    if (cut.signal.aborted || scans.some(s => !s.complete)) return;
+    const total = (key: keyof Failures) => scans.reduce((n, s) => n + s.complete![key], 0);
+    const invalid = total("invalid"), conflict = total("conflict"), failed = total("failed");
+    for (const s of scans) s.reset();
+    const counts = invalid || conflict || failed ? `invalid=${invalid} conflict=${conflict} failed=${failed}` : "";
+    if (counts && counts !== lastCounts) deps.log(`the computer janitor could not copy all kept leases: ${counts}`);
+    lastCounts = counts;
+  };
   const once = (): Promise<void> =>
     alone(async (secrets) => {
       await keptPass(secrets);
@@ -663,6 +725,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
         if (swept.value.deleted.length > 0) deps.log(`the computer janitor ended ${provider}'s computers ${terminalRecovery ? "of terminal runs" : "past their deadline"}: ${swept.value.deleted.join(", ")}`);
         if ((swept.value.leftovers ?? []).length > 0) deps.log(`the computer janitor removed what ${provider}'s computers left behind: ${(swept.value.leftovers ?? []).join(", ")}`);
       }
+      await importKeepers();
     });
   const first = once();
   const timer = setInterval(() => void (cut.signal.aborted || running || once()), deps.everyMs ?? JANITOR_EVERY_MS);

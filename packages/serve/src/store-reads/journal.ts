@@ -20,7 +20,7 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -480,7 +480,7 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const spent = free ? FREE_COST : usd !== null ? `${cost.upper_bound ? "at most " : ""}${dollars(usd)}` : `${dollars(cost.so_far_usd ?? 0)} known, ${cost.unpriced ?? 0} not priced,`;
   // Its tool calls with no price as the renderer counted them from the journal (TOOL_UNMETERED), as on a pi run's row.
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
-  const calls = toolCallWords(paid.requests, notMetered);
+  const calls = toolCallWords(paid.requests - extraBatchItems(entries), notMetered);
   const summary = nativeAggregate
     // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
     ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")

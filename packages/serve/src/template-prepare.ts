@@ -1,3 +1,4 @@
+import { defaultToolsAt } from "./agent-edits.js";
 import type { AgentEntry } from "./agents-store.js";
 import { apiOnlyTriggerSkipped } from "./api-only.js";
 import { RUN_KEYS_ENV } from "./env-switch.js";
@@ -56,7 +57,6 @@ interface PrepareDeps {
   pickModel(model: Package["model"], harness: string): ReturnType<typeof packageModel>;
   pickTiers(model: Package["model"], harness: string, own?: string): ReturnType<typeof packageTiers>;
   fallbackPlace(kind: "agentic", tools: readonly string[]): Promise<unknown>;
-  defaultToolsAt(place: unknown): readonly string[] | undefined;
   readonly settings: Pick<ToolSettingsOverStore, "get">;
   hasApprovers(): Promise<boolean>;
   readonly templateDeps: TemplatesDeps;
@@ -76,7 +76,7 @@ interface PrepareDeps {
 /** Both dry runs and commits prepare the package against the current host settings. */
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
-  shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, defaultToolsAt, settings, hasApprovers,
+  shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, settings, hasApprovers,
   templateDeps, options, hasLaunchHook, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
   const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {

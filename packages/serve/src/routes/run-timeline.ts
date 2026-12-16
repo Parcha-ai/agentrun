@@ -1,7 +1,7 @@
 // One timeline reader per server serves both JSON pages and the event stream.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { acceptsEventStream } from "../http-request.js";
-import { send, sendJson } from "../http-reply.js";
+import { abortOnClose, send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
@@ -84,9 +84,8 @@ export function runTimelineRoute({
     let cursor = last !== undefined ? Number(last) : after;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
     const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    const controller = new AbortController();
+    const controller = abortOnClose(res);
     const { signal } = controller;
-    res.once("close", () => controller.abort());
     const wake = timelineWake(store, runId, signal);
     try {
       let seen = await wake.mark();

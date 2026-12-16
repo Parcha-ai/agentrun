@@ -896,6 +896,11 @@ export interface ModelProxyOptions {
   /** The price of a response, or null when it is unknown. */
   price?: (model: string, usage: ProxyUsage) => number | null;
   log?: (message: string, detail?: Record<string, unknown>) => void;
+  /** Told how many requests this proxy has taken and not yet finished answering, each time that changes: one arrives, or
+   *  its answer ends (read whole, cut, or refused). A request waiting on the host (`beforeRequest`, for room under a cap)
+   *  counts from its arrival. A harness that bounds its client's silence counts each as work, not silence. A throw is
+   *  dropped. */
+  onInflight?: (open: number) => void;
   /** Told each forwarded request's route and the provider's status once it answers: what a route does on this
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
@@ -1474,7 +1479,11 @@ export function matchRoute(routes: readonly ProxyRoute[], method: string, path: 
   return { route, query };
 }
 
-/** Parse one JSON value, refusing a duplicate key at any depth and nesting past 64 levels. */
+/** The deepest a request body's JSON may nest, its root at 0 and every value (a scalar too) one below its container's:
+ *  parseStrict refuses a body past it. */
+export const STRICT_JSON_MAX_DEPTH = 64;
+
+/** Parse one JSON value, refusing a duplicate key at any depth and nesting past STRICT_JSON_MAX_DEPTH levels. */
 export function parseStrict(text: string): unknown {
   let i = 0;
   const fail = (why: string): never => { throw new ProxyRefusal(400, `the body is not strict JSON: ${why}`); };
@@ -1488,7 +1497,7 @@ export function parseStrict(text: string): unknown {
     return JSON.parse(text.slice(start, i)) as string;
   };
   const value = (depth: number): unknown => {
-    if (depth > 64) fail("nested too deep");
+    if (depth > STRICT_JSON_MAX_DEPTH) fail("nested too deep");
     ws();
     const c = text[i];
     if (c === "{") {
@@ -2195,6 +2204,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const inflight = new Set<AbortController>();
+  /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
+  let taking = 0;
+  /** The host's count of them, which must never break a request. */
+  const tellInflight = () => {
+    try { options.onInflight?.(taking); } catch { /* the host's count failed; the request goes on */ }
+  };
   /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
    *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
@@ -2236,7 +2251,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  request may have been sent on; only the end of the answer, `res`, waits for it. */
   const fromSession = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     if (!peerCheck || !peers) return true;
-    const { mode, session, runUid } = peers;
+    const { mode, runUid } = peers;
     const socket = req.socket;
     let admitted = checked.get(socket);
     if (!admitted) {
@@ -2248,12 +2263,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
             .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
         const outcome = peerOutcome(verdict, mode);
         if (outcome === "admitted") return true;
-        // One line per connection: the session, the outcome and its step, and what /proc said. No key, no header, no body.
+        // One line per connection: the outcome and its step, and what /proc said (say adds the session). No key, no header,
+        // no body.
         say(outcome === "unattributed"
           ? `model proxy (${policy.id}): admitted the session's key from a process the check can't name (${verdict.step})`
           : `model proxy (${policy.id}): ${outcome === "refused" ? "refused" : "would refuse"} the session's key from a process that is not the session's (${verdict.step})`, {
           event: "model_proxy.peer", verdict: outcome, reason: verdict.step,
-          ...(session !== undefined ? { session } : {}),
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
           holders: await Promise.all(verdict.holders.map(holderNote)),
           ...(verdict.childChecks ? { childChecks: verdict.childChecks } : {}),
@@ -2275,9 +2290,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     return true;
   };
 
-  /** The host's log, which must never break a request (a throw from it is dropped). */
+  /** The host's log, which must never break a request (a throw from it is dropped). Every line names the session the
+   *  host named (`peers.session`, under any peer mode, `off` included): a runner holds many sessions' proxies in one
+   *  process, and a line without it can't be told from another run's. */
+  const sessionNamed = options.peers?.session;
   const say = (message: string, detail?: Record<string, unknown>) => {
-    try { options.log?.(message, detail); } catch { /* the host's log failed; the request goes on */ }
+    try { options.log?.(message, sessionNamed === undefined ? detail : { ...detail, session: sessionNamed }); } catch { /* the host's log failed; the request goes on */ }
   };
   /** `code`: the refusal's own code, when it has one (the run's spend cap: `spend_cap_reached`), in the body beside the
    *  message, so a reader tells the proxy's refusal by its fields, never by its words. */
@@ -2301,9 +2319,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  request until its end (afterRequest), which tells it if answered and gives it back if not. */
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const taken: { note?: string } = {};
+    taking += 1;
+    tellInflight();
     try {
       await serveRequest(req, res, taken);
     } finally {
+      taking -= 1;
+      tellInflight();
       if (taken.note !== undefined) {
         const note = taken.note;
         taken.note = undefined;
@@ -2679,7 +2701,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const answeredError: ProviderAnsweredError = (read) => {
       answeredErrorRead = read ?? {};
     };
+    /** Whether the client closed before its answer was all written: a request cut by its client, not its provider. */
+    let clientLeft = false;
     res.on("close", () => {
+      if (!res.writableEnded) clientLeft = true;
       move({ kind: "client-close", at: clock });
       if (finish.filter.kind !== "draining") controller.abort();
     });
@@ -2997,7 +3022,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const failedCode = phase.kind !== "reading" || !phase.read.reply ? rejectionCode(error) : undefined;
       move({ kind: "finish-read", end: "interrupted", aborted: controller.signal.aborted, failedCode });
       downstream.stopKeepAlive();
-      say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      // What ended it: this proxy's stall bound (a provider gone silent), its client (which stopped its own request), or an
+      // error on the way (the provider's, the network's, a host hook's: `error` says which). A client's stop and many of
+      // those errors read alike in their words ("This operation was aborted").
+      const endedBy = downstream.stalled ? "stall" : clientLeft ? "client" : "error";
+      say(`model proxy (${policy.id}): the request did not complete`, {
+        error: String((error as Error)?.message ?? error).slice(0, 200), ended_by: endedBy, ...(ownIndex !== undefined ? { request: ownIndex } : {}),
+      });
       if (downstream.stalled && finish.delivery.kind === "attached") {
         // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
         // refusedStatus before the answer began, or as the stream's last event after (both APIs' error shapes in one), and
