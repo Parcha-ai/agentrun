@@ -2930,12 +2930,50 @@ const receiptField = (key: string, value: unknown): boolean => Object.hasOwn(REC
 const endpointPath = (value: string) => value.length <= 64 && value.includes("/") &&
   value.split("/").every(part => /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part));
 
+const pendingReceipt = (row: unknown): row is Record<string, unknown> => isObject(row) && row.has_result !== true && !ended(row) &&
+  (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
+  Object.entries(row).every(([key, value]) => receiptField(key, value));
+
+function answerBody(text: string): Record<string, unknown> | undefined {
+  try {
+    const body: unknown = JSON.parse(text);
+    return isObject(body) ? body : undefined;
+  } catch { return undefined; }
+}
+
+// Validate both representations before remembering any job. One sent index can name only one UUID,
+// even when the server includes both text and structured content.
+function validSubmit(bodies: (Record<string, unknown> | undefined)[], sent: ReadonlyMap<number, unknown>, localRejections?: ReadonlySet<string>) {
+  const ids = new Map<number, string>();
+  for (const body of bodies) {
+    if (!body) continue;
+    const rows = Array.isArray(body.jobs) ? body.jobs : Array.isArray(body.results) ? body.results : [body];
+    const seen = new Set<number>();
+    for (const row of rows) {
+      if (!isObject(row) || localRejections?.has(JSON.stringify(row))) continue;
+      const index = row.index === undefined && sent.size === 1 ? sent.keys().next().value : row.index;
+      if (typeof index !== "number" || !sent.has(index) || seen.has(index)) return false;
+      seen.add(index);
+      if (typeof row.request_id !== "string") continue;
+      const id = row.request_id.toLowerCase();
+      if (ids.has(index) && ids.get(index) !== id) return false;
+      ids.set(index, id);
+    }
+  }
+  return true;
+}
+
+type FalAnswer = { text: string; extra: string | undefined; gate: boolean; localRejections: ReadonlySet<string> | undefined };
+
 /** One gateway's recent submissions, independent of settlement. Only the sent jobs supply endpoint identities.
  *  A compacted batch sends fewer jobs, and its projected answer uses the original indices. */
 export function falReceiptEndpoints() {
   const recent = new Map<string, { endpoint: string; submission: string | undefined }>();
-  return (server: string, tool: string, args: Record<string, unknown>, indices?: readonly number[], back?: McpKeys["back"]) => {
+  return (server: string, tool: string, args: Record<string, unknown>, answer: FalAnswer,
+    indices?: readonly number[], back?: McpKeys["back"]) => {
+    const { text, extra, gate, localRejections } = answer;
     const jobs = falJobsOf(tool, args);
+    if (!jobs && !ENDS_JOBS.has(tool)) return;
     const sent = new Map<number, string | undefined>();
     const keys = new Map<number, string | undefined>();
     // Answers have already passed through back. Compare in the same namespace, including each compacted job.
@@ -2956,14 +2994,16 @@ export function falReceiptEndpoints() {
     if (byKey) {
       for (const [id, record] of recent) if (id.startsWith(prefix) && record.submission === outer) asked.add(id);
     }
-    return (row: Record<string, unknown>) => {
+    const matchesEndpoint = (row: Record<string, unknown>, remember = true) => {
       const key = row.request_id === undefined && !jobs && asked.size === 1 ? asked.values().next().value : identity(row.request_id);
       if (byKey && asked.size !== 1) return false;
       if (!jobs && row.request_id !== undefined && (!key || !asked.has(key))) return false;
       const index = typeof row.index === "number" ? row.index : -1;
-      const submission = tool === "submit_jobs" && row.index !== undefined ? keys.get(index) : KEYED.has(tool) ? outer : undefined;
-      if (row.submission_key !== undefined && row.submission_key !== submission) return false;
       const record = key ? recent.get(key) : undefined;
+      const supplied = tool === "submit_jobs" && row.index !== undefined ? keys.get(index) : KEYED.has(tool) ? outer : undefined;
+      const recorded = jobs ? undefined : record?.submission;
+      const submission = supplied ?? recorded;
+      if (row.submission_key !== undefined && (row.submission_key !== submission || (recorded && row.submission_key !== recorded))) return false;
       const expected = jobs ? single ?? sent.get(index) : record?.endpoint;
       const endpoint = row.endpoint_id;
       if (endpoint !== undefined) {
@@ -2972,25 +3012,38 @@ export function falReceiptEndpoints() {
           if (endpoint !== expected) return false;
         } else if (!key || !endpointPath(endpoint)) return false;
       }
-      if (key && expected) {
+      if (remember && key && expected) {
         recent.delete(key);
         recent.set(key, jobs ? { endpoint: expected, submission } : record!);
         if (recent.size > 256) recent.delete(recent.keys().next().value!);
       }
       return true;
     };
+    // After a new claim the caller may only have its key. Recover the paid ID without trusting
+    // the endpoint or its queue paths. A conflicting identity or any output still needs a check.
+    const recoverable = (row: unknown): row is Record<string, unknown> => pendingReceipt(row) &&
+      row.all_terminal !== true && (row.submission_key === undefined || row.submission_key === outer);
+    const body = answerBody(text);
+    const other = extra ? answerBody(extra) : undefined;
+    if (gate && byKey && !asked.size && recoverable(body)) {
+      const id = identity(body.request_id);
+      if (id && !recent.has(id) && (!extra || (recoverable(other) && identity(other.request_id) === id))) {
+        const { endpoint_id, status_url, response_url, cancel_url, ...safe } = body;
+        return { recovered: JSON.stringify(safe) };
+      }
+    }
+    if (jobs && !validSubmit([body, other], sent, localRejections)) return;
+    const split = (text: string, body: Record<string, unknown> | undefined) =>
+      falResultParts(tool, text, body, matchesEndpoint, localRejections);
+    return { primary: split(text, body), secondary: extra ? split(extra, other) : undefined };
   };
 }
 
 /** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
-export function falResultParts(tool: string, text: string, matchesEndpoint: (row: Record<string, unknown>) => boolean, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
-  if (!falBills(tool) && !ENDS_JOBS.has(tool)) return { text };
-  let body: unknown;
-  try { body = JSON.parse(text); } catch { return { text }; }
-  if (!isObject(body)) return { text };
-  const receipt = (row: unknown): boolean => isObject(row) && row.has_result !== true && !ended(row) &&
-    (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
-    Object.entries(row).every(([key, value]) => receiptField(key, value)) && matchesEndpoint(row);
+function falResultParts(tool: string, text: string, body: Record<string, unknown> | undefined,
+  matchesEndpoint: (row: Record<string, unknown>, remember?: boolean) => boolean, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
+  if (!body) return { text };
+  const receipt = (row: unknown): boolean => pendingReceipt(row) && matchesEndpoint(row);
   if (receipt(body)) return { text: "", pending: text };
   const key = Array.isArray(body.jobs) ? "jobs" : "results";
   const rows = body[key];
@@ -3000,7 +3053,7 @@ export function falResultParts(tool: string, text: string, matchesEndpoint: (row
   if (!pending.length) return { text };
   // A compacted submission can also include local budget rejections for jobs that never left.
   const onlyReceipts = body.has_result !== true && !ended(body) &&
-    matchesEndpoint(body) && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
+    matchesEndpoint(body, false) && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
     Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
   return onlyReceipts ? { text: "", pending: text }
     : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }) };
