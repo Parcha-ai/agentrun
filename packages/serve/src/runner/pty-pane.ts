@@ -33,7 +33,7 @@ import type { AttachCli } from "../attach-clis.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
-import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
+import { type PaneBridge, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
 import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
@@ -51,6 +51,8 @@ export type PtyPaneCommon = {
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool needs one and the session has none.
    *  `lost` is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the
    *  next tool makes a new one. */
@@ -247,7 +249,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       return made;
     }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
     stops.push(() => box.drop("the session stopped"));
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
     stops.push(() => bridge.close());
     const { startPaneMcp } = await import("./pane-mcp.js");
     const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });

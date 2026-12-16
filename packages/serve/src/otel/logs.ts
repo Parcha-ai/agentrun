@@ -10,7 +10,7 @@
 //    `agentrun-serve runner: `) gives the record its time, its event name, and each field as an attribute under
 //    `agentrun.` (a quoted value unquoted; a measure, such as held_ms, as a number: MEASURE); a line in words alone is its
 //    body, at the time it was written;
-//  - a line with a run (`run=`) is in the run's trace: its trace id is the run's (traceIdOf), as every span of the run
+//  - a line with a run (its caller's, else its own `run=`) is in the run's trace: its trace id is the run's (traceIdOf), as every span of the run
 //    has, and its span id one made of the run's id that names no span (a record carries a trace id only beside a valid
 //    span id; Sentry and other backends find a run's logs by its trace id);
 //  - its level is its caller's (LogLevel), never its stream's: a runner writes its log to stderr. A line in print.ts's
@@ -71,7 +71,7 @@ export interface LineRecord {
   severityNumber: number;
   severityText: string;
   attributes: Record<string, string | number>;
-  /** The run the line is of (its `run` field), whose trace it is in. */
+  /** The run the line is of (its caller's, else its `run` field), whose trace it is in. */
   run?: string;
 }
 
@@ -86,8 +86,9 @@ const DECIMAL = /^-?\d+(?:\.\d+)?$/;
 
 /** `line` as a log record at `level`, or at the line's own `level` field when that is higher, written at `writtenAt` (see
  *  the module's comment). `ofRun`: the run its caller says
- *  it is of, for a line in words (a runner's lost claim or error): its record is then in that run's trace, with
- *  `agentrun.run`. A line's own `run` field is its run whatever its caller says. */
+ *  it is of, for a line in words (a runner's lost claim or error) or a line a run wrote: its record is then in that run's
+ *  trace, with `agentrun.run`, whatever `run` field the line holds. A line with no caller's run is the run its own field
+ *  names. */
 export function logRecordOf(line: string, level: LogLevel, writtenAt: number = Date.now(), ofRun?: string): LineRecord {
   const found = LOG_LINE.exec(line);
   if (!found) {
@@ -96,7 +97,7 @@ export function logRecordOf(line: string, level: LogLevel, writtenAt: number = D
   }
   const fields: Record<string, string> = {};
   for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) fields[key!] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
-  if (ofRun && !fields.run) fields.run = ofRun;
+  if (ofRun) fields.run = ofRun;
   const attributes = Object.fromEntries(Object.entries(fields).map(([key, value]) => [`agentrun.${key}`, MEASURE.test(key) && DECIMAL.test(value) ? Number(value) : value]));
   const [severityNumber, severityText] = SEVERITY[levelOf(level, fields.level)];
   const at = Date.parse(found[1]!);
