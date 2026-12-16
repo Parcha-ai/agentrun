@@ -22,7 +22,7 @@ import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { RUN_STORE_FAULT_RESUMES } = await import("../dist/runner/run-death.js");
-const { StoreConstraint, StoreDeadline } = await import("../dist/store/index.js");
+const { Fenced, StoreConstraint, StoreDeadline } = await import("../dist/store/index.js");
 const { storeFault } = await import("../dist/store/fault.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 after(closeOpenSessions);
@@ -175,6 +175,55 @@ test("a missed Archil count cannot turn a later interruption into a store fault"
   assert.equal(row.state, "ended", row.summary);
   assert.deepEqual(said, []);
   assert.deepEqual(loops.starts.map((claim) => claim.storeFaults), [0, 0]);
+});
+
+test("the same constraint fault on an ordinary entry is still remembered and ends the run in the store's words", async (t) => {
+  const loops = closingLoops({ endsAt: 2 });
+  const { row, thrown } = await runOn(t, loops.createLoop, (n) => n === 1, () => new StoreConstraint("row refused"));
+  assert.deepEqual(thrown, ["StoreConstraint"]);
+  assert.equal(row.state, "failed");
+  assert.equal(row.summary, "the store failed this run's step with a fault no retry mends: row refused");
+  assert.equal(loops.starts.length, 1, "never handed back");
+});
+
+test("a fence refusal of an Archil count is a lost claim: the loop is stopped and its next write never reaches the store", async (t) => {
+  const s = await stores();
+  const thrown = [];
+  const store = faultyStore(s.runners[0], (n) => n === 1, () => new Fenced("run-1", 1), thrown);
+  const events = [];
+  const stops = [];
+  const rejected = [];
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  const createLoop = (deps) => ({
+    async start(claim) {
+      const journal = deps.journal(claim);
+      const write = async (kind) => {
+        const id = await journal.mintId();
+        await commitWrites(journal, [{ type: "entry", value: { id, conversationId: 1, kind } }], BACKGROUND_CONTEXT).then(() => rejected.push("written"), (error) => rejected.push(error.name));
+      };
+      await write("agentrun.archil_call");
+      await write("message");
+      finish();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { state: "interrupted" };
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop(reason) { stops.push(reason.kind); },
+  });
+  const runner = startRunner({ store, createLoop, name: "r1", pollMs: 20, commandPollMs: 30, leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, interruptBackoffMs: 20, onEvent: (event) => events.push(event) });
+  t.after(async () => {
+    await runner.close();
+    await release(s);
+  });
+  await queue(s.server, "run-1");
+  await done;
+  assert.deepEqual(thrown, ["Fenced"], "the store saw the count's commit only");
+  assert.deepEqual(rejected, ["Fenced", "ClaimLost"]);
+  assert.deepEqual(events.filter((event) => event.type === "claim-lost").map((event) => event.why), ["fenced"]);
+  assert.deepEqual(stops, ["claim-lost"]);
 });
 
 test("a Session the store closed (the loop ends interrupted on its own) is handed back for a fault a retry can mend, at most the turn's budget, then ends in the store's words", { timeout: 60_000 }, async (t) => {
