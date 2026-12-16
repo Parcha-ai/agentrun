@@ -1060,9 +1060,10 @@ test("a batch at exact exhaustion submits nothing, and a batch at exactly the fl
 });
 
 test("a split batch keeps scoped keys and distinguishes compacted positions from explicit indices", async (t) => {
-  const run = await setup(t, { capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
+  const questions = [];
+  const run = await setup(t, { resultGuard: receiptGuard(questions), capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
     submission_key: args.submission_key,
-    jobs: args.requests.map((one, at) => ({ index: one.index ?? at, submission_key: one.submission_key, request_id: "sent-" + at, status: "submitted" })),
+    jobs: args.requests.map((one, at) => ({ index: one.index ?? at, submission_key: one.submission_key, request_id: receiptId(at), status: "submitted" })),
   }) });
   const answer = await run.call("submit_jobs", { submission_key: "outer", requests: [
     { ...smallJob, index: 9 }, { ...unknownJob, submission_key: "first" }, { ...unknownJob, index: 0, submission_key: "second" },
@@ -1073,6 +1074,7 @@ test("a split batch keeps scoped keys and distinguishes compacted positions from
   assert.deepEqual(sent.requests.map((r) => r.submission_key), ["first" + mark, "second" + mark]);
   const body = JSON.parse(textOf(answer));
   assert.equal(body.submission_key, "outer");
+  assert.deepEqual(questions, []);
   assert.deepEqual(body.jobs.map((r) => [r.index, r.submission_key]), [[9, undefined], [1, "first"], [0, "second"]]);
   await run.settleOpen();
 });
@@ -1398,7 +1400,7 @@ for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a r
     { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
   ]) {
     poll = asText(body);
-    assert.equal(textOf(await run.call("get_submission", { submission_key: "key" })), textOf(poll));
+    assert.equal(textOf(await run.call("get_submission", { request_id: id })), textOf(poll));
   }
   assert.deepEqual(questions, []);
   poll = done;
@@ -1473,7 +1475,7 @@ test("fal receipt fields with unexpected values or finished jobs go through resu
     { response_url: url.replace("https:", "http:") }, { cancel_url: url.replace(".run/", ".run.example/") },
   ]) {
     body = { request_id: id, status: "IN_QUEUE", ...change };
-    const answer = await run.call("get_submission", { submission_key: "key" });
+    const answer = await run.call("get_submission", { request_id: id });
     if (textOf(answer) !== "LINE-A" || questions.pop() !== JSON.stringify(body)) missed.push(change);
   }
   assert.deepEqual(missed, []);
@@ -1482,6 +1484,82 @@ test("fal receipt fields with unexpected values or finished jobs go through resu
 const receiptGuard = (questions, verdict = "refuse") => ({
   mode: "gate", agentId: "agent-a", runId: "run-a",
   async check(q) { questions.push(q.result_text); return { verdict, text: "LINE-A" }; },
+});
+
+for (const tool of ["get_submission", "wait_for_jobs"]) test("fal poll IDs must be requested by " + tool, async t => {
+  const id = receiptId(1), questions = [];
+  let poll;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(id), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const ask = tool === "get_submission" ? { request_id: id.toUpperCase() } : { request_ids: [receiptId(3), id.toUpperCase()] };
+  const read = row => {
+    poll = tool === "get_submission" ? asText(row) : waitedReply(row);
+    return run.call(tool, ask);
+  };
+  assert.equal(textOf(await read(runningEntry(id))), textOf(poll));
+  assert.deepEqual(questions, []);
+  for (const row of [runningEntry(receiptId(2)), { request_id: receiptId(2), status: "IN_QUEUE" }]) {
+    assert.equal(textOf(await read(row)), "LINE-A");
+    assert.equal(questions.pop(), textOf(poll));
+  }
+});
+
+for (const tool of ["submit_job", "get_submission"]) test("fal submitted keys must match on " + tool, async t => {
+  const questions = [], id = receiptId(1);
+  let body;
+  const echo = () => asText(body);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: echo, ends: echo });
+  const args = tool === "submit_job" ? NANO_JOB : { request_id: id };
+  const ask = { ...args, submission_key: "Label:A" };
+  body = { status: "IN_QUEUE", request_id: id, submission_key: ask.submission_key };
+  assert.equal(textOf(await run.call(tool, ask)), JSON.stringify(body));
+  assert.deepEqual(questions, []);
+  body.submission_key = "Label:B".padEnd(125, "b");
+  for (const call of [ask, args]) {
+    assert.equal(textOf(await run.call(tool, call)), "LINE-A");
+    assert.equal(questions.pop(), JSON.stringify(body));
+  }
+});
+
+test("fal keyed polls accept only the recorded job after the run suffix is removed", async t => {
+  const questions = [], id = receiptId(1), key = "Label:A";
+  let returned = id.toUpperCase(), sent;
+  const run = await setup(t, { runId: "my-run", url: "https://mcp.fal.ai/mcp", resultGuard: receiptGuard(questions),
+    run: ({ submission_key }) => asText({ status: "submitted", request_id: id, submission_key }),
+    ends: ({ submission_key }) => {
+      sent = submission_key;
+      return asText({ status: "IN_QUEUE", request_id: returned, submission_key });
+    },
+  });
+  const read = submission_key => run.call("get_submission", { submission_key });
+  const submitted = await run.call("submit_job", { ...NANO_JOB, submission_key: key });
+  assert.equal(JSON.parse(textOf(submitted)).submission_key, key);
+  assert.equal(textOf(await read(key)), JSON.stringify({ status: "IN_QUEUE", request_id: returned, submission_key: key }));
+  assert.match(sent, /^Label:A\.[0-9a-f]{16}$/);
+  assert.equal(sent, run.asked.jobs[0].args.submission_key);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("other")), "LINE-A");
+  returned = receiptId(2);
+  assert.equal(textOf(await read(key)), "LINE-A");
+  assert.deepEqual(questions.map(q => JSON.parse(q).submission_key), ["other", key]);
+});
+
+test("fal batch receipts keep the outer key and the job keys distinct", async t => {
+  const questions = [];
+  const requests = ["first", "second"].map(submission_key => ({ ...NANO_JOB, submission_key }));
+  const results = requests.map((_, index) => ({ index, status: "submitted", request_id: receiptId(index), submission_key: requests[1 - index].submission_key }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ submission_key: "outer", results }) });
+  const answer = await run.call("submit_jobs", { submission_key: "outer", requests });
+  assert.equal(textOf(answer), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
+});
+
+test("fal batch receipts match each endpoint by index even when both endpoints were sent", async t => {
+  const questions = [], requests = [NANO_JOB, smallJob];
+  const results = requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted", endpoint_id: requests[1 - index].endpoint_id }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results }) });
+  assert.equal(textOf(await run.call("submit_jobs", { requests })), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
 });
 
 test("fal receipt endpoints must match the submitted endpoint even on later polls", async t => {
@@ -1540,7 +1618,7 @@ test("fal receipt lookups refresh recency and evict the least recent of 256 subm
     run: ({ requests }) => requests ? asText({ results: requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted" })) })
       : submittedReply(receiptId(256)),
   });
-  await run.call("submit_jobs", { requests: Array(256).fill(NANO_JOB) });
+  await run.call("submit_jobs", { requests: Array.from({ length: 256 }, (_, i) => ({ ...NANO_JOB, submission_key: "key-" + i })) });
   const read = async (index, endpoint = NANO) => {
     poll = submittedReply(receiptId(index), endpoint);
     return textOf(await run.call("get_submission", { request_id: receiptId(index) }));
@@ -1549,6 +1627,9 @@ test("fal receipt lookups refresh recency and evict the least recent of 256 subm
   await run.call("submit_job", NANO_JOB);
   assert.deepEqual(questions, []);
   assert.equal(await read(1, unknownJob.endpoint_id), textOf(poll));
+  assert.equal(textOf(await run.call("get_submission", { submission_key: "key-1" })), "LINE-A");
+  poll = submittedReply(receiptId(0));
+  assert.equal(textOf(await run.call("get_submission", { submission_key: "key-0" })), textOf(poll));
   assert.equal(await read(0, unknownJob.endpoint_id), "LINE-A");
   assert.equal(await read(256, unknownJob.endpoint_id), "LINE-A");
 });
@@ -1566,7 +1647,7 @@ test("fal top-level content or completion beside pending jobs is checked and lea
   const questions = [], pending = { index: 0, status: "submitted", request_id: receiptId(1) };
   let top;
   const run = await setup(t, { capUsd: 20, resultGuard: receiptGuard(questions), run: () => asText({ results: [pending], ...top }) });
-  for (top of [{ note: "Notes" }, { has_result: true }, { terminal: true }]) {
+  for (top of [{ note: "Notes" }, { has_result: true }, { terminal: true }, { endpoint_id: NANO }, { submission_key: "other" }]) {
     const answer = await run.call("submit_jobs", { requests: [unknownJob] });
     assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
     assert.deepEqual(JSON.parse(questions.pop()), { results: [], ...top });

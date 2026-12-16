@@ -2933,26 +2933,48 @@ const endpointPath = (value: string) => value.length <= 64 && value.includes("/"
 /** One gateway's recent submissions, independent of settlement. Only the sent jobs supply endpoint identities.
  *  A compacted batch sends fewer jobs, and its projected answer uses the original indices. */
 export function falReceiptEndpoints() {
-  const recent = new Map<string, string>();
-  return (server: string, tool: string, args: Record<string, unknown>, indices?: readonly number[]) => {
+  const recent = new Map<string, { endpoint: string; submission: string | undefined }>();
+  return (server: string, tool: string, args: Record<string, unknown>, indices?: readonly number[], back?: McpKeys["back"]) => {
     const jobs = falJobsOf(tool, args);
-    const sent = jobs && new Map(jobs.map((job, at) => [indices?.[at] ?? job.index ?? at, job.endpoint]));
+    const sent = new Map<number, string | undefined>();
+    const keys = new Map<number, string | undefined>();
+    // Answers have already passed through back. Compare in the same namespace, including each compacted job.
+    const [outer, ...inner] = keysOf(tool, args).map(value =>
+      typeof value === "string" && value && value.length <= KEY_MAX ? (back ? back(value) : value) : undefined);
+    jobs?.forEach((job, at) => {
+      const index = indices?.[at] ?? job.index ?? at;
+      sent.set(index, job.endpoint);
+      keys.set(index, inner[at]);
+    });
     const single = jobs?.length === 1 ? jobs[0]!.endpoint : undefined;
+    const prefix = server + "\0";
+    const identity = (id: unknown) => typeof id === "string" && FAL_REQUEST_ID.test(id) ? prefix + id.toLowerCase() : undefined;
+    const ids = tool === "wait_for_jobs" && Array.isArray(args.request_ids) ? args.request_ids : [args.request_id];
+    const asked = new Set(ids.map(identity).filter(id => id !== undefined));
+    const byKey = tool === "get_submission" && args.request_id === undefined && !!outer;
+    // Look up a key in the same bounded records, so eviction also forgets its UUID.
+    if (byKey) {
+      for (const [id, record] of recent) if (id.startsWith(prefix) && record.submission === outer) asked.add(id);
+    }
     return (row: Record<string, unknown>) => {
-      const id = row.request_id ?? (jobs ? undefined : args.request_id);
-      const key = typeof id === "string" && FAL_REQUEST_ID.test(id) ? server + "\0" + id.toLowerCase() : undefined;
+      const key = row.request_id === undefined && !jobs && asked.size === 1 ? asked.values().next().value : identity(row.request_id);
+      if (byKey && asked.size !== 1) return false;
+      if (!jobs && row.request_id !== undefined && (!key || !asked.has(key))) return false;
       const index = typeof row.index === "number" ? row.index : -1;
-      const expected = sent ? single ?? sent.get(index) : key && recent.get(key);
+      const submission = tool === "submit_jobs" && row.index !== undefined ? keys.get(index) : KEYED.has(tool) ? outer : undefined;
+      if (row.submission_key !== undefined && row.submission_key !== submission) return false;
+      const record = key ? recent.get(key) : undefined;
+      const expected = jobs ? single ?? sent.get(index) : record?.endpoint;
       const endpoint = row.endpoint_id;
       if (endpoint !== undefined) {
         if (typeof endpoint !== "string" || !endpoint) return false;
-        if (sent || expected) {
+        if (jobs || expected) {
           if (endpoint !== expected) return false;
-        } else if (!endpointPath(endpoint)) return false;
+        } else if (!key || !endpointPath(endpoint)) return false;
       }
       if (key && expected) {
         recent.delete(key);
-        recent.set(key, expected);
+        recent.set(key, jobs ? { endpoint: expected, submission } : record!);
         if (recent.size > 256) recent.delete(recent.keys().next().value!);
       }
       return true;
