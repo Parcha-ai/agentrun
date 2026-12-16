@@ -239,7 +239,7 @@ export async function storedDiskRow<K extends DiskKind>(
   const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
   if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
   const saved = row.scope as { kind?: unknown; id?: unknown } | undefined;
-  if (placement && saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
+  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
   const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   const disk: ArchilDiskRecord<K> & { readonly removing?: true } = {
