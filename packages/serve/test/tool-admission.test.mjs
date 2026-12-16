@@ -602,3 +602,49 @@ test("a resolver denial closes the step even after restart", async t => {
   await assert.rejects(admitTool({ ...options, journal: await restart() }, call, send), denied);
   assert.deepEqual([requests, sent.length], [1, 0]);
 });
+
+for (const when of ["permission", "send", "success"]) {
+  test("final delivery preserves the original result or failure: " + when, async t => {
+    const { options, sent, send } = await setup(t);
+    const delivered = [], warnings = [];
+    options.log = line => warnings.push(line);
+    options.host.toolOutcome = async event => {
+      delivered.push(event);
+      if (when === "success") throw Object.assign(new Error("offline"), { status: 503 });
+      return { call_id: event.call_id, sequence: event.sequence };
+    };
+    options.beforeClaim = async (candidate, decision) => {
+      assert.equal(decision.decision_id, candidate.decision_id);
+      if (when === "permission") throw new Error("permission");
+    };
+    const attempt = admitTool(options, call, async c => {
+      await send(c);
+      if (when === "send") throw new Error("transport");
+      await options.journal.record({ ...request("accepted"), decision_id: c.decision_id });
+      return "received";
+    });
+    if (when === "success") assert.equal((await attempt).result, "received");
+    else await assert.rejects(attempt, when === "permission" ? /permission/ : /transport/);
+    assert.deepEqual(delivered.map(e => e.outcome), [when === "permission" ? "unsent" : when === "send" ? "uncertain" : "accepted"]);
+    assert.equal(sent.length, Number(when !== "permission"));
+    assert.equal(warnings.length, Number(when === "success"));
+    assert.deepEqual(await options.journal.pending(call), when === "success" ? delivered : []);
+  });
+}
+
+test("a delivery failure blocks only later sequences for that call", async () => {
+  const events = ["a", "a", "b"].map((call_id, i) => ({ call_id, sequence: i === 1 ? 2 : 1 }));
+  const attempts = [], acked = [];
+  const journal = { pending: async () => events, ack: async e => acked.push(e) };
+  const host = { async toolOutcome(e) {
+    attempts.push(e);
+    if (e.call_id === "a") throw new Error("unavailable");
+    return e;
+  } };
+  const signal = new AbortController().signal;
+  await assert.rejects(deliverToolOutcomes(journal, host, call, signal), /unavailable/);
+  assert.deepEqual(attempts, [events[0], events[2]]);
+  assert.deepEqual(acked, [events[2]]);
+  await deliverToolOutcomes(journal, host, call, signal, ["b"]);
+  assert.deepEqual(attempts, [events[0], events[2], events[2]]);
+});
