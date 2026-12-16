@@ -144,7 +144,11 @@ for (const registered of [true, false]) {
     await assert.rejects(admitTool(options, call, send), /lost reply/);
     const journal = await restart();
     const replay = await admitTool({ ...options, journal }, call, send);
-    assert.deepEqual(replay.decision, { ...response("equality"), decision_id: entry.decision_id, replayed: true });
+    const [proof] = await journal.pending(call);
+    assert.equal(replay.decision.dispatch_state, "unsent");
+    assert.equal(proof.decision_id, entry.decision_id);
+    await journal.ack(proof);
+    assert.notEqual((await journal.begin(call, read, entry.decision_id)).candidate.decision_id, entry.decision_id);
     assert.equal(entry.decision_id, JSON.parse(original).decision_id);
     assert.deepEqual([requests, writes, sent.length], [2, 1, 0]);
   });
@@ -321,8 +325,8 @@ for (const [name, price, before, after, covered] of [
     await admitTool(options, input, async (c, paid) => { booking = paid; return send(c); });
     assert.equal(sent.length, 1);
     assert.equal(await options.runner.spentUsd(), (after - before) / 1e6);
-    await booking.settle(call.call_id, price);
-    assert.equal(options.paid.spentUsd(), price / 1e6);
+    await booking.settle(call.call_id, price - 1000);
+    assert.equal(options.paid.spentUsd(), (price - 1000) / 1e6);
     assert.equal(await options.runner.spentUsd(), (after - before) / 1e6);
   });
 }
@@ -340,7 +344,7 @@ test("fractional units bind the rounded-up quote and settle the smaller actual o
   });
   await admitTool(options, input, async (c, booking) => {
     await send(c);
-    await booking.settle(c.call_id, 1863640);
+    await booking.settle(c.call_id, 1863640, 3727280); // authoritative rated correction
   });
   assert.equal(sent[0].provider_micros, 1863641);
   assert.equal(await options.runner.spentUsd(), 3.72728);
@@ -458,7 +462,7 @@ test("a stale registration recovered after restart is retired before a new gener
   assert.equal(sent.length, 0);
 });
 
-test("an overlapping replay never dispatches, even when the original answer arrives later", async (t) => {
+for (const reversed of [false, true]) test(`only the original sends in an overlap, reversed registration = ${reversed}`, async (t) => {
   const { admitTool } = await tools();
   const { options, sent, send, restart, cut } = await setup(t);
   cut.validUntil = "2026-01-01T00:00:05Z";
@@ -468,13 +472,13 @@ test("an overlapping replay never dispatches, even when the original answer arri
   options.host.assessTool = async (c) => {
     if (original) {
       assert.deepEqual(c, original);
-      return { ...assessment("equality", c), replayed: true };
+      return { ...assessment("equality", c), replayed: !reversed };
     }
     count++;
     original = c;
     registered.resolve();
     await resume.promise;
-    return assessment("equality", c);
+    return { ...assessment("equality", c), replayed: reversed };
   };
   const first = admitTool(options, call, send);
   await registered.promise;
@@ -516,4 +520,95 @@ test("lost replies cannot extend source validity to the longer host lease", asyn
   assert.equal(decision.decision, "retry");
   assert.equal(decision.reason, "expired");
   assert.equal(sent.length, 0);
+});
+
+for (const status of ["fit", "positive_shortfall", "empty"]) {
+  test("a decided refusal needs a fresh generation after funding changes: " + status, async t => {
+    const { admitTool } = await tools();
+    const { options, send, sent, cut } = await setup(t);
+    cut.capRemainingMicros = 100000;
+    options.host.assessTool = async c => ({ ...assessment("refused", c), coverage_status: status });
+    const { decision: first } = await admitTool(options, call, send);
+    assert.equal(first.decision, { fit: "pause_budget", empty: "pause_balance", positive_shortfall: "refuse_step" }[status]);
+    cut.capRemainingMicros = 384000;
+    options.host.assessTool = async c => assessment("equality", c);
+    assert.equal((await admitTool(options, call, send)).decision.decision, first.decision);
+    const fresh = await admitTool(options, call, send, first.decision_id);
+    assert.notEqual(fresh.decision.decision_id, first.decision_id);
+    assert.equal(sent.length, 1);
+  });
+}
+
+test("recovery uses the new fence after a lost reply and a reclaim", async t => {
+  const { admitTool } = await tools();
+  const { options, send, sent, reclaim } = await setup(t);
+  await options.journal.begin(call, read);
+  const input = { ...call, claim_epoch: await reclaim() };
+  await assert.doesNotReject(admitTool(options, input, send));
+  assert.equal((await options.journal.pending(call))[0].claim_epoch, 3);
+  assert.equal(sent.length, 0);
+});
+
+test("a fenced final claim retires a ready decision even after losing the lease", async t => {
+  const { admitTool } = await tools();
+  const { options, sent, send, store } = await setup(t);
+  const take = options.paid.admit;
+  options.paid.admit = async request => {
+    const held = await take(request);
+    await store.command(call.run_id, { kind: "cancel", body: {} });
+    return held;
+  };
+  await assert.rejects(admitTool(options, call, send), /fenced/i);
+  assert.deepEqual((await options.journal.pending(call)).map(p => p.outcome), ["unsent"]);
+  assert.equal(sent.length, 0);
+});
+
+test("a crash after decide cannot strand a ready exposure", async t => {
+  const { admitTool } = await tools();
+  const { options, send, sent, restart } = await setup(t);
+  const { candidate } = await options.journal.begin(call, read);
+  await options.journal.decide(candidate, { ...response("equality"), decision_id: candidate.decision_id });
+  const journal = await restart();
+  assert.equal((await admitTool({ ...options, journal }, call, send)).decision.dispatch_state, "unsent");
+  assert.equal((await journal.pending(call)).length, 1);
+  assert.equal(sent.length, 0);
+});
+
+test("a retired host replay cancels locally and permits a new decision after ack", async t => {
+  const { admitTool } = await tools();
+  const { options, send, sent } = await setup(t);
+  options.host.assessTool = async c => ({ decision_id: c.decision_id, coverage_status: "retired", replayed: true });
+  assert.equal((await admitTool(options, call, send)).decision.reason, "retired");
+  const [proof] = await options.journal.pending(call);
+  await options.journal.ack(proof);
+  options.host.assessTool = async c => assessment("equality", c);
+  await admitTool(options, call, send, proof.decision_id);
+  assert.notEqual(sent[0].decision_id, proof.decision_id);
+});
+
+test("expired shortfalls retry and a host fit above the current cap is invalid", async t => {
+  const { admitTool } = await tools();
+  const { options, send, sent, cut, clock } = await setup(t);
+  for (const coverage_status of ["fit", "positive_shortfall"]) {
+    options.host.assessTool = async c => ({ ...assessment("refused", c), coverage_status, valid_until: new Date(clock.now).toISOString() });
+    assert.equal((await admitTool(options, { ...call, call_id: coverage_status }, send)).decision.decision, "retry");
+  }
+  cut.capRemainingMicros = 383999;
+  options.host.assessTool = async c => assessment("equality", c);
+  await assert.rejects(admitTool(options, call, send), /invalid tool assessment/);
+  assert.equal(sent.length, 0);
+});
+
+test("a rejected proof surfaces a terminal error while preserving the outbox", async t => {
+  const { toolHost } = await import("../dist/tool-host.js");
+  const { cancelTool, deliverToolOutcomes } = await tools();
+  const { options } = await setup(t);
+  const { candidate } = await options.journal.begin(call, read);
+  await cancelTool(options.journal, candidate);
+  for (const status of [400, 401, 409, 422]) {
+    const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
+      async () => new Response(null, { status }));
+    await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
+  }
+  assert.equal((await options.journal.pending(call)).length, 1);
 });
