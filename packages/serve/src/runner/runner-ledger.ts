@@ -23,6 +23,7 @@
 // run is billed for more than either ledger counted: the run's cap can be passed by at most that amount less the hold.
 import { createHash } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { evidenceOf } from "@parcha/agentrun-kernel";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
 import type { Claim } from "./loop-contract.js";
@@ -42,8 +43,11 @@ export const reportDigest = (observed: string, usd: number) => digest(JSON.strin
 type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
-type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
-type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
+type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number };
+type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } };
+/** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
+ *  written; none when it carries no whole set. */
+const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
 type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
 /** Provider dollars before the cap's rate. A settled total includes other steps and
@@ -136,7 +140,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       if (step.hold) continue;
       settled += step.usd;
       const { receipt, ...amount } = step;
-      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
+      if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...evidenceFields(receipt) };
     }
     const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
@@ -226,7 +230,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -282,7 +286,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // other receipt: the run's cap and this ledger both keep the source at its hold, its receipt still awaiting.
               if (matched !== key) {
                 const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed === digest(matched!));
-                const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd);
+                const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held));
                 const usable = live && amount !== undefined && Number.isFinite(amount) && amount >= 0 && (held.ceilingUsd === undefined || amount < held.ceilingUsd);
                 redirect = { amount: usable ? amount : undefined };
                 throw new Error("another receipt takes no report of this one");
@@ -293,7 +297,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // A source refused on a redirect keeps the amount its record holds, which usage reads: its own report later
               // commits that same figure, never a second price.
               const redirected = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key))?.usd;
-              const amount = redirected ?? await price(held.unitUsd, undefined, held.ceilingUsd);
+              const amount = redirected ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held));
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
