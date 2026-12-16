@@ -499,7 +499,7 @@ test("the settings a run's process reads are the server's shared configuration a
   assert.equal(await call("settings.get", ["sdk-run:run-own"]), "own");
   assert.equal(await call("settings.get", ["tool-settings"]), "{}");
   assert.deepEqual((await call("settings.all", [])).map(({ key }) => key), ["tool-settings", "sdk-run:run-own", "archil.agent.agent-own"]);
-  assert.ok(lines.some((line) => /asked the store for settings\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "settings\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a capped run's process reads what its learning work took beside it (learning-end.ts childrenBesideOf) from its runner (held keyedBeside), which reads the claim's own learning_work row and the keyed replays that row names on the server's side; the process's store port reads none of them, its own row and replays refused unread as another run's are", async (t) => {
@@ -541,7 +541,7 @@ test("a capped run's process reads what its learning work took beside it (learni
     await assert.rejects(call(method, [arg]), /of another run or agent/, `${method} ${arg}`);
   }
   assert.deepEqual(asked, [], "a refused read reached the store");
-  assert.ok(lines.some((line) => /asked the store for runs\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "runs\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a run's process reads no channel post: a webhook post, its own run's or another's, is refused unread", async () => {
@@ -551,7 +551,7 @@ test("a run's process reads no channel post: a webhook post, its own run's or an
   const lines = [];
   await assert.rejects(host.storeCall(store, "channels.get", ["post-1"], bound, (line) => void lines.push(line)), /may not call the store's channels\.get/);
   assert.deepEqual(asked, [], "a refused read reached the store");
-  assert.ok(lines.some((line) => /asked the store for channels\.get, which a run's process may not/.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /asked the store for "channels\.get", which a run's process may not/.test(line)), lines.join("\n"));
 });
 
 test("a run that runs no agent's code here stays in its runner: a learning run, an SDK backend run, a CLI capture and a native run; any other run is a process of its own", () => {

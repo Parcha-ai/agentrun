@@ -196,3 +196,18 @@ test("a launch body with no learning reads none", () => {
   assert.equal(read.learning, undefined);
   assert.equal(learningStartOf(read), undefined);
 });
+
+test("a held network survives a restart and old launches never infer a mode from the package list", async () => {
+  const { savedNetwork } = await import("../dist/computer-network.js");
+  const hosts = ["pypi.org", "*.example.org"];
+  const base = { input: { content: "go" }, title: "Held", place: { mode: "runner" }, boxAllow: hosts };
+  const read = (launch) => {
+    const stored = readLaunchBody(launchBody(launch));
+    return savedNetwork(stored.heldNetwork, stored.boxAllow);
+  };
+  assert.deepEqual(read(base), { mode: "unknown" });
+  assert.deepEqual(read({ ...base, heldNetwork: "vendor" }), { mode: "open", managed_by: "vendor" });
+  assert.deepEqual(read({ ...base, heldNetwork: "none" }), { mode: "none", managed_by: "server" });
+  assert.deepEqual(read({ ...base, heldNetwork: "allow" }), { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] });
+  assert.deepEqual(read({ ...base, heldNetwork: "allow", boxAllow: undefined }), { mode: "unknown" });
+});

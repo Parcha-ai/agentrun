@@ -14,9 +14,13 @@ const HOLD = { id: "c2#size", name: "mcp:media/submit_jobs", holdUsd: 6, basis: 
 const NEXT = { id: "c4#1", name: "mcp:media/submit_jobs", holdUsd: 0.5, basis: "a job", call: "c4", chargedBy: "media" };
 const STOPPED = /harness node stopped: the cost of a paid request could not be recorded/;
 
+/** One refused write as the booking sees it: refused on its first try (`mode`) and on each retry the runner makes of it
+ *  (runner.ts TURN_WRITE_RETRY_MS), which writes nothing. */
+const everyTry = (mode) => [mode, "before", "before"];
+
 /** The session, refusing its runner.turn writes in `modes` order: "before" writes nothing, "after" writes and refuses. */
 function refusing(inner, modes) {
-  const left = [...modes];
+  const left = modes.flatMap(everyTry);
   return {
     key: inner.key, sync: () => inner.sync(), read: () => inner.read(),
     append: async (records) => {

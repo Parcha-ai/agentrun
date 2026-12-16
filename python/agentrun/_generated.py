@@ -478,12 +478,20 @@ __all__ = [
     "GetHeldComputerResponseObject1Gpu",
     "GetHeldComputerResponseObject1Image",
     "GetHeldComputerResponseObject1Limits",
+    "GetHeldComputerResponseObject1Network1",
+    "GetHeldComputerResponseObject1Network2",
+    "GetHeldComputerResponseObject1Network3",
+    "GetHeldComputerResponseObject1Network4",
     "GetHeldComputerResponseObject1ProcessesItem",
     "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
     "GetHeldComputerResponseObject2Image",
     "GetHeldComputerResponseObject2Limits",
+    "GetHeldComputerResponseObject2Network1",
+    "GetHeldComputerResponseObject2Network2",
+    "GetHeldComputerResponseObject2Network3",
+    "GetHeldComputerResponseObject2Network4",
     "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
@@ -817,6 +825,10 @@ __all__ = [
     "ListComputerProvidersResponseObject1",
     "ListComputerProvidersResponseObject1PicksItem",
     "ListComputerProvidersResponseObject1PicksItemGpu",
+    "ListComputerProvidersResponseObject1PicksItemNetwork1",
+    "ListComputerProvidersResponseObject1PicksItemNetwork2",
+    "ListComputerProvidersResponseObject1PicksItemNetwork3",
+    "ListComputerProvidersResponseObject1PicksItemNetwork4",
     "ListComputerProvidersResponseObject1PicksItemOwnImages",
     "ListComputerProvidersResponseObject1PicksItemSize",
     "ListComputerProvidersResponseObject1PicksItemSizes",
@@ -831,6 +843,10 @@ __all__ = [
     "ListComputerProvidersResponseObject2KindsItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItemGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork2",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork3",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemNetwork4",
     "ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSize",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizes",
@@ -870,6 +886,10 @@ __all__ = [
     "ListHeldComputersResponseComputersItem",
     "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
+    "ListHeldComputersResponseComputersItemNetwork1",
+    "ListHeldComputersResponseComputersItemNetwork2",
+    "ListHeldComputersResponseComputersItemNetwork3",
+    "ListHeldComputersResponseComputersItemNetwork4",
     "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
     "ListHomeFilesResponseFilesItem1",
@@ -1471,10 +1491,18 @@ __all__ = [
     "StartHeldComputerResponseObject1Gpu",
     "StartHeldComputerResponseObject1Image",
     "StartHeldComputerResponseObject1Limits",
+    "StartHeldComputerResponseObject1Network1",
+    "StartHeldComputerResponseObject1Network2",
+    "StartHeldComputerResponseObject1Network3",
+    "StartHeldComputerResponseObject1Network4",
     "StartHeldComputerResponseObject1Size",
     "StartHeldComputerResponseObject1TriedItem",
     "StartHeldComputerResponseObject1Why",
     "StartHeldComputerResponseObject1WhyGpu",
+    "StartHeldComputerResponseObject1WhyNetwork1",
+    "StartHeldComputerResponseObject1WhyNetwork2",
+    "StartHeldComputerResponseObject1WhyNetwork3",
+    "StartHeldComputerResponseObject1WhyNetwork4",
     "StartHeldComputerResponseObject1WhyOwnImages",
     "StartHeldComputerResponseObject1WhySize",
     "StartHeldComputerResponseObject1WhySizes",
@@ -1487,6 +1515,10 @@ __all__ = [
     "StartHeldComputerResponseObject2",
     "StartHeldComputerResponseObject2Image",
     "StartHeldComputerResponseObject2Limits",
+    "StartHeldComputerResponseObject2Network1",
+    "StartHeldComputerResponseObject2Network2",
+    "StartHeldComputerResponseObject2Network3",
+    "StartHeldComputerResponseObject2Network4",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
     "StartLearnedWorkflowReplayResponse",
@@ -4772,6 +4804,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     kind: str | None
     state: Literal["starting", "waiting", "ended"] | None
     ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
+    network: GetHeldComputerResponseObject1Network1 | GetHeldComputerResponseObject1Network2 | GetHeldComputerResponseObject1Network3 | GetHeldComputerResponseObject1Network4
     until: str | None
     image: GetHeldComputerResponseObject1Image | None
     gpu: GetHeldComputerResponseObject1Gpu | None
@@ -4788,6 +4821,26 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
 class GetHeldComputerResponseObject1(_GetHeldComputerResponseObject1Required, total=False):
     tried: list[GetHeldComputerResponseObject1TriedItem]
     processes: list[GetHeldComputerResponseObject1ProcessesItem]
+
+
+class GetHeldComputerResponseObject1Network1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class GetHeldComputerResponseObject1Network2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class GetHeldComputerResponseObject1Network3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class GetHeldComputerResponseObject1Network4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class GetHeldComputerResponseObject1Image(TypedDict):
@@ -4837,6 +4890,7 @@ class GetHeldComputerResponseObject1ProcessesItem(TypedDict):
 
 
 class GetHeldComputerResponseObject2(TypedDict):
+    network: GetHeldComputerResponseObject2Network1 | GetHeldComputerResponseObject2Network2 | GetHeldComputerResponseObject2Network3 | GetHeldComputerResponseObject2Network4
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -4848,6 +4902,26 @@ class GetHeldComputerResponseObject2(TypedDict):
     age_s: int | None
     gpu_seconds: int
     tried: list[GetHeldComputerResponseObject2TriedItem]
+
+
+class GetHeldComputerResponseObject2Network1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class GetHeldComputerResponseObject2Network2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class GetHeldComputerResponseObject2Network3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class GetHeldComputerResponseObject2Network4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class GetHeldComputerResponseObject2Image(TypedDict):
@@ -4901,6 +4975,7 @@ class ListHeldComputersResponse(TypedDict):
 
 
 class ListHeldComputersResponseComputersItem(TypedDict):
+    network: ListHeldComputersResponseComputersItemNetwork1 | ListHeldComputersResponseComputersItemNetwork2 | ListHeldComputersResponseComputersItemNetwork3 | ListHeldComputersResponseComputersItemNetwork4
     id: Id
     provider: str | None
     kind: str | None
@@ -4914,6 +4989,26 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     expires_at: str | None
     age_s: int | None
     gpu_seconds: int
+
+
+class ListHeldComputersResponseComputersItemNetwork1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class ListHeldComputersResponseComputersItemNetwork2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class ListHeldComputersResponseComputersItemNetwork3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class ListHeldComputersResponseComputersItemNetwork4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class ListHeldComputersResponseComputersItemImage(TypedDict):
@@ -4963,6 +5058,7 @@ class ListComputerProvidersResponseObject1(TypedDict):
 
 
 class ListComputerProvidersResponseObject1PicksItem(TypedDict):
+    network: ListComputerProvidersResponseObject1PicksItemNetwork1 | ListComputerProvidersResponseObject1PicksItemNetwork2 | ListComputerProvidersResponseObject1PicksItemNetwork3 | ListComputerProvidersResponseObject1PicksItemNetwork4
     provider: str
     unmeasured: bool
     in_region: bool
@@ -4982,6 +5078,26 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     size: ListComputerProvidersResponseObject1PicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject1PicksItemNetwork1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class ListComputerProvidersResponseObject1PicksItemNetwork2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class ListComputerProvidersResponseObject1PicksItemNetwork3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class ListComputerProvidersResponseObject1PicksItemNetwork4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
@@ -5077,6 +5193,7 @@ class ListComputerProvidersResponseObject2KindsItem(TypedDict):
 
 
 class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
+    network: ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork2 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork3 | ListComputerProvidersResponseObject2KindsItemPicksItemNetwork4
     provider: str
     unmeasured: bool
     in_region: bool
@@ -5096,6 +5213,26 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemNetwork1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemNetwork2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemNetwork3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemNetwork4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
@@ -5260,6 +5397,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     id: Id
     provider: str
     kind: Literal["sandbox", "desktop", "phone"]
+    network: StartHeldComputerResponseObject1Network1 | StartHeldComputerResponseObject1Network2 | StartHeldComputerResponseObject1Network3 | StartHeldComputerResponseObject1Network4
     until: str | None
     image: StartHeldComputerResponseObject1Image | None
     gpu: StartHeldComputerResponseObject1Gpu | None
@@ -5272,6 +5410,26 @@ class StartHeldComputerResponseObject1(TypedDict):
     gpu_seconds: int
     why: StartHeldComputerResponseObject1Why | Literal["named", "volumes", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
+
+
+class StartHeldComputerResponseObject1Network1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class StartHeldComputerResponseObject1Network2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class StartHeldComputerResponseObject1Network3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class StartHeldComputerResponseObject1Network4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class StartHeldComputerResponseObject1Image(TypedDict):
@@ -5300,6 +5458,7 @@ class StartHeldComputerResponseObject1Limits(TypedDict):
 
 
 class StartHeldComputerResponseObject1Why(TypedDict):
+    network: StartHeldComputerResponseObject1WhyNetwork1 | StartHeldComputerResponseObject1WhyNetwork2 | StartHeldComputerResponseObject1WhyNetwork3 | StartHeldComputerResponseObject1WhyNetwork4
     provider: str
     unmeasured: bool
     in_region: bool
@@ -5319,6 +5478,26 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     size: StartHeldComputerResponseObject1WhySize | None
     volumes: str | None
     ports: Literal["provider_token"] | None
+
+
+class StartHeldComputerResponseObject1WhyNetwork1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class StartHeldComputerResponseObject1WhyNetwork2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class StartHeldComputerResponseObject1WhyNetwork3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class StartHeldComputerResponseObject1WhyNetwork4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
@@ -5411,6 +5590,7 @@ class StartHeldComputerResponseObject1TriedItem(_StartHeldComputerResponseObject
 
 
 class StartHeldComputerResponseObject2(TypedDict):
+    network: StartHeldComputerResponseObject2Network1 | StartHeldComputerResponseObject2Network2 | StartHeldComputerResponseObject2Network3 | StartHeldComputerResponseObject2Network4
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -5422,6 +5602,26 @@ class StartHeldComputerResponseObject2(TypedDict):
     age_s: int | None
     gpu_seconds: int
     tried: list[StartHeldComputerResponseObject2TriedItem]
+
+
+class StartHeldComputerResponseObject2Network1(TypedDict):
+    mode: Literal["allow"]
+    managed_by: Literal["server"]
+    hosts: list[str]
+
+
+class StartHeldComputerResponseObject2Network2(TypedDict):
+    mode: Literal["none"]
+    managed_by: Literal["server"]
+
+
+class StartHeldComputerResponseObject2Network3(TypedDict):
+    mode: Literal["open"]
+    managed_by: Literal["server", "vendor"]
+
+
+class StartHeldComputerResponseObject2Network4(TypedDict):
+    mode: Literal["unknown"]
 
 
 class StartHeldComputerResponseObject2Image(TypedDict):

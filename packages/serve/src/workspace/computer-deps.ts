@@ -39,7 +39,8 @@ import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { claimNetwork } from "../computer-network.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -263,14 +264,7 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  if (vendorNetworkOnly(run.networks)) return "open";
-  if (kind === "browser" && boxAllow !== "none" && run.networks?.includes("open") && run.networks.includes("allow")) return set ? { allow: [...boxAllow] } : "open";
-  // A desktop's browser is a browser: under the default list it is "open" where its provider makes open (public internet
-  // only, through the egress proxy). The operator's or the launch's list and none apply to it as they are, below.
-  if (kind === "desktop" && !set && boxAllow !== "none" && run.networks?.includes("open")) return "open";
-  const allowed: ComputerSpec["network"] = boxAllow === "none" ? "none" : { allow: [...boxAllow] };
-  const form = allowed === "none" ? "none" : "allow";
-  return run.networks && !run.networks.includes(form) && run.networks.includes("none") ? "none" : allowed;
+  return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box
