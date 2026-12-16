@@ -57,12 +57,18 @@ export function spelledAcross(texts: readonly string[], needles: Needles): boole
   if (shown.length < 2) return false;
   const budget = { left: SPELL_STEPS };
   for (const { join, fields } of viewsOfTexts(shown, needles)) {
-    if (needles.plain.some((needle) => spells(needle, fields, budget))) return true;
-    if (join && needles.joined?.some((needle) => spells(needle, fields, budget))) return true;
+    const kinds = kindsOf(fields);
+    if (needles.plain.some((needle) => spells(needle, kinds, budget))) return true;
+    if (join && needles.joined?.some((needle) => spells(needle, kinds, budget))) return true;
     if (!needles.hexes.length && !needles.folds.length) continue;
     const lower = fields.map((pieces) => pieces.map(asciiLower));
-    if (needles.hexes.some((needle) => spells(needle, lower, budget))) return true;
-    if (needles.folds.length && needles.folds.some((needle) => spells(needle, lower.map((pieces) => pieces.map((piece) => piece.replace(FOLD_SEPARATORS, ""))), budget))) return true;
+    if (needles.hexes.length) {
+      const lowered = kindsOf(lower);
+      if (needles.hexes.some((needle) => spells(needle, lowered, budget))) return true;
+    }
+    if (!needles.folds.length) continue;
+    const folded = kindsOf(lower.map((pieces) => pieces.map((piece) => piece.replace(FOLD_SEPARATORS, ""))));
+    if (needles.folds.some((needle) => spells(needle, folded, budget))) return true;
   }
   return false;
 }
@@ -75,33 +81,40 @@ const FOLD_SEPARATORS = /[-_:.]+/g;
  *  Reached only by fields made of a needle's own pieces many times over. */
 const SPELL_STEPS = 50_000;
 
-/** Whether `needle` is the end of a piece of one field, then whole pieces of other fields, then the start of a piece of
- *  another, each field (`fields[i]`, the pieces any one of which may stand for it) used once, in any order. Each piece
- *  that starts a needle or follows one takes one of `budget`'s steps; with none left, it is spelled (SPELL_STEPS). */
-function spells(needle: string, fields: readonly (readonly string[])[], budget: { left: number }): boolean {
-  const n = needle.length;
-  if (n < 2) return false;
-  // Fields with the same pieces stand for one another: one kind, with how many fields of it are left, so a piece is
-  // tried once per kind where it can follow, however many fields hold it.
-  const kinds = new Map<string, { pieces: string[]; left: number }>();
+/** `fields` by kind: fields with the same pieces stand for one another, so a kind is one entry with how many fields
+ *  hold it (`counts`), and a piece is tried once per kind where it can follow, however many fields hold it. `byFirst`:
+ *  where each piece can follow, by the first character it starts with. Made once for a view's fields, for every needle. */
+type Kinds = { readonly pieces: readonly string[][]; readonly counts: Int32Array; readonly byFirst: ReadonlyMap<string, readonly { kind: number; piece: string }[]> };
+
+function kindsOf(fields: readonly (readonly string[])[]): Kinds {
+  const at = new Map<string, number>();
+  const pieces: string[][] = [];
+  const counts: number[] = [];
   for (const field of fields) {
-    const pieces = [...new Set(field)].sort();
-    const key = pieces.join("\u0000");
-    const kind = kinds.get(key);
-    if (kind) kind.left++;
-    else kinds.set(key, { pieces, left: 1 });
+    const distinct = field.length === 1 ? [field[0]!] : [...new Set(field)].sort();
+    const key = distinct.length === 1 ? `1${distinct[0]}` : `n${JSON.stringify(distinct)}`;
+    const kind = at.get(key);
+    if (kind !== undefined) counts[kind]!++;
+    else (at.set(key, pieces.length), pieces.push(distinct), counts.push(1));
   }
-  const all = [...kinds.values()];
-  const left = Int32Array.from(all, (kind) => kind.left);
-  // Where each piece can follow: by the first character it starts with.
   const byFirst = new Map<string, { kind: number; piece: string }[]>();
-  all.forEach(({ pieces }, kind) => {
-    for (const piece of pieces) {
-      const list = byFirst.get(piece[0]!) ?? [];
-      list.push({ kind, piece });
-      byFirst.set(piece[0]!, list);
+  pieces.forEach((list, kind) => {
+    for (const piece of list) {
+      const following = byFirst.get(piece[0]!) ?? [];
+      following.push({ kind, piece });
+      byFirst.set(piece[0]!, following);
     }
   });
+  return { pieces, counts: Int32Array.from(counts), byFirst };
+}
+
+/** Whether `needle` is the end of a piece of one field, then whole pieces of other fields, then the start of a piece of
+ *  another, each field (`kinds`, the pieces any one of which may stand for it) used once, in any order. Each piece
+ *  that starts a needle or follows one takes one of `budget`'s steps; with none left, it is spelled (SPELL_STEPS). */
+function spells(needle: string, { pieces: all, counts, byFirst }: Kinds, budget: { left: number }): boolean {
+  const n = needle.length;
+  if (n < 2) return false;
+  const left = counts.slice();
   // The pieces that follow from `start` to the needle's end, on a stack of its own: one frame a piece, as many as the
   // needle has characters. `took` is the kind a frame's piece came from, given back when the frame is done.
   const from = (start: number): boolean => {
@@ -128,7 +141,7 @@ function spells(needle: string, fields: readonly (readonly string[])[], budget: 
     return false;
   };
   for (let kind = 0; kind < all.length; kind++) {
-    for (const piece of all[kind]!.pieces) {
+    for (const piece of all[kind]!) {
       const last = piece[piece.length - 1]!;
       for (let at = needle.indexOf(last); at >= 0 && at < n - 1; at = needle.indexOf(last, at + 1)) {
         if (at + 1 > piece.length || !piece.endsWith(needle.slice(0, at + 1))) continue;
