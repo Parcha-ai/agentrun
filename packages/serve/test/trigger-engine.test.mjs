@@ -2259,7 +2259,14 @@ test("a reply received while its conversation's opener is starting its run is he
 
 test("a conversation whose opener failed with no run is none: a reply that may not open it is skipped, and a mention opens it again over the failed opener", async (t) => {
   let starts = 0;
-  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => { if (++starts === 1) throw new ApiError("not_found", "no agent a"); } });
+  // The mention's run start is held until the opener is read: its run's write clears the opener, so the read must come first.
+  const mentionStarting = held();
+  const mentionEntered = held();
+  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => {
+    if (++starts === 1) throw new ApiError("not_found", "no agent a");
+    mentionEntered.resolve();
+    await mentionStarting.promise;
+  } });
   const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C11:1.0", opens: true });
   const failed = await settledFiring(opener.firing.key);
   assert.deepEqual([failed.status, failed.runId], ["failed", null]);
@@ -2267,7 +2274,9 @@ test("a conversation whose opener failed with no run is none: a reply that may n
   const reply = await triggers.receive(hook.id, "msg_2", "Thanks", undefined, { key: "C11:1.0", opens: false });
   assert.deepEqual([reply.settled, reply.firing.status, reply.firing.reason], [true, "skipped", "no conversation"]);
   const mention = await triggers.receive(hook.id, "msg_3", "Try again", undefined, { key: "C11:1.0", opens: true });
+  await mentionEntered.promise;
   assert.equal((await store.triggers.conversation(hook.id, "C11:1.0")).opener, mention.firing.key, "the mention is its opener now");
+  mentionStarting.resolve();
   const started = await settledFiring(mention.firing.key);
   assert.deepEqual([started.status, started.runId, sent.length], ["started", "run-1", 0]);
   assert.deepEqual([(await store.triggers.conversation(hook.id, "C11:1.0")).runId, (await store.triggers.conversation(hook.id, "C11:1.0")).opener], ["run-1", null]);
