@@ -109,9 +109,11 @@ export function logUnpricedFal(run: string | undefined, route: "gateway" | "dire
 /** The endpoints, by their exact fal ids, whose billed units (fal's `billable_units`, x-fal-billable-units) are verified
  *  to count the units this server's bound for them counts, in fal's own unit at the rate it bills them: only then are an
  *  estimated job's units alone priced (estimatedUnitsUsd). An id is matched whole, never by prefix, alias or sibling path.
- *  Empty: no bound's unit basis is verified yet (a base-rate count is not a physical second, nor fal's token count
- *  necessarily the bound's 1,000-token units). */
-export const FAL_VERIFIED_UNITS: ReadonlySet<string> = new Set<string>();
+ *  These Seedance endpoints count 1,000-token units. */
+export const FAL_VERIFIED_UNITS: ReadonlySet<string> = new Set([
+  "bytedance/seedance-2.5/image-to-video",
+  "bytedance/seedance-2.5/reference-to-video",
+]);
 
 /** What an estimated job's units are priced within (Priced.estimated): `limitUsd`, the provider dollars it was reserved
  *  at (its hold); `unitLimit`, the most units of fal's own its bound counts, kept apart from those dollars (a smaller
@@ -1209,7 +1211,7 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
       // "auto", its default, leaves the length to the model: held at the longest it takes, an estimate (Held.estimated),
-      // booked at $0 absent a reported cost, as its output states no length. A named duration, 15 or 30 s too, is exact.
+      // priced from a reported cost or verified token units. A named duration, including the maximum, is exact.
       const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
       if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${shownJson(asked)}, not a whole number of seconds from 4 to ${longest}` };
@@ -1276,6 +1278,7 @@ const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
  *  model page, read 2026-12-10). */
 const SEEDANCE_20_MINI = { "480p": 0.007, "720p": 0.007 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
+const SEEDANCE_25_BASE = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0214, "4k": 0.0214 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 
 /** `usd` held in fal's unit at `base` USD each, rounded up to the millionth of a unit so the hold is never a hair under. */
@@ -2440,6 +2443,8 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["fast/text-to-video", "fast/image-to-video", "fast/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20, 15)] as const),
   ...["mini/text-to-video", "mini/image-to-video", "mini/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20_MINI, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
+  ["bytedance/seedance-2.5/image-to-video", seedance(SEEDANCE_25_BASE, 30)],
+  ["bytedance/seedance-2.5/reference-to-video", seedance(SEEDANCE_25_BASE, 30)],
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's

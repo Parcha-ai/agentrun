@@ -1,0 +1,79 @@
+// Only the two base paths use this rate. Resolve prices and rules locally.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { falMeter, falQuote } from "../dist/fal-price.js";
+
+const lengths = { ruleFor: async () => ({ why: "offline" }) };
+const base = "bytedance/seedance-2.5/";
+const quote = (path, input, unitPrice = 0.0214) =>
+  falQuote(base + path, input, { unit: "1000 tokens", unitPrice }, { lengths });
+const image = "https://v3b.fal.media/files/b/x/a.png";
+
+const metered = (path, input, unit_price = 0.0214) =>
+  falMeter({ lengths }).quote("run_model", { endpoint_id: base + path, input }, async (name, args) => {
+    assert.equal(name, "get_pricing");
+    assert.equal(args.endpoint_id, base + path);
+    return { structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit: "1000 tokens", unit_price, currency: "USD" }] } };
+  }, new AbortController().signal);
+
+const reported = (billable_units, result = {}) => ({
+  content: [{ type: "text", text: JSON.stringify({
+    request_id: "00000000-0000-4000-8000-0000000000d1", status: "completed", billable_units, result,
+  }) }],
+});
+
+for (const [path, input] of [
+  ["image-to-video", { prompt: "a fox", image_url: image }],
+  ["reference-to-video", { prompt: "a fox", image_urls: [image] }],
+]) {
+  test(path + " prices 1000-token units at the base rate", async () => {
+    const priced = await quote(path, { ...input, duration: 10 });
+    assert.equal(priced.unit, "1000 tokens", JSON.stringify(priced));
+    assert.equal(priced.units, 283.5);
+    assert.equal(priced.usd, 6.0669);
+    assert.doesNotMatch(priced.words, /^estimated:/);
+    const wrongUnit = await falQuote(base + path, input, { unit: "tokens", unitPrice: 0.0214 }, { lengths });
+    assert.ok("unpriceable" in wrongUnit);
+  });
+
+  test(path + " leaves an automatic length estimated at 30 seconds", async () => {
+    const named = await quote(path, { ...input, duration: 30 });
+    assert.equal(named.usd, 18.2007);
+    for (const auto of [input, { ...input, duration: "auto" }]) {
+      const held = await quote(path, auto);
+      assert.match(held.words, /^estimated:/);
+      assert.equal(held.usd, named.usd);
+      assert.equal(held.units, 850.5);
+    }
+  });
+
+  test(path + " books reported units in thousands of tokens, rounded once", async () => {
+    const q = await metered(path, input);
+    // 87.086 × 0.0214 = 1.8636404 provider dollars, before rounding to micro-dollars.
+    assert.equal(q.chargeOf(reported(87.086)), 1.86364);
+    assert.equal(q.chargeOf(reported(216.9)), 4.64166);
+    assert.equal(q.chargeOf(reported(260.1)), 5.56614);
+    assert.equal(q.chargeOf(reported(850.5)), q.holdUsd);
+    assert.equal(q.chargeOf(reported(850.501)), null);
+    assert.equal(q.chargeOf(reported(undefined, { video: { duration: 5 } })), null);
+    assert.equal(q.chargeOf(reported(87.086, { usage: { cost: 0 } })), 0);
+    const live = await metered(path, input, 0.03);
+    assert.equal(live.chargeOf(reported(87.086)), 2.61258);
+  });
+
+  test(path + " keeps the regional and flash rates separate", async () => {
+    const hd = await quote(path, { ...input, resolution: "1080p", duration: 10 });
+    assert.equal(hd.usd, 13.650525);
+    const us = await quote("us/" + path, { ...input, resolution: "1080p", duration: 10 });
+    assert.equal(us.usd, 14.926275);
+    const flash = await quote("flash/" + path, { ...input, duration: 10 }, 0.014);
+    assert.equal(flash.usd, 3.969);
+  });
+}
+
+test("a sibling and a suffix do not inherit the base rate", async () => {
+  for (const path of ["text-to-video", "image-to-video/unknown", "reference-to-video/unknown"]) {
+    const other = await quote(path, { prompt: "a fox", duration: 10 });
+    assert.ok("unpriceable" in other, JSON.stringify(other));
+  }
+});
