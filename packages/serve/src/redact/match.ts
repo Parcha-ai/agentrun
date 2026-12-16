@@ -2537,6 +2537,42 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
   }
 }
 
+/** The views holds reads a text through, of each of `texts`: for each view (VIEWS) holds would read of their text
+ *  together (its `when`, of their families together), each text's readings in it (a join's, and main's reading of it
+ *  where that pairs its quotes otherwise, as holds reads them; textOf first, as holds reads it, and as a terminal shows
+ *  it where a terminal control is in it), each cut at each SEPARATOR: `fields[i]`, the pieces of `texts[i]`, any one of
+ *  which may stand for it. `join`: the view reads a join, where the `joined` needles are read too. So a caller can read
+ *  a held value whose pieces stand in several of the texts in each view holds reads one text in (mcp-wire.ts echoedIn). */
+export function viewsOfTexts(texts: readonly string[], needles: Needles): { index: number; join: boolean; fields: string[][] }[] {
+  if (!texts.length) return [];
+  const sources = texts.map((text) => (text.includes(SEPARATOR) ? text.replaceAll(SEPARATOR, "\u0000") : text));
+  const families = sources.map((text) => familiesOf(text, needles));
+  const has = Object.fromEntries((Object.keys(families[0]!) as (keyof Families)[]).map((key) => [key, families.some((one) => one[key])])) as Families;
+  // Each text's joins, built once whatever views read them, as holds builds them once per text.
+  const joins = sources.map(() => new Map<string, Join>());
+  const joinFor = (at: number, kind: JoinKind, main = false): Join => {
+    const key = main ? `${kind} main` : kind;
+    let join = joins[at]!.get(key);
+    if (!join) joins[at]!.set(key, (join = kind === "both" ? bothOf(joinFor(at, "quoted", main), joinFor(at, "again", main)) : joinOf(sources[at]!, kind, undefined, main)));
+    return join;
+  };
+  const out: { index: number; join: boolean; fields: string[][] }[] = [];
+  VIEWS.forEach((spec, index) => {
+    if (!spec.when(has)) return;
+    const fields = sources.map((text, at) => {
+      const reads = !spec.join ? [text] : [joinFor(at, spec.join).text, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join]).filter((kind) => joinFor(at, kind).differs & PAIRS).map((kind) => joinFor(at, kind, true).text)];
+      const pieces = new Set<string>();
+      for (const read of reads) {
+        const shown = textOf(read, spec, spec.join !== undefined);
+        for (const view of shown !== undefined ? [shown] : readingsOf(read, spec, undefined, spec.join !== undefined).map((one) => one.text)) for (const piece of view.split(SEPARATOR)) if (piece.length > 0) pieces.add(piece);
+      }
+      return [...pieces];
+    });
+    out.push({ index, join: spec.join !== undefined, fields });
+  });
+  return out;
+}
+
 /** planCut's first step: every form, hex, folded identifier and shape of `text` as it came, and `held`, merged. */
 export function cutSpans(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = []): Span[] {
   const lower = lowered(text);

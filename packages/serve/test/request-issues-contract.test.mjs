@@ -304,6 +304,40 @@ test("previewing a version does not read the clock or allocate a revision id", a
   }
 });
 
+test("a bare edit refused for its version also hears about its name, and both repairs pass together", async (t) => {
+  const { send } = await fixture(t);
+  let etag = (await send("POST", "/agents", agent("bare"))).headers.etag;
+  const put = (body) => send("PUT", "/agents/bare/definition", body, { "if-match": etag });
+  const version = (current, sent) => ({
+    field: "definition.version", reason: sent === undefined ? "missing" : "not_an_option",
+    message: `definition.version must be greater than the current one, ${current}`,
+    fix: `Send a version past ${current}, such as ${current + 1}.`, example: current + 1,
+  });
+  const name = (reason) => ({ field: "definition.name", reason, message: 'definition.name is not a non-empty string, e.g. "bare"', example: "bare" });
+  // Without a version, and with one the agent is already past: the fast path's refusal now carries the name's too.
+  for (const [sentName, reason, sentVersion] of [["", "too_short", undefined], [5, "wrong_type", undefined], [5, "wrong_type", 1]]) {
+    const current = (await send("GET", "/agents/bare")).json.revisions;
+    const body = { instructions: `Bare ${current}.`, tools: [], name: sentName, ...(sentVersion === undefined ? {} : { version: sentVersion }) };
+    const [v, n] = invalid(await put(body), [version(current, sentVersion), name(reason)]);
+    const replay = await put({ ...body, version: v.example, name: n.example });
+    assert.deepEqual([replay.status, replay.json.definition?.version], [200, current + 1], replay.text);
+    etag = replay.headers.etag;
+  }
+  // A rename is told in the same reply: the name cannot take another value here.
+  const current = (await send("GET", "/agents/bare")).json.revisions;
+  const [v] = invalid(await put({ instructions: "Renamed.", tools: [], name: "Renamed" }), [version(current), {
+    field: "definition.name", reason: "not_allowed",
+    message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name.",
+  }]);
+  const replay = await put({ instructions: "Renamed.", tools: [], version: v.example });
+  assert.deepEqual([replay.status, replay.json.definition?.version], [200, current + 1], replay.text);
+  etag = replay.headers.etag;
+  // A valid name, kept or left out, adds nothing to the version's refusal.
+  for (const kept of [{ name: "bare" }, {}]) {
+    invalid(await put({ instructions: "Kept.", tools: [], ...kept }), [version(current + 1)]);
+  }
+});
+
 test("a version repair also reports an attempted rename, and a broken definition gets no guess", async (t) => {
   const { send } = await fixture(t);
   await send("POST", "/agents", agent("saved"));
