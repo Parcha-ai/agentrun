@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 const { lineWriter, runnerLine } = await import("../dist/line-out.js");
@@ -155,4 +156,40 @@ test("a runner's log line is written in the runner's name at info, and the run i
     ["agentrun-serve runner: run r1 wrote: at=2026-12-16T00:00:00.000Z event=step run=other step=x ms=1", "info", "r1"],
     ["agentrun-serve runner: a sweep failed", "info", undefined],
   ]);
+});
+
+test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwritten, and has room again once it drains; a file always has room", { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "err-room-"));
+  try {
+    const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
+    const script = `
+      const { errLine, errRoom, LINE_QUEUE_BYTES } = await import(${JSON.stringify(lineOut)});
+      const line = "x".repeat(64 * 1024);
+      // Until the stream holds the bound unwritten (the kernel's buffer takes some first); a file's lines never reach it.
+      for (let n = 0; n < 256 && process.stderr.writableLength < LINE_QUEUE_BYTES; n++) errLine(line, null);
+      const waits = errRoom();
+      process.stdout.write(waits ? "waits\\n" : "now\\n");
+      if (waits) { await waits; process.stdout.write("drained\\n"); }
+    `;
+    // A pipe nobody reads yet: once its reader reads, the lines drain.
+    const piped = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    piped.stdout.on("data", (chunk) => {
+      out += chunk;
+      if (out.includes("waits") || out.includes("now")) piped.stderr.resume();
+    });
+    const code = await new Promise((resolve) => piped.on("close", resolve));
+    assert.equal(code, 0);
+    assert.equal(out, "waits\ndrained\n");
+    // A file: its queue drops and counts what does not fit, and never waits.
+    const fd = openSync(join(dir, "err"), "w");
+    const filed = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", fd] });
+    closeSync(fd);
+    let fileOut = "";
+    filed.stdout.on("data", (chunk) => (fileOut += chunk));
+    assert.equal(await new Promise((resolve) => filed.on("close", resolve)), 0);
+    assert.equal(fileOut, "now\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

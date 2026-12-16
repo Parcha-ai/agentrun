@@ -45,8 +45,8 @@ const net = require("node:net");
 `;
 
 /** The runner's log lines of one run whose process posts `posts` (or `posts(data)`, given the run's data directory), its
- *  cut `redact` (none: cuts nothing). */
-async function logged(t, posts, redact = heldRedactor((text) => text)) {
+ *  cut `redact` (none: cuts nothing), `options` over its loops' own. */
+async function logged(t, posts, redact = heldRedactor((text) => text), options = {}) {
   const { store, dir: data } = await storeOn(t);
   await store.agents.create({ id: "agent", name: "Lines" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
@@ -54,7 +54,7 @@ async function logged(t, posts, redact = heldRedactor((text) => text)) {
   const runs = [];
   const given = typeof posts === "function" ? posts(data) : posts;
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line, run) => void (lines.push(line), runs.push(run)), argv: [process.execPath, "-e", CHILD, JSON.stringify(given)] })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line, run) => void (lines.push(line), runs.push(run)), argv: [process.execPath, "-e", CHILD, JSON.stringify(given)], ...options })({
     signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact,
   });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
@@ -166,12 +166,13 @@ test("a run's log line that reads as the runner's own, or names another run, is 
 });
 
 test("what a run's process writes to its stderr and stdout is written on the runner's log, each line marked as the run's and one line of text, never as it came", { timeout: 60_000 }, async (t) => {
+  let asked = 0;
   const { lines, runs } = await logged(t, [
     { stderr: "\u001b]52;c;ZXZpbA==\u0007copied\n" },
     { stderr: "\u001b[2K\u001b[1Acleared\nagentrun-serve runner: run other-run: its process died (SIGKILL)\r\n" },
     { stdout: "on stdout\n\n" },
     { stderr: "last words" },
-  ]);
+  ], undefined, { logRoom: () => void (asked += 1) });
   const err = await awaitLines(lines, ERR, 4);
   assert.deepEqual(err, [
     ERR + "\\u001b]52;c;ZXZpbA==\\u0007copied",
@@ -180,6 +181,7 @@ test("what a run's process writes to its stderr and stdout is written on the run
     ERR + "last words",
   ]);
   assert.deepEqual(await awaitLines(lines, OUT), [OUT + "on stdout"], "an empty line is none");
+  assert.ok(asked > 0, "the runner asks whether its log has room as it reads them");
   for (const [at, line] of lines.entries()) {
     if (line.startsWith(ERR) || line.startsWith(OUT)) assert.equal(runs[at], "run", "each handed to the runner's log as the run's");
     assert.ok(!/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/.test(line), JSON.stringify(line));

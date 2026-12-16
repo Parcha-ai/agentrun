@@ -2,7 +2,8 @@
 // runner reads both as lines (run-child-host.ts childLoop) and writes each on its own log as the run's, as it writes a log
 // line the process posts. A line is read up to OUTPUT_HEAD_CHARS characters, wider than the head a runner's log shows
 // (redact.ts headCut) and the reach of its cut, so a cut finds a held value in it as it would in the whole line; the rest
-// of a longer line is counted, never kept.
+// of a longer line is counted, never kept. While the runner's log can take no more (`room`: line-out.ts errRoom, a pipe
+// whose reader is slow), the reading pauses: the process's own writes then wait on its pipe, never in the runner.
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 
@@ -10,9 +11,10 @@ import { StringDecoder } from "node:string_decoder";
 export const OUTPUT_HEAD_CHARS = 65_536;
 
 /** Each line `stream` writes (a break: \n; a last line with none, at its end) to `each`, as its head (OUTPUT_HEAD_CHARS at
- *  most) and the line's size in UTF-8 bytes. Resolves once the stream ends, closes or fails; never throws. No stream (a
- *  process that never started): resolves now. */
-export function eachOutputLine(stream: Readable | null | undefined, each: (head: string, bytes: number) => void): Promise<void> {
+ *  most) and the line's size in UTF-8 bytes. After each chunk, `room` (undefined: there is room) says whether `each`'s
+ *  writer can take more: while its promise is pending, the stream is paused. Resolves once the stream ends, closes or
+ *  fails; never throws. No stream (a process that never started): resolves now. */
+export function eachOutputLine(stream: Readable | null | undefined, each: (head: string, bytes: number) => void, room: () => Promise<void> | undefined = () => undefined): Promise<void> {
   if (!stream) return Promise.resolve();
   const decoder = new StringDecoder("utf8");
   let head = "";
@@ -51,6 +53,11 @@ export function eachOutputLine(stream: Readable | null | undefined, each: (head:
         from = at + 1;
       }
       if (from < text.length) take(text.slice(from));
+      const waits = room();
+      if (waits) {
+        stream.pause();
+        void waits.then(() => stream.resume());
+      }
     });
     stream.once("end", end);
     stream.once("close", end);

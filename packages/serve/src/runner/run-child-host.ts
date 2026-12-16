@@ -107,6 +107,7 @@ import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type S
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
+import { errRoom } from "../line-out.js";
 import { eachOutputLine } from "./output-lines.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
 import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
@@ -1568,6 +1569,9 @@ export interface ChildLoopsOptions {
   /** The runner's log: `run`, the run a line is the words of (its process posted it, or wrote it to its stdout or stderr),
    *  so its log record is that run's whatever the line says (otel/logs.ts logRecordOf). */
   readonly log: (line: string, run?: string) => void;
+  /** Whether `log` can take more lines (line-out.ts errRoom, its default: stderr's): while its promise is pending, the
+   *  runner stops reading a run's stdout and stderr, so their lines wait in the run's pipes, never in the runner. */
+  readonly logRoom?: () => Promise<void> | undefined;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
   /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
@@ -2317,7 +2321,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // What it writes to its stdout and stderr is the run's: each line on the runner's log as a line it posted is,
           // never written to the runner's own streams as it came.
           for (const [stream, how] of [[child.stdout, " on stdout"], [child.stderr, " on stderr"]] as const) {
-            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined));
+            void eachOutputLine(stream, (head, bytes) => wrote(claim.runId, how, head, bytes > Buffer.byteLength(head) ? bytes : undefined), options.logRoom ?? (() => errRoom()));
           }
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no

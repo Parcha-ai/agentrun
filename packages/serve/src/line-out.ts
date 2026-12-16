@@ -9,7 +9,9 @@
 // its own bound (flushLines).
 //
 // A terminal or a pipe keeps Node's own stream, looked up at each line (console.log, console.error): a pipe's writes
-// are already asynchronous, and a test in this process that reads console or the stream sees every line as before.
+// are already asynchronous, and a test in this process that reads console or the stream sees every line as before. A
+// pipe's writes wait in its stream while its reader is slow: a writer that can wait (a run's output, read by its runner:
+// runner/output-lines.ts) asks errRoom first, and waits while LINE_QUEUE_BYTES of them are unwritten.
 //
 // With OTLP logs on (otel/logs-on.ts: an OTLP endpoint is set), each line is also a log record at the level its caller
 // says (LineLevel; a line its caller says is no log record, the runner's gauge, is not one), handed to otel/logs.ts,
@@ -213,6 +215,21 @@ export function errLine(line: string, level: LineLevel | null = "info", run?: st
   if (writer) writer.line(line);
   else console.error(line);
   if (level) ship(line, level, run);
+}
+
+/** Undefined when stderr can take more lines now; else a promise that resolves once it can: stderr is a pipe or a
+ *  terminal (Node's stream, no file's queue) with LINE_QUEUE_BYTES or more of its lines unwritten, and it resolves when
+ *  the stream drains or ends. A file's lines never wait: its queue drops and counts what does not fit (lineWriter). */
+export function errRoom(stream: NodeJS.WriteStream = process.stderr): Promise<void> | undefined {
+  if (stream === process.stderr && writerFor(2)) return undefined;
+  if (stream.writableLength < LINE_QUEUE_BYTES || stream.destroyed) return undefined;
+  return new Promise((resolve) => {
+    const done = () => {
+      for (const event of ["drain", "close", "error"]) stream.off(event, done);
+      resolve();
+    };
+    for (const event of ["drain", "close", "error"]) stream.once(event, done);
+  });
 }
 
 /** A line of the runner's log (`agentrun-serve runner: <line>`) on stderr, a log record at info, as errLine writes it
