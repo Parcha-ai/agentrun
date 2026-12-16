@@ -92,6 +92,7 @@ test('echoes is the exact words alone: never a near match, never text that merel
   assert.equal(echoes(`${TOO_LONG}.`, TOO_LONG), false);
   assert.equal(echoes(`The CLI said: ${TOO_LONG}`, TOO_LONG), false);
   assert.equal(echoes(` ${TOO_LONG}`, TOO_LONG), false);
+  assert.equal(echoes('Prompt is too', TOO_LONG), false, 'the start of the words is not the words');
   assert.equal(echoes('', ''), false);
   assert.equal(echoes(TOO_LONG, undefined), false);
 });

@@ -246,8 +246,9 @@ export class TranscriptBuilder {
     this.sayUnstreamed(id, text);
   }
 
-  /** The held answers the CLI made itself, said as any other answer, in order. */
-  private sayHeld(): void {
+  /** The held answers the CLI made itself, said as any other answer, in order. A turn cut before its result (a stop, a
+   *  close, the CLI exiting mid-turn) says them too: no result came to drop an echo for. */
+  sayHeld(): void {
     const held = this.held;
     this.held = [];
     for (const one of held) this.say(one.id, one.text);
