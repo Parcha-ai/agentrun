@@ -1027,7 +1027,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
   // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
   // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  // An inline media program uses its run key for fal only. No text model is pinned or called.
+  const noModel = heldRefusal ?? (launch.mediaProgram && !launch.model ? "A media program cannot call a text model." : undefined);
+  const route = noModel !== undefined ? heldRefusedRoute(heldModelOf(body.model), noModel) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
   mark("child.route", at);
   at = stepNow();
@@ -1231,8 +1233,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const life = hostLifecycle();
   // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
-  // holds the time. The release that deletes them comes after the end.
-  registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log });
+  // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
+  // release that deletes them comes after the end.
+  registerComputerRelease(life.register, computer, { runId: claim.runId, log });
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
   if (mcp) life.register.beforeRelease(() => mcp.settleOpen());
