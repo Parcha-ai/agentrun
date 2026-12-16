@@ -23,7 +23,7 @@ const refuse = { verdict: "refuse", text: refusal, reason_class: "sample" };
 const who = { agentId: "agent-a", labels: { batch: "blue" } };
 
 // The run owns the result check. Tool environments can be copies of the claim's environment.
-async function claimed(mode, check, threshold = "0.99") {
+async function claimed(mode, check, threshold = "0.99", resultMode = mode === "warn" ? "shadow" : mode) {
   const plane = { web_fetch: "kernel" };
   const env = await claimSecrets({
     env: {}, store: {}, webResult: check ? { ...who, check } : undefined,
@@ -36,6 +36,7 @@ async function claimed(mode, check, threshold = "0.99") {
     TYPESAFE_API_KEY: CANARY,
     [TOOL_PLANE_ENV]: JSON.stringify(plane),
     AGENTRUN_PAGE_GUARD: mode,
+    AGENTRUN_WEB_RESULT_GUARD: resultMode,
     AGENTRUN_PAGE_GUARD_THRESHOLD: threshold,
     AGENTRUN_RESULT_GUARD: mode === "gate" ? "off" : "gate",
   };
@@ -57,7 +58,53 @@ function recording(t) {
   return () => lines.filter(line => line.includes("result_guard"));
 }
 
+const modes = ["off", "shadow", "gate"];
+test("web result moderation defaults to shadow, validates its own setting and reaches the runner", async () => {
+  const { webResultGuardFrom } = await import("../dist/env-switch.js");
+  const { runEnv } = await import("../dist/runner/run-env.js");
+  assert.equal(webResultGuardFrom({ AGENTRUN_PAGE_GUARD: "gate", AGENTRUN_RESULT_GUARD: "off" }), "shadow");
+  for (const mode of modes) {
+    const env = runEnv({ AGENTRUN_WEB_RESULT_GUARD: " " + mode + " " });
+    assert.equal(webResultGuardFrom(env), mode);
+  }
+  assert.throws(() => webResultGuardFrom({ AGENTRUN_WEB_RESULT_GUARD: "warn" }), /AGENTRUN_WEB_RESULT_GUARD/);
+});
+
 for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPage]]) {
+  for (const pageMode of modes) for (const resultMode of modes) {
+    for (const [source, threshold, answer] of [["page", "0.75", allow], ["host", "0.99", refuse]]) {
+      test(`${tool} independent modes page=${pageMode} web=${resultMode} with ${source} refusal`, async t => {
+        const logs = recording(t);
+        let calls = 0;
+        const env = await claimed(pageMode, async () => { calls++; return answer; }, threshold, resultMode);
+        const reply = await read(env);
+        const pageHeld = source === "page" && pageMode === "gate";
+        const hostHeld = source === "host" && resultMode === "gate";
+        assert.equal(Boolean(reply.page.withheld), pageHeld || hostHeld);
+        if (hostHeld) assert.equal(reply.message, refusal);
+        else if (pageHeld) assert.doesNotMatch(reply.message, /Plain notes|RESULT-LINE-A/);
+        else assert.match(reply.message, /Plain notes/);
+        await tick();
+        const asked = !pageHeld && resultMode !== "off";
+        assert.equal(calls, Number(asked));
+        assert.equal(logs().length, calls);
+        if (asked) {
+          const { attributes } = logRecordOf(logs()[0], "info");
+          assert.equal(attributes["agentrun.mode"], resultMode);
+          assert.equal(attributes["agentrun.action"], source === "page" ? "deliver" : hostHeld ? "withhold" : "would_withhold");
+        }
+      });
+    }
+  }
+
+  test(`${tool} unjudged page still receives a definitive host refusal`, async () => {
+    const env = await claimed("gate", async () => refuse);
+    delete env.TYPESAFE_API_KEY;
+    const reply = await read(env);
+    assert.equal(reply.message, refusal);
+    assert.ok(!reply.page.retryable);
+  });
+
   test(`${tool} gate returns only the host's result line and the claim supplies identity`, async t => {
     const logs = recording(t);
     const calls = [];
@@ -118,13 +165,13 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     assert.deepEqual(pages, []);
   });
 
-  test(`${tool} gate skips the host when the page judge is unavailable`, async () => {
+  test(`${tool} gate retries an unjudged page after the host allows`, async () => {
     let calls = 0;
     const env = await claimed("gate", async () => { calls++; return allow; });
     delete env.TYPESAFE_API_KEY;
     const reply = await read(env);
     assert.equal(reply.page.retryable, true);
-    assert.equal(calls, 0);
+    assert.equal(calls, 1);
   });
 
   test(`${tool} keeps the existing page refusal when the page judge withholds`, async () => {
@@ -162,7 +209,7 @@ for (const [tool, read, args] of [
         assert.equal(logs().length, 1);
         const { attributes } = logRecordOf(logs()[0], "info");
         assert.equal(attributes["agentrun.tool"], tool);
-        assert.equal(attributes["agentrun.mode"], mode);
+        assert.equal(attributes["agentrun.mode"], "shadow");
         assert.equal(attributes["agentrun.harm"], answer.verdict);
         assert.equal(attributes["agentrun.action"], action);
         assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A/);
@@ -359,6 +406,20 @@ test("browser result moderation checks the same complete windows and withholds a
   assert.equal(reply.message, refusal);
   assert.deepEqual(parts, ["a".repeat(15999), "🌱end"]);
   assert.deepEqual(parts, pages.map(p => p.text));
+});
+
+test("only an active browser gate limits delivery to the checked prefix", async () => {
+  const page = { text: "a".repeat(64001) };
+  const read = async check => browserPage(await claimed("off", check, "0.99", "gate"), page);
+  assert.equal((await read()).page.limit, undefined);
+  assert.equal((await read(async () => allow)).page.limit, 64000);
+});
+
+test("browser run checks the result even when page scoring records only the length", async () => {
+  const env = await claimed("shadow", async () => refuse, "0.99", "gate");
+  pages.length = 0;
+  assert.equal((await browserPage(env, { form: "run" })).message, refusal);
+  assert.deepEqual(pages, []);
 });
 
 test("browser checks keep the tool name, omit URL extras and stop at the delivery limit", async () => {

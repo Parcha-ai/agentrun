@@ -223,11 +223,14 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
   character count. A failed check logs an error code. In gate mode the page is withheld with `retryable: true`.
   In shadow and warn modes the page stays readable. The next read can check the cached page again.
+- `resultGuard` controls the optional host `checkResult` independently. It defaults to `"shadow"`.
+  Use `"gate"` to withhold refused reads or `"off"` to skip the host check. An absent host check leaves
+  delivery unchanged.
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
 redacted title and requested content together as `text`, or the redacted snapshot or script result.
-Use `form: "run"` for text or serialized JSON returned by browser code. Only gate checks script results.
-Shadow and warn fence the full result and log only its form, character count and `count=1`.
+Use `form: "run"` for text or serialized JSON returned by browser code. Only page gate scores script results.
+Page shadow and warn log only the form, character count and `count=1`. The host check applies independently.
 The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
 check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
 only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to

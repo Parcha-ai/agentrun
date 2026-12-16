@@ -620,7 +620,20 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "unavailable" });
   const starts = logs.filter(line => line.includes("event=result_guard_config "));
   assert.equal(starts.length, 1);
-  assert.match(starts[0], /injection=unavailable .*level=warn/);
+  assert.match(starts[0], /harm=yes injection=no/);
+  assert.doesNotMatch(starts[0], /level=warn/);
+  assert.ok(!logs.some(line => line.includes("event=result_guard_no_judges ")));
+});
+
+test("an MCP gate requested without any active judges warns once and stays off without a hook", async t => {
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
+  const logs = [];
+  const { api } = await serve(t, { runner: false, log: line => logs.push(line) });
+  assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "off", injection: "off" });
+  assert.match(logs.find(line => line.includes("event=result_guard_config ")), /mode=off harm=no injection=no/);
+  const warnings = logs.filter(line => line.includes("event=result_guard_no_judges "));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /mode=gate .*level=warn/);
 });
 
 test("the runner uses the direct operator judge on a host-allowed MCP result", { timeout: 90_000 }, async t => {
@@ -632,13 +645,15 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
     AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "0", TYPESAFE_API_KEY: CANARY,
   });
   const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
-  const { api } = await serve(t, { faux: FAUX_MCP, fauxJev: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname, harnesses: true, launchHook: { url: hook.url, secret: mintSecret() } });
+  const logs = [];
+  const { api } = await serve(t, { log: line => logs.push(line), faux: FAUX_MCP, fauxJev: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname, harnesses: true, launchHook: { url: hook.url, secret: mintSecret() } });
   await addFake(t, api);
   assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
   const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
   const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   checkLocal();
   assert.equal(last.status, "completed");
+  assert.match(logs.find(line => line.includes("event=result_guard_config ")), /mode=gate harm=yes injection=yes/);
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "direct" });
   assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: this tool result was withheld by result moderation mcp:fake/add");
 });
@@ -685,7 +700,7 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
 });
 
-test("shadow startup warns when the MCP result judge is unavailable", async t => {
+test("shadow startup reports the configured MCP judge without warning", async t => {
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   withEnv(t, { AGENTRUN_RESULT_GUARD: "shadow", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
@@ -694,5 +709,6 @@ test("shadow startup warns when the MCP result judge is unavailable", async t =>
   await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() }, log: line => logs.push(line) });
   const starts = logs.filter(line => line.includes("event=result_guard_config "));
   assert.equal(starts.length, 1);
-  assert.match(starts[0], /mode=shadow injection=unavailable .*level=warn/);
+  assert.match(starts[0], /mode=shadow harm=yes injection=no/);
+  assert.doesNotMatch(starts[0], /level=warn/);
 });

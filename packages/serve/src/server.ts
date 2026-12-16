@@ -5397,9 +5397,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
-    ...caps.result_guard, hook: options.launchHook ? "configured" : "absent",
-    ...(caps.result_guard.injection === "unavailable" ? { level: "warn" } : {}),
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    hook: options.launchHook ? "configured" : "absent",
   });
+  if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {
+    attachLog("result_guard_no_judges", { mode: "gate", hook: "absent", level: "warn" });
+  }
   // The tool keys the server is started with, each checked once against its provider, in the background, once it
   // listens: a start that fails sends no check, and the start never waits on one. Capabilities are made again as each
   // answers (a refused one leaves its tools unavailable); close() aborts one still waiting. It never rejects.

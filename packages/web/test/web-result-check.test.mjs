@@ -36,12 +36,48 @@ async function read(web, tool) {
 }
 
 for (const tool of ["web_fetch", "browser_read"]) {
-  for (const mode of ["gate", "shadow", "warn"]) {
-    test(`${tool} in ${mode} handles a rejected result check without leaking its error`, async t => {
+  test(`${tool} defaults to shadow for result moderation even with a page gate`, async () => {
+    const web = fakeWeb({
+      judge: { decider: decider(), pageGuard: "gate", checkResult: async () => ({ withheld: "LINE-A" }) },
+      send: { parallel: pagesOf(text) },
+    });
+    assert.match((await read(web, tool)).message, /PAGE-A/);
+  });
+
+  test(`${tool} leaves a disabled result check idle even with a page gate`, async () => {
+    let calls = 0;
+    const web = fakeWeb({
+      judge: { decider: decider(), pageGuard: "gate", resultGuard: "off", checkResult: async () => { calls++; } },
+      send: { parallel: pagesOf(text) },
+    });
+    assert.match((await read(web, tool)).message, /PAGE-A/);
+    assert.equal(calls, 0);
+  });
+
+  test(`${tool} never delivers a stopped result check when only result moderation gates`, async () => {
+    const stop = new AbortController();
+    const web = fakeWeb({
+      judge: { decider: decider(), pageGuard: "off", resultGuard: "gate", async checkResult() { queueMicrotask(() => stop.abort()); } },
+      send: { parallel: pagesOf(text) },
+    });
+    const signal = stop.signal;
+    if (tool === "web_fetch") {
+      const { answer } = await web.fetch(PUBLIC, { signal });
+      assert.equal(answer.retryable, true);
+      assert.doesNotMatch(webFetchText(answer), /PAGE-A/);
+    } else {
+      const reply = await web.guardRead(page, signal);
+      assert.equal(reply.retryable, true);
+      assert.ok(reply.withheld);
+    }
+  });
+
+  for (const [pageGuard, mode] of [["off", "gate"], ["gate", "shadow"], ["warn", "shadow"]]) {
+    test(`${tool} with page ${pageGuard} and result ${mode} handles a rejected result check without leaking its error`, async t => {
       watchRejections(t);
       const events = [];
       const make = checkResult => fakeWeb({
-        judge: { decider: decider(), pageGuard: mode, checkResult },
+        judge: { decider: decider(), pageGuard, resultGuard: mode, checkResult },
         send: { parallel: pagesOf(text) },
         log(event, fields) { if (event === "result_guard") events.push(fields); },
       });
@@ -81,7 +117,7 @@ test("a logging failure cannot release a gated page or interrupt shadow delivery
   watchRejections(t);
   for (const pageGuard of ["gate", "shadow"]) {
     const web = fakeWeb({
-      judge: { decider: decider(), pageGuard, checkResult() { throw new Error("CHECK-A"); } },
+      judge: { decider: decider(), pageGuard, resultGuard: pageGuard, checkResult() { throw new Error("CHECK-A"); } },
       log(event) { if (event === "result_guard") throw new Error("LOG-A"); },
     });
     const reply = await web.guardRead(page);

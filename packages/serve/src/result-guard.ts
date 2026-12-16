@@ -21,7 +21,7 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode | "warn"; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
   decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
@@ -91,15 +91,13 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   }
   const page = await pageCheck;
   const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
-  const injection = !deps.decider && ask.surface === "web" ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
+  const injection = !deps.decider ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
   const reason = answer?.reason_class;
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
   const details = { sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
-  } else if (ask.surface === "mcp" && !deps.decider) {
-    result = { ...details, action: "withhold", retryable: false, text: `result moderation is not set up on this server ${oneLine(ask.tool)}` };
   } else if (page?.withheld && injection !== "unjudged") {
     result = { ...details, action: "withhold", text: notice(ask) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
@@ -135,11 +133,15 @@ function skipped(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): R
 
 let shadowChecks = 0;
 
-/** Shadow returns the original text immediately. Gate delivers only the prefix that both checks saw. */
+/** Shadow returns the original text immediately. Gate delivers only the prefix that the configured checks saw. */
 export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): Promise<ResultGuardOutcome> {
   const started = Date.now();
   const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
-  if (deps.mode === "off" || (!deps.check && !deps.decider)) return pass;
+  if (deps.mode === "off") return pass;
+  if (!deps.check && !deps.decider) {
+    record(ask, deps, pass, started);
+    return pass;
+  }
   if (deps.mode === "gate") return moderate(ask, deps, started);
   if (shadowChecks >= RESULT_SLOTS) return skipped(ask, deps, started);
   shadowChecks++;
