@@ -28,6 +28,8 @@ func run(t *testing.T, ins []insn, auditArch, nr uint32, args ...uint64) uint32 
 		switch in.Code {
 		case bpfLdAbs:
 			acc = binary.LittleEndian.Uint32(data[in.K:])
+		case bpfAndK:
+			acc &= in.K
 		case bpfJeq, bpfJgt, bpfJge, bpfJset:
 			var taken bool
 			switch in.Code {

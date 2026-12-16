@@ -9,7 +9,7 @@
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
 //	agentrun-jail pane --parent PID [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
-//	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
+//	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
 // folders and reaches its own services, then stays as the pane's reaper: it starts PROGRAM as its child, in a Landlock
@@ -58,9 +58,8 @@
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 //
-// With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no file rule and no
-// signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
-// gate refuses where it can't hold that.
+// With --network-only (pane_network.go): no signal tier or read limit. Only the code-mode profile
+// keeps its --write paths, so /dev/zero stays read-only. TCP to its --connect ports on loopback alone.
 package main
 
 import (
@@ -87,10 +86,11 @@ type panePolicy struct {
 	keepFds []int
 	cpu     uint64
 	memory  uint64
+	data    uint64
 	files   uint64
 	threads uint64
 	fsize   uint64
-	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
+	// networkOnly: no signal tier or read limit (--network-only).
 	networkOnly bool
 	// listens: how many listening sockets the jail makes for a pane's CLI (--listen N, pane_listen.go).
 	listens int
@@ -101,7 +101,14 @@ const (
 	paneCPU = maxCPU
 	// Node reserves address space per WebAssembly memory (a TUI's layout engine, a parser): measured per CLI.
 	paneMemory = 32 << 30
-	paneFiles  = 4096
+	// Codex's code-mode host reserves about 1.35 TiB of inaccessible address space on its first script.
+	// Only with this reservation allowance does the jail set DATA, bounding private writable mappings.
+	paneCodeMemory = 2 << 40
+	paneCodeData   = 4 << 30
+	// DATA excludes the growing main stack. App-server and its code-mode host each used a 132 KiB
+	// stack mapping on a first script. Keep the usual 8 MiB allowance as a hard limit too.
+	paneCodeStack = 8 << 20
+	paneFiles     = 4096
 	// Headroom over the uid's tasks at the start: a backstop against a fork bomb, not a count of what it runs.
 	paneThreads = 1024
 	// A runaway write stops here, never at the runner's disk.
@@ -190,6 +197,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 			p.cpu = n
 		case "--memory":
 			p.memory = n
+		case "--data":
+			if n != paneCodeData {
+				return refuse("--data must be %d", paneCodeData)
+			}
+			p.data = n
 		case "--files":
 			p.files = n
 		case "--threads":
@@ -217,8 +229,14 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if p.fsize == 0 {
 		return refuse("--fsize 0 leaves the CLI no file to write")
 	}
-	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
+	if (p.memory > paneMemory || p.data != 0) && (p.memory != paneCodeMemory || p.data != paneCodeData) {
+		return refuse("a larger address space requires --memory %d and --data %d together", paneCodeMemory, paneCodeData)
+	}
+	if p.networkOnly && p.data == 0 && len(p.reads)+len(p.writes) > 0 {
 		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
+	}
+	if p.networkOnly && len(p.reads) > 0 {
+		return refuse("--network-only does not confine reads: omit --read")
 	}
 	return p, args, 0
 }
@@ -268,7 +286,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, listening, stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, listening, p.data != 0, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
@@ -398,6 +416,10 @@ func callerReachable(pidfd int) bool {
 // signal), as the jail starts it. A filter already on is the host's (Docker's default stays on across every exec):
 // the pane's stacks on it, and the stricter answer of the two wins.
 func cmdPaneChild(args []string, stderr io.Writer) int {
+	guardData := len(args) > 0 && args[0] == "--guard-data"
+	if guardData {
+		args = args[1:]
+	}
 	handover, net, program, ok := childHandover(args)
 	if !ok || len(program) == 0 || !filepath.IsAbs(program[0]) {
 		return usage(stderr)
@@ -418,7 +440,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	}
 	listener := -1
 	if err == nil {
-		listener, err = paneSeccomp(net)
+		listener, err = paneSeccomp(net, guardData)
 	}
 	if err == nil && handover >= 0 {
 		err = sendListener(handover, listener)
@@ -433,7 +455,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 }
 
 // childRefused is why pane-child won't go on: only past the jail's own layers. A filter may be on (the host's), never
-// strict mode (seccomp 1), where no filter loads. A network-only pane's Landlock handles no file (`networkOnly`).
+// strict mode (seccomp 1), where no filter loads. A network-only pane can read / (`networkOnly`).
 func childRefused(s rowsState, networkOnly bool) error {
 	switch {
 	case s.seccomp == 1:
@@ -698,7 +720,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, liste
 		{"no_new_privs", noNewPrivs},
 	}
 	listening, done, err = runPaneLayers(steps, p.listens, func() (string, error) {
-		said, owned, err := paneLandlock(abi, reads, p.writes, p.connect, ownUID)
+		said, owned, err := paneLandlock(abi, reads, p, ownUID)
 		for _, path := range owned {
 			warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))
 		}
@@ -762,6 +784,8 @@ func paneLimits(p panePolicy) (string, error) {
 		resource int
 		value    uint64
 	}{
+		{"DATA", syscall.RLIMIT_DATA, p.data},
+		{"STACK", syscall.RLIMIT_STACK, paneCodeStack},
 		{"AS", syscall.RLIMIT_AS, p.memory},
 		{"CORE", syscall.RLIMIT_CORE, 0},
 		{"FSIZE", syscall.RLIMIT_FSIZE, p.fsize},
@@ -774,6 +798,9 @@ func paneLimits(p panePolicy) (string, error) {
 	}
 	var said []string
 	for _, l := range limits {
+		if p.data == 0 && (l.resource == syscall.RLIMIT_DATA || l.resource == syscall.RLIMIT_STACK) {
+			continue
+		}
 		if err := syscall.Setrlimit(l.resource, &syscall.Rlimit{Cur: l.value, Max: l.value}); err != nil {
 			return "", fmt.Errorf("RLIMIT_%s: %w", l.name, err)
 		}
@@ -811,7 +838,8 @@ const (
 // in it not the pane's is another uid's, and its 0620 mode keeps the pane out); else only the terminal its stdio is,
 // and no terminal it makes opens its other end (by path or TIOCGPTPEER).
 // It answers the --read paths the pane's uid owns.
-func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) (string, []string, error) {
+func paneLandlock(abi int, reads []string, p panePolicy, ownUID bool) (string, []string, error) {
+	writes, ports := p.writes, p.connect
 	fs := uint64(llFsABI1) | llRefer | llTruncate
 	if abi >= 5 {
 		fs |= llIoctlDev
@@ -875,6 +903,10 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 			continue
 		}
 		rights := uint64(llReadFile | llWriteFile)
+		if p.data != 0 && d.path == "/dev/zero" {
+			// A writable shared mapping of this device gets memory outside DATA and FSIZE.
+			rights = llReadFile
+		}
 		if d.ioctl {
 			rights = terminal
 		}
@@ -925,15 +957,15 @@ const (
 	netHeldListening
 )
 
-// networkOnly says whether `n` is a network-only pane's: no file rule and no signal tier.
+// networkOnly says whether `n` is a network-only pane's: no read limit or signal tier.
 func (n paneNet) networkOnly() bool { return n == netOnly || n == netListening }
 
 func (n paneNet) listening() bool { return n == netListening || n == netHeldListening }
 
 // paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
 // the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
-func paneSeccomp(net paneNet) (int, error) {
-	ins, err := paneFilter(native, uint32(os.Getpid()), net)
+func paneSeccomp(net paneNet, guardData bool) (int, error) {
+	ins, err := paneFilter(native, uint32(os.Getpid()), net, guardData)
 	if err != nil {
 		return -1, err
 	}
@@ -998,7 +1030,7 @@ var paneGuarded = append(append([]string{}, selfOrCaller...), "setpriority", "io
 // clone3's ENOSYS, another process's limits, scheduling and priority, fcntl and personality), with the pane's own lists
 // and guards. Not a script's death-signal check: a pane's processes set their own (Codex's spawn does, and fails
 // without), and clearing one holds nothing back (a forked child starts with none).
-func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
+func paneFilter(a *arch, self uint32, net paneNet, guardData bool) ([]insn, error) {
 	sockets := "notify" // each TCP socket the jail's, held to loopback (pane_sockets.go)
 	if net == netPortRule {
 		sockets = "allow" // the port rule alone
@@ -1032,8 +1064,27 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	for _, name := range paneGuarded {
 		p.emit(bpfJeq, a.nums[name], "check "+name, "")
 	}
+	if guardData {
+		p.emit(bpfJeq, a.nums["mmap"], "check mmap", "")
+	}
 	p.emit(bpfRet, retAllow, "", "")
 
+	if guardData {
+		p.checkDataMappings("file mmap")
+		// The pane writes files. Permit a writable shared mmap only in the shape SQLite uses
+		// for each WAL index region. This limits one mapping, not total shared memory.
+		p.label("file mmap")
+		p.emit(bpfJset, syscall.MAP_SHARED, "", "allow") // includes MAP_SHARED_VALIDATE
+		p.emit(bpfLdAbs, offArg0+16, "", "")             // protection
+		p.emit(bpfJset, syscall.PROT_WRITE, "", "allow")
+		p.emit(bpfJeq, syscall.PROT_READ|syscall.PROT_WRITE, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+24, "", "")
+		p.emit(bpfJeq, syscall.MAP_SHARED, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+12, "", "") // length, high word
+		p.emit(bpfJeq, 0, "", "eperm")
+		p.emit(bpfLdAbs, offArg0+8, "", "") // length, low word
+		p.emit(bpfJeq, 32<<10, "allow", "eperm")
+	}
 	if listening {
 		// setsockopt: never a TCP-MD5 or TCP-AO key (taking its listener's key off would let any peer connect), nor
 		// SO_REUSEPORT (another socket on its listener's port).

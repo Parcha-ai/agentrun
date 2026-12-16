@@ -213,6 +213,14 @@ test("a CLI without the jail: its network held where the network-only jail holds
   }
 });
 
+test("the code-mode host keeps its write directories with the network-only jail", () => {
+  const cli = { program: "/opt/codex", args: [], cwd: "/w", env: {}, read: ["/opt"], write: ["/h", "/w"], connect: [], codeModeHost: true };
+  assert.deepEqual(paneJailArgs(cli, 4242, true), [
+    "pane", "--network-only", "--parent", "4242", "--memory", "2199023255552", "--data", "4294967296",
+    "--write", "/h", "--write", "/w", "--", "/opt/codex",
+  ]);
+});
+
 test("the network-only jail's arguments: --network-only, no read or write, its ports and every environment name by name alone", () => {
   const args = paneJailArgs({ program: "/opt/claude/bin/claude", args: ["--x"], cwd: "/w", env: { PATH: "/usr/bin", SECRET_KEY: "s3cr3t-value" }, read: ["/opt/claude"], write: ["/w"], connect: [41000, 41000, 41001] }, 4242, true);
   assert.deepEqual(args, ["pane", "--network-only", "--parent", "4242", "--connect", "41000", "--connect", "41001", "--keep-env", "PATH", "--keep-env", "SECRET_KEY", "--", "/opt/claude/bin/claude", "--x"]);

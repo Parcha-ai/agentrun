@@ -1392,11 +1392,18 @@ network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
   model proxy, bridge and MCP server, and nothing else: no metadata service, no other host, no other server port.
 - It reads no other process's `/proc/<pid>/environ` (Landlock's process rule).
-- Its files stay unconfined.
+- Its file reads stay unconfined. Codex keeps the pane's write rules for its home, working directory and devices.
 
 That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says which held, after the why:
 `pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
 of the network-only jail other than the host's facts fails the pane, as the jail's does.
+
+Both jail modes give Codex's `app-server` and its version probe 2 TiB of virtual address space per process,
+paired with 4 GiB for private writable mappings and 8 MiB for the main stack. The code-mode host reserves
+about 1.35 TiB of virtual space on its first script. This profile makes `/dev/zero` read-only and allows
+writable shared `mmap` calls only for 32 KiB file mappings like SQLite's WAL index. Multiple mappings and
+writes to memory-backed files can still consume shared memory. Use a cgroup to cap total memory.
+Other pane CLIs keep the 32 GiB address-space default. Update the jail and server together. An older jail refuses the new probe.
 
 A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
 jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid

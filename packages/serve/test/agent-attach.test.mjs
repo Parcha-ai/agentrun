@@ -10,9 +10,10 @@ import { createServer as createTcp, connect } from "node:net";
 import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { codexPolicy } from "@parcha/agentrun-harness-codex";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 import { wellFormed } from "@parcha/agentrun-harness-codex";
@@ -259,6 +260,32 @@ test("the session's policy admits the tools each request offers, a namespace's a
   assert.deepEqual(told, [["model", "secret_field"]], "a refusal names the body's fields, never their values");
 });
 
+test("the pane drops only the top-level nameless client tool search, keeping custom apply_patch and the headless policy", () => {
+  const patch = { type: "custom", name: "apply_patch" };
+  const search = {
+    type: "tool_search", execution: "client", description: "Find a tool",
+    parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"], additionalProperties: false },
+  };
+  const route = { method: "POST", path: "/v1/responses" };
+  const make = (tools) => codexPolicy({ model: "openai/gpt-5.5", tools });
+  const body = { tools: [patch, search], model: "gpt-5.5", input: [] };
+  const pane = attachPolicy(make);
+  const refused = (error) => error.status === 403 && /unknown kind of tool/.test(error.message);
+  assert.throws(() => make(["apply_patch"]).apply(body, route), refused);
+  for (const bad of [
+    { ...search, execution: "server" }, { ...search, execution: null }, { ...search, type: "other" },
+    { ...search, name: "search" }, { ...search, name: "" }, { ...search, name: null },
+    { ...search, extra: true }, { ...search, parameters: [] }, { ...search, description: null },
+    { ...search, parameters: { type: "object" } }, { ...search, description: "" },
+    { type: "tool_search", execution: "client" }, { type: "namespace", name: "group", tools: [search] },
+  ]) assert.throws(() => pane.apply({ ...body, tools: [search, bad] }, route), refused);
+  assert.throws(() => pane.apply({ tools: [null] }, route), { status: 400 });
+  const sent = pane.apply(body, route);
+  assert.deepEqual(sent.tools, [patch]);
+  assert.equal(sent.model, "openai/gpt-5.5");
+  assert.deepEqual(body.tools, [patch, search], "the client's original offer is unchanged");
+});
+
 test("the attach Codex (runner and box) is the pinned release, checked against its integrity before it is unpacked, on each platform it ships for", () => {
   assert.equal(ATTACH_CODEX_VERSION, "0.172.0");
   for (const p of ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"]) assert.match(ATTACH_CODEX_INTEGRITY[`@openai/codex-${p}`], /^sha512-[A-Za-z0-9+/]{86}==$/, p);
@@ -428,6 +455,7 @@ async function standInAppServer(t) {
       else if (message.method === "thread/start") say({ id: message.id, result: { thread: { id: "th-1", environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } });
       else if (message.method === "thread/resume") say({ id: message.id, result: { thread: { id: message.params.threadId } } });
       else if (message.method === "thread/inject_items") say({ id: message.id, result: {} });
+      else if (message.method === "model/list" && message.params?.cursor === "bad") say({ id: message.id, error: { code: -32602, message: "invalid cursor" } });
       else if (message.method === "model/list") say({ id: message.id, result: { data: [{ id: "gpt-new", model: "gpt-new", isDefault: true, upgrade: null }, { id: "gpt-old", model: "gpt-old", isDefault: false, upgrade: "gpt-new", upgradeInfo: { model: "gpt-new" }, availabilityNux: { message: "try it" } }], nextCursor: "c2" } });
       else if (message.id !== undefined && message.method !== undefined) say({ id: message.id, result: { echoed: message.method } });
     }
@@ -676,16 +704,76 @@ test("the session's front answers /model's list with the session's model alone, 
   t.after(() => client.ws.terminate());
   client.send({ id: 1, method: "model/list", params: { includeHidden: true } });
   await client.until(() => client.got.some((m) => m.id === 1));
-  assert.deepEqual(client.got.find((m) => m.id === 1).result, { data: [{ id: "gpt-old", model: "gpt-old", isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null }], nextCursor: null });
+  assert.deepEqual(client.got.find((m) => m.id === 1).result, { data: [{ id: "gpt-old", model: "gpt-old", hidden: false, isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null }], nextCursor: null });
   assert.ok(app.got.some((m) => m.method === "model/list"), "app-server's own entry for it: its name, efforts and the rest");
 
-  const other = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", model: "not-listed", run: async () => assert.fail("no run") });
+  const model = "gpt-5.4-mini";
+  const other = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", model, effort: "high", run: async () => assert.fail("no run") });
   t.after(() => other.close());
   const second = await frontClient(other.port, sessionToken);
   t.after(() => second.ws.terminate());
   second.send({ id: 1, method: "model/list", params: {} });
   await second.until(() => second.got.some((m) => m.id === 1));
-  assert.equal(second.got.find((m) => m.id === 1).result.data.length, 2, "a model Codex does not list leaves the list as it is: an empty picker would say less");
+  const { data, nextCursor } = second.got.find((m) => m.id === 1).result;
+  assert.equal(nextCursor, null);
+  assert.deepEqual(data.map((row) => row.model), [model], "a missing model never opens the full picker");
+  assert.deepEqual([data[0].id, data[0].displayName, data[0].hidden, data[0].isDefault], [model, model, false, true]);
+  assert.deepEqual([data[0].upgrade, data[0].upgradeInfo, data[0].availabilityNux], [null, null, null]);
+  assert.equal(data[0].defaultReasoningEffort, "high");
+  assert.deepEqual(data[0].supportedReasoningEfforts.map((row) => row.reasoningEffort), ["high"]);
+  second.send({ id: 2, method: "model/list", params: { cursor: "bad" } });
+  await second.until(() => second.got.some((m) => m.id === 2));
+  assert.deepEqual(second.got.find((m) => m.id === 2).error, { code: -32602, message: "invalid cursor" });
+});
+
+test("attach refuses an empty bare model before starting the pane", async (t) => {
+  for (const model of ["", "provider/", "provider/  "]) {
+    await assert.rejects(startCodexAttach({
+      model: { model, origin: "https://model.example" }, claim: { signal: t.signal },
+      get binary() { assert.fail("looked up the CLI before checking the model"); },
+    }), /non-empty model id/);
+  }
+});
+
+test("the pane keeps the configured model across a Luna override and refuses a conflicting write before dispatch", async (t) => {
+  const sessionToken = token();
+  const app = await standInAppServer(t);
+  const model = "gpt-6.1-terra";
+  const other = "gpt-6-luna";
+  const front = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", model, run: async () => assert.fail("no run") });
+  t.after(() => front.close());
+  const client = await frontClient(front.port, sessionToken);
+  t.after(() => client.ws.terminate());
+  let id = 0;
+  const ask = async (method, params) => {
+    client.send({ id: ++id, method, params });
+    await client.until(() => client.got.some((m) => m.id === id));
+    return client.got.find((m) => m.id === id);
+  };
+  for (const method of ["thread/start", "thread/resume", "thread/fork"]) {
+    assert.ok((await ask(method, { threadId: "th-1", model: other, config: { model: other, model_reasoning_effort: "high" } })).result);
+    const sent = app.got.findLast((m) => m.method === method).params;
+    assert.equal(sent.model, model);
+    assert.deepEqual(sent.config, { model, model_reasoning_effort: "high" });
+  }
+  await ask("thread/resume", { threadId: "th-1" });
+  assert.equal(app.got.findLast((m) => m.method === "thread/resume").params.model, model, "a saved thread cannot choose a different model");
+  const settings = { model: other, reasoning_effort: "low", developer_instructions: "test" };
+  await ask("turn/start", { threadId: "th-1", model: other, collaborationMode: { mode: "default", settings } });
+  const turn = app.got.findLast((m) => m.method === "turn/start").params;
+  assert.equal(turn.model, model);
+  assert.deepEqual(turn.collaborationMode, { mode: "default", settings: { ...settings, model } });
+  assert.equal((await ask("turn/start", { threadId: "th-1", collaborationMode: { mode: "default", settings: [] } })).error?.code, -32602);
+  await ask("turn/steer", { threadId: "th-1", expectedTurnId: "turn", model: other });
+  assert.ok(!("model" in app.got.findLast((m) => m.method === "turn/steer").params));
+  const edit = (keyPath, value) => ({ keyPath, value, mergeStrategy: "replace" });
+  const view = edit("tui.theme", "dark");
+  for (const value of [other, null]) {
+    assert.equal((await ask("config/value/write", edit("model", value))).error?.code, -32602);
+    assert.equal((await ask("config/batchWrite", { edits: [view, edit("model", value)] })).error?.code, -32602);
+  }
+  assert.ok((await ask("config/batchWrite", { edits: [view, edit("model", model), edit("model_reasoning_effort", "medium")] })).result);
+  assert.deepEqual(app.got.filter((m) => m.method?.startsWith("config/")).map((m) => m.method), ["config/batchWrite"]);
 });
 
 test("a person's command is quoted as Codex 0.172's app-server quotes one (each case read from it), so the TUI shows the command itself", () => {

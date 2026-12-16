@@ -528,6 +528,19 @@ export function offeredToolNames(body: unknown): string[] {
  *  goes at the default tier its price is for). */
 const CLIENT_DROPPED = ["service_tier"];
 
+/** Codex can offer deferred MCP discovery beside its classic tools. The pane does not forward
+ *  discovery. Only this nameless, client-executed descriptor can be omitted. Leave other kinds,
+ *  named tools and malformed definitions to the shared policy, including everything in a namespace. */
+function clientToolSearch(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const tool = value as Record<string, unknown>;
+  if (tool.type !== "tool_search" || tool.execution !== "client" || "name" in tool) return false;
+  const schema = tool.parameters as { type?: unknown; properties?: unknown; required?: unknown } | undefined;
+  return Object.keys(tool).length === 4 && typeof tool.description === "string" && tool.description.trim().length > 0
+    && schema?.type === "object" && !!schema.properties && typeof schema.properties === "object" && "query" in schema.properties
+    && Array.isArray(schema.required) && schema.required.includes("query");
+}
+
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
 export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
@@ -541,7 +554,12 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
         throw error;
       };
       try {
-        const sent = body !== null && typeof body === "object" && !Array.isArray(body) ? Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key))) : body;
+        let sent = body;
+        if (body !== null && typeof body === "object" && !Array.isArray(body)) {
+          const kept = Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key)));
+          if (Array.isArray(kept.tools)) kept.tools = kept.tools.filter((tool) => !clientToolSearch(tool));
+          sent = kept;
+        }
         const out = make(offeredToolNames(sent)).apply(sent, route, context);
         return out instanceof Promise ? out.catch(told) : out;
       } catch (error) {
@@ -559,6 +577,8 @@ const STOP_DRAIN_MS = 5_000;
 const STOP_KILL_MS = 3_000;
 
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
+  const model = bareModel(opts.model.model);
+  if (!model.trim()) throw new Error("A Codex pane requires a non-empty model id.");
   // The app-server alone gets this claim's bridge key, separate from the front, MCP and model keys.
   const bridgeToken = randomBytes(32).toString("base64url");
   const redact = heldRedactor(opts.redact ?? keepText);
@@ -719,15 +739,13 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
-    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)], codeModeHost: true };
     const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
-      program: binary,
+      ...probe,
       args: ["app-server", "--listen", "stdio://"],
-      cwd: opts.dir,
       env: { PATH: path, HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
-      read: [installOf(binary)],
       write: [home, opts.dir],
       connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
     }, isolation, jail);
@@ -790,7 +808,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       upstream,
       token,
       bind,
-      model: bareModel(opts.model.model),
+      model,
+      effort: opts.effort,
       cwd: BOX_CWD,
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.

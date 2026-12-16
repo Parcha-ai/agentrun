@@ -20,13 +20,14 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
 import { fakeMaker } from "../dist/onepassword/fake.js";
 import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp } from "../dist/runner/pane-mcp.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
@@ -119,86 +120,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   await once(gateway, "listening");
   t.after(() => gateway.close());
 
-  // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
-  // front's commands run there too.
-  const procs = new Map();
-  // What Codex asks the box's exec-server to start (process/start params), as exec-server receives them (after the
-  // relay); and how many lines written to it were not JSON.
-  const boxStarts = [];
-  let unparsedToBox = 0;
-  let n = 0;
-  const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
-  const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
-  // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
-  // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
-  // Whatever this user's shell is; saidSh counts the answers that now say sh.
-  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
-  let saidSh = 0;
-  const asHosted = (line) => {
-    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
-    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
-    return out;
-  };
-  const client = {
-    async call(method, params) {
-      if (method === "process.start") {
-        const id = `p${++n}`;
-        const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
-        const execServer = params.argv.includes("exec-server");
-        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer, in: Buffer.alloc(0) };
-        const wake = () => p.waiters.splice(0).forEach((w) => w());
-        // exec-server's stdout, line by line, as a hosted box's.
-        let partial = "";
-        const hosted = execServer
-          ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
-          : (d) => d;
-        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
-        child.on("exit", () => ((p.exited = true), wake()));
-        procs.set(id, p);
-        return { ok: true, value: { id } };
-      }
-      const p = procs.get(params?.id);
-      if (["process.write", "process.read"].includes(method) && !p) return { ok: false, error: { code: "unknown_process", id: params?.id } };
-      if (method === "process.write") {
-        // Whole lines of bytes, decoded each as one: a character split across two writes is never cut.
-        if (p?.execServer) {
-          p.in = Buffer.concat([p.in, Buffer.from(params.data, "base64")]);
-          for (let end = p.in.indexOf(10); end !== -1; end = p.in.indexOf(10)) {
-            const line = p.in.subarray(0, end).toString("utf8");
-            p.in = p.in.subarray(end + 1);
-            if (!line.trim()) continue;
-            try {
-              // Every frame, alone or in a batch, whose params carry an environment, a policy, a folder or a command.
-              const parsed = JSON.parse(line);
-              for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
-                const sent = frame?.params;
-                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ ...sent, method: frame.method });
-              }
-            } catch {
-              unparsedToBox++;
-            }
-          }
-        }
-        return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
-      }
-      if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
-      if (method === "process.read") {
-        if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
-        const data = p.out.subarray(params.offset);
-        return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
-      }
-      if (method === "exec.run") {
-        const r = spawn(params.argv[0], params.argv.slice(1), { cwd: boxPath(params.cwd), env: boxEnv });
-        let out = "";
-        let err = "";
-        r.stdout.on("data", (d) => (out += d));
-        r.stderr.on("data", (d) => (err += d));
-        const [code] = await once(r, "exit");
-        return { ok: true, value: { exitCode: code, stdout: Buffer.from(out).toString("base64"), stderr: Buffer.from(err).toString("base64") } };
-      }
-      return { ok: false, error: { code: "unknown_method", method } };
-    },
-  };
+  const sandbox = testBox(box);
+  const { boxStarts } = sandbox;
 
   // The pane's keys: GH_TOKEN granted to its agent, read from the fake 1Password.
   mkdirSync(join(root, "op"));
@@ -212,7 +135,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   const session = await startCodexAttach({
     runId: "run-leak",
     claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
-    makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
+    makeBox: sandbox.makeBox,
     home: join(root, "home"),
     dir: join(root, "dir"),
     model: { model: "gpt-5.4-mini", origin: `http://127.0.0.1:${gateway.address().port}`, credential: async () => "not-a-key" },
@@ -313,6 +236,21 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(!ran("written.txt") && !ran("spawned") && !existsSync(join(runner, "c.toml")));
   });
 
+  await t.test("a Luna override does not change a missing 5.4 Mini catalog entry or its classic tools", async () => {
+    const model = "gpt-5.4-mini";
+    const other = "gpt-6-luna";
+    const list = await ask("model/list", { includeHidden: true });
+    assert.deepEqual(list.result.data.map((row) => row.model), [model]);
+    const started = await ask("thread/start", { model: other, config: { model: other } });
+    assert.equal(started.result.model, model);
+    const done = await turn(started.result.thread.id, [{ type: "text", text: "hello", text_elements: [] }], { model: other, collaborationMode: { mode: "default", settings: { model: other, reasoning_effort: "low" } } });
+    assert.equal(done.params.turn.status, "completed");
+    const sent = JSON.parse(requests.at(-1));
+    assert.equal(sent.model, model);
+    assert.ok(sent.tools?.some((tool) => tool.name === "exec_command"));
+    assert.ok(!sent.input.some((item) => item.type === "additional_tools"));
+  });
+
   let threadId;
   await t.test("a new conversation and a turn, as the TUI sends them, with a runner folder and config that would run things there screened out", async () => {
     for (const [method, params] of [["account/read", { refreshToken: false }], ["model/list", { includeHidden: true }], ["collaborationMode/list", {}], ["configRequirements/read", {}], ["skills/list", { cwds: [runner], forceReload: true }], ["hooks/list", { cwds: [runner] }], ["plugin/installed", { cwds: [runner] }], ["thread/loaded/list", {}]]) {
@@ -383,7 +321,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const own = await ask("thread/start", { cwd: "/workspace" });
     ok(own, "thread/start");
     const done = await turn(own.result.thread.id, [{ type: "text", text: "KEYCMD please", text_elements: [] }]);
-    assert.ok(saidSh > 0, "the box said its shell is sh, as a hosted box's does");
+    assert.ok(sandbox.saidSh > 0, "the box said its shell is sh, as a hosted box's does");
     assert.equal(done?.params.turn.status, "completed");
     const value = fx.values.github;
     const answered = requests.at(-1);
@@ -406,7 +344,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     ok(own, "thread/start");
     assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]))?.params.turn.status, "completed");
     assert.ok(boxStarts.slice(before).some((started) => started.method === "process/start"), "this case's command reached the box");
-    assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
+    assert.equal(sandbox.unparsedToBox, 0, "a line written to exec-server was not JSON");
 
     // app-server's own environment, as it holds it: the process whose CODEX_HOME is this session's home.
     const home = join(root, "home");
@@ -451,6 +389,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
     if (process.env.AGENTRUN_PANE_JAIL) return; // the real jail writes no record; codex-pane-jail.test.mjs reads its CLI's environment
     const given = JSON.parse(readFileSync(join(root, "dir", "jail-args.json"), "utf8"));
+    assert.deepEqual([given.memory, given.data], [2199023255552, 4294967296], "room for the code-mode host with a private writable memory cap");
     // PWD and FAKE_PANE_JAIL_END are the stand-in's wrapper's own, not the driver's.
     assert.deepEqual(given.envNames.filter((name) => name !== "PWD" && name !== "FAKE_PANE_JAIL_END").sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
     assert.ok(!given.envNames.includes("AGENTRUN_LEAK_TEST_MARK"));
@@ -562,3 +501,210 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.deepEqual(ended, { code: 0, signal: null, jailSignal: null }, "app-server drained and exited on its own, not killed with the jail");
   });
 });
+
+function testBox(box, mountWorkspace = false) {
+  // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
+  // front's commands run there too.
+  const procs = new Map();
+  // What Codex asks the box's exec-server to start (process/start params), as exec-server receives them (after the
+  // relay); and how many lines written to it were not JSON.
+  const boxStarts = [];
+  let unparsedToBox = 0;
+  let n = 0;
+  const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
+  const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
+  // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
+  // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
+  // Whatever this user's shell is; saidSh counts the answers that now say sh.
+  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
+  let saidSh = 0;
+  const asHosted = (line) => {
+    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
+    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
+    return out;
+  };
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") {
+        const id = `p${++n}`;
+        const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
+        const execServer = params.argv.includes("exec-server");
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer, in: Buffer.alloc(0) };
+        const wake = () => p.waiters.splice(0).forEach((w) => w());
+        // exec-server's stdout, line by line, as a hosted box's.
+        let partial = "";
+        const hosted = execServer
+          ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
+          : (d) => d;
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
+        child.on("exit", () => ((p.exited = true), wake()));
+        procs.set(id, p);
+        return { ok: true, value: { id } };
+      }
+      const p = procs.get(params?.id);
+      if (["process.write", "process.read"].includes(method) && !p) return { ok: false, error: { code: "unknown_process", id: params?.id } };
+      if (method === "process.write") {
+        // Whole lines of bytes, decoded each as one: a character split across two writes is never cut.
+        if (p?.execServer) {
+          p.in = Buffer.concat([p.in, Buffer.from(params.data, "base64")]);
+          for (let end = p.in.indexOf(10); end !== -1; end = p.in.indexOf(10)) {
+            const line = p.in.subarray(0, end).toString("utf8");
+            p.in = p.in.subarray(end + 1);
+            if (!line.trim()) continue;
+            let forwarded = line;
+            try {
+              // Every frame, alone or in a batch, whose params carry an environment, a policy, a folder or a command.
+              const parsed = JSON.parse(line);
+              for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
+                const sent = frame?.params;
+                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ ...sent, method: frame.method });
+                // The test box has a temporary folder in place of the real /workspace mount.
+                if (mountWorkspace && sent?.cwd === "file:///workspace") sent.cwd = pathToFileURL(box).href;
+              }
+              if (mountWorkspace) forwarded = JSON.stringify(parsed);
+            } catch {
+              unparsedToBox++;
+            }
+            if (mountWorkspace) p.child.stdin.write(forwarded + "\n");
+          }
+          if (mountWorkspace) return { ok: true, value: {} };
+        }
+        return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      }
+      if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
+      if (method === "process.read") {
+        if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
+        const data = p.out.subarray(params.offset);
+        return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
+      }
+      if (method === "exec.run") {
+        const r = spawn(params.argv[0], params.argv.slice(1), { cwd: boxPath(params.cwd), env: boxEnv });
+        let out = "";
+        let err = "";
+        r.stdout.on("data", (d) => (out += d));
+        r.stderr.on("data", (d) => (err += d));
+        const [code] = await once(r, "exit");
+        return { ok: true, value: { exitCode: code, stdout: Buffer.from(out).toString("base64"), stderr: Buffer.from(err).toString("base64") } };
+      }
+      return { ok: false, error: { code: "unknown_method", method } };
+    },
+  };
+  return {
+    makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
+    boxStarts, get saidSh() { return saidSh; }, get unparsedToBox() { return unparsedToBox; },
+  };
+}
+
+// A successful turn can hide a failed tool. Run the first script under the actual pane limits in CI and
+// check both ends of the call, from the command in the box to the tool output in the next model request.
+const toolOptions = { timeout: 360_000, skip: process.platform !== "linux" };
+test("the Terra pane's first code-mode script runs its nested command only in the box", toolOptions, (t) => paneTool(t, "gpt-6.1-terra"));
+test("the 5.5 pane with MCP offers the classic shell and runs it only in the box", toolOptions, (t) => paneTool(t, "gpt-5.5"));
+
+async function paneTool(t, model) {
+  const codeMode = model === "gpt-6.1-terra";
+  const root = mkdtempSync(join(tmpdir(), "codex-tool-"));
+  const box = join(root, "box");
+  const dir = join(root, "dir");
+  mkdirSync(box);
+  const binary = await runnerCodex(process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex"));
+  const standIn = join(root, "jail");
+  writeFileSync(standIn, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  const jail = process.env.AGENTRUN_PANE_JAIL || standIn;
+  const requests = [];
+  const args = { cmd: "printf BOX_RESULT > tool-result && cat tool-result", yield_time_ms: 5000 };
+  const first = { id: "c1", call_id: "first", status: "completed" };
+  const call = codeMode
+    ? { ...first, type: "custom_tool_call", name: "exec", input: `text((await tools.exec_command(${JSON.stringify(args)})).output)` }
+    : { ...first, type: "function_call", name: "exec_command", arguments: JSON.stringify(args) };
+  const fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    const id = `r${requests.length}`;
+    const item = requests.length === 1 ? call : { type: "message", id: "done", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] };
+    const events = [
+      { type: "response.created", response: { id, object: "response", status: "in_progress" } },
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { id, object: "response", status: "completed", usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+
+  const { makeBox, boxStarts } = testBox(box, true);
+  const inert = async () => ({ ok: true, text: "fixture" });
+  const mcp = await startPaneMcp({ web: { web_fetch: inert, web_search: inert }, desk: inert, gate: async () => "fixture", journal: async () => {}, redact: () => "[fixture]" });
+  let handed, session, ws, isolation;
+  try {
+    session = await startCodexAttach({
+      runId: "run-tool",
+      claim: { signal: t.signal, underClaim: (operation) => operation() },
+      makeBox,
+      home: join(root, "home"), dir,
+      model: { model, origin: "https://model.example", credential: async () => "fixture", fetch },
+      mcp: { name: PANE_MCP_NAME, url: mcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: mcp.token },
+      hand: { put: async (h) => ((handed = h), true), drop: async () => {} },
+      hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+      binary, boxBinary: binary, jail,
+      log: (line) => { if (line.includes("pane_isolation:")) isolation = line; },
+    });
+    assert.match(isolation, /pane_isolation: (?:A|B|none .*network: TCP to its own ports on loopback alone)/);
+    ws = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
+    const got = [];
+    ws.on("message", (d) => got.push(JSON.parse(d.toString())));
+    await once(ws, "open");
+    let id = 0;
+    const wait = async (find, what) => {
+      const end = Date.now() + 30_000;
+      while (Date.now() < end) {
+        const message = got.find(find);
+        if (message) return message;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.fail(`no ${what} after ${requests.length} model requests`);
+    };
+    const ask = async (method, params) => {
+      ws.send(JSON.stringify({ id: ++id, method, params }));
+      const answer = await wait((m) => m.id === id, method);
+      assert.ok(answer.result, `${method} refused (${answer.error?.code})`);
+      return answer.result;
+    };
+    await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } });
+    ws.send(JSON.stringify({ method: "initialized" }));
+    const list = await ask("model/list", { includeHidden: true });
+    assert.deepEqual(list.data.map((row) => row.model), [model]);
+    assert.ok(list.data[0].supportedReasoningEfforts.length > 1, "the model keeps its catalog efforts");
+    assert.deepEqual([list.data[0].isDefault, list.data[0].upgrade, list.nextCursor], [true, null, null]);
+    const started = await ask("thread/start", { model, modelProvider: "agentrun", cwd: "/workspace", approvalPolicy: "never", sandbox: "danger-full-access" });
+    assert.equal(started.model, model);
+    const inventory = await ask("mcpServerStatus/list", { threadId: started.thread.id, serverName: PANE_MCP_NAME });
+    const tools = inventory.data.find((server) => server.name === PANE_MCP_NAME)?.tools;
+    assert.deepEqual(Object.keys(tools ?? {}).sort(), ["desk_write", "web_fetch", "web_search"]);
+    await ask("turn/start", { threadId: started.thread.id, input: [{ type: "text", text: "Run the command.", text_elements: [] }] });
+    const done = await wait((m) => m.method === "turn/completed", "turn/completed");
+    assert.equal(done.params.turn.status, "completed");
+    assert.equal(requests[0].model, model);
+    const offered = requests[0].input.find((item) => item.type === "additional_tools");
+    if (codeMode) {
+      assert.ok(offered?.tools.some((ns) => ns.name === "functions" && ns.tools.some((tool) => tool.name === "exec")));
+    } else {
+      assert.equal(offered, undefined);
+      const direct = requests[0].tools;
+      assert.ok(direct.some((tool) => tool.name === "exec_command" && tool.type === "function"));
+      assert.ok(direct.some((tool) => tool.name === "apply_patch" && tool.type === "custom"));
+      assert.ok(!direct.some((tool) => tool.type === "tool_search"));
+      // Registered with Codex but deferred by 5.5. None is offered directly, even inside a namespace.
+      const names = (entries) => entries.flatMap((tool) => [tool.name, ...names(tool.tools ?? [])]);
+      assert.deepEqual(names(direct).filter((name) => name?.startsWith("mcp__agentrun") || Object.hasOwn(tools, name)), []);
+    }
+    const type = codeMode ? "custom_tool_call_output" : "function_call_output";
+    const result = requests[1]?.input.find((item) => item.type === type && item.call_id === "first");
+    assert.match(JSON.stringify(result?.output ?? ""), /BOX_RESULT/);
+    assert.ok(boxStarts.some((p) => p.method === "process/start" && p.argv?.includes(args.cmd)));
+    assert.equal(readFileSync(join(box, "tool-result"), "utf8"), "BOX_RESULT");
+    assert.equal(existsSync(join(dir, "tool-result")), false);
+  } finally {
+    ws?.terminate();
+    await session?.stop();
+    await mcp.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
