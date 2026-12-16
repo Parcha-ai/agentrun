@@ -64,7 +64,8 @@ import { homedir, tmpdir } from "node:os";
 import type { Revision } from "./agent-rows.js";
 import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
-import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentView, commitAgent, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { agentEdits, defaultToolsAt } from "./agent-edits.js";
+import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -108,10 +109,8 @@ import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
-import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
-import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
-import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
-import { portRoute } from "./computer-ports.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, heldMaxSeconds, runOverIn, startedProcesses, waitForExit } from "./computers-held.js";
+import { valueOf } from "./computer-exec.js";
 import { inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -302,7 +301,7 @@ import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./upload
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
-import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
+import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
@@ -2179,7 +2178,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     list: (options: { archived?: boolean } = {}) => listAgents(store, { ...options, ...scopeOf() }),
     create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage) =>
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...scopeOf() }),
-    commit: (entry: AgentEntry, body: DefinitionBody, options: { ifCurrent?: string | null; check?: SaveCheck; prepare?: SavePrepare; contract?: boolean; template?: TemplatePackage; fromPackage?: boolean; inTurn?: InTurn } = {}) => commitAgent(store, entry, body, options),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
     setArchived: (kind: "agent" | "run", id: string, archived: boolean) => (kind === "agent" ? setAgentArchived(store, id, archived) : archiveRun(store, id, archived)),
     request: <T>(fn: () => T | Promise<T>): Promise<T> => Promise.resolve(fn()),
@@ -3601,34 +3599,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 
-  /** The tools an agentic definition that names none is given where it runs (`place`): in a box, the box's shell tools
-   *  (NEW_AGENT_TOOLS); elsewhere none named, the runner's own. One rule for a new agent (createAgentOf) and for an apply
-   *  with agent_id of a package that names none (applyWith), whose agent is where its fresh apply put it. */
-  const defaultToolsAt = (place: unknown): readonly string[] | undefined => (isObject(place) && place.mode === "sandbox" ? NEW_AGENT_TOOLS : undefined);
-
-  /** The definition an apply with agent_id writes onto agent `entry` from its package's `definition`: its id and name are
-   *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
-   *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
-   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
-   *  whose workflow package became agentic again (becameAgentic) has no box of its own (its workflow ran on the runner):
-   *  it is placed as a fresh apply places a new agent (createAgentOf's fallbackPlace, createAgent's fresh), on the tools
-   *  the package names or, naming none, the box's, so a package naming a shell tool goes in the box as one naming none
-   *  does; where there is no box it keeps no place, and its save refuses it as the fresh apply's does (toolsUnnamed). */
-  const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
-    const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
-    const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    if (becameAgentic(entry, kept)) {
-      if (kept.place !== undefined || kept.computer !== undefined || isObject(kept.sdk) || isObject(kept.cli_learning) || isObject(kept.native)) return kept;
-      const place = await fallbackPlace("agentic", kept.tools === undefined ? NEW_AGENT_TOOLS : Array.isArray(kept.tools) ? kept.tools : []);
-      const tools = defaultToolsAt(place);
-      return place.mode === "sandbox" && tools ? { ...kept, place, ...(kept.tools === undefined ? { tools: [...tools] } : {}) } : kept;
-    }
-    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
-    return tools ? { ...kept, tools: [...tools] } : kept;
-  };
-  /** Whether a package's `definition`, applied onto agent `entry`, turns its workflow revision into an agentic one. */
-  const becameAgentic = (entry: AgentEntry, definition: Json): boolean => entry.revision?.kind === "workflow" && !isObject(definition.workflow);
-
   /** POST /agents' body made into its agent, as that route makes one, with what this host still lacks for it. A new agent
    *  that names no place is given this server's box (place.ts defaultPlaceOf), stamped on its revision, when it names no
    *  tools (it gets bash) or a tool that needs a shell, and refused where Docker's box is not here and the runner has no
@@ -3650,38 +3620,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry, warnings };
   }
 
-  /** Whether an edit's revision is checked as one naming no tools (saveRefusals' `toolsUnnamed`): a workflow edit whose
-   *  body names none, or an agentic one its caller says is unnamed (an apply's update of a package that became agentic
-   *  again naming no tools). reviseAgentOf's rule, and an apply's plan's for the update it plans. */
-  const editToolsUnnamed = (body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean =>
-    (isObject(body.definition) && body.definition.tools === undefined && revision.kind === "workflow") || (agenticUnnamed && revision.kind === "agentic");
-
-  /** A definition edit's body made into a new revision of agent `entry`, as PUT /agents/{id}/definition makes one
-   *  (commitAgent: the definition's checks and what this host refuses of it, saveable), with what this host still lacks for
-   *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
-   *  body is that package's whole definition, so what it leaves out that the package owns is gone (commitAgent). Its MCP
-   *  servers are the agent's workspace's, whoever edits it: the ones its runs call. */
-  async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean; toolsUnnamed?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
-    let warnings: InputIssue[] = [];
-    const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
-    // A workflow edit that names no tools warns of none its call nodes use, as a create naming none does (saveRefusals).
-    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
-    // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
-    // apply's is (createAgentOf).
-    const check = async (revision: NewRevision, on: RevisionRow | null) => {
-      // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
-      // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: editToolsUnnamed(body, revision, options.toolsUnnamed === true) });
-      warnings = saved.warnings;
-      return saved.stamp;
-    };
-    // Its last read and its commit in the agent's delete turn (agentWrite), the check outside it: an edit or a template
-    // update whose commit comes once the agent is purged is 410, and one after a purge stopped part way is 409, nothing
-    // written (the store refuses a purged agent's revision too, AgentPurged).
-    const edited = await agents.commit(entry, checkDefinitionBody(body, { creating: false, harnesses }), { check, prepare: prepareProjectSkillEdit(store, entry.agent.id, sourceWorkspaces), ...options, inTurn: (work) => agentWrite(entry.agent.id, work) });
-    reconcileComputer(entry.agent.id);
-    return { entry: edited, warnings };
-  }
+  const { updateDefinition, reviseAgentOf } = agentEdits({
+    store, harnesses, fallbackPlace, saveable, agentWrite, reconcileComputer,
+    prepareFor: (id) => prepareProjectSkillEdit(store, id, sourceWorkspaces),
+  });
 
   /** A replay's ports for agent `entry` (runner/promotion.ts askReplay, replayView): its learning as this server
    *  reads it, cut of the host's secrets as the learning reads cut them, and a replay run's launch made as a run's start
@@ -3715,7 +3657,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
     pickModel: (model, harness) => packageModel(env, model, harness),
     pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
-    fallbackPlace, defaultToolsAt, settings, hasApprovers: () => readApprovers(store.settings), templateDeps,
+    fallbackPlace, settings, hasApprovers: () => readApprovers(store.settings), templateDeps,
     options: {
       get templateApplyRead() { return options.templateApplyRead; },
       get runKeys() { return options.runKeys; },
@@ -3731,7 +3673,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const applyTemplate = templateApply({
-    prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
+    prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
     told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
@@ -3875,7 +3817,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
-    store, ctx, needRun, bodyOf, send,
+    store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
+    get heldComputers() { return heldComputers; },
+    callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
     entriesFor: (id) => runEntries(store, id, ctx) as unknown as Promise<readonly JournalEntry[]>,
@@ -3948,6 +3892,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
     beforeSubmit: () => options.beforeSubmit,
+    purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
@@ -4002,7 +3947,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
     registry, marketplace, harnesses, shellHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
-    updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
+    updateDefinition, agentWorkspace: (id) => store.agents.workspace(id),
     saveWarnings, triggerUnavailable, twinsOf, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
@@ -4404,25 +4349,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
-      case "deleteRun": {
-        // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
-        // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
-        // its learning rows' delete, again).
-        const row = ID.test(id) ? await store.runs.get(id) : undefined;
-        if (!row) throw new ApiError("not_found", `no run ${id}`);
-        // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
-        // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
-        await deleteInTurn(row.agentId, () => purgeRun(agentDeleteHost, id));
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
-      }
+      case "deleteRun":
+        return await runCommands.deleteRun(res, id);
       case "stopRun":
         return await runCommands.stop(res, id);
-      case "cancelRun": {
-        const run = await needRun(id);
-        const requested = await cancel(store, run);
-        return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
-      }
+      case "cancelRun":
+        return await runCommands.cancelRun(res, id);
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
       case "gradeRun":
@@ -4488,12 +4420,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startRun":
       case "callRunComputer":
       case "releaseRunComputer": {
-        // A call on a run's computer (the computer call channel) and a held computer's start and release
-        // (computer-held-routes.ts), over the store: each a command row the run's runner applies.
-        const run = await needRun(id);
-        // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
-        if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-        return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        return await runComputers.heldRun(req, res, id, found.name);
       }
       case "listComputerProviders":
       case "startHeldComputer":
@@ -4507,59 +4434,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "openHeldComputerPort":
       case "listComputerVolumes":
       case "deleteComputerVolume": {
-        // The held computers (computers-held.ts): each the routes above, called in process as this caller.
-        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        // A protocol call on computer `runId` through POST /runs/{id}/computer/call's own handler, as the owner's: its value.
-        const callsOn = (runId: string) => async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", runId, { method, params }, store, { context: ctx }));
-        if (found.name === "openHeldComputerPort") {
-          // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
-          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
-        }
-        if (found.name === "callHeldComputer") {
-          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
-          // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const asked = await bodyOf(req);
-          const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx });
-          // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
-          // execStarted): killed and refused when that release began first.
-          const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;
-          if (typeof started === "string") await execStarted(heldComputers, run, started, callsOn(run.run_id));
-          return send(res, 200, answer, { "cache-control": "no-store" });
-        }
-        if (found.name === "execHeldComputer") {
-          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
-          // with the size the computer got as its env (computers-held.ts sizeEnv).
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const onComputer = callsOn(run.run_id);
-          const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
-          // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
-          // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") {
-            await execStarted(heldComputers, run, started.process_id, onComputer);
-            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
-          }
-          return send(res, 200, started, { "cache-control": "no-store" });
-        }
-        if (found.name === "pushHeldComputer") {
-          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
-          // Past its limits.max_seconds it is refused as a call is, unchanged or not.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
-          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
-          return send(res, 200, await pushAnswer(client, store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
-        }
-        const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
-        const key = req.headers["idempotency-key"];
-        const processId = found.name === "getHeldComputerExec" && second ? decodeURIComponent(second) : undefined;
-        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
-        return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
+        return await runComputers.held(req, res, url, id, second, found.name);
       }
       case "createPairing":
         return await computerHttp.createPairing(res);

@@ -48,7 +48,7 @@ export function mcpRevisionPins(deps: PinDeps) {
     const refused: InputIssue[] = [];
     await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
       try {
-        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace);
+        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
         if (listing) listings.set(server, listing);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
@@ -99,7 +99,7 @@ export function mcpRevisionPins(deps: PinDeps) {
     const workspace = (await deps.store.agents.workspace(agent)) ?? null;
     const pin = await pinFirstOf(revision, {
       saved: (server) => deps.metaOf(server, workspace) !== undefined,
-      pinListing: (server) => deps.pinListingOf(server, deps.stopping.signal, workspace),
+      pinListing: (server, grants) => deps.pinListingOf(server, deps.stopping.signal, workspace, grants),
       pinOnce: (id, made) => deps.store.agents.pinOnce(id, made),
       leaveOut: retypedBy(revision),
     });

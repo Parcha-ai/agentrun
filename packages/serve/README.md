@@ -2885,9 +2885,12 @@ length, and no `original_chars`, its text is the start of the page, and the last
 plain text, its conversion to markdown having run out of time. A page is read to its first 1,000,000 characters: an
 `offset` at or past them is refused, and the last part a read reaches of a longer page has `beyond_read`. A page
 fetched directly whose body is over 5 MiB is read to its first 5 MiB, never refused for its size: every part gives
-`cut_bytes`, its text is the start of the page, and the last part's line says the rest wasn't read. Of a page some of
-which web_fetch can't reach (its body or HTML cut, its text past 1,000,000 characters), each part that shows it says
-so, and on a run granted `web_save` the line says to save the whole page as a file with it and read that file. The links,
+`cut_bytes`, its text is the start of the page, and the last part's line says the rest wasn't read. A page fetched
+directly whose host reset the connection before closing it gives `cut_reset` on every part, and the last part's line
+says the page may end early; no line points at `web_save` for it, whose file would read the same reply the same way. Of
+a page some of which web_fetch can't reach (its body or HTML cut, its text past 1,000,000 characters), each part that
+shows it says so,
+and on a run granted `web_save` the line says to save the whole page as a file with it and read that file. The links,
 absolute http(s) only, each once without its fragment, are the page's link targets and the URLs written out in its
 text (a JSON body's: those of its string values, so an API's `url` or `shortlink` field is one; an XML body's, an Atom
 or RSS feed's, read with its entities undone, so an entry's `<link href>` is one); an HTML page fetched
@@ -7335,6 +7338,12 @@ tried again. In each case another claim works the same turn again. It resumes fr
 already answered and calls already finished are reused, not sent again. What it does send again is each model request
 the cut claim sent and never finished, cut in flight or cut off by a crash. Those requests are the infrastructure's
 cost, not the task's.
+
+A deploy that rolls the runners stops the old ones one at a time. A run one of them hands back as it drains goes to a
+runner of another build when one is live and claiming. A runner of the drained claim's own build, which may be the next
+one stopped, leaves the run for up to two minutes. So a run in flight is handed back once per roll, not once per old
+runner. With one build only (a restart, a scale-down), or once the two minutes pass, any runner takes it at once, and a
+run with a stop or cancel waiting is never held.
 
 The read says which is which (`runusage/5`). It does not change what anything costs: `total` and `cost.usd` still hold
 every line.

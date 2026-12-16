@@ -112,6 +112,7 @@ for (const docker of [true, false]) {
     assert.match(bash.reason, NO_EXEC);
     assert.doesNotMatch(bash.reason, INFRA);
     const none = await noComputer(api);
+    // No serverless exec in the region, so no grep either: Archil's grep runs where its exec does.
     assert.deepEqual([none.shell, none.host_tools], ["none", ["read", "write", "edit"]], JSON.stringify(none));
     assert.match(none.shell_note, NO_EXEC);
     assert.doesNotMatch(none.shell_note, INFRA);
@@ -125,7 +126,7 @@ for (const docker of [true, false]) {
     assert.equal("default_reason" in caps.places, false);
     assert.equal(caps.tools.find((tool) => tool.name === "bash").available, true);
     const none = await noComputer(api);
-    assert.deepEqual([none.shell, none.host_tools], ["local", ["read", "write", "edit", "bash"]], JSON.stringify(none));
+    assert.deepEqual([none.shell, none.host_tools], ["local", ["read", "write", "edit", "grep", "bash"]], JSON.stringify(none));
     assert.equal(none.shell_note, "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer.");
     const made = await api("POST", "/agents", fresh("aws-bash", ["read", "write", "bash"]));
     assert.equal(made.status, 201, JSON.stringify(made.body));

@@ -3,7 +3,9 @@
 // (a name the other side exposed, or a handle it was given) and a method, and is answered with a value or an error.
 //
 // What crosses is data, with three exceptions, each passed by reference as a handle the receiver calls back through:
-// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). The
+// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). An
+// object with methods that is its own async iterator (next() and Symbol.asyncIterator: an async generator, a download's
+// read) stays one across, so `for await` reads it there as here, a call per step. The
 // sender keeps what it handed until the receiver's stand-in of it is collected (a release is then posted) or the
 // channel ends, so a long run's callbacks do not pile up on either side. An
 // error crosses as its name, message, code and own fields, made again on the other side as an instance of the class of
@@ -72,7 +74,7 @@ const RELEASE = "\u0000release";
 export const ABORT_UNCARRIED = "the abort's reason cannot cross to the other process";
 type Tagged =
   | { [TAG]: "fn"; h: number }
-  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[] }
+  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[]; ai?: true }
   | { [TAG]: "signal"; h: number; aborted: boolean; reason?: unknown }
   | { [TAG]: "error"; name: string; message: string; stack?: string; fields: Record<string, unknown> };
 
@@ -85,10 +87,45 @@ type Message =
 /** What `error` says, for words: its message, or itself as a string; never a throw (a getter or a toString may throw). */
 function wordsOf(error: unknown): string {
   try {
-    return error instanceof Error ? String(error.message) : String(error);
+    return isError(error) ? textOf(error.message) : textOf(error);
   } catch {
     return "it cannot be read";
   }
+}
+
+/** What a value says as an error's words: a string itself; a number, boolean or bigint as written; anything else NOT_TEXT.
+ *  Never a call of user code: String() of a function is its source, and an object's toString is its own code, so neither
+ *  is read (nor is a symbol's description), and none of them crosses to the other process in an error. */
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  return NOT_TEXT;
+}
+
+/** The words of an error whose message is no text (textOf). */
+const NOT_TEXT = "(not text)";
+
+/** An error's keys that cross as its own text, never as fields (#decode sets a field over them). */
+const UNFIELDED: ReadonlySet<string> = new Set(["cause", "name", "message", "stack"]);
+
+/** An error's `code`, read for its stack's first line alone; undefined when reading it throws. */
+function codeOf(error: Error): unknown {
+  try {
+    return (error as { code?: unknown }).code;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `stack`, when its first line is the one `name` and `words` make (V8's `<name>: <message>`, or Node's
+ *  `<name> [<code>]: <message>`); else undefined. V8 writes that line from its own reads of the name and message when the
+ *  stack is first read: a getter may give it other words than it gave here, and a stack read before its message changed
+ *  keeps the old line, and either may be a function's source. */
+function stackUnder(stack: unknown, name: string, words: string, code: unknown): string | undefined {
+  if (typeof stack !== "string") return undefined;
+  const heads = [name === "" ? words : words === "" ? name : `${name}: ${words}`];
+  if (typeof code === "string" && code) heads.push(`${name} [${code}]${words === "" ? "" : `: ${words}`}`);
+  return heads.some((head) => head !== "" && (stack === head || stack.startsWith(`${head}\n`))) ? stack : undefined;
 }
 
 /** Whether `value` is an Error; never a throw (a revoked Proxy, or one whose getPrototypeOf trap throws, is none). */
@@ -122,6 +159,19 @@ function methodsOf(value: object): string[] {
 const own = (target: Record<string, unknown>, key: string, value: unknown): void => {
   Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 };
+
+/** Whether `value`, with methods `methods` (methodsOf), is its own async iterator (an async generator): it has next(), and
+ *  a Symbol.asyncIterator, each a method, read as methodsOf reads them (no getter runs). An iterable that is not its own
+ *  iterator (a ReadableStream, an object with Symbol.asyncIterator alone) is not one: what would cross is the iterator
+ *  its Symbol.asyncIterator makes, another object, made by running its code as it is encoded. */
+function isAsyncIterator(value: object, methods: readonly string[]): boolean {
+  if (!methods.includes("next")) return false;
+  for (let at: object | null = value; at && at !== Object.prototype; at = Object.getPrototypeOf(at)) {
+    const descriptor = Object.getOwnPropertyDescriptor(at, Symbol.asyncIterator);
+    if (descriptor) return typeof descriptor.value === "function";
+  }
+  return false;
+}
 
 /** Whether `value` holds a function anywhere (itself, or a member): it then crosses as a handle. */
 const hasMethods = (value: object): boolean => methodsOf(value).length > 0;
@@ -342,8 +392,9 @@ export class Channel {
     } catch (error) {
       const words = wordsOf(error);
       if (message.t === "call") return this.#refuse(message.id, new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${words}`));
-      if (message.t === "ok") return this.#instead(message.id, new TypeError(`an answer cannot cross to the other process: ${words}`), false);
-      // Not its words: a clone's error may quote what failed (a message that is a function, its source), past the frame.
+      // Not its words, for an answer or an error: a clone's error may quote what failed, and an answer's crosses (as an error
+      // instead). A call's and a post's stay with their sender.
+      if (message.t === "ok") return this.#instead(message.id, new TypeError("an answer cannot cross to the other process: a value in it cannot be cloned"), false);
       if (message.t === "err") {
         const why = new TypeError("an error cannot cross to the other process: a value in it cannot be cloned");
         return last ? why : this.#instead(message.id, why, true);
@@ -491,8 +542,8 @@ export class Channel {
     let message: Message;
     let handed: readonly number[] = [];
     try {
-      // A thrown value that is not an Error is said as one: its words read here, inside the try (a toString may throw).
-      ({ message, handed } = this.#encoded((): Message => ("e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(String(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) })));
+      // A thrown value that is not an Error is said as one, in its words (wordsOf: never a function's source).
+      ({ message, handed } = this.#encoded((): Message => ("e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(wordsOf(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) })));
     } catch (error) {
       // An error read as its data alone (#encodeData, which cannot throw); one whose name or message cannot be read either,
       // and an answer, fail the call in the words of one that cannot cross. isError, as the try's instanceof may have thrown
@@ -546,8 +597,15 @@ export class Channel {
     try {
       if (value instanceof Error) {
         const fields: Record<string, unknown> = {};
-        for (const key of Object.keys(value)) if (key !== "cause") fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
-        return { [TAG]: "error", name: value.name, message: value.message, ...(value.stack ? { stack: value.stack } : {}), fields } satisfies Tagged;
+        // Never its name, message or stack as a field: an own enumerable one (Object.assign) would be said over the text below.
+        for (const key of Object.keys(value)) if (!UNFIELDED.has(key)) fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
+        // Its name, message and stack as text alone (textOf): never a function's source, which a clone would quote. Its
+        // stack only beside a name and message that are text, and only under the first line they make (stackUnder).
+        const name: unknown = value.name;
+        const words: unknown = value.message;
+        const code = codeOf(value);
+        const stack = typeof name === "string" && typeof words === "string" ? stackUnder(value.stack, name, words, code) : undefined;
+        return { [TAG]: "error", name: typeof name === "string" ? name : "Error", message: textOf(words), ...(stack ? { stack } : {}), fields } satisfies Tagged;
       }
       if (value instanceof AbortSignal) {
         const h = this.#next++;
@@ -578,7 +636,7 @@ export class Channel {
       }
       if (isPlain(value) || !hasMethods(value)) return data;
       const methods = methodsOf(value);
-      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods } satisfies Tagged;
+      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods, ...(isAsyncIterator(value, methods) ? { ai: true as const } : {}) } satisfies Tagged;
     } finally {
       seen.delete(value);
     }
@@ -590,7 +648,7 @@ export class Channel {
     // Never a throw: an error whose name or message cannot be read (a getter that throws), and a value that cannot be
     // cloned, are no data.
     try {
-      if (value instanceof Error) return { [TAG]: "error", name: value.name, message: value.message, fields: {} } satisfies Tagged;
+      if (value instanceof Error) return { [TAG]: "error", name: typeof value.name === "string" ? value.name : "Error", message: textOf(value.message), fields: {} } satisfies Tagged;
       return deserialize(serialize(value));
     } catch {
       return undefined;
@@ -624,13 +682,15 @@ export class Channel {
       return fn;
     }
     if (tag === "obj" && Number.isSafeInteger(h)) {
-      const { data, methods } = tagged as { data?: unknown; methods?: unknown };
+      const { data, methods, ai } = tagged as { data?: unknown; methods?: unknown; ai?: unknown };
       if (!data || typeof data !== "object" || !Array.isArray(methods)) throw new ChannelRefused("a handed object is not one");
       const out = this.#decode(data) as Record<string, unknown>;
       // One token every method holds: the object is let go of once neither it nor any of its methods is held here.
       const kept = {};
       for (const name of methods) if (typeof name === "string") own(out, name, (...args: unknown[]) => (void kept, quiet(this.call(h as number, name, args))));
       this.#released.register(kept, h as number);
+      // Its own async iterator there, its own here: `for await` calls the stand-in's next(), and an early break its return().
+      if (ai === true) Object.defineProperty(out, Symbol.asyncIterator, { value: function (this: unknown) { return this; }, writable: true, configurable: true });
       return out;
     }
     if (tag === "signal" && Number.isSafeInteger(h)) {
