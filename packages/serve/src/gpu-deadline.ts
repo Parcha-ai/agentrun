@@ -34,7 +34,8 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
     if (context.signal) signals.push(context.signal);
     const result = await provider.create(spec, { ...context, signal: AbortSignal.any(signals) }).finally(admission.done);
     // The caller still needs the provider ref to record and clean up a paid create.
-    // An unbound generation gets the short recovery deadline, never the quoted one.
+    // If recording the provider ID fails, an unbound GPU gets a short recovery
+    // deadline. After any prior local stop, the server releases it immediately.
     if (result.ok || ["refused", "denied", "invalid", "unsupported", "limit"].includes(result.error.code)) {
       await deadlines!.settleCreate(claim.runId, admission.id, result.ok ? result.value.id : null).catch(() => {
         console.warn("Unable to record the GPU create outcome.");
@@ -93,7 +94,8 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
       alarms.delete(runId);
       await run(async () => { await inspect(runId, id); });
     };
-    // A store clock behind this process may repeatedly return the same future instant.
+    // A lagging store clock may repeatedly return the same future instant.
+    // The floor prevents a tight retry loop and can delay any alarm by up to 250 ms.
     const timer = time.setTimeout(fire, Math.min(2147483647, Math.max(250, at - time.now())));
     alarms.set(runId, { id, timer });
   }
