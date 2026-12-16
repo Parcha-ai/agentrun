@@ -101,6 +101,23 @@ test("a repeated redirect of the same source records it once and logs each call 
   near(await run.ledger.spentUsd(), 4, "the runner's ledger");
 });
 
+test("a source refused on a redirect, then reported on its own receipt at another runner price, commits the recorded amount: usage, the cap and the runner agree", async (t) => {
+  const run = await setup(t);
+  assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined);
+  let reads = 0;
+  assert.equal(await run.both.amend(A, () => (reads++, 0.4)), 1.5, "the source commits the recorded 1.5");
+  assert.equal(reads, 0, "no second price");
+  near(run.paid.spentUsd(), 3.5, "the run's cap: the source at 1.5, C at its hold");
+  near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: the same");
+  const row = await run.row();
+  assert.equal(row.awaiting[A], undefined, "the source's receipt is done");
+  assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: 1.5 }], "the one record, unchanged");
+  const { line, records } = await run.usage();
+  assert.deepEqual(charges(records, A), [1.5]);
+  assert.equal(line("fal").usd, 1.5, "usage bills what both ledgers count");
+  assert.equal(line("other").usd, null);
+});
+
 test("a child that answers no amount after the refusal is logged once, and both sides keep the source at its hold", async (t) => {
   const run = await setup(t);
   const silent = run.ledger.over({ ...run.paid, amend: async (_, price) => { await price(undefined, C).catch(() => undefined); return undefined; } });

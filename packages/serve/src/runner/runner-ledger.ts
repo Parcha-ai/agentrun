@@ -290,7 +290,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
               if (held.reported !== undefined) return (usd = held.reported);
-              const amount = await price(held.unitUsd, undefined, held.ceilingUsd);
+              // A source refused on a redirect keeps the amount its record holds, which usage reads: its own report later
+              // commits that same figure, never a second price.
+              const redirected = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key))?.usd;
+              const amount = redirected ?? await price(held.unitUsd, undefined, held.ceilingUsd);
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
