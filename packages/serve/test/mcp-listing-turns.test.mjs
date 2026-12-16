@@ -5,6 +5,7 @@
 // one more refused at once (429), a request listing many servers holding LISTINGS_AT_ONCE of them. Listings are checked as listServer has them checked, with what
 // the listing has left of its 30 s; no network. Every key-shaped text here is put together at run time.
 import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 
@@ -20,6 +21,10 @@ const holdsToken = valueMatcher([TOKEN]);
 const LEFT = 30_000;
 const schema = (properties = { q: { type: "string" } }) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const listing = (...tools) => ({ protocol: "2026-07-28", server_info: { name: "fake", version: "1" }, instructions: "Use the tools.", tools });
+/** The process's worker threads running now, by the name Node gives their threads (Linux; undefined elsewhere): in this
+ *  file, the listing worker alone. */
+const workerThreads = () =>
+  existsSync("/proc/self/task") ? readdirSync("/proc/self/task").filter((task) => { try { return readFileSync(`/proc/self/task/${task}/comm`, "utf8").trim() === "WorkerThread"; } catch { return false; } }).length : undefined;
 /** Where unechoedOff checks `listed` for `sent`, by its estimate. */
 const pathOf = (listed, sent = SENT) => {
   const estimate = checkEstimateOf(listed, sent);
@@ -361,8 +366,17 @@ test("a check stops at LISTING_CHECK_MS whatever its listing: refused in words w
   assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
   assert.equal(holdsToken(`${error.message} ${error.stack}`), false);
   assert.ok(ms < LISTING_CHECK_MS + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
+  // Its worker was terminated, not left to run on: its thread is gone within a second, though its check had many times the
+  // ceiling still to run. The next check is answered in a worker made anew, the only one.
+  if (workerThreads() !== undefined) {
+    const until = performance.now() + 1_000;
+    while (workerThreads() > 0 && performance.now() < until) await sleep(20);
+    assert.equal(workerThreads(), 0, "the worker that held the check is gone");
+  }
   const next = await outcome(() => inWorkspace("ws-big", () => unechoedOff(proseListing(6 * 2 ** 10, 4), SENT, undefined, LEFT)));
   assert.ok(next.ok, next.message);
+  assert.ok(next.ms < 1_500, `the next check answered in ${next.ms.toFixed(0)} ms`);
+  if (workerThreads() !== undefined) assert.equal(workerThreads(), 1, "one worker, made anew");
   const keep = listingKeep("big", ["mcp:big/t3"]);
   assert.ok(checkEstimateOf(big, SENT, keep) < checkEstimateOf(big, SENT) / 4, "only the granted tool is checked");
   const named = await inWorkspace("ws-big", () => unechoedOff(big, SENT, keep, LEFT));
