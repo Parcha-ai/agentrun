@@ -64,7 +64,8 @@ import { homedir, tmpdir } from "node:os";
 import type { Revision } from "./agent-rows.js";
 import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
-import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentView, commitAgent, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { agentEdits, defaultToolsAt } from "./agent-edits.js";
+import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -2177,7 +2178,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     list: (options: { archived?: boolean } = {}) => listAgents(store, { ...options, ...scopeOf() }),
     create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage) =>
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...scopeOf() }),
-    commit: (entry: AgentEntry, body: DefinitionBody, options: { ifCurrent?: string | null; check?: SaveCheck; prepare?: SavePrepare; contract?: boolean; template?: TemplatePackage; fromPackage?: boolean; inTurn?: InTurn } = {}) => commitAgent(store, entry, body, options),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
     setArchived: (kind: "agent" | "run", id: string, archived: boolean) => (kind === "agent" ? setAgentArchived(store, id, archived) : archiveRun(store, id, archived)),
     request: <T>(fn: () => T | Promise<T>): Promise<T> => Promise.resolve(fn()),
@@ -3599,34 +3599,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 
-  /** The tools an agentic definition that names none is given where it runs (`place`): in a box, the box's shell tools
-   *  (NEW_AGENT_TOOLS); elsewhere none named, the runner's own. One rule for a new agent (createAgentOf) and for an apply
-   *  with agent_id of a package that names none (applyWith), whose agent is where its fresh apply put it. */
-  const defaultToolsAt = (place: unknown): readonly string[] | undefined => (isObject(place) && place.mode === "sandbox" ? NEW_AGENT_TOOLS : undefined);
-
-  /** The definition an apply with agent_id writes onto agent `entry` from its package's `definition`: its id and name are
-   *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
-   *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
-   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
-   *  whose workflow package became agentic again (becameAgentic) has no box of its own (its workflow ran on the runner):
-   *  it is placed as a fresh apply places a new agent (createAgentOf's fallbackPlace, createAgent's fresh), on the tools
-   *  the package names or, naming none, the box's, so a package naming a shell tool goes in the box as one naming none
-   *  does; where there is no box it keeps no place, and its save refuses it as the fresh apply's does (toolsUnnamed). */
-  const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
-    const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
-    const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    if (becameAgentic(entry, kept)) {
-      if (kept.place !== undefined || kept.computer !== undefined || isObject(kept.sdk) || isObject(kept.cli_learning) || isObject(kept.native)) return kept;
-      const place = await fallbackPlace("agentic", kept.tools === undefined ? NEW_AGENT_TOOLS : Array.isArray(kept.tools) ? kept.tools : []);
-      const tools = defaultToolsAt(place);
-      return place.mode === "sandbox" && tools ? { ...kept, place, ...(kept.tools === undefined ? { tools: [...tools] } : {}) } : kept;
-    }
-    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
-    return tools ? { ...kept, tools: [...tools] } : kept;
-  };
-  /** Whether a package's `definition`, applied onto agent `entry`, turns its workflow revision into an agentic one. */
-  const becameAgentic = (entry: AgentEntry, definition: Json): boolean => entry.revision?.kind === "workflow" && !isObject(definition.workflow);
-
   /** POST /agents' body made into its agent, as that route makes one, with what this host still lacks for it. A new agent
    *  that names no place is given this server's box (place.ts defaultPlaceOf), stamped on its revision, when it names no
    *  tools (it gets bash) or a tool that needs a shell, and refused where Docker's box is not here and the runner has no
@@ -3648,38 +3620,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry, warnings };
   }
 
-  /** Whether an edit's revision is checked as one naming no tools (saveRefusals' `toolsUnnamed`): a workflow edit whose
-   *  body names none, or an agentic one its caller says is unnamed (an apply's update of a package that became agentic
-   *  again naming no tools). reviseAgentOf's rule, and an apply's plan's for the update it plans. */
-  const editToolsUnnamed = (body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean =>
-    (isObject(body.definition) && body.definition.tools === undefined && revision.kind === "workflow") || (agenticUnnamed && revision.kind === "agentic");
-
-  /** A definition edit's body made into a new revision of agent `entry`, as PUT /agents/{id}/definition makes one
-   *  (commitAgent: the definition's checks and what this host refuses of it, saveable), with what this host still lacks for
-   *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
-   *  body is that package's whole definition, so what it leaves out that the package owns is gone (commitAgent). Its MCP
-   *  servers are the agent's workspace's, whoever edits it: the ones its runs call. */
-  async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean; toolsUnnamed?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
-    let warnings: InputIssue[] = [];
-    const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
-    // A workflow edit that names no tools warns of none its call nodes use, as a create naming none does (saveRefusals).
-    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
-    // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
-    // apply's is (createAgentOf).
-    const check = async (revision: NewRevision, on: RevisionRow | null) => {
-      // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
-      // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: editToolsUnnamed(body, revision, options.toolsUnnamed === true) });
-      warnings = saved.warnings;
-      return saved.stamp;
-    };
-    // Its last read and its commit in the agent's delete turn (agentWrite), the check outside it: an edit or a template
-    // update whose commit comes once the agent is purged is 410, and one after a purge stopped part way is 409, nothing
-    // written (the store refuses a purged agent's revision too, AgentPurged).
-    const edited = await agents.commit(entry, checkDefinitionBody(body, { creating: false, harnesses }), { check, prepare: prepareProjectSkillEdit(store, entry.agent.id, sourceWorkspaces), ...options, inTurn: (work) => agentWrite(entry.agent.id, work) });
-    reconcileComputer(entry.agent.id);
-    return { entry: edited, warnings };
-  }
+  const { updateDefinition, reviseAgentOf } = agentEdits({
+    store, harnesses, fallbackPlace, saveable, agentWrite, reconcileComputer,
+    prepareFor: (id) => prepareProjectSkillEdit(store, id, sourceWorkspaces),
+  });
 
   /** A replay's ports for agent `entry` (runner/promotion.ts askReplay, replayView): its learning as this server
    *  reads it, cut of the host's secrets as the learning reads cut them, and a replay run's launch made as a run's start
@@ -3713,7 +3657,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
     pickModel: (model, harness) => packageModel(env, model, harness),
     pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
-    fallbackPlace, defaultToolsAt, settings, hasApprovers: () => readApprovers(store.settings), templateDeps,
+    fallbackPlace, settings, hasApprovers: () => readApprovers(store.settings), templateDeps,
     options: {
       get templateApplyRead() { return options.templateApplyRead; },
       get runKeys() { return options.runKeys; },
@@ -3729,7 +3673,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const applyTemplate = templateApply({
-    prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
+    prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
     told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
@@ -4003,7 +3947,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
     registry, marketplace, harnesses, shellHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
-    updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
+    updateDefinition, agentWorkspace: (id) => store.agents.workspace(id),
     saveWarnings, triggerUnavailable, twinsOf, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
