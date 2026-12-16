@@ -6,7 +6,7 @@ export type MediaFailure =
   | { kind: "budget"; hold: number; available: number }
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
-  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" }
+  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" | "prompt_empty" }
   // The gateway's answer about a named model the catalog had no row for: fal does not serve it (not listed, or retired).
   | { kind: "model_unserved" }
   // A named model with no catalog row and no input schema fal states, whose input names a file field: which of its fields
@@ -75,6 +75,8 @@ export function mediaRunError(reason: MediaFailure | undefined) {
       return refused("fal rejected this model's input (422): a required field is missing or a value is not one it accepts. Check its input schema with media.search({ id }) and run again." + ENDS);
     case "submission":
       return refused("Media submission refused. No job was made for that step." + ENDS);
+    case "prompt_empty":
+      return refused("This model needs a prompt, and the prompt is empty. Nothing was sent: give it a prompt that says what to make, and run again." + ENDS);
     case "model_unserved":
       return refused("fal does not serve this model: it is not listed, or it is retired. Check the id, or search with media.search({ q }) for a current one. No job was made and nothing was charged for this call." + ENDS);
     case "catalog_unavailable":

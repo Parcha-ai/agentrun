@@ -40,6 +40,44 @@ function channels(own) {
   return { runner, child, close: () => (runner.close(), child.close()) };
 }
 
+test("an open estimate keeps its receipt and rate on both sides of the channel after a lost claim", async (t) => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const sessions = memorySessionStore();
+  let row;
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+  };
+  const open = async (epoch) => {
+    const own = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, 5);
+    const paid = await runCap({ sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    const { runner, child, close } = channels(own);
+    t.after(close);
+    runner.expose("submit", async () => {
+      const ledger = paidLedger();
+      await ledger.admit({ id: "job", name: "render", holdUsd: 3, basis: "estimate", pending: true, pendingEstimate: true });
+      await ledger.rememberCharge("job", { key: "receipt", unitUsd: 0.3 });
+    });
+    runner.expose("wait", () => paidLedger().amend("receipt", (rate) => rate * 3));
+    const call = (method) => bookedIn({ call: method, paid }, () => child.call(method, "job", []));
+    return { own, paid, call };
+  };
+  const first = await open(1);
+  await first.call("submit");
+  assert.equal(first.paid.heldUsd(), 3);
+  assert.equal(await first.own.spentUsd(), 3);
+  for (const epoch of [2, 3]) {
+    const next = await open(epoch);
+    await next.call("wait");
+    assert.equal(await next.own.spentUsd(), 0.9);
+    assert.ok(Math.abs(next.paid.spentUsd() - 0.9) < 1e-9);
+  }
+  assert.equal((await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 1);
+});
+
 async function reportedJob(t, price) {
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
