@@ -5,8 +5,8 @@
 //
 // The loss is the runner's own (runner.ts loseClaim): the claim's deadline passes with no renew, on a clock the test moves,
 // while the start waits at one of three points: its own read of the run's launch (before its keys and its slot, where a
-// slow store held it), its tracing (after its keys, its slot and its viewer, before its inputs), or its inputs' read of
-// the server's Archil settings (its Workspace's open, the last wait before its spawn). Runs on SQLite, and on Postgres
+// slow store held it), its tracing (after its keys, its slot and its viewer, before its inputs), or its inputs' wait for
+// the Archil settings read begun beside the other claim steps. Runs on SQLite, and on Postgres
 // with AGENTRUN_TEST_PG_URL.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -54,16 +54,16 @@ async function lostDuring(t, at) {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  // The inputs' read of the server's Archil settings (archil-settings.ts loadArchilSettings), once the start's scratch is
-  // laid: its runner.scratch step said, so no earlier read of the same row waits.
+  // Hold the runner's early Archil settings read. Advance the clock only when the start reaches inputs and needs it.
+  const archilRead = Promise.withResolvers();
   const lines = [];
   const settings = new Proxy(inner.settings, {
     get(target, key) {
       const value = Reflect.get(target, key, target);
       if (key === "get" && at === "inputs") {
         return async (...args) => {
-          if (args[0] === ARCHIL_SETTINGS_KEY && lines.some((line) => /step=runner\.scratch\b/.test(line))) {
-            waiting();
+          if (args[0] === ARCHIL_SETTINGS_KEY) {
+            archilRead.resolve();
             await claimLost;
           }
           return value.apply(target, args);
@@ -91,6 +91,7 @@ async function lostDuring(t, at) {
     log: (line) => {
       lines.push(line);
       if (at === "tracing" && /step=runner\.viewer\b/.test(line)) waiting();
+      if (at === "inputs" && /step=runner\.scratch\b/.test(line)) void archilRead.promise.then(waiting);
     },
     subreaper: false,
     tracing,
