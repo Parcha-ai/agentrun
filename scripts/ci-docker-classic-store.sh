@@ -5,6 +5,8 @@
 # store takes the layers as built. dockerd's reference: the daemon.json field `features`, `containerd-snapshotter` true
 # for containerd snapshotters "instead of the classic storage drivers"; a feature set both there and by --feature is an
 # error. The containerd store reads `[[driver-type io.containerd.snapshotter.v1]]` in `docker info`'s DriverStatus.
+# Docker Hub's images are pulled through mirror.gcr.io (daemon.json `registry-mirrors`), by the same digests: Docker Hub
+# refused the runners' pulls with a login that isn't the workflow's. docker.io stays the fallback.
 # The daemon's other settings are kept. Prints the store before and after, and fails unless the switch took.
 set -eu
 f=/etc/docker/daemon.json
@@ -15,11 +17,12 @@ if systemctl cat docker.service 2>/dev/null | grep -q -- '--feature'; then
   systemctl cat docker.service | grep -- '--feature' >&2
   exit 1
 fi
-{ sudo cat "$f" 2>/dev/null || echo '{}'; } | jq '.features["containerd-snapshotter"] = false' >"${RUNNER_TEMP:-/tmp}/daemon.json"
+{ sudo cat "$f" 2>/dev/null || echo '{}'; } | jq '.features["containerd-snapshotter"] = false | .["registry-mirrors"] = ["https://mirror.gcr.io"]' >"${RUNNER_TEMP:-/tmp}/daemon.json"
 sudo install -m 0644 "${RUNNER_TEMP:-/tmp}/daemon.json" "$f"
 sudo systemctl restart docker
 after=$(store)
 echo "after: $after"
+docker info -f 'mirrors={{.RegistryConfig.Mirrors}}' | grep -q mirror.gcr.io || { echo "the registry mirror did not take" >&2; exit 1; }
 case $after in
   *io.containerd.snapshotter*) echo "still the containerd image store after the restart" >&2; exit 1 ;;
 esac

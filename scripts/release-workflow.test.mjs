@@ -218,6 +218,8 @@ test('the server image is built natively per architecture from the start, pushed
   assert.equal(build.with.outputs, 'type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true');
   const buildx = image.steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
   assert.match(buildx.with['driver-opts'], /@sha256:[0-9a-f]{64}$/, 'BuildKit by digest');
+  assert.match(buildx.with['driver-opts'], /^image=mirror\.gcr\.io\//, 'BuildKit through mirror.gcr.io');
+  assert.match(buildx.with['buildkitd-config-inline'], /\[registry\."docker\.io"\]\s+mirrors = \["mirror\.gcr\.io"\]/, 'and Docker Hub base images through it');
   const kept = image.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.equal(kept.with.name, 'image-digest-${{ matrix.arch }}');
   const evidence = publish.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && /^beta-release-/.test(step.with.name));
