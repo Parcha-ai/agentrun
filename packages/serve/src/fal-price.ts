@@ -1278,7 +1278,9 @@ const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
  *  model page, read 2026-12-10). */
 const SEEDANCE_20_MINI = { "480p": 0.007, "720p": 0.007 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
-const SEEDANCE_25_BASE = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0214, "4k": 0.0214 };
+/** The two base video endpoints use fal's Seedance 2.5 /us/ list per 1,000 tokens by resolution, as recorded
+ *  on 2026-12-10 in 8b4b032253 (fal-price.ts, SEEDANCE_25_US). Keep the endpoint registrations independent. */
+const SEEDANCE_25_BASE = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 
 /** `usd` held in fal's unit at `base` USD each, rounded up to the millionth of a unit so the hold is never a hair under. */

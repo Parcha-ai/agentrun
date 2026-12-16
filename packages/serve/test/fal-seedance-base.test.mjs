@@ -61,9 +61,22 @@ for (const [path, input] of [
     assert.equal(live.chargeOf(reported(87.086)), 2.61258);
   });
 
+  // For each list tier, check a fixed 10 s quote and the price of 87.086 reported units on an automatic job.
+  for (const [resolution, heldUsd, reportedUsd] of [
+    ["480p", 2.6964, 1.86364],
+    ["720p", 6.0669, 1.86364],
+    ["1080p", 14.926275, 2.037812],
+    ["4k", 23.9841, 0.818608],
+  ]) {
+    test(path + " uses the " + resolution + " list rate for the quote and reported units", async () => {
+      const fixed = await quote(path, { ...input, resolution, duration: 10 });
+      assert.equal(fixed.usd, heldUsd);
+      const auto = await metered(path, { ...input, resolution, duration: "auto" });
+      assert.equal(auto.chargeOf(reported(87.086)), reportedUsd);
+    });
+  }
+
   test(path + " keeps the regional and flash rates separate", async () => {
-    const hd = await quote(path, { ...input, resolution: "1080p", duration: 10 });
-    assert.equal(hd.usd, 13.650525);
     const us = await quote("us/" + path, { ...input, resolution: "1080p", duration: 10 });
     assert.equal(us.usd, 14.926275);
     const flash = await quote("flash/" + path, { ...input, duration: 10 }, 0.014);
