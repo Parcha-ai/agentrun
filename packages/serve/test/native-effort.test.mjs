@@ -27,5 +27,6 @@ test("translated models never offer a level their provider would ignore or clamp
     assert.deepEqual(nativeEffortLevels({}, harness, "ollama/local:latest"), [], harness);
   }
   assert.deepEqual(nativeEffortLevels({}, "codex", "openrouter/deepseek/deepseek-v3.2"), ["low", "medium", "high"]);
+  assert.deepEqual(nativeEffortLevels({}, "codex", "agent-model/openrouter/deepseek/deepseek-v3.2"), ["low", "medium", "high"]);
   assert.deepEqual(nativeEffortLevels({}, "codex", "agent-model/ollama/local:latest"), ["low", "medium", "high", "xhigh"]);
 });

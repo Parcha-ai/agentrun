@@ -18,21 +18,21 @@ export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?
   if (!ref) return supported && [...supported];
   // A provider's id can itself contain slashes (openrouter/particle-ai/particle-1). Keep it whole.
   // Only a gateway id embeds another provider, and a ChatGPT plan uses the OpenAI catalog.
-  const [route, ...segments] = ref.split("/");
+  const gateway = ref.startsWith(`${MODEL_PROVIDER}/`);
+  const id = gateway ? ref.slice(MODEL_PROVIDER.length + 1) : ref;
+  const [route = "", ...segments] = id.split("/");
   // The local Ollama adapter sends a boolean, never a reasoning level.
-  if (route === OLLAMA_PROVIDER) return [];
+  if (!gateway && route === OLLAMA_PROVIDER) return [];
   const models = known ??= catalog();
-  const id = segments.at(-1)!;
-  const gateway = route === MODEL_PROVIDER;
-  const provider = gateway ? segments.at(-2) : route === PLAN_PROVIDER ? "openai" : route;
-  const key = gateway ? id : segments.join("/");
-  const lookup = (vendor: string) => models.getModel(vendor, key) ?? models.getModel(vendor, key.replaceAll(".", "-"));
-  const model = provider ? lookup(provider) : FEATURED.map(({ vendor }) => lookup(vendor)).find(Boolean);
+  const lookup = (vendor: string, key: string) => models.getModel(vendor, key) ?? models.getModel(vendor, key.replaceAll(".", "-"));
+  const model = segments.length
+    ? lookup(route === PLAN_PROVIDER ? "openai" : route, segments.join("/"))
+    : gateway ? FEATURED.map(({ vendor }) => lookup(vendor, id)).find(Boolean) : undefined;
   if (!model) return supported && [...supported];
   if (!model.reasoning) return [];
   // Codex and the CLI adapters own their wire-level options. The target catalog can disallow a level or alias two
   // logical levels to one backend setting; Pi derives its full list from the actual model's capabilities.
-  const translated = !adapter || routedId(adapter.wire, ref);
+  const translated = !adapter || routedId(adapter.wire, id);
   const pi = getSupportedThinkingLevels(model);
   const map = model.thinkingLevelMap;
   const candidates = THINKING_LEVELS.filter((level) =>

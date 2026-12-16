@@ -1121,6 +1121,12 @@ export function gatewayBaseCeiling(provider: string, ceiling: number | null | un
 export function catalogThinking(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): ThinkingLevelMap | undefined {
   const segments = id.split("/");
   const own = segments.at(-1)!;
+  // A gateway can carry a provider's full namespaced model id, e.g. openrouter/particle-ai/particle-1.
+  // Use that provider's map before the bare-id fallback, just as the effort picker does.
+  if (segments.length > 2) {
+    const nested = catalog.get(segments.slice(1).join("/"))?.find((entry) => entry.provider === segments[0]);
+    if (nested) return nested.thinkingLevelMap;
+  }
   const vendor = segments.length > 1 ? segments.at(-2) : named;
   const listed = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []);
   if (!listed.length) return { off: null } as ThinkingLevelMap;

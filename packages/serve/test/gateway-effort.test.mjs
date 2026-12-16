@@ -76,3 +76,23 @@ test("opencode, on its pinned binary: a run's native effort reaches its Response
   assert.equal((await api("POST", "/agents", agent("opencode-effort", { harness: "opencode" }))).status, 201);
   assertLevels(await byLevel(api, gw, "opencode-effort", 90_000), (body) => body?.reasoning?.effort ?? null, "reasoning.effort");
 });
+
+test("a nested OpenRouter picker id and its gateway pin both accept max and send it unchanged", async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  const model = "openrouter/particle-ai/particle-1";
+  withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: model }, NAMES);
+  const { api } = await serve(t, { faux: undefined });
+  const pi = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "pi");
+  assert.equal(pi.default_model, `agent-model/${model}`);
+  const levels = ["low", "medium", "high", "xhigh", "max"];
+  assert.deepEqual(pi.model_effort_levels[model], levels);
+  for (const [id, options] of [["picked", { model }], ["default", {}]]) {
+    assert.equal((await api("POST", "/agents", agent(id, options))).status, 201);
+    const runs = await byLevel(api, gw, id, 60_000, ["medium", "max"]);
+    assertLevels(runs, (body) => body.reasoning?.effort, id, ["medium", "max"]);
+    assert.equal(runs.max.bodies[0].model, model);
+  }
+  assert.deepEqual(pi.model_effort_levels[pi.default_model], levels);
+  assert.deepEqual(pi.effort_levels, levels);
+});

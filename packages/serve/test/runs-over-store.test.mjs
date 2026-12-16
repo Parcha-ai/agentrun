@@ -700,7 +700,7 @@ test("startRun inserts a queued run and its launch body with the run's cap", asy
 });
 
 // A run's effort is its own (the start body's), else its revision's thinking, else the host's AGENT_THINKING: the level its
-// harness thinks at, its guidance and its metrics name. A saved setting is never dropped; nothing saved, no effort.
+// harness thinks at. Missing catalog metadata alone does not invalidate a saved revision or host setting.
 test("startRun's effort: the run's own, else its revision's thinking, else the host's AGENT_THINKING; none of them, none", async () => {
   const effortOf = async (body, { thinking, env = {} } = {}) => {
     const store = await freshStore();
@@ -711,6 +711,7 @@ test("startRun's effort: the run's own, else its revision's thinking, else the h
   };
   assert.equal(await effortOf({ effort: "low" }, { thinking: "high", env: { AGENT_THINKING: "max" } }), "low", "the run's own wins");
   assert.equal(await effortOf({}, { thinking: "high", env: { AGENT_THINKING: "max" } }), "high", "else its revision's thinking");
+  assert.equal(await effortOf({}, { thinking: "max", env: { AGENT_THINKING: "low" } }), "max", "a model missing from the catalog keeps the revision setting");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "xhigh" } }), "xhigh", "else the host's AGENT_THINKING");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: " high " } }), undefined, "a host setting that names no level exactly is no effort");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "off" } }), undefined, "nor is off: thinking is never off");

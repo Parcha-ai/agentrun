@@ -24,7 +24,7 @@ import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
 import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
-import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
+import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -1352,18 +1352,19 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const requestedEffort = thinkingLevel(body.effort);
   const savedEffort = thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING);
   const modelRef = model ? `${model.provider}/${model.modelId}` : undefined;
+  const effortHarness = pane === undefined ? harness : paneHarnessOf(pane);
   const advertised = revision.kind === "agentic" && !native && (requestedEffort || savedEffort)
-    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), harness, modelRef)
+    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, modelRef)
     : undefined;
-  // For an unlisted Pi model, retain the original three API levels. Pi requires explicit model metadata for
-  // xhigh and max and otherwise silently clamps those levels. Do not advertise choices we cannot verify.
+  // An unlisted Pi model has no evidence for a new explicit override beyond the three original API levels.
+  // Keep existing revision and host defaults unless the model or harness explicitly rules them out.
   const levels = advertised ?? (revision.kind === "agentic" && !native ? ["low", "medium", "high"] : undefined);
   if (requestedEffort && levels && !levels.includes(requestedEffort)) {
     throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: levels.length
       ? `Effort for this model and harness is one of ${levels.join(", ")}.`
       : "This model and harness only support default reasoning. Omit effort." }]));
   }
-  const effort = native ? undefined : requestedEffort ?? (savedEffort && (!levels || levels.includes(savedEffort)) ? savedEffort : undefined);
+  const effort = native ? undefined : requestedEffort ?? (savedEffort && (!advertised || advertised.includes(savedEffort)) ? savedEffort : undefined);
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.
