@@ -64,7 +64,7 @@ const VOICE_MAX_BYTES = 32 * 1024 * 1024;
 
 /** A run_model reply as fal's reads: `status`, the job's handles, and its result when completed. */
 const reply = (args, { status = "completed", result, replayed = false } = {}) => ({
-  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/1/status", response_url: "https://queue.fal.run/x/requests/1", ...(result ? { result, has_result: true } : {}) }) }],
+  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af/status", response_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af", ...(result ? { result, has_result: true } : {}) }) }],
 });
 
 /** A fake fal server, a gateway pinned to it and the run's ledger. `capUsd`: the run's cap (null: none). `entry`:
@@ -1358,19 +1358,31 @@ const runningEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, req
 /** `promise`, or a failure after `ms`: a call left waiting on a step that never settles fails the test, never hangs it. */
 const within = (promise, ms = 30_000, what = "the call") => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still waiting after ${ms} ms`)), ms).unref())]);
 
+const receiptId = index => `01a1fa6e-6585-7862-9e90-${String(index).padStart(12, "0")}`;
+const receiptBatch = ({ requests }) => asText({ results: requests.map(({ index }, at) =>
+  ({ index: index ?? at, status: "submitted", request_id: receiptId(index ?? at) })).reverse() });
+
 for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a result arrives in " + mode, async t => {
   const questions = [];
   const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
-  const submitted = submittedReply("req-1");
-  const pending = waitedReply(runningEntry("req-1"));
-  const done = waitedReply(completedEntry("req-1", 1));
+  const id = receiptId(1);
+  const submitted = submittedReply(id);
+  const pending = waitedReply(runningEntry(id));
+  const done = waitedReply(completedEntry(id, 1));
   let poll = pending;
   const run = await setup(t, { resultGuard, run: () => submitted, ends: () => poll });
   const receipt = await run.call("submit_job", NANO_JOB);
   assert.deepEqual(receipt, submitted);
   const wait = () => run.call("wait_for_jobs", { request_ids: [JSON.parse(textOf(receipt)).request_id] });
   assert.equal(textOf(await wait()), textOf(pending));
-  for (const body of [{ status: "IN_QUEUE", request_id: "req-1" }, { status_url: "https://queue.example/status" }, { request_id: "req-1" }]) {
+  const url = `https://queue.fal.run/x/requests/${id}`;
+  for (const body of [
+    { status: "IN_QUEUE", request_id: id, queue_position: 2, logs: [], result: null, media: [] },
+    { status: "pending", queue_status: "IN_PROGRESS", request_id: id, submission_journal_status: "confirmed" },
+    { status: "queued", request_id: id, poll_after_ms: 20, retry_after: 1, retry_after_ms: 1000, position: 2 },
+    { status: "IN_PROGRESS", request_id: id, logs: [] },
+    { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
+  ]) {
     poll = asText(body);
     assert.equal(textOf(await run.call("get_submission", { submission_key: "key" })), textOf(poll));
   }
@@ -1385,24 +1397,25 @@ for (const mode of ["gate", "shadow"]) test("fal partial batches check completed
   const questions = [];
   const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
   const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
-  const run = await setup(t, { capUsd: 0.04, resultGuard, run: submittedBatch });
+  const run = await setup(t, { capUsd: 0.04, resultGuard, run: receiptBatch });
   const batch = await run.call("submit_jobs", { requests });
   assert.equal(batch.isError, undefined);
-  assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", "batch-1", "batch-2"]);
+  assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", receiptId(1), receiptId(2)]);
   assert.deepEqual(questions, []);
-  const mixed = waitedReply(completedEntry("done", 1, 1), runningEntry("waiting", 2));
+  const waiting = receiptId(2);
+  const mixed = waitedReply(completedEntry("done", 1, 1), runningEntry(waiting, 2));
   const submit = async guard => (await setup(t, { capUsd: 0.04, resultGuard: guard, run: () => mixed })).call("submit_jobs", { requests });
   const poll = await setup(t, { resultGuard, ends: () => mixed });
-  const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", "waiting"] })];
+  const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", waiting] })];
   assert.equal(questions.length, 2);
   for (const question of questions) {
     assert.match(question.result_text, /done-0.png/);
-    assert.doesNotMatch(question.result_text, /waiting/);
+    assert.ok(!question.result_text.includes(waiting));
   }
   if (mode === "gate") {
     for (const answer of answers) {
       assert.match(textOf(answer), /LINE-A/);
-      assert.match(textOf(answer), /waiting/);
+      assert.ok(textOf(answer).includes(waiting));
       assert.doesNotMatch(textOf(answer), /done-0.png/);
     }
   } else assert.deepEqual(answers, [await submit(undefined), mixed]);
@@ -1411,7 +1424,7 @@ for (const mode of ["gate", "shadow"]) test("fal partial batches check completed
 test("fal queue fields never exempt result content, including a separate structured answer", async t => {
   const questions = [];
   const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
-  const queued = { request_id: "req-q", status: "IN_QUEUE" };
+  const queued = { request_id: receiptId(1), status: "IN_QUEUE" };
   const queue = await setup(t, { resultGuard, run: () => asText(queued) });
   assert.equal(textOf(await queue.call("run_model", NANO_JOB)), JSON.stringify(queued));
   assert.deepEqual(questions, []);
@@ -1426,6 +1439,46 @@ test("fal queue fields never exempt result content, including a separate structu
   const other = await setup(t, { resultGuard, entry: {}, ends: () => asText(queued) });
   assert.equal(textOf(await other.call("get_submission", { submission_key: "key" })), "LINE-A");
 });
+
+test("fal receipt fields with unexpected values or finished jobs go through result moderation", async t => {
+  const id = receiptId(1);
+  const url = `https://queue.fal.run/x/requests/${id}/status`;
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+  let body;
+  const run = await setup(t, { resultGuard, ends: () => asText(body) });
+  const missed = [];
+  for (const change of [
+    { status: { text: "Notes" } }, { next_action: ["Notes"] }, { status: "completed" }, { terminal: true }, { has_result: true },
+    { request_id: "job-1" }, { queue_position: "2" }, { poll_after_ms: false }, { position: null }, { retry_after: "soon" },
+    { retry_after_ms: "1000" }, { terminal: 0 }, { has_result: "false" }, { submission_replayed: "false" }, { all_terminal: 0 },
+    { next_action: "More notes" }, { next_action: "x".repeat(600) }, { submission_journal_status: "other" },
+    { status: "other" }, { queue_status: "other" }, { job_outcome: "other" }, { endpoint_id: "two words" },
+    { submission_key: "x".repeat(129) }, { status_url: url + " notes" }, { status_url: url + "x".repeat(600) },
+    { response_url: url.replace("https:", "http:") }, { cancel_url: url.replace(".run/", ".run.example/") },
+  ]) {
+    body = { request_id: id, status: "IN_QUEUE", ...change };
+    const answer = await run.call("get_submission", { submission_key: "key" });
+    if (textOf(answer) !== "LINE-A" || questions.pop() !== JSON.stringify(body)) missed.push(change);
+  }
+  assert.deepEqual(missed, []);
+});
+
+const budgetMessage = "This job needed a $0.03 hold with $0.01 left in the budget.";
+for (const [name, fields] of [
+  ["foreign message", { message: "Notes" }], ["extra field", { message: budgetMessage, extra: "Notes" }], ["matching wording", { message: budgetMessage }],
+]) {
+  test(`fal budget errors from the server are judged and preserve the receipt with ${name}`, async t => {
+    const pending = { index: 0, status: "submitted", request_id: receiptId(0) };
+    const rejected = { index: 1, status: "rejected", error: { type: "budget_exceeded", ...fields } };
+    const questions = [];
+    const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+    const run = await setup(t, { capUsd: 8, resultGuard, run: () => asText({ results: [pending, rejected] }) });
+    const answer = await run.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+    assert.deepEqual(questions, [JSON.stringify({ results: [rejected] })]);
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  });
+}
 
 test("a submitted job that completed with fewer units than it was held at is charged the units it states, not its hold", async (t) => {
   // 2 images asked for, held at $0.30; fal's wait says the job completed with 1.
