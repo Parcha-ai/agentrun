@@ -2914,6 +2914,22 @@ extension names the declared type. A saved mp3, wav, mp4 or m4a answers its leng
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
 
+#### A workspace media program
+
+A backend can start a media program for a workspace without first creating an agent. On an API-only
+server check `features.inline_media_program` in `GET /v2/capabilities`. Send `POST /v2/runs/media`
+with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON fields:
+
+- `run_id` (a reserved UUIDv7), `input` (an object), `model_key` (the gateway key for this run)
+  and `max_cost_usd` (the run's spending cap).
+- `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
+  runs in the script jail. It can send selected files to fal.
+
+The server builds a fixed definition granting fal. Its internal reference and revision never appear in
+the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
+for any other run, including `GET /v2/runs/{id}/usage`. If the answer is lost, send the same request
+with `AgentRun-Replay-Only: true` and an empty object to look up the run without starting it again.
+
 #### fal on the model gateway
 
 `fal {model, input}` makes one fal job through the model gateway the run's model requests go to (`AGENT_MODEL_BASE_URL`,

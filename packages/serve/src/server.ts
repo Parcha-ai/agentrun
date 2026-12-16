@@ -108,7 +108,8 @@ import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
 import { COMPUTER_LABEL, computerEnd, type ComputersDeps, heldMaxSeconds, runOverIn, startedProcesses, waitForExit } from "./computers-held.js";
 import { valueOf } from "./computer-exec.js";
-import { inProcess, routeCall } from "./in-process.js";
+import { inlinePath, inProcess, routeCall } from "./in-process.js";
+import { startMedia } from "./routes/media-start.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -1060,6 +1061,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       caller_run_id: true,
       operator_system: true as boolean,
       media_program: false,
+      inline_media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
@@ -3315,7 +3317,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). Answers the tools the
    *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
    *  env of every other check here, and a held run's refusal (`refused`). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<StartCheck | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<StartCheck | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -3393,7 +3395,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
     const kept = leftOut.length ? { leftOut } : undefined;
-    const blockers = found.filter((b) => !b.leftOut);
+    // A server-built media program runs only its script. Keep every tool and place check.
+    const blockers = found.filter((b) => !b.leftOut && !(mediaOnly && b.model));
     if (!blockers.length) return kept;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4053,7 +4056,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4296,8 +4299,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const answer = await keyedCreate(req, `/agents/${id}/runs`, () => startCreatedRun(req, id));
         return send(res, answer.status, answer.body, answer.headers);
       }
+      case "createMediaRun": {
+        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        const answer = await startMedia(req, call, bodyOf);
+        return send(res, answer.status, answer.body, answer.headers);
+      }
       case "createInlineRun": {
-        const answer = await keyedCreate(req, "/runs", () => startInlineRun(req));
+        const answer = await keyedCreate(req, inlinePath(req), () => startInlineRun(req));
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "listRuns":

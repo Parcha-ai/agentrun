@@ -26,7 +26,11 @@ const NONE = [] as const;
 /** An SDK or CLI learning run's event batch (sdk/runs.ts events). */
 const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
+/** A media launch carries only the program, its input and the backend's ordinary run and spending fields. */
+export const MEDIA_REQUIRED = ["run_id", "input", "media_program", "model_key", "max_cost_usd"] as const;
+
 export const BODY_FIELDS = {
+  createMediaRun: [...MEDIA_REQUIRED, "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.

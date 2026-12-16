@@ -227,6 +227,7 @@ const TABLE = {
   ...Object.fromEntries(
     ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
   ),
+  createMediaRun: { apart: "media-inline.test.mjs" },
   // A backend's scripts: a workspace's own alone, another's id read as one no script has (remote-script.test.mjs).
   ...Object.fromEntries(["startScript", "answerScript", "stopScript"].map((name) => [name, { apart: "remote-script.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
@@ -1404,6 +1405,20 @@ const inline = (id, version = "1") => ({
   external: { source: "crm", kind: "agent", id, version },
   definition: { name: "Reader", instructions: "Answer.", skills: [], tools: [] },
   input: { content: "Hello." },
+});
+
+test("only a server-built start can use the media source", async (t) => {
+  const server = await scopedServer(t);
+  const body = inline("reserved-media");
+  body.external.source = "media";
+  body.external.kind = "program";
+  const refused = await inW1(server, "POST", "/v2/runs", { body });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.error.details.reason, "reserved");
+  const direct = await unscoped(server, "POST", "/v2/runs", { body });
+  assert.equal(direct.status, 403, direct.text);
+  assert.deepEqual(await server.store.agents.list(), []);
+  assert.deepEqual(await server.store.runs.list({}), []);
 });
 
 test("the computers source is reserved for unscoped inline requests", async (t) => {
