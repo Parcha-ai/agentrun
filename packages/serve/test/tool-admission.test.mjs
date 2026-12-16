@@ -688,3 +688,101 @@ for (const interrupted of ["booked", "retired", "dispatched"]) {
     assert.equal(await fresh.runner.spentUsd(), 0.04);
   });
 }
+
+test("replacing a retired batch keeps only the successor hold", async t => {
+  const { bookToolDecision } = await import("../dist/paid-calls.js");
+  const { options, input, send, sent } = await setup(t, "batch");
+  const { journal, runner, paid } = options;
+  const { candidate } = await journal.begin(input, read);
+  const decision = { ...response("batch"), decision_id: candidate.decision_id };
+  await journal.decide(candidate, decision);
+  await bookToolDecision(runner, paid, candidate, decision);
+  for (const proof of await journal.retire(candidate, input.claim_epoch, "unused")) await journal.ack(proof);
+  assert.equal(await runner.spentUsd(), 0.04);
+  await admitTool(options, input, send, candidate.decision_id);
+  assert.equal(sent.length, 1);
+  assert.notEqual(sent[0].decision_id, candidate.decision_id);
+  assert.equal(await runner.spentUsd(), 0.04);
+});
+
+test("a same-epoch replay keeps the hold when the original dispatch wins the final claim", async t => {
+  // A second process has its own in-memory owner set and store connection.
+  const { admitTool: original } = await import("../dist/tool-admission.js?original");
+  const { options, input, send, sent, file, clock, store } = await setup(t, "batch");
+  const { store: duplicate } = await storeOn(t, { file, clock, role: "runner" });
+  const other = duplicate.toolAdmissions;
+  const claim = { runId: input.run_id, runner: "runner", epoch: input.claim_epoch };
+  const ready = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const first = original({ ...options, beforeClaim() {
+    ready.resolve();
+    return proceed.promise;
+  } }, input, send);
+  await Promise.race([ready.promise, first]);
+  assert.equal(await options.runner.spentUsd(), 0.04);
+  const journal = { ...other, async claim(...args) {
+    // Recovery read "ready". Let the original dispatch before recovery checks again.
+    proceed.resolve();
+    await first;
+    return other.claim(...args);
+  } };
+  const replay = await admitTool({ ...options, journal, runner: runnerLedger(duplicate, claim) }, input, send);
+  assert.equal(replay.decision.dispatch_state, "dispatching");
+  assert.equal(sent.length, 1);
+  assert.equal(replay.decision.decision_id, sent[0].decision_id);
+  assert.equal(await runnerLedger(store, claim).spentUsd(), 0.04);
+});
+
+for (const state of ["dispatching", "accepted"]) {
+  test("replacement requires unsent proof after " + state, async t => {
+    const { options, input, sent, send, assessed } = await setup(t);
+    const { journal } = options;
+    await admitTool(options, input, async c => {
+      if (state === "accepted") await journal.ack(await journal.record({ ...request("accepted"), decision_id: c.decision_id }));
+    });
+    assert.equal((await journal.begin(input, read)).state, state);
+    assert.deepEqual(await journal.pending(input), []);
+    await assert.rejects(admitTool(options, input, send, assessed[0].decision_id), /unsent proof required/);
+    assert.deepEqual([assessed.length, sent.length], [1, 0]);
+  });
+}
+
+for (const recover of ["replace", "replay"]) {
+  test("an interrupted replacement releases older unused generations on " + recover, async t => {
+    const { bookToolDecision } = await import("../dist/paid-calls.js");
+    const { options, input, store, reclaim, restart, sent, send, cut } = await setup(t, "batch");
+    const prior = options.runner.over(undefined);
+    await prior.admit({ id: "settled", name: "other", holdUsd: 0.01, basis: "catalog" });
+    await prior.settle("settled", 0.01);
+    const settled = await options.runner.spentUsd();
+    assert.equal(settled, 0.02);
+
+    const { journal } = options;
+    const count = recover === "replace" ? 2 : 1;
+    let { candidate: successor } = await journal.begin(input, read);
+    for (let i = 0; i < count; i++) {
+      const decision = { ...response("batch"), decision_id: successor.decision_id };
+      await journal.decide(successor, decision);
+      await bookToolDecision(options.runner, options.paid, successor, decision);
+      for (const proof of await journal.retire(successor, 3, "unused")) await journal.ack(proof);
+      // Crash just after begin commits, before either runner hold is released.
+      successor = (await journal.begin(input, read, successor.decision_id)).candidate;
+    }
+    await reclaim();
+    const next = await restart();
+    if (recover === "replace") {
+      await next.cancelAssessment(successor);
+      for (const proof of await next.pending(input)) await next.ack(proof);
+    }
+    const epoch = await reclaim();
+    const runner = () => runnerLedger(store, { runId: call.run_id, runner: "runner", epoch }, 0.1);
+    assert.equal(await runner().spentUsd(), count === 2 ? 0.1 : 0.06);
+    const valid_until = "2026-01-01T00:05:00Z";
+    cut.validUntil = valid_until;
+    options.host.assessTool = async c => ({ ...assessment("batch_short", c), coverage_status: "pending", valid_until });
+    const items = recover === "replay" ? input.items : input.items.map(i => ({ ...i, quote_id: i.quote_id + "-new", valid_until }));
+    const fresh = { ...options, journal: await restart(), runner: runner() };
+    await admitTool(fresh, { ...input, items, claim_epoch: epoch }, send, recover === "replace" ? successor.decision_id : undefined);
+    assert.equal(sent.length, 0);
+    assert.equal(await runner().spentUsd(), settled);
+  });
+}

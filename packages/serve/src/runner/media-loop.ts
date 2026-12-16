@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID as root, type StorageWrite } from "@earendil-works/pi-durable";
 import { ratedRecords, sessionSpendOf, type RunSessions } from "@parcha/agentrun-kernel";
-import { overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, checkRaise, overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import type { AgenticBody } from "../agent-rows.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { runRevision } from "../default-tools.js";
@@ -13,6 +13,7 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
+import { hasActiveBalanceStop } from "../store/balance-stop.js";
 import { readUsageHead } from "../store/usage-snapshots.js";
 import { MediaWait } from "../media-tools.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
@@ -21,7 +22,7 @@ import { falEstimating } from "../fal-price.js";
 import { servedProviderOfHost } from "../model-charger.js";
 import { absorbedProviders } from "../prices.js";
 import type { RunLaunch } from "../run-launch.js";
-import { rateOfLimits } from "../run-limits.js";
+import { limitsNowOf, limitsSumUsd, rateOfLimits, runLimitsOf } from "../run-limits.js";
 import { inLogOrder } from "../store-reads/journal.js";
 import type { RunPatch } from "../store/store.js";
 import { runGate } from "../tool-gate.js";
@@ -30,7 +31,8 @@ import { openRunWorkspace, mountRefused } from "../workspace/run-workspace.js";
 import { withoutAbsorbed } from "./adapter-loop.js";
 import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
-import { KINDS, type EndData } from "./journal-kinds.js";
+import { KINDS, type EndData, type RaiseData } from "./journal-kinds.js";
+import { capOf } from "./runner-ledger.js";
 import { journalEntries } from "./journal-reader.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
@@ -43,6 +45,7 @@ import { journalSessions } from "./sessions.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const MEDIA = "agentrun.media";
+const MEDIA_WAIT = "agentrun.media.wait";
 
 async function append(journal: Journal, kind: string, data: unknown, run?: RunPatch, command?: number) {
   const writes: StorageWrite[] = [];
@@ -114,6 +117,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
     const read = tools.read;
     tools = { ...tools, read: async (tx, id) => {
       if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
+      if (await hasActiveBalanceStop(tx, id)) throw new MediaWait("pause_balance", "Waiting for funding.");
       return read(tx, id);
     } };
   }
@@ -166,18 +170,28 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
     const stop = new LoopStop("escalate");
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, deps.signal]);
+    // Delivery can precede start. Take each buffered row with its raise entry
+    // under the fresh claim, before either ledger or the host reads the cap.
+    const raises: RaiseData[] = [];
+    let collecting = true;
     async function start(claim: Claim): Promise<LoopEnd> {
       const holds = new SpecHolds();
       const journal = deps.journal(claim);
       let harness: Harness | undefined;
       let end: EndData;
       let cancelled: boolean | undefined;
+      let budgetDelayMs = 5_000;
+      let activeTurn: string | undefined;
       try {
         await deps.delivered;
+        collecting = false;
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
+        for (const raise of raises) await append(journal, KINDS.raise, raise, {}, raise.takes[0]);
+        const commands = launch.features?.tool_admission_v1 ? await host.store.commands(claim.runId, 0) : [];
+        const effective = { ...launch, maxCostUsd: capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
         const entries = await journalEntries(journal, ctx);
-        const activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
+        activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
         const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
           .map(entry => entry.data as MediaEntry & { turn_id?: string });
         // A new turn starts a new program history. Never skip an unresolved
@@ -190,7 +204,16 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
-        const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
+        // A raise wakes the run. Poll for other changes in room until cancellation
+        // or program end. A different wait or a new turn resets the delay.
+        if (last?.type === "job" && !("request_id" in last.job)) {
+          const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
+            { budgetDelayMs?: number; turn_id?: string } | undefined;
+          if (wait?.budgetDelayMs && Number.isSafeInteger(wait.budgetDelayMs) && wait.turn_id === activeTurn) {
+            budgetDelayMs = Math.max(5_000, Math.min(60_000, 2 * wait.budgetDelayMs));
+          }
+        }
+        const actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
           () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
           const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
@@ -206,14 +229,16 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
             await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
           }
           // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
-          await append(journal, "agentrun.media.wait", { wakeAt: outcome.wakeAt }, { summary });
+          await append(journal, MEDIA_WAIT, { wakeAt: outcome.wakeAt }, { summary });
           return { ...outcome, again: true };
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {
         if (error instanceof MediaWait && !signal.aborted && !stop.snapshot.reason) {
-          const wake = error.reason === "retry" ? { wakeAt: Date.now() + 5000 } : {};
-          await append(journal, "agentrun.media.wait", { ...wake, reason: error.reason }, { summary: "Waiting for media admission." });
+          const budget = error.reason === "pause_budget";
+          const wake = error.reason === "pause_balance" ? {} : { wakeAt: Date.now() + (budget ? budgetDelayMs : 5_000) };
+          await append(journal, MEDIA_WAIT, { ...wake, reason: error.reason,
+            ...(budget ? { budgetDelayMs, turn_id: activeTurn } : {}) }, { summary: "Waiting for media admission." });
           return { state: "parked", again: true, ...wake };
         }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
@@ -257,7 +282,25 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         stop.move({ type: "attach", settled });
         return settled;
       },
-      async command() { return { refused: "A media program accepts cancellation only." }; },
+      async command(command) {
+        if (!launch.features?.tool_admission_v1) return { refused: "A media program accepts cancellation only." };
+        if (command.kind !== "raise") return { refused: "A media program accepts only cancellation and budget raises." };
+        if (!collecting) return { later: "The next media claim will take the raise." };
+        const body = command.body as { capUsd?: unknown; limits?: unknown; ceilingUsd?: unknown } | null;
+        const usd = typeof body?.capUsd === "number" ? body.capUsd : NaN;
+        const capUsd = raises.at(-1)?.capUsd ?? capOf(launch.maxCostUsd, await host.store.commands(command.runId, 0));
+        const lastRaise = capUsd !== undefined && capUsd !== launch.maxCostUsd ? { to: capUsd } : undefined;
+        const check = checkRaise({ capUsd, lastRaise }, usd);
+        if (check.refused !== undefined) return { refused: check.refused };
+        const limits = runLimitsOf(body?.limits);
+        if ((launch.limits || body?.limits !== undefined) && (!limits || !launch.limits ||
+            !isDeepStrictEqual(limits.rates, launch.limits.rates) || Math.abs(limitsSumUsd(limits) - usd) > CAP_TOLERANCE)) {
+          return { refused: "The raised budgets must match the cap and keep the launch rates." };
+        }
+        raises.push({ capUsd: usd, takes: [command.id], ...(limits ? { allowances: limits.allowances } : {}),
+          ...(typeof body?.ceilingUsd === "number" ? { ceilingUsd: body.ceilingUsd } : {}) });
+        return { taken: true };
+      },
       async stop(reason) {
         stop.move({ type: "stop", reason });
         if (reason.kind !== "command") abort.abort();

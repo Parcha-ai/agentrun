@@ -29,12 +29,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { AwaitingCharge, McpCallResult, McpTool } from "@parcha/agentrun-kernel";
+import { checkedArguments } from "./tool-quotas.js";
+import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js";
-import { sendFalBatch } from "./fal-batch.js";
+import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -329,6 +331,8 @@ export interface McpGatewayOptions {
   readonly mcpTools?: McpTools | null | (() => Promise<McpTools | null>);
   /** Did the in-process gate use a person's approval for this call? */
   readonly approved?: (callId: string) => Promise<boolean>;
+  /** The trusted claim and checks for results this gateway returns to the run. */
+  resultGuard?: ResultGuardDeps & Pick<ResultGuardAsk, "agentId" | "runId" | "labels">;
   pin: McpPin;
   credentials: McpCredentials;
   /** The run's Workspace, where an answer too long for the model is filed (the run's process still hands its folder's
@@ -450,6 +454,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  another account connects again, so no session made as one account carries another's calls. */
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
+  const receiptEndpoints = falReceiptEndpoints();
   const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
@@ -568,7 +573,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  or an audio's data and a resource's blob are base64, one run with no whitespace, which the run's redactor would show
    *  as "[redacted]" past a piece (key-refusal.ts redactedAnswer), and a screenshot is far longer than one: each is
    *  filed as binaryKept keeps it, at its own block. */
-  const filedJson = (result: Record<string, unknown>, clean: (text: string) => string, own: (text: string) => string, values: readonly string[] | undefined): string => {
+  const filedJson = (result: Record<string, unknown>, clean: (text: string) => string, own: (text: string) => string, values: readonly string[] | undefined, textOnly = false): string => {
     const blocks = Array.isArray(result.content) ? (result.content as unknown[]) : [];
     const payloads: { at: number; key: "data" | "blob"; text: string }[] = [];
     const bare = blocks.map((block, at) => {
@@ -586,7 +591,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       return block;
     });
     const filed = clean(JSON.stringify(payloads.length ? { ...result, content: bare } : result));
-    if (!payloads.length) return filed;
+    if (textOnly || !payloads.length) return filed;
     let doc: { content?: unknown };
     try {
       doc = JSON.parse(filed) as { content?: unknown };
@@ -608,8 +613,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  and the read offset that goes on (filed-answer.ts), so read pages through it with no shell. With blocks that are
    *  neither (an image, a blob), the whole result is filed there as JSON, and the text says where. `clean` scrubs every
    *  credential the call's server took or sent. */
-  const textOf = async (server: string, tool: string, result: Record<string, unknown>, clean: (text: string) => string, filedAs: (result: Record<string, unknown>) => string): Promise<string> => {
-    const { text, other } = answerOf(result, clean);
+  const textOf = async (server: string, tool: string, result: Record<string, unknown>, filedAs: (result: Record<string, unknown>) => string, answer: ReturnType<typeof answerOf>): Promise<string> => {
+    const { text, other } = answer;
     if (text.length <= MCP_CLIP && other === 0) return text;
     const name = `${tool}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
     if (other === 0) return filedAnswer(async () => workspaceAt(await options.work()), `evidence/mcp/${server}`, name, text, MCP_CLIP);
@@ -675,8 +680,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  type Project = (reply: Record<string, unknown>) => Record<string, unknown>;
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], project?: Project, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -692,6 +696,23 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const own = back ? (text: string) => back(scrubbed(text)) : scrubbed;
     const clean = (text: string) => runCut(own(text));
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
+    // Only a result the run receives needs a check. Settlement reads are private to the meter.
+    const moderation = outcome.quiet ? undefined : options.resultGuard;
+    const replacement = async (text: string, isError: boolean, extra?: string, suffix = ""): Promise<McpCallResult | undefined> => {
+      if (!moderation || moderation.mode === "off") return;
+      if (suffix && !text && !extra) return;
+      const candidate = extra && text ? text + "\n" + extra : extra || text;
+      const checked = await guardResult({
+        surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
+        runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
+      }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
+      if (checked.action === "withhold") return said(checked.text + suffix, true);
+      // A cut result has no whole file. Keep file-only metadata out of the answer.
+      if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
+        const note = checked.text.slice(checked.sentChars);
+        return said(text.slice(0, checked.sentChars) + note + suffix, isError);
+      }
+    };
     hold(server, queryOf(server));
     // What this call's own request was answered with (answeredBy): read by its error, never another call's.
     const answered: Answered = {};
@@ -711,22 +732,44 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         ? await dispatchMcp(admission.bridge, server, tool.name, sentName, args, admission.call, signal, admission.approve,
           meta => { admission.left(); return invoke(meta); })
         : await invoke();
-      const result = project ? project(received) : received;
+      let result = project ? project.reply(received) : received;
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
+      const answer = answerOf(result, clean);
+      if (moderation && moderation.mode !== "off") {
+        // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer.
+        const meter = meters.get(server);
+        const extra = answer.other ? filedJson(result, clean, own, undefined, true)
+          : meter?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
+        const distinct = extra === answer.text ? undefined : extra;
+        const parts = !answer.other && result.isError !== true && meter ? receiptEndpoints(server, tool.name, args, {
+          text: answer.text, extra: distinct, gate: moderation.mode === "gate", localRejections: project?.localRejections,
+        }, project?.indices, back) : undefined;
+        const pending = [...new Set([parts?.primary.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
+        const checked = await replacement(parts?.primary.text ?? answer.text, result.isError === true,
+          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "");
+        if (checked) return checked;
+        // Only delivery and filing use the projected bodies. Settlement keeps the upstream answer.
+        const primary = parts?.primary.projected;
+        const structured = extra === answer.text ? primary : parts?.secondary?.projected;
+        if (primary) {
+          answer.text = JSON.stringify(primary);
+          result = { ...result, content: [{ type: "text", text: answer.text }] };
+        }
+        if (structured) result = { ...result, structuredContent: structured };
+      }
       // Filed before the answer is given, so a model that reads it next finds it.
       await fileResults(server, tool.name, result, clean);
       const filing = options.filed?.(server, tool.name);
       // UNREADABLE never gets here (unsendable refuses it unsent); never answered unfiled either way.
       if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
       if (filing) {
-        const { text: answer, other } = answerOf(result, clean);
         // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
         // (answeredBy), when that names one, else one of its own fields (errorLine).
-        return await filedOf(filing, tool.name, other === 0 ? answer : filedAs(result), result.isError === true ? (answered.retryAfter !== undefined ? { retryAfterS: answered.retryAfter } : {}) : undefined);
+        return await filedOf(filing, tool.name, answer.other === 0 ? answer.text : filedAs(result), result.isError === true ? (answered.retryAfter !== undefined ? { retryAfterS: answered.retryAfter } : {}) : undefined);
       }
-      return said(await textOf(server, tool.name, result, clean, filedAs), result.isError === true);
+      return said(await textOf(server, tool.name, result, filedAs, answer), result.isError === true);
     } catch (error) {
       if (signal.aborted) return said(`The call to the MCP server ${server} was stopped.`, true);
       if (boundedSignal.aborted) return said(`The resource operation on the MCP server ${server} exceeded its deadline.`, true);
@@ -759,9 +802,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const code = ProtocolError.isInstance(error) && Number.isInteger(thrown.code) ? (thrown.code as number) : undefined;
         const body = { error: { ...(code !== undefined ? { code } : {}), message: String(thrown?.message ?? error), ...(thrown?.data !== undefined ? { data: thrown.data } : {}) } };
         const retryAfterS = seen.retryAfter;
-        return await filedOf(filing, tool.name, filedAs(body), { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) });
+        const text = filedAs(body);
+        const checked = await replacement(text, true);
+        if (checked) return checked;
+        return await filedOf(filing, tool.name, text, { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) });
       }
       const why = clean(String((error as Error)?.message ?? error)).slice(0, 300);
+      const checked = await replacement(why, true);
+      if (checked) return checked;
       return said(`The MCP server ${server} failed${status && status >= 400 ? ` (HTTP ${status})` : ""}: ${why}`, true);
     } finally {
       held.release();
@@ -917,7 +965,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Only this attempt's successful spend can be returned. Once the sender
     // takes over, even a lost reply leaves its approval consumed.
     let unusedApproval: (() => Promise<void>) | undefined;
-    const call = async (unpricedJobs?: number, project?: Project) => {
+    const call = async (unpricedJobs?: number, project?: FalProjection) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
@@ -946,7 +994,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         if (!went) release?.();
         else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
         return refused;
-      }, outcome, keys?.back, project, bridge
+      }, outcome, keys?.back, args, project, bridge
         ? { bridge, call: callId, left: () => { unusedApproval = undefined; went = true; }, approve: async quote => {
             // The card shows one pinned price for the whole RPC. An approval
             // without a numeric price cannot authorize a known positive cost.
