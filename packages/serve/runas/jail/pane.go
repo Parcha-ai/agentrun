@@ -8,7 +8,7 @@
 
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
-//	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
+//	agentrun-jail pane --parent PID [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
 //	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
@@ -34,11 +34,12 @@
 //     metadata service, the web). Each TCP socket is the jail's, made for the CLI and held to the loopback device
 //     (pane_sockets.go), so those ports are loopback's alone: no other host, and none of the runner's own addresses
 //     but loopback. The hold is the binding and the bind refusal below together (a bind can move an IPv6 socket's
-//     device). A host that can't give the jail that hold (listenerGate) runs the pane with the port rule alone, TCP to
-//     its ports at any address, and the gate line says so; a hold that fails while the pane runs ends the pane.
+//     device). A host without the hold (listenerGate) can run a pane without listeners by port alone. A pane with
+//     listeners needs the hold. A hold that fails during a run ends the pane.
 //     socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
 //     SCTP, MPTCP, a pathname or abstract UNIX socket, bind, listen, accept and TCP Fast Open (a connect past Landlock's
-//     check) are refused. No DNS: a pane's URLs are IP literals.
+//     check) are refused. With --listen the jail supplies private loopback listeners (pane_listen.go).
+//     No DNS: a pane's URLs are IP literals.
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
 //     under a uid of its own (none of its caller's three uids is any of its own, and the kernel refuses a signal to
 //     another uid), or Landlock scopes signals to its domain (ABI 6, Linux 6.12). Neither: no pane. A uid of its own
@@ -91,7 +92,7 @@ type panePolicy struct {
 	fsize   uint64
 	// networkOnly: no signal tier or read limit (--network-only).
 	networkOnly bool
-	// listens: how many listening sockets the jail makes for a network-only pane's CLI (--listen N, pane_listen.go).
+	// listens: how many listening sockets the jail makes for a pane's CLI (--listen N, pane_listen.go).
 	listens int
 }
 
@@ -237,9 +238,6 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if p.networkOnly && len(p.reads) > 0 {
 		return refuse("--network-only does not confine reads: omit --read")
 	}
-	if p.listens > 0 && !p.networkOnly {
-		return refuse("--listen needs --network-only: a pane at a tier takes no listening socket")
-	}
 	return p, args, 0
 }
 
@@ -273,7 +271,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 	if p.networkOnly {
 		callerFd, net, listening, layers, err = confineNetworkOnly(p)
 	} else {
-		callerFd, net, layers, warnings, err = confinePane(p, append([]string{program[0], self}, p.reads...))
+		callerFd, net, listening, layers, warnings, err = confinePane(p, append([]string{program[0], self}, p.reads...))
 	}
 	for _, l := range layers {
 		if l.Layer == "gate" && l.OK {
@@ -642,24 +640,12 @@ func kernelRelease() string {
 // paths it reads and runs (its program and the jail first). It answers its caller held by a pidfd, for the check before
 // the pane's end (killPane), and what the caller should hear but that stops nothing: a --read path the pane's own uid
 // owns (its mode and times stay the CLI's to change by descriptor). `net` is how its network is held: its sockets held to
-// loopback (listenerGate), or, where the host can't give the jail its listener, the port rule alone.
-func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done []layer, warnings []string, err error) {
+// loopback (listenerGate), or the port rule alone for a CLI that needs no listeners.
+func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, listening []int, done []layer, warnings []string, err error) {
 	var abi int
 	var network string
 	callerFd, ownUID := -1, false
-	step := func(name string, run func() (string, error)) error {
-		detail, err := run()
-		if err != nil {
-			done = append(done, layer{Layer: name, Detail: err.Error()})
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		done = append(done, layer{Layer: name, OK: true, Detail: detail})
-		return nil
-	}
-	steps := []struct {
-		name string
-		run  func() (string, error)
-	}{
+	steps := []paneStep{
 		{"user", refuseRoot},
 		// Before anything here opens a descriptor (the gate's pidfd): a kept number not open would otherwise be the
 		// jail's own, handed to the CLI.
@@ -672,13 +658,6 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done 
 			}
 			if err := netGate(abi); err != nil {
 				return "", err
-			}
-			// Never a refusal: a host that can't hold the pane's sockets to loopback runs it with the port rule alone,
-			// as panes ran before the hold, and says so on this line.
-			network = "network: TCP held to loopback"
-			if why := listenerGate(); why != nil {
-				network = "network: TCP by port, any address: " + why.Error()
-				net = netPortRule
 			}
 			// Held by a pidfd from here, then checked still its parent: the pidfd is that process, never a later one.
 			if callerFd, err = openPidfd(p.parent); err != nil {
@@ -709,6 +688,21 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done 
 					return "", fmt.Errorf("uid %d is not the pane's alone: pids %v run as it (one pane per slot, nothing else in it, the slot reaped after)", uids[0], others)
 				}
 			}
+			// Only a pane without listeners can use the port rule alone.
+			network = "network: TCP held to loopback"
+			if why := listenerGate(); why != nil {
+				if p.listens > 0 {
+					return "", fmt.Errorf("listening sockets require loopback confinement: %w", why)
+				}
+				network = "network: TCP by port, any address: " + why.Error()
+				net = netPortRule
+			} else if p.listens > 0 {
+				if err := listenGate(); err != nil {
+					return "", err
+				}
+				net = netHeldListening
+				network += fmt.Sprintf("; listening sockets: %d", p.listens)
+			}
 			nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0) // PR_GET_NO_NEW_PRIVS
 			return fmt.Sprintf("tier %s; Landlock ABI %d; kernel %s; no_new_privs at start %d; %s", tier, abi, kernelRelease(), nnp, network), nil
 		}},
@@ -724,20 +718,15 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done 
 		{"descriptors", func() (string, error) { return keepDescriptors(p.keepFds) }},
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
-		{"landlock", func() (string, error) {
-			said, owned, err := paneLandlock(abi, reads, p, ownUID)
-			for _, path := range owned {
-				warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))
-			}
-			return said, err
-		}},
 	}
-	for _, s := range steps {
-		if err := step(s.name, s.run); err != nil {
-			return callerFd, net, done, warnings, err
+	listening, done, err = runPaneLayers(steps, p.listens, func() (string, error) {
+		said, owned, err := paneLandlock(abi, reads, p, ownUID)
+		for _, path := range owned {
+			warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))
 		}
-	}
-	return callerFd, net, done, warnings, nil
+		return said, err
+	})
+	return callerFd, net, listening, done, warnings, err
 }
 
 // endWithCaller is dieWithCaller with SIGTERM, which the jail handles: when its caller goes, it ends the pane as at
@@ -956,8 +945,8 @@ func paneLandlock(abi int, reads []string, p panePolicy, ownUID bool) (string, [
 
 // paneNet is how a pane's network is held: its TCP sockets the jail's, held to loopback, and Landlock's port rule
 // (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); held as in netHeld
-// in a network-only pane (netOnly, pane_network.go); or that, with listening
-// sockets the jail made for its CLI, which no peer can connect to (netListening, pane_listen.go).
+// in a network-only pane (netOnly, pane_network.go). Either held mode can also have private listening sockets
+// (netHeldListening and netListening respectively, pane_listen.go).
 type paneNet int
 
 const (
@@ -965,10 +954,13 @@ const (
 	netPortRule
 	netOnly
 	netListening
+	netHeldListening
 )
 
 // networkOnly says whether `n` is a network-only pane's: no read limit or signal tier.
 func (n paneNet) networkOnly() bool { return n == netOnly || n == netListening }
+
+func (n paneNet) listening() bool { return n == netListening || n == netHeldListening }
 
 // paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
 // the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
@@ -1054,7 +1046,7 @@ func paneFilter(a *arch, self uint32, net paneNet, guardData bool) ([]insn, erro
 	}
 	p.emit(bpfJgt, a.max, "enosys", "")
 	p.emit(bpfJeq, a.nums["clone3"], "enosys", "")
-	listening := net == netListening
+	listening := net.listening()
 	if listening {
 		// A listening pane (pane_listen.go): its bind() handed to the jail, which answers it with a listener of its own;
 		// listen() answered 0 and never run, so no socket listens but the jail's; accept on them as the kernel answers.

@@ -77,7 +77,12 @@ function browserProvider(url, record) {
     version: "0",
     capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
     check: () => [],
-    list: async () => ({ ok: true, value: [] }),
+    // A replacement runner must recover the provider's assignment, as a real provider can.
+    async list(filter) {
+      const labels = record.created.at(-1);
+      const active = labels && !record.released.length && Object.entries(filter).every(([key, value]) => labels[key] === value);
+      return { ok: true, value: active ? [{ ref: { id: "bb-1", name: "bb-1" }, labels, state: "running", network: "open" }] : [] };
+    },
     async create(spec) {
       record.created.push(spec.labels);
       return { ok: true, value: { id: "bb-1", name: "bb-1" } };
@@ -469,10 +474,9 @@ const CRASH_LEASE = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 500 };
 // and could run the call again on resume, but a CLI harness's call runs in no task, and its memo is the call's own. So a
 // run on a CLI harness whose runner dies with a browser call in flight, resumed on another runner, has that call ended
 // interrupted ("may or may not have taken effect") when the record opens again, never sends it to the browser again, and
-// the model goes on from that answer. The session the cut call drove is not lost: the next claim's reconcile takes it back (connected
-// again, never created again), and it is released once, when the run ends.
+// the model goes on from that answer. The replacement runner sweeps the previous claim's browser once and never reconnects to it.
 for (const harness of CLI) {
-  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the session is taken back, not made again, and released once at the run's end`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the previous claim is swept once and its session is not reopened`, { timeout: 120_000 }, async (t) => {
     const page = await fakeAxPage();
     t.after(() => page.close());
     const relay = await holdingRelay(page.url);
@@ -493,7 +497,7 @@ for (const harness of CLI) {
     await until(whileRunning(claim.opened.server, () => cut), "the click is in flight on the first runner");
     first.kill();
     const connected = record.connects;
-    assert.deepEqual(record.released, [], "the first runner's crash releases no session: the run resumes on it");
+    assert.deepEqual(record.released, [], "the first runner leaves the session for the next claim to sweep");
     claim.start("runner-b", CRASH_LEASE);
     const { row, timeline, lists } = await claim.rested(page);
 
@@ -509,10 +513,10 @@ for (const harness of CLI) {
     assert.deepEqual(mouseOf(page), ["mouseMoved", "mousePressed"], "the cut click is never sent to the browser again");
     const starts = (await runEntries(claim.opened.server, RUN, ctx)).filter((entry) => entry.kind === JOURNAL.callStart).map((entry) => [entry.data.tool, entry.data.replaySafe]);
     assert.deepEqual(starts, [["snapshot", false], ["run", false]], "each browser call starts on the record as never replay-safe: its intent is written before it acts, and a resume never runs it again");
-    assert.equal(record.created.length, 1, "the next claim takes the session back: none is made again");
-    assert.ok(record.connects > connected, `the next claim connects to it again: ${record.connects}`);
+    assert.equal(record.created.length, 1, "no new session is made for the interrupted call");
+    assert.equal(record.connects, connected, "the replacement claim never connects to the session it swept");
     await until(() => record.released.length > 0, "the session is released");
-    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once, at the run's end");
+    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once");
   });
 }
 

@@ -44,7 +44,7 @@ type paneStep struct {
 	run  func() (string, error)
 }
 
-// runPaneSteps applies `steps` in order and stops at the first that fails, as confinePane does.
+// runPaneSteps applies each layer in order and stops at the first failure.
 func runPaneSteps(steps []paneStep) ([]layer, error) {
 	var done []layer
 	for _, s := range steps {
@@ -119,23 +119,29 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 	}
-	if p.listens > 0 {
-		// Made before Landlock, which grants this thread no bind, and after the descriptors step, which closes the rest.
-		steps = append(steps, paneStep{"listeners", func() (string, error) {
-			var said string
-			var err error
-			listening, said, err = paneListeners(p.listens)
-			return said, err
-		}})
-	}
-	steps = append(steps, paneStep{"landlock", func() (string, error) {
+	listening, done, err = runPaneLayers(steps, p.listens, func() (string, error) {
 		if p.data != 0 {
 			// Landlock grants writes by path. Keep the pane's grants to leave /dev/zero read-only.
 			said, _, err := paneLandlock(abi, []string{"/"}, p, false)
 			return said, err
 		}
 		return networkLandlock(abi, p.connect)
-	}})
+	})
+	return callerFd, net, listening, done, err
+}
+
+// Both modes create listeners after descriptor cleanup and before Landlock denies bind.
+// The caller supplies the Landlock policy for its mode. A failed layer leaves no listeners.
+func runPaneLayers(steps []paneStep, count int, landlock func() (string, error)) (listening []int, done []layer, err error) {
+	if count > 0 {
+		steps = append(steps, paneStep{"listeners", func() (string, error) {
+			var said string
+			var err error
+			listening, said, err = paneListeners(count)
+			return said, err
+		}})
+	}
+	steps = append(steps, paneStep{"landlock", landlock})
 	done, err = runPaneSteps(steps)
 	if err != nil {
 		for _, fd := range listening {
@@ -143,7 +149,7 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 		}
 		listening = nil
 	}
-	return callerFd, net, listening, done, err
+	return listening, done, err
 }
 
 // networkLandlock is a network-only pane's Landlock: it handles TCP bind and connect, and grants back TCP connect to
