@@ -358,6 +358,9 @@ export interface ModelBooking {
   bookCut(): Promise<void>;
 }
 
+/** A booking that is an explicit $0 give-back: a hold let go with nothing spent (`givenBack`, at the number 0, not -0). */
+const givenBackAtZero = (usage: ModelUsage): boolean => usage.givenBack === true && Object.is(usage.usd, 0);
+
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
  *  records (`runner.request` before a request leaves, `runner.turn` with its cost when it answers), the same turn limit
  *  and `beforeRequest`, the same events. `createHarnessRunner` is built on it. */
@@ -693,6 +696,12 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let admitting: Promise<unknown> = Promise.resolve();
   // A paid request whose cost couldn't be recorded stops the booking itself, whether or not the host gave it a stop.
   let failed: Error | undefined;
+  // Why `failed` was set: by a refused write that was an explicit $0 give-back (a hold let go, nothing spent), the one
+  // cause a retry that lands may clear. Set by anything else, it stays for the booking's claim.
+  let failedByGiveBack = false;
+  // A refused write, or its retry, that was not an explicit $0 give-back, or one refused while a stop held: the booking
+  // never admits again after it, whatever lands later.
+  let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
   const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, noted, inputTokensMaxWithoutNote, inputTokensAgain, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
@@ -889,10 +898,19 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         settle?.();
         // Written on an ask again: no booking is left to hand on.
         if (again) {
+          // Asked again as anything but the explicit $0 give-back its refused write was: never let go.
+          if (!givenBackAtZero(usage)) keptStopped = true;
           unwritten.delete(turn);
           if (scope !== undefined) {
             handoffOf(scope).refused.delete(turn);
             handoffDone(scope);
+          }
+          // Every refused write of this booking has landed, each, asked and asked again, an explicit $0 give-back, the
+          // first of them the stop's own cause, and the host gave it no stop of its own: nothing is uncounted, so it
+          // admits again. A stop signal (the host's `stopped`) still refuses on its own.
+          if (failed !== undefined && failedByGiveBack && !keptStopped && unwritten.size === 0 && !options.stop) {
+            failed = undefined;
+            failedByGiveBack = false;
           }
         }
       } catch (error) {
@@ -907,7 +925,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         // booking, so it stops here too; a stop that ended it already wins.
         const host = hosts.get(turn);
         const stop = options.stopped?.(host === undefined ? {} : { host });
-        if (!stop || stop instanceof TurnParked) failed ??= end("model_error", `harness node stopped: the cost of a paid request could not be recorded: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+        if (stop && !(stop instanceof TurnParked)) keptStopped = true;
+        else if (failed === undefined) {
+          failed = end("model_error", `harness node stopped: the cost of a paid request could not be recorded: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+          failedByGiveBack = givenBackAtZero(usage);
+        } else if (!givenBackAtZero(usage)) keptStopped = true;
         throw error;
       }
       answered.add(turn);
