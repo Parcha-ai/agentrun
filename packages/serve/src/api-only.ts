@@ -96,7 +96,7 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
-  "createRun", "createInlineRun", "getComputerDaemon",
+  "createRun", "createInlineRun", "createMediaRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
@@ -354,7 +354,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
-  "createRun", "sendMessage", "stopRun", "cancelRun",
+  "createRun", "createMediaRun", "sendMessage", "stopRun", "cancelRun",
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",

@@ -23,7 +23,8 @@ import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, lim
 import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
-import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
+import type { AgentlessStart } from "./in-process.js";
+import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -59,7 +60,7 @@ import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { clip } from "@parcha/agentrun-web/server";
-import { blankInputIssue, IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
+import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
 export type RunsStore = Pick<Store, "runs" | "command" | "commands" | "runOfOrigin">;
@@ -722,14 +723,12 @@ export interface StartOptions {
   /** The operator's limits on the run's browser sends, as the start's AgentRun-Browser-Sends header named them
    *  (browser-sends.ts), kept with its launch (RunLaunch.browserSends). */
   readonly browserSends?: BrowserSendLimits;
-  /** The run is a computer held with no agent (run-launch.ts hold.agent false): set only by POST /v2/computers/held's own
-   *  create (computers-held.ts, in-process.ts AGENTLESS), never from a create body. It holds its computer (hold: true),
-   *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT), and its lifetime
-   *  cap where it has one (Agentless.cap, kept as its launch's hold.cap). */
-  readonly agentless?: Agentless;
-  /** The workspace a computer held with no agent was started in (workspace-scope.ts), written as its run's own
-   *  (store.runs.createInline `run.workspace`): its agent is every held computer's of its kind and provider, in no
-   *  workspace, so the run alone says whose it is, and only that workspace reads, lists, calls or lets it go. */
+  /** Set by a route's own start (in-process.ts AGENTLESS), never a create body. A media program makes an ordinary
+   *  paid launch. A held computer (hold: true) has no run folder, refuses agent starts and messages (NO_AGENT),
+   *  and keeps its optional lifetime cap in hold.cap. */
+  readonly agentless?: AgentlessStart;
+  /** A server-built run belongs to the workspace that started it (store.runs.createInline `run.workspace`).
+   *  Its backing agent belongs to no workspace. */
   readonly workspace?: string;
 }
 
@@ -1194,7 +1193,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, agentless }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1214,6 +1213,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (!pinned) throw invalid([{ field: "revision", reason: "not_an_option", message: typeof body.revision === "string" ? `${body.revision} is not a revision of the agent ${entry.agent.id}` : `the agent ${entry.agent.id} has no current revision` }]);
   const { revision } = pinned;
   const mediaProgram = mediaLaunch(body.media_program);
+  // A server-built media program has structured input, and still needs an ordinary paid run.
+  // Only the held computer gets the no-folder and no-model handling below.
+  const inlineMedia = internal && "media" in internal;
+  if (inlineMedia && !mediaProgram) throw new Error("A media start requires a program.");
+  const agentless = internal && !("media" in internal) ? internal : undefined;
   if (body.media_program !== undefined && (!mediaProgram || revision.kind !== "agentic" || nativeOf(revision.body) ||
       trigger || body.learning !== undefined || body.pane !== undefined || body.hold !== undefined || body.tool_quotas !== undefined ||
       !(revision.body as { tools?: string[] }).tools?.includes("fal"))) {
@@ -1230,12 +1234,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
-  const wrong = await deps.inputIssuesOf(revision, input);
+  const wrong = inlineMedia
+    ? inputIssues(input, { type: "object", properties: { content: { type: "string" } } })
+    : await deps.inputIssuesOf(revision, input);
   if (wrong.length) throw deps.told(invalid(await deps.explainRun(wrong, body, revision)));
   // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
   // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane is a session a
-  // person types into, so neither is refused here.
-  const blank = revision.kind === "agentic" && trigger === undefined && body.pane === undefined && fileIds.length === 0 ? blankInputIssue(input) : undefined;
+  // person types into. A server-built media run already has its program, so even an empty input object is useful.
+  const blank = !inlineMedia && revision.kind === "agentic" && trigger === undefined && body.pane === undefined && fileIds.length === 0 ? blankInputIssue(input) : undefined;
   if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.
   const carried = keys ?? [];

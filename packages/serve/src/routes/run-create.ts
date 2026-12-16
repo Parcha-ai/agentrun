@@ -6,7 +6,7 @@ import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
-import { agentlessCall } from "../in-process.js";
+import { agentlessCall, inlinePath } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
@@ -206,7 +206,11 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
     // still lacks for either is the run's own refusal (prepareLaunch's runnable).
     const ref = external as { source: string; kind: string; id: string; version: string | number };
+    const internal = agentlessCall(req);
+    const media = internal !== undefined && "media" in internal;
+    if ((ref.source === "media") !== media) throw new ApiError("forbidden", "The media source belongs to the server's own media starts.");
     const mapped = await store.agents.byExternal(externalKey(ref));
+    if (media && mapped && await store.agents.workspace(mapped.id) != null) throw new ApiError("forbidden", "A media start cannot use a workspace agent.");
     const stored = mapped ? await store.agents.externalRevision(mapped.id, String(ref.version)) : undefined;
     const current = !stored && mapped?.currentRevision ? await store.agents.revision(mapped.currentRevision) : undefined;
     const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: mapped ? (await store.agents.workspace(mapped.id)) ?? null : null })).stamp };
@@ -217,7 +221,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       revision,
       ...(stored ? { stored } : {}),
     };
-    return idempotent(req, "/runs", body, async (origin) => {
+    return idempotent(req, inlinePath(req), body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -230,9 +234,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
-      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
+      // Only a route's own start (AGENTLESS) puts the run in the caller's workspace while its
+      // backing agent stays in none. Media needs the ordinary paid launch, never a computer hold.
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(internal ? { agentless: internal, ...scopeOf() } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
