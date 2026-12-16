@@ -117,6 +117,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions"> & {
    *  grew the key with it. Undefined: a run on no key of its own. */
   keyOf?(limits: RunLimits): number;
 };
+import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
@@ -440,6 +441,7 @@ export function hostLifecycle(): HostLifecycle & {
 
 /** What the loop lends the spec for one Session: the run's Harness (pi adds its turns to it). */
 export type AdapterRun = PiRun & {
+  readonly falDelivery?: FalDelivery;
   /** The run's one cap's handles, made before the spec is (so a tool host binds them at its bind): its decisions, its
    *  paid calls (a charge outside any call, a browser release's, books here too) and its proxied models by label (a
    *  learned workflow's model nodes). Read from the spec's runCap once the spec is known. */
@@ -1618,7 +1620,29 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const journalHost = harness;
+        const falDelivery = new FalDelivery({
+          run: claim.runId, epoch: claim.epoch, now,
+          signal: AbortSignal.any([deps.signal, stopAbort.signal, ...(deps.pastDeadline ? [deps.pastDeadline] : [])]),
+          current: async () => {
+            if (passGate.sealed || (deps.stillHolds && !await deps.stillHolds())) return false;
+            // The local lease may not have noticed a takeover yet. Even an empty commit checks the
+            // store's epoch and expiry. Deliver a cancel queued during the preceding GET before the next.
+            await passGate.journal.commit([], () => {}, context);
+            await deps.deliverNow?.();
+            return !passGate.sealed && !loopStop.snapshot.reason;
+          },
+          // The claim releases its slot and key. A computer kept or billed during the wait shortens it.
+          shortWait: () => !!(specNow?.computer || specNow?.scriptComputer || heldNow || specNow?.keptWords?.()),
+          write: async (receipt, summary) => {
+            await journalHost.commit(async (tx) => {
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FAL_DELIVERY, data: receipt });
+              await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } });
+            }, context);
+            await deps.flush();
+          },
+        });
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2810,6 +2834,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
@@ -3497,6 +3522,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // No turn is sent after this one: a message from here on waits for the run's end (steer).
         turnsOver = true;
         if (parkOn !== undefined) return await parkOnAsk(harness, root, gate, parkOn);
+        const delivering = falDelivery.outstanding && data.state === "ended" && !lookingBack && !feedbackNow && !loopStop.snapshot.reason;
         // A person who holds the run's desktop or phone keeps it (#2134): the run's end, and its computer's release after
         // it, wait for the hand-back or the hold's idle bound, the Timeline saying why. A stop ends the run stopped at
         // once, and a lost claim or a closing runner leaves it for the next claim, as during the end-of-run step.
@@ -3504,7 +3530,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           // Until the run returns: a steer after the hand-back would start a turn its end then cuts, too.
           handingBack = true;
-          await computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const handBack = computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          if (delivering && spec.computer?.hold && spec.computer.hold.state() !== "agent") await falDelivery.duringHold(paidUnder, handBack);
+          else await handBack;
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -3516,7 +3544,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (heldNow) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           handingBack = true;
-          const waited = await heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const release = heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const waited = delivering && heldNow.state() !== "released" ? await falDelivery.duringHold(paidUnder, release) : await release;
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
@@ -3525,6 +3554,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // this end, which is the stop's own: with the turn's failure the end, its row would be handed on and never taken.
         const failingStop = data.state === "failed" ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
+        // The turn is complete. Leave its answer in place while this run collects outstanding files.
+        if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
+          const wakeAt = await falDelivery.finish(paidUnder);
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+          if (wakeAt !== undefined) {
+            await releaseHost(harness);
+            await drainParkAdmissions(bookingPass);
+            const summary = "Collecting fal output";
+            // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
+            parked.catch(() => undefined);
+            await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
+            await parked;
+            gate.seal(new Parked());
+            return { state: "parked", wakeAt, again: true };
+          }
+        }
         // The end-of-run step, once, before the end: its rows ride in the end commit. A stop or a lost claim during it
         // writes no end of the job's (a person's stop ends the run stopped; a lost claim leaves it for the next claim).
         // The run's status is how its job's own turn ended (`data`), whatever the step spends after it: learning spend that
