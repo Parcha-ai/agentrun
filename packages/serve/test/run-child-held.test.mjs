@@ -20,7 +20,7 @@ import { test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { seal } from "../dist/sealing.js";
-import { storeOn } from "./store-helpers.mjs";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { landWorkflows, promoteChecked, startAt } from "./learned-workflow-seed-support.mjs";
 /** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
@@ -1035,7 +1035,7 @@ test("a function handed across the channel is let go by its sender once the rece
 // A Mode 2 run's folder is its runner's Workspace on the run's disk, which its process holds by handle (held.ts archil,
 // archil-claim.ts archilWhereHeld): a write through it is a call of the run's channel, one frame. A write bigger than a
 // frame crosses in pieces the runner pulls, and the runner writes the file once, on that Workspace (runner/big-writes.ts).
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { runDiskKey, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
@@ -1058,7 +1058,12 @@ for (const regional of [false, true]) test(`a Mode 2 run's process writes a file
   const eastKey = "fake-held-key";
   const env = regional ? { ARCHIL_API_KEY_AWS_US_EAST_1: eastKey } : {};
   const deps = { store, sealKey: KEY, env, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
-  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  // Opening the runner's held workspace publishes a disk pin under its live lease.
+  const ids = { agentId: "agent-own", revisionId: "rev-own" };
+  await agentWithRevision(store, ids.agentId, ids.revisionId);
+  await store.runs.create({ id: "run-own", ...ids });
+  const lease = await store.claim("run-own", "runner-held", { leaseMs: 30_000 });
+  const reads = { claim: lease, run: { ...ids, signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
   // A channel of 1 MiB frames, its runner's side as the runner wires it (runChannel, heldFor's answers as "held"), the
   // pieces a quarter of a frame.
   const FRAME = 1024 * 1024;
@@ -1073,6 +1078,7 @@ for (const regional of [false, true]) test(`a Mode 2 run's process writes a file
   setHeld(child.remote("held"));
   const claim = await archilWhereHeld({ settings, signal: new AbortController().signal });
   const held = await side.held.archil();
+  assert.deepEqual(await store.settings.get(runDiskKey(lease.runId)), { diskId: DISK.diskId, ...(regional ? { region: DISK.region } : {}) });
   assert.deepEqual(Object.keys(held), [...(regional ? ["region"] : []), "workspace", "pieces", "revoke", "inherit", "release"]);
   assert.equal(claim.region, DISK.region, "the child can decide whether the claimed disk has exec");
   if (!regional) {
