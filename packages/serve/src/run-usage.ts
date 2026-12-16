@@ -849,11 +849,11 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   return entries.map((entry) => {
     if (Number(entry.conversationId) !== conversation || entry.kind !== RUNNER_RECORDS.turn) return entry;
     const data = entry.data as { turn?: number; awaitingCharge?: { key?: string } } | undefined;
-    if (typeof data?.turn !== "number" || !tools.has(data.turn) || typeof data.awaitingCharge?.key !== "string") return entry;
+    if (typeof data?.turn !== "number" || typeof data.awaitingCharge?.key !== "string") return entry;
     const key = data.awaitingCharge.key;
     const receipt = receiptDigest(key);
     const usd = intended.get(receipt);
-    if (usd !== undefined) {
+    if (usd !== undefined && tools.has(data.turn)) {
       intended.delete(receipt);
       return { ...entry, data: { ...data, usd } };
     }

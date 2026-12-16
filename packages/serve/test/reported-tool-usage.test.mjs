@@ -39,6 +39,14 @@ test("a replayed acknowledgement cannot append a second mismatch, even on a fres
   assert.equal(logs.filter((s) => s.includes("event=charge_mismatch")).length, 1);
   const row = await store.settings.get(runnerLedgerKey(runId));
   assert.deepEqual(row.mismatches, [{ intended: digest(key), observed: digest(key), usd: 1.5 }]);
+
+  await store.release(claim, { cut: "drain" });
+  const next = await store.claim(runId, "successor", { leaseMs: 60_000 });
+  assert.ok(next.epoch > claim.epoch);
+  assert.equal(await runnerLedger(store, next, 5).spentUsd(), 1.5);
+  const carried = await store.settings.get(runnerLedgerKey(runId));
+  assert.equal(carried.epoch, next.epoch);
+  assert.deepEqual(carried.mismatches, row.mismatches);
 });
 
 // The child can acknowledge a different receipt or amount. Exercise both real
@@ -49,6 +57,9 @@ for (const [scenario, childUsd, expected] of [
   ["lower", 0.2, 1.5],
   ["model key", 0.2, 0.2],
   ["other receipt", 1.5, null],
+  ["other receipt on model key", 1.5, null],
+  ["other receipt on model key with own charge", 1.5, 1.9],
+  ["other receipt on model key with earlier charge", 1.5, 1.9],
   ["other receipt with own charge", 1.5, 1.9],
   ["other receipt with earlier charge", 1.5, 1.9],
   ["other receipt and amount with own charge", 3, 1.9],
@@ -63,12 +74,13 @@ for (const [scenario, childUsd, expected] of [
   const ledger = runnerLedger(store, claim, 20, (line) => logs.push(line), () => 2);
   const both = ledger.over(paid);
   const redirected = scenario.startsWith("other");
+  const onModelKey = scenario.includes("on model key");
   const independent = redirected && expected !== null;
   const twice = scenario.includes("two equal");
   const sources = twice ? [key, "third-receipt"] : [key];
   for (const id of [key, ...(redirected ? [other] : []), ...sources.slice(1)]) {
     await both.admit({ id, name: "render", basis: "estimate", holdUsd: 2, chargedBy: id === other ? "other" : "fal", reported: true,
-      ...(scenario === "model key" ? { onModelKey: true } : {}) });
+      ...(scenario === "model key" || (id === other && onModelKey) ? { onModelKey: true } : {}) });
     await both.settle(id, null, { awaitingCharge: { key: id } });
   }
   const wrong = ledger.over({
@@ -116,11 +128,12 @@ for (const [scenario, childUsd, expected] of [
     }
     assert.equal(lines.find((line) => line.charged_by === "fal").usd, redirected ? 1.5 * sources.length : expected);
     if (scenario === "model key") assert.equal(lines[0].on_model_key, true);
+    if (onModelKey) assert.equal(lines.find((line) => line.charged_by === "other").on_model_key, true);
     if (redirected) assert.equal(lines.find((line) => line.charged_by === "other").usd, independent ? 0.4 : null);
     assert.equal(total.usd, expected);
     if (expected === null) {
       const unmatched = lines.find((line) => line.charged_by === "other");
-      assert.deepEqual([unmatched.absorbed, unmatched.billable, unmatched.held_usd], ["cut_unpriced", false, 2]);
+      if (!onModelKey) assert.deepEqual([unmatched.absorbed, unmatched.billable, unmatched.held_usd], ["cut_unpriced", false, 2]);
       assert.equal(lines.find((line) => line.charged_by === "fal").billable, true);
       assert.equal(total.so_far_usd, 1.5);
       assert.equal(total.unpriced, 1);
