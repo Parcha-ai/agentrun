@@ -262,6 +262,17 @@ function numberAsString(schema: unknown, value: unknown, path = ""): { path: str
   if (!isObject(schema)) return undefined;
   const types = Array.isArray(schema.type) ? schema.type : [schema.type];
   if (typeof value === "string" && !types.includes("string") && types.some((type) => type === "number" || type === "integer") && value.trim() !== "" && Number.isFinite(Number(value))) return { path, value };
+  for (const branch of [...(Array.isArray(schema.oneOf) ? schema.oneOf : []), ...(Array.isArray(schema.anyOf) ? schema.anyOf : [])]) {
+    const found = numberAsString(branch, value, path);
+    if (found) return found;
+  }
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const found = numberAsString(schema.items, item, `${path}[${index}]`);
+      if (found) return found;
+    }
+    return undefined;
+  }
   if (!isObject(value) || !isObject(schema.properties)) return undefined;
   for (const [name, inner] of Object.entries(schema.properties)) {
     const found = numberAsString(inner, value[name], path ? `${path}.${name}` : name);

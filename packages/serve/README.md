@@ -208,7 +208,7 @@ node packages/serve/dist/cli.js
 
 Its log says `event=boxes available=docker`, and its banner's last line reads `Boxes: docker (on by default; set
 AGENTRUN_BOXES to change). docker boxes reach only pypi.org, files.pythonhosted.org, registry.npmjs.org, registry.yarnpkg.com,
-github.com, and codeload.github.com.` on Linux; elsewhere it says why the box has no
+github.com, codeload.github.com, and api.github.com.` on Linux; elsewhere it says why the box has no
 network ([Sandbox](#sandbox)). The first sandbox run builds [the box's image](#the-boxs-image) (python 3.12, git, curl, node, npm and rg,
 about 300 MB, a minute or two, the build alone on the network), with a row on its timeline saying so; a later run finds
 it built. In a second shell, export the two `AGENTRUN_` lines it printed (a later start prints
@@ -1033,6 +1033,31 @@ heartbeat: it exits 0 when both hold, 1 when either does not, and 2 when no name
 environment alone, and `--check --heartbeat` the heartbeat alone ([deploy/README.md](../../deploy/README.md#the-runners-environment-runner---check)). Name a runner you start yourself with
 `agentrun-serve runner --data DIR --name N`.
 
+## Host references on runs
+
+A host can attach an opaque reference to one run, including an inline or media run. For example,
+
+```json
+{ "host_scope": { "source": "example", "kind": "session", "id": "session-42", "version": "01" } }
+```
+
+Send it alongside the usual start fields with a server token and no `AgentRun-Caller`. Use names like the
+inline agent's external source and kind. The id is 1–255 characters and the version is text of 1–128 characters.
+Keep credentials out of the reference. Retries use the same reference. A follow-up, a resume and a runner
+change keep it automatically. Runs sharing one agent can have different references.
+
+Three independent startup settings default to off. Setting any one to `1` allows the server to store references.
+When all are off, a start that supplies `host_scope` returns 422. A delegated caller supplying it gets 403.
+
+| Setting | Field under `GET /v2/capabilities` → `features` |
+| --- | --- |
+| `AGENTRUN_TOOL_ADMISSION_V1` | `tool_admission_v1` |
+| `AGENTRUN_LIVE_USAGE_V1` | `live_usage_v1` |
+| `AGENTRUN_TURN_BUDGET_V1` | `turn_budget_v1` |
+
+Clients should send a reference only when each feature they need is `true`. An absent feature is off.
+This version stores the reference and leaves all three features absent even with the settings enabled.
+
 ## Start-time switches
 
 Some of what the server reaches is set only by its operator, in its environment when it starts. No route and no console
@@ -1197,9 +1222,9 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
   refused: the tool call fails, and no container is made. The data directory is resolved to its real path once, at start.
 - It has no network of Docker's (`--network none`). On Linux, with a Docker daemon of this machine's own, it reaches a
   list of hosts alone, on ports 80 and 443, through the run's egress proxy. The list, by default: `pypi.org`,
-  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com` and `codeload.github.com`.
+  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com` and `api.github.com`.
   `AGENTRUN_BOX_ALLOW` replaces it with a comma list of host names, such as
-  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,deb.debian.org`
+  `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,deb.debian.org`
   to add one (`*.example.com` names the hosts below `example.com`); `AGENTRUN_BOX_ALLOW=none` is the box offline, as it
   was: no proxy, no network at all ([start-time switches](#start-time-switches)). `*`, an address or a CIDR refuses the start.
   - How: the run's process starts the proxy with the list on a Unix socket in a directory of its own under
@@ -1816,8 +1841,16 @@ agentrun computers release "$ID"
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
   range gives exactly what is asked, named sizes the smallest that holds it, and a provider that can't is skipped saying
   why. `GET /v2/computers/providers?kind=sandbox&cpus=8&memory_gb=16` lists the providers that give 8 CPUs and 16 GB.
+- **GPU preferences.** Pass one GPU request or an ordered list to `needs.gpu` on a held start
+  (the `gpu` argument of `computers_start`). For example, `[{"type":"H100","count":8},{"type":"H100","count":1}]`
+  tries eight first. Within each choice the usual provider ranking applies. Unsupported choices and
+  duplicates make no extra run. A named provider stays fixed, as does the home of a volume.
+  Retry the same list in the same order with the same key. The order and matching providers must fit
+  the saved run labels (256 characters each). Each attempted run requests just one
+  shape. A refusal includes the capacity details the providers returned. The overall start deadline
+  and the computer's lifetime cap still apply across all choices.
 - **Start.** `POST /v2/computers/held` with `{kind, needs?: {gpu, image, isolation, size, cpus, memory_gb}, provider?, prefer?, region?,
-  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
+  hold_minutes?, wait?, name?, limits?: {max_seconds}}` tries up to three providers per GPU choice in order. A provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
@@ -2017,8 +2050,39 @@ region's control plane and S3 endpoint and the server's pinned exec image. Addit
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
+**Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
+region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
+`user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
+
+Placement is off by default. With neither a rule nor a regional key, new disk rows and run pins keep their
+original format, the janitor skips unused disk cleanup, and deleting a run that names a disk also removes
+its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
+removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
+
+Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
+disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
+
+With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
+Existing disks stay in place. Older records without a region use the default region, with no migration.
+If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
+This includes a disk found by name on retry after an interrupted creation.
+If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
+confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
+in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
+is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
+(even a purged run) cancels both immediate cleanup and janitor retries.
+If the owner row is missing, the janitor warns once per record and leaves the disk in place. When the
+cleanup record is seven days old and the owner row is missing, the janitor logs that it dropped the record.
+If the owner row names the disk when deletion finishes, Serve logs `archil_published_disk_deleted` at
+error level with the disk ID and region. If Serve cannot read the row after deletion it logs
+`archil_disk_delete_check_failed` with the same fields.
+Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
+use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
-it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
+it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
 SHA-256, so no agent's disk name is another's); making it is
 idempotent by that name, and `GET /v2/agents/{agent_id}/archil` says which disk it is. A run's mount credential is minted
@@ -6104,6 +6168,14 @@ refuses a `Host` that is not a loopback name, as every route does.
 
 **Computer tools.** Always listed: ten tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_push` (a tar of code unpacked into a folder, skipped when its `files_hash` is the last push's), `computers_volumes` and `computers_volume_delete` (the named volumes a sandbox's `volumes` mounts), `computers_port` (a port of the computer open through its provider's tunnel), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal`, `ended_by` (`itself`, or `release`, `cap` or `idle` when its computer's let-go killed it) and the last 24 KiB of `stdout` and `stderr` at most (as text when both are UTF-8, else base64 of every byte; less when the answer would pass 64 KiB, cut from the start of the longest, its `note` naming the first byte shown of each), its end kept from then for a day (`ttlMs` from its `createdAt` to when that end goes, as the extension counts it; `null` while it runs), and `tasks/cancel` kills it (`process.signal` KILL); once `computers_release` let the computer go, `tasks/get` answers the end the release kept for a day (one still running then killed by it, `ended_by` `release` in the release's `processes`), and a task with no end kept is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), and a sandbox's or a desktop's size (`size` by name, or `cpus` and `memory_gb` at least, each pick listing its `sizes`), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`, `size`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. A start given none is made under one of the tool's own (`mcp-<uuid>`). A start still pending after 50 s continues. A Tasks client polls as described above. For other clients the tool answers `{id, state: "starting", idempotency_key, next}` (a retry under the key with `wait: false`, one step); `computers_start` again with the same arguments and key moves that same start on and answers the computer once it is up (its `id` the run of the provider it came up on, as the route's is: another than the `starting` one's after a fallback), and `computers_list` lists the start meanwhile, `starting` under its `id` with the provider it is on, from its runs as stored, until the start's deadline (one past it with no computer up is over, as every read of it finds): it only reads (its `readOnlyHint` holds) and moves no start on. `computers_release` answers `released: "requested"` once its release outlives 50 s; it goes on. `computers_call` asks the computer to wait 50 s at most: an `exec.run` with no `timeoutMs` gets 50000 and one over it is refused (`params.timeoutMs`), pointing to `computers_exec`, since the computer kills a command still running at its `timeoutMs` (SIGTERM to it and every process it started, SIGKILL 2 s later), and an answer with `timedOut` says so in its `note`; a `process.wait`'s `timeoutMs` is capped at 50000, a `note` saying so; an `input.actions` batch that takes more is refused (`params.actions`), nothing sent, counting its waits, holds and the `ms` its actions name, and where `ms` is left out the computer's own (a `long_press` 800 ms, a `swipe` 300, a `pinch` 400 on a phone), 60 ms in a double tap and 100 ms before an action that follows a `key`; and a `ui.act`, which runs its steps, settles (up to 3 s for each window it reads: the window of an app that came in front unless it waits for a window, its own, and an expect's window; after a verified `set`, half a second and the reads again) and waits for its expect one after the other, is refused with nothing sent when what its steps hold a phone for (each step up to 400 ms waiting for a sign it landed; a drag's `ms`, 300 when it names none; with `foreground: true` a right click's 800 ms touch, 60 ms between a click's taps, 500 ms for a field typed into to take the focus, and a scroll's swipe, its larger of `dx` and `dy` in ms, 300 at least, plus 30), the settle and its expect's `timeoutMs` (5000 when left out) add up to more than 50000 (`params.expect.timeoutMs`, or `params.steps` when the steps alone leave no room), never cut short once its steps have changed the screen. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `max_seconds` for `limits.max_seconds`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s exec timeout and waits of 50 s at most, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one, the ones with no keys here as one `unconfigured` list of names, and `computers_start` is refused `computer_unavailable` with what it skipped (`skipped` and `unconfigured` alike). A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), at `computers_start`'s `max_seconds` (its `limits.max_seconds`), by `computers_release`, and by the janitor once it is past its deadline or its run is over; no spend cap ends it, and a `max_cost_usd` sent to `computers_start` is refused saying so. `computers_start`'s `name` labels it, and `computers_list` shows each one's `name`, `state`, `age_s`, `gpu_seconds` and, once it ended, `ended_by`.
 
+Before paying for a GPU, check each pick in `computers_providers`. Under `network.mode` of `allow`,
+`network.hosts` lists the permitted names, including wildcard rules, for ports 80/443 only.
+For example, Git over SSH on port 22 stays blocked even when its host is listed. The other modes are `none` and `open`.
+`network.managed_by` identifies the server or the vendor. The computer's start and read show its own launch
+policy, including the winning provider after fallback. A computer without a snapshot reports `unknown`.
+If a download is denied, name the blocked host (for example, `download.blender.org`) and ask the operator
+to review the list. This field is read-only.
+
 `computers_call` is for short calls only (up to 55 s). For longer commands use `computers_exec`: a client with
 MCP Tasks follows its task with `tasks/get`; any other client waits with `process.wait` and reads with `process.read`.
 Inside `computers_code`, use the returned `process_id` and the polling instructions. Scripts never have MCP Tasks.
@@ -6141,7 +6213,9 @@ A number argument that arrives as a string holding one (`"minutes": "5"`) is ref
 words that say the client's tool list is older than the server's (naming `whoami`'s `schema`) and to reconnect: a client
 that never read an argument's type sends it as a string.
 
-A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
+A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`computers_exec` or `process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A failed listing on a capped computer leaves the command pending until the next check.
+The computer can keep accruing charges until the result is known, you release it, or it reaches
+`max_seconds`. A hold without a cap still expires on a failed listing. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"
@@ -6459,6 +6533,12 @@ stays in every total.
   `DELETE` then waits for that, up to 30 seconds, and purges it.
 - A message, a trigger's message or a grade sent to the run while its `DELETE` runs waits for it, then is `410 purged`:
   nothing opens the run again or keeps a grade of it under its purge.
+- With Archil placement or a regional key enabled, Serve checks every agent that owns a disk named by
+  the launch. If any owner belongs to another workspace, deleting the run or its agent stops with
+  `403 forbidden`. Serve keeps the launch record and leaves the remote folder untouched. Ask the server
+  operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
+  An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
+  owner's record. A removed owner's record still identifies the account when no current owner remains.
 - `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
   `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
@@ -6538,6 +6618,10 @@ with a disk still stored on the agent: turn Archil on again first), or a run's f
 (Archil failed, a computer still holds the folder, or Archil is off), or a trigger that reached the agent after the
 delete removed its triggers (the next `DELETE` removes it, its registration upstream first). A delete stopped
 part way (a crash) is finished the same way: every step is safe to do again.
+
+With Archil placement or a regional key enabled, a launch disk owned by an agent in another workspace
+stops step 3 with `403 forbidden`. The agent stays closed to new runs and its launch record stays available
+for cleanup. Have the operator verify disk ownership and correct the workspace assignment before retrying.
 
 ## The console
 

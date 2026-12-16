@@ -1535,7 +1535,8 @@ test("a submitted job never waited on whose settle at the claim's release the le
 });
 
 test("a submitted job whose settle on the wait the ledger's store fails to write stays open, and is booked when the claim lets the run go at the charge the wait stated, once", async (t) => {
-  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 1 });
+  // Refused on its first try and on the runner's two retries of it (run-adapters runner.ts TURN_WRITE_RETRY_MS).
+  const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)), turnWriteFailures: 3 });
   await run.call("submit_job", NANO_JOB);
   await run.call("wait_for_jobs", { request_ids: ["req-1"] });
   assert.deepEqual(await run.turns(), [], "the store refused the wait's settle: nothing booked yet");
@@ -1736,4 +1737,79 @@ test("a fal job whose input carries a field fal never reads nested 5,000 levels 
   assert.equal(result.isError, true);
   assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
   assert.equal(run.spent(), 0);
+});
+
+// fal's ElevenLabs Turbo v2.5 text to speech is billed per 1000 characters at $0.05 and states the units it billed as a
+// fraction of them (34 characters: 0.034). Over MCP its job is held and booked on the run's tools line. Within the claim
+// that submitted it, the wait that says it completed books it at those units by the quote its submit read ($0.0017,
+// once). A later claim holds no such quote: the job stays at its hold and the gap is counted, never priced again.
+const TURBO = "fal-ai/elevenlabs/tts/turbo-v2.5";
+const turboJob = (text = "Hello from a short speech example.") => ({ endpoint_id: TURBO, input: { text } });
+const turboPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.05, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+const turboDone = (request_id, billable_units, index = 0) => ({ index, endpoint_id: TURBO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, billable_units, result: { audio: { url: `https://v3.fal.media/files/x/${request_id}.mp3` } } });
+const turboKept = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_fractional_units_kept")) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
+
+test("MCP, the same claim: a turbo-v2.5 job fal billed 0.034 units is booked on the tools line at $0.0017, once", async (t) => {
+  const lines = turboKept(t);
+  const run = await setup(t, { capUsd: 8, pricing: turboPricing, run: () => submittedReply("tts-1", TURBO), ends: () => waitedReply(turboDone("tts-1", 0.034)) });
+  await run.call("submit_job", turboJob());
+  near(run.admits[0].holdUsd, 0.05, "held at one whole thousand");
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(run.spent(), 0.0017, "the run's spend");
+  near((await batchUsage(run)).usd, 0.0017, "the payer's tools line");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, the same claim: a turbo-v2.5 job fal listed at a rate off the pin keeps its charge and counts one line, however often it is answered", async (t) => {
+  const lines = turboKept(t);
+  const offPin = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.06, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+  const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: offPin, run: () => submittedReply("tts-1", TURBO), ends: () => waitedReply(turboDone("tts-1", 0.034)) });
+  await run.call("submit_job", turboJob());
+  near(run.admits[0].holdUsd, 0.06, "held at one whole thousand at the listed rate");
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(run.spent(), 0.06, "its charge stays");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch"]);
+});
+
+test("MCP, the same claim: a batch whose turbo-v2.5 job ended at once beside one still running counts each kept job once", async (t) => {
+  const lines = turboKept(t);
+  const offPin = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.06, unit: "1000 characters", currency: "USD" }], next_cursor: null, has_more: false });
+  const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: offPin, run: () => asText({ status: "submitted", jobs: [turboDone("tts-a", 0.034, 0), { index: 1, endpoint_id: TURBO, request_id: "tts-b", status: "submitted" }] }), ends: () => waitedReply(turboDone("tts-b", 0.5, 1)) });
+  await run.call("submit_jobs", { requests: [{ ...turboJob(), index: 0 }, { ...turboJob(), index: 1 }] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-b"] });
+  await run.call("wait_for_jobs", { request_ids: ["tts-b"] });
+  near(run.spent(), 0.12, "both keep their charge");
+  assert.deepEqual(lines, Array(2).fill("event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=pin_mismatch"));
+});
+
+test("MCP, the same claim: each turbo-v2.5 job of a batch is booked at its own fractional units", async (t) => {
+  const run = await setup(t, { capUsd: 8, pricing: turboPricing, run: () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: TURBO, request_id: "tts-a", status: "submitted" }, { index: 1, endpoint_id: TURBO, request_id: "tts-b", status: "submitted" }] }), ends: () => waitedReply(turboDone("tts-a", 0.034, 0), turboDone("tts-b", 1.5, 1)) });
+  await run.call("submit_jobs", { requests: [{ ...turboJob(), index: 0 }, { ...turboJob("b".repeat(1500)), index: 1 }] });
+  near(run.admits[0].holdUsd, 0.15, "held at 1 and 2 whole thousands");
+  await run.call("wait_for_jobs", { request_ids: ["tts-a", "tts-b"] });
+  near(run.spent(), 0.0017 + 0.075, "0.034 × $0.05 + 1.5 × $0.05");
+});
+
+for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${batch ? "batch item" : "job"} fal billed 0.034 keeps its $0.05 hold, is not priced again, and counts one line however often it is answered`, async (t) => {
+  const lines = turboKept(t);
+  const submitted = batch
+    ? () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: TURBO, request_id: "tts-1", status: "submitted" }, { index: 1, endpoint_id: TURBO, request_id: "tts-2", status: "submitted" }] })
+    : () => submittedReply("tts-1", TURBO);
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: turboPricing, run: submitted });
+  await first.call(batch ? "submit_jobs" : "submit_job", batch ? { requests: [{ ...turboJob(), index: 0 }, { ...turboJob(), index: 1 }] } : turboJob());
+  const next = await reclaim(t, first, () => waitedReply(turboDone("tts-1", 0.034)));
+  const held = batch ? 0.1 : 0.05;
+  near(next.spent(), held, "booked at its hold on the later claim");
+  await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(next.spent(), held, "still its hold: no quote here to judge the fraction by");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
+  assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });

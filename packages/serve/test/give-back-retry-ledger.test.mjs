@@ -32,16 +32,16 @@ test("a $0 give-back that landed and then answered refused, retried: the runner'
   // The run's paid-tools booking, its session refusing the first runner.turn write after writing it.
   const sessions = memorySessionStore();
   const inner = await sessions.open(TOOL_SESSION);
-  let refuseAfter = true;
+  // Its first try lands and answers refused; the runner's two retries of it (runner.ts TURN_WRITE_RETRY_MS) write
+  // nothing and are refused too, so the settle is refused.
+  const refusals = ["after", "before", "before"];
   const writer = {
     key: inner.key, sync: () => inner.sync(), read: () => inner.read(),
     append: async (records) => {
       const turn = records.some((r) => r.kind === RUNNER_RECORDS.turn);
-      await inner.append(records);
-      if (turn && refuseAfter) {
-        refuseAfter = false;
-        throw new Error("the store refused this write");
-      }
+      const refused = turn ? refusals.shift() : undefined;
+      if (refused !== "before") await inner.append(records);
+      if (refused) throw new Error("the store refused this write");
     },
   };
   const tools = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(writer);

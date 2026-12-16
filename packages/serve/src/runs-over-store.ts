@@ -37,7 +37,7 @@ import { thinkingLevel } from "./model.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
-import { type LaunchDisk, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
+import { type LaunchDisk, hostScopeOf, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
 import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
@@ -58,6 +58,7 @@ import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
+import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
@@ -586,6 +587,7 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
 export interface StartDeps {
+  readonly runFeatures?: RunLaunch["features"];
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -658,9 +660,11 @@ export interface StartDeps {
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
   launchDiskOf?(agentId: string, named: string | undefined): Promise<LaunchDisk | undefined>;
+  /** Pin the workspace disk at admission only when the operator enabled placement. */
+  readonly archilPlacement?: boolean;
   /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
    *  paneDiskOf): its workspace's, made and available; undefined when there is none, or the server is in Mode 1. */
-  paneDiskOf?(agentId: string): Promise<string | undefined>;
+  paneDiskOf?(agentId: string): Promise<WorkspaceDisk | undefined>;
   /** A run's title from its input (server.ts workflowTitle), for a workflow run's title. */
   workflowTitle(name: string, input: Record<string, unknown>): string;
   /** Every secret this server never shows, for the title's redaction (server.ts serverSecrets). */
@@ -678,6 +682,7 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
+  readonly heldNetwork?: (kind: string, provider: string) => RunLaunch["heldNetwork"];
   /** Resolve the run's model from the agent and revision at start, a pane's for its CLI (`pane`). The runner reads the
    *  pinned model from the launch record. */
   modelOf(entry: AgentEntry, revision: Revision, pane?: string): Promise<{ provider: string; modelId: string } | undefined>;
@@ -975,6 +980,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         // or its revision's own (the revision it runs, as its gate reads it: runRevision); one whose launch or revision
         // can't be read holds none.
         const heldLaunch = readLaunchBody((await store.runs.launch(error.runId).catch(() => undefined))?.body);
+        if (launch.hostScope && (!heldLaunch?.hostScope || canonical(launch.hostScope) !== canonical(heldLaunch.hostScope))) {
+          throw new ApiError("agent_not_runnable", "The live pane has a different host scope.");
+        }
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
@@ -1224,6 +1232,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinned = await pinnedOf();
   if (!pinned) throw invalid([{ field: "revision", reason: "not_an_option", message: typeof body.revision === "string" ? `${body.revision} is not a revision of the agent ${entry.agent.id}` : `the agent ${entry.agent.id} has no current revision` }]);
   const { revision } = pinned;
+  const hostScope = hostScopeOf(body.host_scope);
+  if (body.host_scope !== undefined && !hostScope) {
+    throw invalid([{ field: "host_scope", reason: "wrong_type", message: "Send only source and kind names, an id (1–255 characters) and a text version (1–128 characters)." }]);
+  }
   const mediaProgram = mediaLaunch(body.media_program);
   // A server-built media program has structured input, and still needs an ordinary paid run.
   // Unlike a held computer it still needs a workspace and a paid gateway route.
@@ -1289,14 +1301,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
-  const hold = holdOf(body, (settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place)).kind);
+  const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);
+  const hold = holdOf(body, setting.kind);
+  const heldNetwork = agentless && setting.kind !== "none" ? deps.heldNetwork?.(setting.kind, setting.provider) : undefined;
   if (hold !== undefined && "field" in hold) throw invalid([hold]);
   // A workflow's loop opens no held computer and takes no start or release: its run holds nothing.
   if (hold !== undefined && revision.kind === "workflow") throw invalid([{ field: "hold", reason: "not_an_option", message: "hold is for an agent's run: a workflow run does not hold its computer for its owner." }]);
   // A computer held with no agent (POST /v2/computers/held's own create) holds its computer: never one that holds none.
   if (agentless && hold === undefined) throw new Error("a computer held with no agent is created with hold: true");
   // A pane (attach-clis.ts): an agent's run whose computer is a sandbox, every command of its session run there.
-  const pane = paneOf(body, (settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place)).kind);
+  const pane = paneOf(body, setting.kind);
   if (pane !== undefined && typeof pane !== "string") throw invalid([pane]);
   if (pane !== undefined && revision.kind === "workflow") throw invalid([{ field: "pane", reason: "not_an_option", message: "pane is for an agent's run: a workflow run is no CLI session." }]);
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
@@ -1351,13 +1365,17 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
   // A computer held with no agent keeps no run's folder, so it is on no disk.
-  const archilDisk = deps.launchDiskOf && !agentless ? await deps.launchDiskOf(entry.agent.id, named) : undefined;
-  // A pane runs on its workspace's disk where the workspace has one: a disk the start names beside it is refused here,
-  // never moved to the workspace's disk at the claim (runner/pane-loop.ts says the same for a disk made since).
-  if (pane !== undefined && archilDisk?.kind === "launch" && deps.paneDiskOf) {
-    const workspaceDisk = await deps.paneDiskOf(entry.agent.id);
-    if (workspaceDisk !== undefined && workspaceDisk !== archilDisk.diskId) throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(archilDisk.diskId, workspaceDisk), fix: "Remove archil_disk." }]);
+  // Pin a pane's workspace disk before placing any files. A disk named explicitly still goes
+  // through the caller's scope and availability checks and must match the workspace's disk.
+  const pinWorkspace = deps.archilPlacement && pane !== undefined && !agentless;
+  const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
+  const chosen = !agentless && (named !== undefined || !workspaceDisk) ? await deps.launchDiskOf?.(entry.agent.id, named) : undefined;
+  if (pane !== undefined && chosen?.kind === "launch") {
+    // Without placement, only a named disk needs the workspace check. Keep the launch as named.
+    const required = pinWorkspace ? workspaceDisk : await deps.paneDiskOf?.(entry.agent.id);
+    if (required && required.diskId !== chosen.diskId) throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(chosen.diskId, required.diskId), fix: "Remove archil_disk." }]);
   }
+  const archilDisk: LaunchDisk | undefined = workspaceDisk ? { kind: "workspace", diskId: workspaceDisk.diskId, region: workspaceDisk.region } : chosen;
   // The run's learning start, decided here: a run learns when the server's learning is on and its revision says so; then
   // its seed is read now and its # Learned text pinned in the launch for the runner to put in the prompt. A seed that
   // cannot be read starts it with nothing (seed null); the end state is the runner's. Its learning is its disk's: a run on
@@ -1382,6 +1400,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
+    ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
+    ...(hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
@@ -1404,6 +1424,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(leftOut.length ? { toolsLeftOut: leftOut } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
+    ...(heldNetwork ? { heldNetwork } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
     ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),

@@ -301,7 +301,8 @@
         "registry.npmjs.org",
         "registry.yarnpkg.com",
         "github.com",
-        "codeload.github.com"
+        "codeload.github.com",
+        "api.github.com"
       ]
     },
     "learning": {

@@ -1,7 +1,7 @@
 // The Archil claim step: once per claim in Mode 2, before the run's loop starts, the claim's Archil disk is made from the
 // server's Archil settings (archil-settings.ts, the store's one settings row) on the run's own disk (run-disk.ts: the one
-// its launch names, else its agent's, made on its first run), and its keys come from the store's
-// sealed_keys rows under archil-settings.ts's names, opened with the runner's seal key. A saved exec image must be pinned
+// its launch names, else its agent's, made on its first run). Its account key comes from that region's environment
+// variable or, for the default account, the saved key. A saved exec image must be pinned
 // by digest (`<name>@sha256:<64 hex>`): any other refuses the claim before a key is read. With none saved, the exec runs
 // in DEFAULT_ARCHIL_EXEC_IMAGE, never Archil's own default (its git is older than a bash policy's floor).
 //
@@ -18,13 +18,13 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, archilPlacementEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { SealedKeys, Settings } from "../store/store.js";
+import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
-import { archilApiKey } from "./archil-key.js";
+import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
@@ -78,7 +78,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: Omit<RunDiskOptions["store"], "settings"> & { readonly settings: RunDiskOptions["store"]["settings"] & Pick<Settings, "replaceIf"> } };
+  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: RunDiskOptions["store"] };
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
@@ -87,7 +87,7 @@ export interface ArchilClaimOptions {
 export interface ArchilClaim {
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
-  /** Whose disk it is: the run's launch named it (a customer's), or it is the run's agent's. */
+  /** Whether the disk belongs to the caller, the agent or the workspace. */
   readonly diskKind: RunDisk["kind"];
   /** The disk's region (a computer's mount names it). */
   readonly region: string;
@@ -158,28 +158,28 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
 }
 
 export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilClaim> {
-  const { settings, sealKey } = options;
-  if (settings === undefined) {
+  const { settings: defaults, sealKey, run, env } = options;
+  if (defaults === undefined) {
     throw new ArchilClaimRefused("This server's Archil disk is not set up (its key's region and S3 endpoint): Mode 2 keeps a run's folder on an Archil disk, so the run can't start.");
   }
   let image: ArchilImage;
   try {
-    image = pinnedImage({ baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
+    image = pinnedImage({ baseImage: defaults.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
   } catch (error) {
-    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(settings.image)} can't be used: ${(error as Error).message}`, { cause: error });
+    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
   }
-  // The account key by the one resolver (archil-key.ts): the server's ARCHIL_API_KEY variable first, else the sealed
-  // row, for the disk and for the run's mount credential alike.
+  const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
+  const settings = await archilAccount(region, { defaults, store: { sealedKeys: options.keys }, env, sealKey, control: options.control });
   const held = new Set<string>();
   let released = false;
-  const apiKey = (await archilApiKey({ ...(options.env ? { env: options.env } : {}), keys: options.keys, sealKey })).value;
+  const { control } = settings;
+  const apiKey = control.key();
   held.add(apiKey);
   // The run's disk first (run-disk.ts): its launch's, else its agent's, made now when it has none; every call below is on
   // it alone, the run's mount credential minted, revoked and reclaimed there.
-  const control = { region: settings.region, key: () => apiKey, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
+    chosen = await runDiskOf({ ...run, defaultRegion: defaults.region, placement: archilPlacementEnabled(env), ...(options.mount ? { runId: options.mount.runId } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;
