@@ -41,6 +41,7 @@ import { pinAnnotations } from "../learn/replay-calls.js";
 import { isDeepStrictEqual } from "node:util";
 import type { McpTools } from "../mcp-admission.js";
 import type { RunLaunch } from "../run-launch.js";
+import { approvalOf } from "./loop.js";
 import type { Claim } from "./loop-contract.js";
 import { mcpClaim, type McpClaimOptions, type McpClaimStep } from "./mcp-claim.js";
 import { registryListing } from "../mcp-pin-first.js";
@@ -55,7 +56,7 @@ import { filedBy } from "../filed-tool.js";
  *  the store with the runner's seal key, bound to the repository the run's launch input names. */
 export type GithubAppAccessOf = (store: GithubAppStore, sealKey: Buffer | undefined, launchInput: unknown) => Promise<GithubAppAccess | undefined>;
 
-export type McpToolsFor = (claim: Claim) => Promise<McpTools | null>;
+export type McpToolsFor = (claim: Claim, turnId: string) => Promise<McpTools | null>;
 
 export interface McpForClaimOptions {
   readonly protectedMcp?: McpToolsFor;
@@ -64,7 +65,7 @@ export interface McpForClaimOptions {
   /** The one store: the registry's rows, the run's pin row and its run row (the epoch), the GitHub App's settings, and
    *  where it is (Store.where: the claims waiting on a server's refresh lease meet by it); for a run whose revision has
    *  no pin, its revision and the registry a listing reads (its sign-in state, flush). */
-  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush" | "sealedKeys">;
+  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush" | "sealedKeys"> & Partial<Pick<Store, "commands" | "usageSnapshots">>;
   /** The runner's seal key (the server's): always present (seal-key.ts boots one before any claim), so the claim's sealed
    *  credentials always open; there is no no-seal-key path here (E6). */
   readonly sealKey: Buffer;
@@ -128,9 +129,9 @@ export interface McpForClaimOptions {
 export function claimMetering(deps: { readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
   web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd">):
   Pick<McpForClaimOptions, "capped" | "media" | "protectedMcp"> {
-  const protectedMcp: McpToolsFor = async claim => {
-    const tools = await deps.mcpTools?.(claim);
-    if (!tools || tools.version !== 1 || !launch.hostScope || !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)
+  const protectedMcp: McpToolsFor = async (claim, turnId) => {
+    const tools = await deps.mcpTools?.(claim, turnId);
+    if (!tools || !turnId || tools.key.turn_id !== turnId || tools.version !== 1 || !launch.hostScope || !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)
         || tools.key.run_id !== claim.runId || tools.key.claim_epoch !== claim.epoch) return null;
     return tools;
   };
@@ -268,7 +269,21 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     const strictAtClaim = new Set<string>();
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
-      ...(options.protectedMcp ? { mcpTools: await options.protectedMcp(options.claim) ?? null } : {}),
+      ...(options.protectedMcp ? {
+        mcpTools: async () => {
+          const turn = (await options.store.usageSnapshots?.head(options.claim.runId))?.turnId;
+          return turn ? options.protectedMcp!(options.claim, turn) : null;
+        },
+        approved: async (id: string) => {
+          if (!options.store.commands) throw new Error("Cannot verify MCP approval.");
+          const commands = await options.store.commands(options.claim.runId, 0);
+          return commands.some(c => {
+            const approval = approvalOf(c);
+            return c.kind === "approve" && c.refused === null && approval &&
+              (approval === id || id.startsWith(approval + "/"));
+          });
+        },
+      } : {}),
       pin,
       credentials: step.credentials,
       // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
