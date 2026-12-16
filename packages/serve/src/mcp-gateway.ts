@@ -33,7 +33,7 @@ import { checkedArguments } from "./tool-quotas.js";
 import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
-import { sendFalBatch } from "./fal-batch.js";
+import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
 import { reportedJobCost, falAdmission, falResultParts, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
@@ -668,8 +668,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  type Project = (reply: Record<string, unknown>) => Record<string, unknown>;
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: Project): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -691,8 +690,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!moderation || moderation.mode === "off") return;
       let suffix = "";
       if (fal && !isError) {
-        const primary = falResultParts(tool.name, text);
-        const secondary = extra ? falResultParts(tool.name, extra) : undefined;
+        const primary = falResultParts(tool.name, text, project?.localRejections);
+        const secondary = extra ? falResultParts(tool.name, extra, project?.localRejections) : undefined;
         const pending = [...new Set([primary.pending, secondary?.pending].filter(Boolean))].join("\n");
         if (pending) {
           text = primary.text;
@@ -728,7 +727,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const received = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
         : (await upstream.callTool({ name: sentName, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
-      const result = project ? project(received) : received;
+      const result = project ? project.reply(received) : received;
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
@@ -930,7 +929,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
     const meter = serverMeter?.bills(tool) ? serverMeter : undefined;
     let leaving = meter?.prepare?.(tool, args, options.run) ?? args;
-    const call = async (unpricedJobs?: number, project?: Project) => {
+    const call = async (unpricedJobs?: number, project?: FalProjection) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;

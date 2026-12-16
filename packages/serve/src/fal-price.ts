@@ -2905,20 +2905,32 @@ export const FAL_RESULTS_DIR = "evidence/fal";
 export const FAL_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Queue receipts let the caller collect a paid job. A completed answer can carry the same handles,
  *  so only known receipt fields, with no output, can stand outside result moderation. */
-const RECEIPT_FIELDS = new Set([
-  "index", "status", "queue_status", "terminal", "job_outcome", "endpoint_id", "request_id", "status_url", "response_url",
-  "cancel_url", "queue_position", "position", "submission_key", "submission_replayed", "submission_journal_status",
-  "has_result", "next_action", "poll_after_ms", "retry_after", "retry_after_ms", "all_terminal",
-]);
-const receiptField = (key: string, value: unknown): boolean =>
-  (RECEIPT_FIELDS.has(key) && (value === null || typeof value !== "object")) ||
-  (key === "result" && value === null) || ((key === "media" || key === "logs") && (value === null || (Array.isArray(value) && !value.length)));
+const queueUrl = (value: unknown) => typeof value === "string" && value.length <= 512 && /^https:\/\/queue\.fal\.run\/[^\s\\\x00-\x1f\x7f]+$/.test(value);
+const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const flag = (value: unknown) => typeof value === "boolean";
+const empty = (value: unknown) => value === null || (Array.isArray(value) && !value.length);
+const queueStatus = (value: unknown) => value === "IN_QUEUE" || value === "IN_PROGRESS";
+const pendingStatus = (value: unknown) => queueStatus(value) || value === "submitted" || value === "queued" || value === "in_progress" || value === "pending";
+const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
+  index: count, queue_position: count, position: count, poll_after_ms: count, retry_after_ms: count,
+  retry_after: value => typeof value === "number" && Number.isFinite(value) && value >= 0,
+  terminal: flag, all_terminal: flag, has_result: flag, submission_replayed: flag,
+  request_id: value => typeof value === "string" && FAL_REQUEST_ID.test(value),
+  endpoint_id: value => typeof value === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(value),
+  submission_key: value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value),
+  status_url: queueUrl, response_url: queueUrl, cancel_url: queueUrl,
+  status: pendingStatus, queue_status: queueStatus, job_outcome: value => value === "pending",
+  next_action: value => value === "call wait_for_jobs with this request_id",
+  submission_journal_status: value => value === "confirmed",
+  result: value => value === null, media: empty, logs: empty,
+};
+const receiptField = (key: string, value: unknown): boolean => Object.hasOwn(RECEIPT_FIELDS, key) && RECEIPT_FIELDS[key]!(value);
 const receipt = (row: unknown): boolean => isObject(row) && row.has_result !== true && !ended(row) &&
-  (!!row.request_id || !!row.status_url || (typeof row.status === "string" && /^(submitted|in_queue|in_progress|queued|pending)$/i.test(row.status))) &&
+  (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
   Object.entries(row).every(([key, value]) => receiptField(key, value));
 
 /** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
-export function falResultParts(tool: string, text: string): { text: string; pending?: string } {
+export function falResultParts(tool: string, text: string, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
   if (!falBills(tool) && !ENDS_JOBS.has(tool)) return { text };
   let body: unknown;
   try { body = JSON.parse(text); } catch { return { text }; }
@@ -2931,9 +2943,9 @@ export function falResultParts(tool: string, text: string): { text: string; pend
   for (const row of rows) (receipt(row) ? pending : check).push(row);
   if (!pending.length) return { text };
   // A compacted submission can also include local budget rejections for jobs that never left.
-  const onlyReceipts = check.every(row => tool === "submit_jobs" && isObject(row) && row.status === "rejected" &&
-    isObject(row.error) && row.error.type === "budget_exceeded" && Object.keys(row).every(k => k === "index" || k === "status" || k === "error")) &&
-    Object.entries(body).every(([name, value]) => name === key || receiptField(name, value));
+  const onlyReceipts = body.has_result !== true && !ended(body) &&
+    check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
+    Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
   return onlyReceipts ? { text: "", pending: text }
     : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }) };
 }
