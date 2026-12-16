@@ -1470,7 +1470,7 @@ test("fal receipt fields with unexpected values or finished jobs go through resu
     { request_id: "job-1" }, { queue_position: "2" }, { poll_after_ms: false }, { position: null }, { retry_after: "soon" },
     { retry_after_ms: "1000" }, { terminal: 0 }, { has_result: "false" }, { submission_replayed: "false" }, { all_terminal: 0 },
     { next_action: "More notes" }, { next_action: "x".repeat(600) }, { submission_journal_status: "other" },
-    { status: "other" }, { queue_status: "other" }, { job_outcome: "other" }, { endpoint_id: "two words" },
+    { status: "other" }, { queue_status: "other" }, { job_outcome: "other" }, { endpoint_id: 1 },
     { submission_key: "x".repeat(129) }, { status_url: url + " notes" }, { status_url: url + "x".repeat(600) },
     { response_url: url.replace("https:", "http:") }, { cancel_url: url.replace(".run/", ".run.example/") },
   ]) {
@@ -1567,7 +1567,7 @@ for (const kind of ["throw", "refuse", "shadow"]) test("fal key recovery keeps t
   const recovered = JSON.parse(textOf(await next.call("get_submission", { submission_key })));
   extra = { endpoint_id: KLING };
   const follow = await next.call("get_submission", { request_id: recovered.request_id });
-  assert.deepEqual(follow, asText({ status: "IN_QUEUE", request_id: id, queue_position: 2, ...extra }));
+  assert.deepEqual(follow, asText({ status: "IN_QUEUE", request_id: id, queue_position: 2, ...(kind === "shadow" ? extra : {}) }));
   if (kind === "shadow") return;
   for (extra of [{ result: { text: "RESULT-A" } }, { submission_key: "other" }, { request_id: "other" }]) {
     const reply = await next.call("get_submission", { submission_key });
@@ -1685,22 +1685,66 @@ test("fal receipts use the endpoint of each sent job after a budget split", asyn
   assert.deepEqual(JSON.parse(questions[0]).results.at(-1), wrong);
 });
 
-test("fal polls with no local submit accept only compact lowercase endpoint paths", async t => {
-  const questions = [], id = receiptId(1);
+for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecorded pending handles in " + mode, async t => {
+  const questions = [], id = receiptId(1), known = receiptId(2);
+  const base = "https://queue.fal.run/owner/model/requests/" + id;
+  const safe = { status: "IN_QUEUE", request_id: id, queue_position: 2 };
+  const urls = { status_url: base + "/status", response_url: base, cancel_url: base + "/cancel" };
   let poll;
-  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => poll });
-  const read = () => run.call("get_submission", { request_id: id });
-  const longest = "owner/".padEnd(64, "a");
-  for (const endpoint of [NANO, KLING, longest]) {
-    poll = submittedReply(id, endpoint);
-    assert.equal(textOf(await read()), textOf(poll));
+  const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => submittedReply(known), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const read = () => run.call("get_submission", { request_id: id.toUpperCase() });
+  for (const fields of [{ endpoint_id: "owner/".padEnd(64, "a"), ...urls }, urls, { endpoint_id: KLING }]) {
+    poll = asText({ ...safe, ...fields });
+    assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
   }
+  const recorded = runningEntry(known, 1);
+  poll = waitedReply({ ...safe, ...urls, endpoint_id: NANO }, recorded);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [id, known] });
+  assert.deepEqual(await wait(), mode === "gate" ? waitedReply(safe, recorded) : poll);
   assert.deepEqual(questions, []);
-  for (const endpoint of ["Notes", "no-owner", "Owner/app", "owner//app", "owner/../app", "owner/a:b", longest + "a"]) {
-    poll = submittedReply(id, endpoint);
-    assert.equal(textOf(await read()), "LINE-A", endpoint);
+  poll = asText({ ...safe, endpoint_id: "Notes" });
+  assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
+  assert.deepEqual(questions, mode === "gate" ? [] : [textOf(poll)]);
+  if (mode === "shadow") return;
+  for (const row of [{ ...safe, request_id: receiptId(3) }, { ...safe, result: { text: "RESULT-A" } }, { status: "IN_QUEUE" }]) {
+    poll = asText({ ...row, endpoint_id: NANO, ...urls });
+    assert.equal(textOf(await read()), "LINE-A");
     assert.equal(questions.pop(), textOf(poll));
   }
+});
+
+for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a stripped row beside checked output on " + verdict, async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), row = runningEntry(receiptId(2), 1);
+  const { endpoint_id, ...safe } = row;
+  const run = await setup(t, { resultGuard: receiptGuard(questions, verdict), ends: () => waitedReply(done, row) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, row.request_id] });
+  assert.deepEqual(JSON.parse(questions[0]).jobs, [done]);
+  assert.equal(textOf(reply), verdict === "allow" ? textOf(waitedReply(done, safe)) : "LINE-A\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal key recovery checks a different structured ID", async t => {
+  const questions = [], receipt = runningEntry(receiptId(1));
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  const read = () => run.call("get_submission", { submission_key: "key" });
+  const { endpoint_id, ...safe } = receipt;
+  assert.deepEqual(await read(), asText(safe));
+  structuredContent = runningEntry(receiptId(2));
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.ok(questions[0].includes(structuredContent.request_id));
+});
+
+test("fal ID polls reject an explicitly requested key that conflicts with the recorded job", async t => {
+  const questions = [], request_id = receiptId(1);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(request_id),
+    ends: args => asText({ status: "IN_QUEUE", request_id, submission_key: args.submission_key }) });
+  await run.call("submit_job", { ...NANO_JOB, submission_key: "first" });
+  const read = submission_key => run.call("get_submission", { request_id, submission_key });
+  assert.equal(JSON.parse(textOf(await read("first"))).request_id, request_id);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("second")), "LINE-A");
+  assert.equal(JSON.parse(questions[0]).submission_key, "second");
 });
 
 test("fal receipt lookups refresh recency and evict the least recent of 256 submissions", async t => {
@@ -1718,9 +1762,10 @@ test("fal receipt lookups refresh recency and evict the least recent of 256 subm
   assert.equal(await read(0), textOf(poll));
   await run.call("submit_job", NANO_JOB);
   assert.deepEqual(questions, []);
-  assert.equal(await read(1, unknownJob.endpoint_id), textOf(poll));
+  const byId = await read(1, unknownJob.endpoint_id);
   const recovered = await run.call("get_submission", { submission_key: "key-1" });
   const { endpoint_id, ...safe } = JSON.parse(textOf(poll));
+  assert.equal(byId, JSON.stringify(safe));
   assert.deepEqual(recovered, asText(safe));
   poll = submittedReply(receiptId(0));
   assert.equal(textOf(await run.call("get_submission", { submission_key: "key-0" })), textOf(poll));
@@ -1734,7 +1779,8 @@ test("fal mixed polls keep the pending receipt when a large result is cut", asyn
   const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => waitedReply(done, pending) });
   const answer = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
   assert.equal(questions[0].length, 64_000);
-  assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [pending] }));
+  const { endpoint_id, ...safe } = pending;
+  assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [safe] }));
 });
 
 test("fal top-level content or completion beside pending jobs is checked and leaves their IDs visible", async t => {
