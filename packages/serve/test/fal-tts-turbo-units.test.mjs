@@ -183,7 +183,44 @@ test("the MCP route books a completed job at the 0.034 units fal billed: $0.0017
   for (const kept of [undefined, 0, -0.034, 1.2, "0.034", Number.NaN]) near(quote.chargeOf(reply(kept)), 0.05, `billable_units ${String(kept)}: the charge`);
 });
 
+test("float noise in the rate: 3,000 characters charged $0.15 on 3 quoted units (0.15 / 3 is not 0.05 in floating point), billed 2.5: $0.125", async () => {
+  const { paid, charges } = await falRun({ text: "a".repeat(3000), cost: "0.15", billed: "2.5" });
+  near(paid.spentUsd(), 0.125, "the rate matches in micro-dollars: 150000 = 3 × 50000");
+  assert.equal((await charges()).length, 1);
+});
+
 // Controls: each keeps the charge.
+
+test("controls: fal's listed rate $0.0500001 per 1000 characters keeps the charge, though 1 unit at it rounds to the same $0.05", async () => {
+  for (const route of ["gateway", "direct"]) {
+    const { paid, charges } = await falRun({ route, rate: 0.0500001, billed: "0.034" });
+    near(paid.spentUsd(), 0.05, `${route}: the charge`);
+    assert.equal((await charges()).length, 0, `${route}: no report`);
+  }
+  const { paid, charges } = await falRun({ text: "a".repeat(1001), operator: 0.05, rate: 0.0500001, cost: "0.10", billed: "1.001" });
+  near(paid.spentUsd(), 0.1, "operator's flat price, 2 quoted units: the charge");
+  assert.equal((await charges()).length, 0, "operator's flat price: no report");
+  const ask = async () => ({ structuredContent: { prices: [{ endpoint_id: TURBO, unit_price: 0.0500001, unit: PER_1000, currency: "USD" }] } });
+  const quote = await falMeter().quote("run_model", { endpoint_id: TURBO, input: { text: CLIP } }, ask, new AbortController().signal);
+  near(quote.holdUsd, 0.05, "MCP: held at $0.05");
+  near(quote.chargeOf({ structuredContent: { status: "completed", request_id: REQ, submission_replayed: false, endpoint_id: TURBO, billable_units: 0.034, result: { audio: { url: "https://v3.fal.media/files/x/out.mp3" } } } }), 0.05, "MCP: the charge");
+});
+
+test("controls: fal's listed rate $0.050001 per 1000 characters, off in the total, keeps the charge", async () => {
+  for (const route of ["gateway", "direct"]) {
+    const { paid, charges } = await falRun({ route, rate: 0.050001, cost: route === "gateway" ? "0.050001" : undefined, billed: "0.034" });
+    near(paid.spentUsd(), 0.050001, `${route}: the charge`);
+    assert.equal((await charges()).length, 0, `${route}: no report`);
+  }
+});
+
+test("controls: a charge a micro-dollar off the $0.05 per 1000 characters rate, or not a whole micro-dollar, keeps the charge", async () => {
+  for (const cost of ["0.050001", "0.049999", "0.0500004"]) {
+    const { paid, charges } = await falRun({ cost, billed: "0.034" });
+    near(paid.spentUsd(), Number(cost), `charged ${cost} on 1 quoted unit`);
+    assert.equal((await charges()).length, 0, `charged ${cost}: no report`);
+  }
+});
 
 test("controls: no units, 0, malformed figures, more units than quoted or a 5,000-character job keep the charge", async () => {
   for (const said of [undefined, "0", "0.000", "abc", "-0.034", "+0.034", "1e-2", ".034", "0.034.1", "0,034", "1.2", "1"]) {
