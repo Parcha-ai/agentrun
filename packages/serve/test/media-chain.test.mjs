@@ -252,7 +252,7 @@ const twice = `
 `;
 
 async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission } = {}) {
-  const { store, dir, clock } = await storeOn(t);
+  const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
   const origin = "https://gateway.example";
@@ -326,7 +326,10 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
     clock.now = end.wakeAt + 1;
   }
-  return { start, release, calls, steps, clock, queue: () => { queued = true; }, complete: () => { queued = false; },
+  return { start, release, calls, steps, clock, store, file,
+    reopen: () => store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } }, {
+      launchSealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
+    }), queue: () => { queued = true; }, complete: () => { queued = false; },
     row: () => store.runs.get(id), entries: () => journalEntries(store.readJournal(id), BACKGROUND_CONTEXT) };
 }
 
@@ -934,13 +937,39 @@ test("a media run whose output is refused fails as the platform's, its run error
   assert.doesNotMatch(lines[0], /https?:|cdn\.example| at=/);
 });
 
-for (const status of ["pending", "empty", "fit", "wrong_turn"]) {
+async function followUp(t, f) {
+  const { raw } = await import("./store-target.mjs");
+  const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
+  const { store, clock, file } = f;
+  const runId = "run-1", turnId = "first";
+  const old = await store.claim(runId, "earlier", { leaseMs: 30000 });
+  await store.runs.update(old, { state: "ended", summary: "Done.", costUsd: 0 });
+  const end = await store.runs.get(runId);
+  const usage = store.usageSnapshots;
+  for (const source of ["compute_time", "browser_time", "journal", "tools", "gateway"]) {
+    const sample = { runId, turnId, source, revision: (await usage.head(runId)).sequence + 1, claimEpoch: end.epoch,
+      observedThrough: new Date(end.endedAt).toISOString(), complete: true, lines: [] };
+    if (source.endsWith("_time")) assert.equal(await usage.recordTimeSample(sample), "stored");
+    else await usage.recordSource({ ...sample, unmatched: [], ...(source === "gateway" ? { validUntil: new Date(clock.now + 5000).toISOString() } : {}) });
+  }
+  const tx = await raw(file);
+  try {
+    await tx.exec("BEGIN");
+    await consumeUsageEndCut(tx, { runId, turnId, completedTurn: end.epoch + "." + end.endedAt, nextTurnId: "second" });
+    await tx.exec("COMMIT");
+  } finally {
+    await tx.close();
+  }
+  await f.reopen();
+}
+
+for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
   test("protected media loop keeps the original input through " + status, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const inputs = [], sends = [], decisions = [];
-    const f = await durable(t, 1, { admission(store, claim, launch, clock) {
+    const f = await durable(t, 1, { log: value => t.diagnostic(value), admission(store, claim, launch, clock) {
       const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch,
-        turn_id: status === "wrong_turn" ? "other" : "first" };
+        turn_id: status === "wrong_turn" ? "other" : status === "follow_up" ? "second" : "first" };
       const until = new Date(clock.now + 60_000).toISOString();
       return {
         key, journal: store.toolAdmissions, runner: runnerLedger(store, claim), now: () => clock.now, roomRevision: () => 1,
@@ -962,7 +991,7 @@ for (const status of ["pending", "empty", "fit", "wrong_turn"]) {
         host: {
           async assessTool(c) {
             decisions.push(c);
-            const ok = decisions.length > 1;
+            const ok = decisions.length > 1 || status === "follow_up";
             return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok ? "fit" : status,
               rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
               provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
@@ -971,6 +1000,13 @@ for (const status of ["pending", "empty", "fit", "wrong_turn"]) {
         },
       };
     } });
+    if (status === "follow_up") {
+      await followUp(t, f);
+      assert.equal((await f.start()).state, "parked");
+      assert.deepEqual(sends.map(c => c.turn_id), ["second"]);
+      assert.equal((await f.entries()).find(e => e.kind === "agentrun.media").data.turn_id, "second");
+      return;
+    }
     const end = await f.start();
     assert.equal(sends.length, 0);
     if (status === "wrong_turn") return assert.equal(inputs.length, 0);
