@@ -89,3 +89,37 @@ test("a missing model price alone never refuses a protected request, but a stop 
   stopped = true;
   await assert.rejects(ask(2), /run stopped/);
 });
+
+test("a request waits for the matching saved flight but still counts unrelated saved holds", async () => {
+  const sessions = memorySessionStore();
+  let turn = { ...first, heldUsd: 0 };
+  const checked = Promise.withResolvers();
+  let reads = 0;
+  const cap = runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => {
+    if (++reads === 2) checked.resolve();
+    return turn;
+  } });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit(step("first", 1));
+  const request = (await sessions.read(TOOL_SESSION)).find(r => r.kind === "runner.request");
+  const id = JSON.stringify([TOOL_SESSION, request.data.turn]);
+  turn = { ...turn, heldUsd: 2, heldByFlight: { [id]: 1, unrelated: 1 } };
+  const waiting = tools.admit(step("second", 1));
+  await checked.promise;
+  turn = { ...turn, heldUsd: 1, heldByFlight: { unrelated: 1 } };
+  await tools.settle("first", 0);
+  await waiting;
+  assert.ok(reads >= 3);
+  await tools.settle("second", 0);
+  await assert.rejects(tools.admit(step("still held", 1.000001)), CapRefused);
+});
+
+test("a runner booking keeps its own private id on the paid journal request", async () => {
+  const sessions = memorySessionStore();
+  const cap = runCap({ sessions, capUsd: () => undefined, modelOf: () => model, turnBudget: async () => first });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  await tools.admit({ ...step("first", 1), ledgerId: "booked-step" });
+  await tools.settle("first", 1);
+  const requests = (await sessions.read(TOOL_SESSION)).filter(entry => entry.kind === "runner.request");
+  assert.deepEqual(requests.map(r => r.data.ledgerId), ["booked-step"]);
+});
