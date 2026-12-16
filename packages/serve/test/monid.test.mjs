@@ -687,7 +687,8 @@ test("what a run charged: its cost; nothing when monid charged nothing; unknown,
   assert.deepEqual(await Promise.all(["/wallet", "/budget"].map((endpoint) => charged(endpoint))), [undefined, undefined], "refused as sent, or blocked: never ran");
   assert.equal(await charged("/person/enrich", { key: "not-a-secret" }), undefined, "a wrong key runs nothing");
   assert.deepEqual(await Promise.all(["/broken", "/late"].map((endpoint) => charged(endpoint))), [null, null], "FAILED and TIMED_OUT say no cost");
-  assert.equal(await charged("/slow", {}, AbortSignal.abort()), null, "stopped by its caller: it may have used some");
+  assert.equal(await charged("/slow", {}, AbortSignal.abort()), undefined, "stopped by its caller and read to its end: monid's record says STOPPED with no cost, which it bills nothing for");
+  assert.equal(await charged("/slow", { stopReadMs: 0 }, AbortSignal.abort()), null, "stopped by its caller and not read after: it may have used some");
   assert.equal(await charged("/person/enrich", { fetch: async () => { throw new Error("offline"); } }), null, "it may have gone ahead");
 });
 
@@ -949,18 +950,20 @@ test("a run its caller stops is asked to stop at monid and answers so; one that 
   const controller = new AbortController();
   const from = calls.length;
   const stopped = await monid({ sleep: async () => controller.abort() }).run({ provider: "faux", endpoint: "/slow" }, controller.signal);
-  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it/);
-  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`], "never read again, never sent again");
+  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it, and then: the run was stopped before it completed \(STOPPED\)/);
+  // Read once more after the stop monid took, for how it ended and what it charged; never sent again.
+  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`, `GET /v1/runs/${stopped.runId}`], "read to its end, never sent again");
   const outlasted = await monid({ waitMs: 50, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(outlasted.error, /did not end in 0\.05 s; monid was asked to stop it/);
-  assert.equal(calls.at(-1).path, `/v1/runs/${outlasted.runId}/stop`);
+  assert.deepEqual(calls.slice(-2).map((call) => `${call.method} ${call.path}`), [`POST /v1/runs/${outlasted.runId}/stop`, `GET /v1/runs/${outlasted.runId}`]);
 });
 
 test("at the deadline the stop goes at once: after a sleep that spent the whole wait nothing is read, and a slow read is cut at the deadline", async () => {
   const waitMs = 300;
   let from = calls.length;
   let start = Date.now();
-  const spent = await monid({ waitMs, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
+  // The deadline's own timing: the read after a stop monid took (stopReadMs) is left out here.
+  const spent = await monid({ waitMs, stopReadMs: 0, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(spent.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${spent.runId}/stop`], "no read past the deadline");
   assert.ok(Date.now() - start < waitMs + 200, `stopped ${Date.now() - start} ms after the start`);
@@ -976,7 +979,7 @@ test("at the deadline the stop goes at once: after a sleep that spent the whole 
   start = Date.now();
   // A read's limit is an unref'd timer, as a socket would hold the loop: this holds it in the socket's place.
   const held = setInterval(() => {}, 1_000);
-  const slow = await monid({ waitMs, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
+  const slow = await monid({ waitMs, stopReadMs: 0, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
   assert.match(slow.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${slow.runId}/stop`]);
   assert.ok(reads.length >= 1 && reads.every((read) => read.cut !== undefined && read.cut - start <= waitMs + 150), JSON.stringify(reads.map((read) => [read.at - start, read.cut - start])));

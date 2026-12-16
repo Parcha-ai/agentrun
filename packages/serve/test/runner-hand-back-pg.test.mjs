@@ -37,9 +37,13 @@ const RUNS = 3;
 /** The runner's lease (runner.ts RUNNER_LEASE_MS): a run whose runner died is claimable once it lapses. */
 const LEASE_MS = 30_000;
 const PG = postgresOnly("two runner processes on one Postgres schema");
+/** How long a wait on a process's own lines (ready, claimed, a request) may go without them before the test calls it a
+ *  stall. It bounds nothing the test asserts: a loaded machine can take tens of seconds to start a runner or answer a
+ *  claim, and what each case proves is read from the runs' rows and attempts, never from a clock. */
+const STALLED_MS = 120_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(check, what, ms = 60_000) {
+async function until(check, what, ms = STALLED_MS) {
   const end = Date.now() + ms;
   for (;;) {
     const value = await check();
@@ -154,8 +158,18 @@ async function deployment(t, { storeUrl = PG_URL } = {}) {
       await db.close();
     }
   };
+  /** The run's claims as the store recorded them (run_attempts), in epoch order: each claim's runner, why it began
+   *  (`cause`: what cut the claim before it) and how it was cut (`cut`, null for one that ended the run). */
+  const attempts = async (runId) => {
+    const db = await raw(`pg:${schema}`, { readOnly: true });
+    try {
+      return await db.all("SELECT epoch, runner, cause, cut FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId);
+    } finally {
+      await db.close();
+    }
+  };
   /** Each run followed to its end: its status, and how many final answers it has (one: no duplicate). */
-  const ended = async (runs, deadlineMs = 90_000) => {
+  const ended = async (runs, deadlineMs = STALLED_MS) => {
     const ends = [];
     for (const run of runs) {
       const { last, rows } = await follow(api, run.id, ["completed", "failed", "cancelled"], { deadlineMs });
@@ -164,7 +178,7 @@ async function deployment(t, { storeUrl = PG_URL } = {}) {
     }
     return ends;
   };
-  return { schema, root, data, api, server, runner, start, row, ended };
+  return { schema, root, data, api, server, runner, start, row, attempts, ended };
 }
 
 /** Every run completed with exactly its one answer: 0 lost, 0 duplicated. */
@@ -178,18 +192,22 @@ test("SIGTERM one runner mid-turn (drain shorter than the turn): it hands each r
   const runs = await d.start();
   await until(() => runs.every((run) => run.requests() === 1 && r1.claimed(run.id)), "every run mid-turn on r1");
   const r2 = await d.runner("r2", ["--drain-timeout", "1s"]);
-  const signalled = Date.now();
   r1.child.kill("SIGTERM");
   assert.equal(await r1.exited, 0, `r1 exits 0 after handing back: ${r1.said()}`);
   for (const run of runs) assert.ok(r1.out.includes(`Runner r1 released ${run.id} (interrupted)`), `r1 handed ${run.id} back: ${r1.said()}`);
-  await until(() => runs.every((run) => r2.claimed(run.id) && run.requests() === 2), "r2 claimed every run and asked its turn again", 30_000);
-  const movedMs = Date.now() - signalled;
-  assert.ok(movedMs < LEASE_MS, `handed back at once, never left to the lease: ${movedMs} ms`);
+  await until(() => runs.every((run) => r2.claimed(run.id) && run.requests() === 2), "r2 claimed every run and asked its turn again");
   for (const run of runs) writeFileSync(run.go, "");
   const ends = await d.ended(runs);
   oneAnswerEach(ends, runs, () => `${r1.said()}\n${r2.said()}`);
   for (const run of runs) {
     assert.deepEqual(await d.row(run.id), { id: run.id, state: "ended", epoch: 4, runner: null }, "claimed by r1 (1), released (2), claimed by r2 (3), ended (4)");
+    // Handed back at once, never left to the lease, by the store's own record and no clock: r1's claim was cut by its
+    // drain and r2's began from that release, an epoch on. A run left to the lease reads r1's claim cut by the lapse and
+    // r2's at epoch 2.
+    assert.deepEqual(await d.attempts(run.id), [
+      { epoch: 1, runner: "r1", cause: null, cut: "drain" },
+      { epoch: 3, runner: "r2", cause: "drain", cut: null },
+    ], `${run.id}'s claims: r1's cut by its drain, r2's from the release`);
     assert.equal(run.requests(), 2, "the cut turn's request was asked once more, on r2, and no more");
   }
 });
@@ -203,7 +221,7 @@ test("SIGKILL one runner mid-turn: each run moves to the other runner once its l
   const killed = Date.now();
   r1.child.kill("SIGKILL");
   assert.equal(await r1.exited, "SIGKILL");
-  await until(() => runs.every((run) => r2.claimed(run.id)), "r2 claimed every run", LEASE_MS + 30_000);
+  await until(() => runs.every((run) => r2.claimed(run.id)), "r2 claimed every run");
   const movedMs = Date.now() - killed;
   assert.ok(movedMs >= LEASE_MS - 10_000, `the runs moved only once r1's lease had lapsed (it renews every 10 s, so at least 20 s on): ${movedMs} ms`);
   for (const run of runs) {
@@ -220,7 +238,7 @@ test("SIGKILL one runner mid-turn: each run moves to the other runner once its l
     await assert.rejects(commitWrites(late.journal(stale), [{ type: "conversation", value: { id: 99 } }], BACKGROUND_CONTEXT), Fenced, "and a journal commit under epoch 1");
   }
   await late.close();
-  await until(() => runs.every((run) => run.requests() === 2), "r2 asked each cut turn again", 30_000);
+  await until(() => runs.every((run) => run.requests() === 2), "r2 asked each cut turn again");
   for (const run of runs) writeFileSync(run.go, "");
   const ends = await d.ended(runs);
   oneAnswerEach(ends, runs, () => `${r1.said()}\n${r2.said()}`);
@@ -234,13 +252,13 @@ test("a runner frozen mid-turn past its lease (SIGSTOP) and then woken (SIGCONT)
   await until(() => runs.every((run) => run.requests() === 1 && r1.claimed(run.id)), "every run mid-turn on r1");
   const r2 = await d.runner("r2");
   r1.child.kill("SIGSTOP");
-  await until(() => runs.every((run) => r2.claimed(run.id) && run.requests() === 2), "r2 claimed every run and asked its turn again", LEASE_MS + 30_000);
+  await until(() => runs.every((run) => r2.claimed(run.id) && run.requests() === 2), "r2 claimed every run and asked its turn again");
   // r1's own turns may answer now (their go files exist), and r1 wakes up with them: whatever it writes is under epoch 1.
   for (const run of runs) writeFileSync(run.go, "");
   r1.child.kill("SIGCONT");
   const ends = await d.ended(runs);
   oneAnswerEach(ends, runs, () => `${r1.said()}\n${r2.said()}`);
-  await until(() => runs.every((run) => r1.out.concat(r1.err).some((line) => line.includes(`Runner r1 lost its claim on ${run.id}`))), "r1 says it lost each claim", 30_000);
+  await until(() => runs.every((run) => r1.out.concat(r1.err).some((line) => line.includes(`Runner r1 lost its claim on ${run.id}`))), "r1 says it lost each claim");
   for (const run of runs) {
     assert.deepEqual(await d.row(run.id), { id: run.id, state: "ended", epoch: 3, runner: null }, "the run's end is r2's: claimed by r1 (1), by r2 (2), ended (3)");
     assert.ok(!r1.out.includes(`Runner r1 released ${run.id} (ended)`), `r1 never ended ${run.id}: ${r1.said()}`);
