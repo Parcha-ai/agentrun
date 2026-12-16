@@ -593,6 +593,7 @@ const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["runs.launch", ownRunOrShadow],
   ["runs.update", ownClaim],
   ["runs.metrics", ownRun],
+  ["runs.workspace", ownRun],
   ["runs.children", ownRun],
   ["commands", ownRun],
   ["answerOf", ownRun],
