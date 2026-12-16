@@ -61,7 +61,7 @@ export function mcpRevisionPins(deps: PinDeps) {
         const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
         refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
       }
-    });
+    }, workspace);
     if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
     const toolsCarried = (kept: McpPin[string], name: string) => carriedTools(kept, deps.metaOf(name, workspace)?.url);
     const bound = (server: string) => {
@@ -107,6 +107,7 @@ export function mcpRevisionPins(deps: PinDeps) {
       pinListing: (server, grants) => deps.pinListingOf(server, deps.stopping.signal, workspace, grants),
       pinOnce: (id, made) => deps.store.agents.pinOnce(id, made),
       leaveOut: retypedBy(revision),
+      workspace,
     });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }

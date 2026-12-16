@@ -576,12 +576,14 @@ export function unechoed(whole: Listed, values: readonly string[], keep?: Keep):
 /** A check's time estimated from what it reads (heldIn): ms per KiB of the listing checked (its info, instructions and
  *  each tool, as JSON), plus ms per KiB of listing per header value past the first it is checked for, and per KiB of those
  *  values. Measured with heldIn on a 48-core host at load 110-155, best of 3, listings sized to an estimate of 1.5 s, on
- *  adversarial shapes: strings that each hold every escape the matcher reads through, \u escapes and entities of a
+ *  the slowest shapes found: strings that each hold every escape the matcher reads through, \u escapes and entities of a
  *  value's letters, 4-byte UTF-8, schemas nested 64 deep, thousands of tiny tools, strings that start like a value sent or
- *  hold its pieces, and prose; against 1 to 8 values of 27 to 8,000 bytes. The estimate is at or above every shape
- *  measured (the closest, escapes at load 150, measured 0.92 of it), and is in bytes, so the same listing gets the same
- *  answer however busy the host. It picks where a check runs; mcp-listing-pool.ts LISTING_CHECK_MS stops one that runs
- *  long. */
+ *  hold its pieces, and prose; against 1 to 8 values of 27 to 8,000 bytes. It is a guide, not a bound: most shapes ran
+ *  well under it, but schemas nested deep against two 8,000-byte values ran up to 1.5 times it, and near INLINE_CHECK_MS
+ *  a check's fixed costs show (eight short values, estimated 24 ms, ran 34-54 ms), so a check kept inline takes a few
+ *  tens of milliseconds at most. It is in bytes, so the same listing gets the same answer however busy the host (an idle
+ *  host runs checks about 3 times quicker than these). It picks where a check runs; mcp-listing-pool.ts LISTING_CHECK_MS
+ *  stops one that runs long. */
 const CHECK_MS_PER_KIB = 7;
 const CHECK_MS_PER_KIB_PER_MORE_VALUE = 0.75;
 const CHECK_MS_PER_KIB_PER_VALUE_KIB = 1.25;

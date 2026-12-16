@@ -37,6 +37,9 @@ export interface PinFirstDeps {
   /** What a wildcard leaves out besides (mcpPinOf's leaveOut): a tool whose input the revision's harness would drop or
    *  retype. None: every tool a grant carries. */
   leaveOut?: (server: string, tool: McpTool) => boolean;
+  /** The workspace the servers are listed for (inListingTurns), its turns and checks: the agent's; unscoped, null; not
+   *  given, the request's. */
+  workspace?: string | null;
 }
 
 /** The revision's MCP pin: its own when it has one; else, when every server it grants a tool of is saved here and lists
@@ -65,7 +68,7 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
       const listing = await deps.pinListing(server, granted);
       if (!listing) throw new Error(`${server} is no longer saved`);
       listings.set(server, listing);
-    });
+    }, deps.workspace);
   } catch (error) {
     // The workspace's other listings hold its checks: a start to send again (429, Retry-After), never a run refused.
     if (error instanceof ApiError && error.code === "rate_limited") throw error;

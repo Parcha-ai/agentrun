@@ -53,23 +53,23 @@ const add = (workspace: string, by: number) => {
   else holding.delete(workspace);
 };
 
-/** `list` for each of `servers`, at most LISTINGS_AT_ONCE at once, holding that many of its workspace's checks from its
- *  first that comes to the worker to its end: a request that lists many servers (an agent's save pinning every server it
+/** `list` for each of `servers`, at most LISTINGS_AT_ONCE at once, holding that many of `workspace`'s checks (the one
+ *  the request lists for, whatever scope each listing is read in; unscoped: null) from its first that comes to the worker
+ *  until every listing it started has ended: a request that lists many servers (an agent's save pinning every server it
  *  grants) so never takes more of them, and never has its own refused for checks another request takes meanwhile; one
- *  that finds them taken is refused at once (429 rate_limited) before it holds any. Rejects with the first failure,
- *  starting no more. */
-export async function inListingTurns<T>(servers: readonly T[], list: (server: T) => Promise<void>): Promise<void> {
-  const turns: Turns = { workspace: workspaceNow() ?? "", slots: Math.min(LISTINGS_AT_ONCE, servers.length), held: false };
+ *  that finds them taken is refused at once (429 rate_limited) before it holds any. Its checks take `workspace`'s turns.
+ *  Rejects with the first failure once the listings already started have ended, starting no more. */
+export async function inListingTurns<T>(servers: readonly T[], list: (server: T) => Promise<void>, workspace: string | null | undefined = workspaceNow()): Promise<void> {
+  const turns: Turns = { workspace: workspace ?? "", slots: Math.min(LISTINGS_AT_ONCE, servers.length), held: false };
   let next = 0;
-  let failed = false;
+  let failure: { readonly error: unknown } | undefined;
   const lane = async () => {
-    while (!failed && next < servers.length) {
+    while (!failure && next < servers.length) {
       const server = servers[next++]!;
       try {
         await list(server);
       } catch (error) {
-        failed = true;
-        throw error;
+        failure ??= { error };
       }
     }
   };
@@ -78,6 +78,7 @@ export async function inListingTurns<T>(servers: readonly T[], list: (server: T)
   } finally {
     if (turns.held) add(turns.workspace, -turns.slots);
   }
+  if (failure) throw failure.error;
 }
 
 /** The worker's time light checks take, while heavy ones wait, before it takes one heavy check. */
@@ -152,10 +153,10 @@ let lightTurn = 0;
  *  running, and (ApiError upstream_failed) past `timeMs` (what the listing has left; listingCheck.ms when not given) waiting
  *  for the worker or running, or past listingCheck.ms running. */
 export function heldOffPath(listed: Listed, sent: readonly string[], timeMs: number = listingCheck.ms, kind: CheckKind = "heavy"): Promise<Held> {
-  const workspace = workspaceNow() ?? "";
-  // A check of a request listing many servers counts toward the checks that request holds, taken with its first; any
-  // other, toward its workspace's own.
+  // A check of a request listing many servers takes that request's workspace's turns (a shared server's listing is read
+  // unscoped) and counts toward the checks the request holds, taken with its first; any other, its workspace's own.
   const turns = turnsNow.getStore();
+  const workspace = turns ? turns.workspace : (workspaceNow() ?? "");
   const counted = turns ? undefined : workspace;
   if (turns && !turns.held) {
     if ((holding.get(turns.workspace) ?? 0) + turns.slots > LISTING_CHECKS_PER_WORKSPACE) return Promise.reject(busy());

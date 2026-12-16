@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 const { INLINE_CHECK_MS, LIGHT_CHECK_MS, checkEstimateOf, listingKeep, unechoedOff } = await import("../dist/mcp-probe.js");
 const { LIGHT_TURN_MS, LISTING_CHECK_MS, LISTING_CHECKS_PER_WORKSPACE, LISTINGS_AT_ONCE, inListingTurns, listingCheck } = await import("../dist/mcp-listing-pool.js");
-const { inWorkspace } = await import("../dist/workspace-scope.js");
+const { inWorkspace, outsideWorkspace } = await import("../dist/workspace-scope.js");
 const { valueMatcher } = await import("../dist/redact/secrets.js");
 
 const TOKEN = ["Zq8VbN3x", "LmT6pR2w", "Yk9H/sD4+f="].join("");
@@ -257,13 +257,105 @@ test("heavy checks are not held back for good: with light checks always waiting,
   assert.ok(left > 0, "answered while light checks were still waiting");
 });
 
+test("a workspace that starts waiting starts level with the workspace the worker last took a check of: time the worker gave others before it came buys it no run of turns", async (t) => {
+  const slow = escapedListing(64 * 2 ** 10, 2);
+  assert.equal(pathOf(slow), "light");
+  await inWorkspace("ws-lv-warm", () => unechoedOff(slow, SENT, undefined, LEFT));
+  const alone = await outcome(() => inWorkspace("ws-lv-warm", () => unechoedOff(slow, SENT, undefined, LEFT)));
+  t.diagnostic(`one check alone: ${alone.ms.toFixed(0)} ms`);
+  const done = [];
+  const check = (workspace, name) => inWorkspace(workspace, () => unechoedOff(slow, SENT, undefined, LEFT)).then(() => done.push(name));
+  // ws-lv-u and ws-lv-x take turns, two checks each taken; ws-w starts waiting while ws-lv-u's third runs.
+  let started;
+  const w = new Promise((settle) => (started = settle));
+  const all = [];
+  for (const n of [1, 2, 3, 4]) all.push(check("ws-lv-u", `u${n}`), check("ws-lv-x", `x${n}`).then((at) => (n === 2 && setTimeout(started, Math.min(30, alone.ms / 3)), at)));
+  await w;
+  all.push(...[1, 2, 3].map((n) => check("ws-lv-w", `w${n}`)));
+  await Promise.all(all);
+  t.diagnostic(done.join(" "));
+  // Level with the others, ws-lv-w takes its turn among theirs: ws-lv-x's third comes before ws-lv-w's second, and
+  // ws-lv-w's first before ws-lv-u's fourth. One that started at nothing would take its first two ahead of both.
+  assert.ok(done.indexOf("x3") < done.indexOf("w2"), done.join(" "));
+  assert.ok(done.indexOf("w1") < done.indexOf("u4"), done.join(" "));
+});
+
+test("heavy checks wait for LIGHT_TURN_MS (3 s) of light checks at most: with light checks always waiting, a heavy one is taken after about 3 s of them", async (t) => {
+  assert.equal(LIGHT_TURN_MS, 3_000);
+  assert.equal(listingCheck.lightTurnMs, LIGHT_TURN_MS);
+  const heavy = escapedListing(96 * 2 ** 10, 2);
+  const light = proseListing(3 * 2 ** 10, 4);
+  assert.deepEqual([heavy, light].map((listed) => pathOf(listed)), ["heavy", "light"]);
+  // Four workspaces each send a light listing again as soon as theirs is answered, for 10 s.
+  const until = performance.now() + 10_000;
+  const stream = async (workspace) => {
+    while (performance.now() < until) await inWorkspace(workspace, () => unechoedOff(light, SENT, undefined, LEFT));
+  };
+  const streams = [1, 2, 3, 4].map((n) => stream(`ws-age-${n}`));
+  await sleep(100);
+  const aged = await outcome(() => inWorkspace("ws-age-heavy", () => unechoedOff(heavy, SENT, undefined, LEFT)));
+  const left = until - performance.now();
+  await Promise.all(streams);
+  t.diagnostic(`the heavy check: ${aged.ms.toFixed(0)} ms, with ${left.toFixed(0)} ms of light checks still to come`);
+  assert.ok(aged.ok, aged.message);
+  assert.ok(aged.ms < LIGHT_TURN_MS + 2_500, `taken after about ${LIGHT_TURN_MS} ms of light checks: ${aged.ms.toFixed(0)} ms`);
+  assert.ok(left > 3_000, `while light checks were still waiting: ${left.toFixed(0)} ms left`);
+});
+
+test("a listing estimated just within INLINE_CHECK_MS against eight short values, the shape the estimate reads lowest, checked 60 times as requests come in, on the caller's thread: each well under 100 ms, the loop held up under 100 ms more than without them", async (t) => {
+  const eight = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN.slice(0, 20)}${at}`);
+  let bytes = 512;
+  while (checkEstimateOf(escapedListing(bytes + 64, 2), eight) <= INLINE_CHECK_MS) bytes += 64;
+  const listed = escapedListing(bytes, 2);
+  const estimate = checkEstimateOf(listed, eight);
+  assert.equal(pathOf(listed, eight), "inline");
+  assert.ok(estimate > INLINE_CHECK_MS - 2, `estimated ${estimate.toFixed(1)} ms`);
+  const gapOver = async (work) => {
+    let last = performance.now();
+    let gap = 0;
+    const beat = setInterval(() => {
+      const now = performance.now();
+      gap = Math.max(gap, now - last);
+      last = now;
+    }, 5);
+    try {
+      await work();
+    } finally {
+      clearInterval(beat);
+    }
+    return gap;
+  };
+  const times = [];
+  // As requests come in: one every 5 ms, each on its own turn of the loop.
+  const checks = async () => {
+    const all = [];
+    for (let at = 0; at < 60; at++) {
+      all.push((async () => {
+        const started = performance.now();
+        await inWorkspace(`ws-inline-${at % 6}`, () => unechoedOff(listed, eight, undefined, LEFT));
+        times.push(performance.now() - started);
+      })());
+      await sleep(5);
+    }
+    await Promise.all(all);
+  };
+  const control = await gapOver(async () => { for (let at = 0; at < 60; at++) await sleep(5); });
+  const gap = await gapOver(checks);
+  const worst = Math.max(...times);
+  t.diagnostic(`${listed.tools.length} tools, ${bytes} bytes, estimated ${estimate.toFixed(1)} ms: worst check ${worst.toFixed(0)} ms, median ${times.sort((a, b) => a - b)[30].toFixed(0)} ms; the loop's longest wait ${gap.toFixed(0)} ms, ${control.toFixed(0)} ms without them`);
+  assert.ok(worst < 100, `worst check ${worst.toFixed(0)} ms`);
+  assert.ok(gap < control + 100, `the loop's longest wait ${gap.toFixed(0)} ms, ${control.toFixed(0)} ms without them`);
+});
+
 test("a check stops at LISTING_CHECK_MS whatever its listing: refused in words with no value, its worker let go and the next check answered; granting a named tool checks only that one", async () => {
-  // Strings of every escape the matcher reads through, 1 MiB over 8 tools: a check of several seconds alone.
+  // Strings of every escape the matcher reads through, 1 MiB over 8 tools, against eight long header values: a check of
+  // many times the ceiling on any host.
   const big = escapedListing(2 ** 20, 8);
-  assert.equal(pathOf(big), "heavy");
+  const long = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
+  assert.ok(checkEstimateOf(big, long) > 10 * LISTING_CHECK_MS);
   listingCheck.ms = LISTING_CHECK_MS;
   const started = performance.now();
-  const error = await inWorkspace("ws-big", () => unechoedOff(big, SENT, undefined, LEFT)).then(() => undefined, (failed) => failed);
+  const error = await inWorkspace("ws-big", () => unechoedOff(big, long, undefined, LEFT)).then(() => undefined, (failed) => failed);
   const ms = performance.now() - started;
   assert.equal(error?.code, "upstream_failed");
   assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
@@ -294,6 +386,47 @@ test("a request listing many servers holds LISTINGS_AT_ONCE of its workspace's c
   assert.deepEqual(await Promise.all([a, b]), [{ name: "a", ok: true }, { name: "b", ok: true }]);
   assert.deepEqual(await listing("ws-fan", "c"), { name: "c", ok: true });
   assert.equal(LISTINGS_AT_ONCE * 2, LISTING_CHECKS_PER_WORKSPACE);
+});
+
+test("a request listing many servers that fails holds its checks until every listing it started has ended, then lets them all go: the next two such requests both finish", async () => {
+  const slow = escapedListing(48 * 2 ** 10, 2);
+  assert.equal(pathOf(slow), "light");
+  let running = 0;
+  let ended = 0;
+  // The first server fails at once, before any check; the others reach the worker after it has failed.
+  const failing = inWorkspace("ws-fail", () => inListingTurns([0, 1, 2, 3, 4, 5], async (server) => {
+    if (server === 0) throw new Error("not listed");
+    running++;
+    await sleep(50);
+    await unechoedOff(slow, SENT, undefined, LEFT);
+    running--;
+    ended++;
+  }));
+  await assert.rejects(failing, /not listed/);
+  assert.equal(running, 0, "every listing started had ended when it failed");
+  assert.equal(ended, 3, "no listing started after the failure");
+  const servers = Array.from({ length: 12 }, (_, at) => at);
+  const request = () => inWorkspace("ws-fail", () => inListingTurns(servers, async () => { await unechoedOff(slow, SENT, undefined, LEFT); })).then(() => "finished", (error) => error.code);
+  assert.deepEqual(await Promise.all([request(), request()]), ["finished", "finished"]);
+});
+
+test("a request listing many servers for a workspace takes that workspace's turns and checks, though each listing is read in no workspace (a shared server's)", async () => {
+  const slow = escapedListing(48 * 2 ** 10, 2);
+  assert.equal(pathOf(slow), "light");
+  const done = [];
+  const request = (workspace, name) => inListingTurns([1, 2, 3, 4], async (n) => {
+    await outsideWorkspace(() => unechoedOff(slow, SENT, undefined, LEFT));
+    done.push(`${name}${n}`);
+  }, workspace);
+  const first = request("ws-sh-1", "a");
+  await sleep(10);
+  const second = request("ws-sh-2", "b");
+  // Held by the request: one more check of ws-sh-1 alone fits within its checks; four more do not.
+  const singles = await Promise.all(Array.from({ length: 5 }, () => outcome(() => inWorkspace("ws-sh-1", () => unechoedOff(slow, SENT, undefined, LEFT)))));
+  await Promise.all([first, second]);
+  assert.deepEqual(singles.map((one) => one.ok || one.code), [true, true, true, true, "rate_limited"]);
+  // In turns by workspace: ws-sh-2's first listing is checked before ws-sh-1's third, not after all of ws-sh-1's.
+  assert.ok(done.indexOf("b1") < done.indexOf("a3"), done.join(" "));
 });
 
 test("the header values count toward where a listing is checked: one checked inline against a bearer token goes to the worker against eight long values", async (t) => {

@@ -29,6 +29,8 @@ const { SEAL_KEY_ENV } = await import("../dist/tool-keys.js");
 
 const TOKEN = ["Zq8VbN3x", "LmT6pR2w", "Yk9H/sD4+f="].join("");
 const SENT = [`Bearer ${TOKEN}`];
+/** Eight long header values: a listing checked against them takes many times what it takes against one bearer token. */
+const LONG = Array.from({ length: 8 }, (_, at) => `Bearer ${TOKEN}${"Q".repeat(7_960)}${at}`);
 /** Any form of the token the redaction matcher finds: whole, bare, percent encoded, base64, hex, split. */
 const holdsToken = valueMatcher([TOKEN]);
 const schema = (properties = { q: { type: "string" } }) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
@@ -130,13 +132,23 @@ test("a clean tool just within the checked size is kept as listed, and a header 
   assert.ok((await unechoedOff(over, ["short"])) === over, "no value to check for: nothing is read");
 });
 
-test("1.9 MiB of prose rich in what the matcher reads through is refused at the check's ceiling, its worker let go, the loop free; granting one of its tools passes; 2 MiB of plain prose is answered", async (t) => {
+test("1.9 MiB of prose rich in what the matcher reads through is answered within the check's ceiling or refused at it, its worker let go, the loop free; against long header values it is refused at the ceiling on any host; granting one of its tools passes; 2 MiB of plain prose is answered", async (t) => {
   const listed = proseListing(2.15 * 2 ** 20, 1310);
   assert.ok(bytesOf(listed) >= 1.9 * 2 ** 20 && bytesOf(listed) < 2 * 2 ** 20, `${bytesOf(listed)} bytes`);
-  const { error, ms, gap } = await onTheLoop(() => unechoedOff(listed, SENT));
-  t.diagnostic(`${(bytesOf(listed) / 2 ** 20).toFixed(2)} MiB refused in ${ms.toFixed(0)} ms, the loop's longest wait ${gap.toFixed(0)} ms: ${error?.message}`);
+  const ceiling = `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`;
+  // Against a bearer token its check takes about 2 s on an idle host and past the ceiling on a busy one: either answer, never one past the ceiling.
+  const bearer = await onTheLoop(() => unechoedOff(listed, SENT));
+  t.diagnostic(`${(bytesOf(listed) / 2 ** 20).toFixed(2)} MiB against a bearer token: ${bearer.error ? "refused" : "answered"} in ${bearer.ms.toFixed(0)} ms, the loop's longest wait ${bearer.gap.toFixed(0)} ms`);
+  if (bearer.error) assert.equal(bearer.error.message, ceiling);
+  else assert.ok(bearer.value === listed, "answered as listed");
+  assert.ok(bearer.ms < LISTING_CHECK_MS + 1_500, `within the ceiling: ${bearer.ms.toFixed(0)} ms`);
+  assert.ok(bearer.gap < 1_000, `the loop's longest wait ${bearer.gap.toFixed(0)} ms`);
+  // Against eight long header values its check takes many times the ceiling anywhere: refused at it.
+  const { error, ms, gap } = await onTheLoop(() => unechoedOff(listed, LONG));
+  t.diagnostic(`against eight long values: refused in ${ms.toFixed(0)} ms, the loop's longest wait ${gap.toFixed(0)} ms: ${error?.message}`);
+  assert.ok(checkEstimateOf(listed, LONG) > 10 * LISTING_CHECK_MS);
   assert.equal(error?.code, "upstream_failed");
-  assert.equal(error.message, `The MCP server's listing could not be checked: the check of the listing did not finish within ${LISTING_CHECK_MS} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`);
+  assert.equal(error.message, ceiling);
   assert.ok(ms < LISTING_CHECK_MS + 1_500, `stopped at the ceiling: ${ms.toFixed(0)} ms`);
   assert.ok(gap < 1_000, `the loop's longest wait ${gap.toFixed(0)} ms`);
   const granted = await unechoedOff(listed, SENT, listingKeep("fake", ["mcp:fake/tool_700"]));
@@ -172,7 +184,7 @@ test("a check past its deadline is refused in words that hold no form of a heade
 test("listing checks wait on their own worker: a run file's cut started behind several long checks is answered at once", async (t) => {
   const slow = escapedListing(2 * 2 ** 20, 64);
   deadline(t, 3_000);
-  const checks = Array.from({ length: 4 }, () => unechoedOff(slow, SENT).then(() => "answered", (error) => error.code));
+  const checks = Array.from({ length: 4 }, () => unechoedOff(slow, LONG).then(() => "answered", (error) => error.code));
   await new Promise((done) => setTimeout(done, 100));
   const { value, error, ms, gap } = await onTheLoop(() => cutInWorker(`key=${TOKEN} stays`, [TOKEN], 1024));
   assert.equal(error, undefined);
@@ -229,12 +241,15 @@ test("a listing that leaves its check less than a second of its 30 s is refused 
   // A server that lists its tools in three pages, each answered within the 15 s one request has, the last 29.4 s into the
   // listing: the check has what is left. The check takes longer than that on these tools, and the last page's tool holds
   // the token across two of its fields: a check that ran on past the 30 s would answer the listing without that tool.
+  // Sent with seven long headers besides, the check takes many times what is left on any host.
   const slow = escapedListing(256 * 2 ** 10, 4);
+  const headers = { authorization: `Bearer ${TOKEN}`, ...Object.fromEntries(LONG.slice(1).map((value, at) => [`x-key-${at}`, value])) };
+  assert.ok(checkEstimateOf(slow, Object.values(headers)) > 10_000);
   const add = { name: "add", title: `${TOKEN.slice(11)} sum`, description: `Add. ${TOKEN.slice(0, 11)}`, inputSchema: schema() };
   const pages = [slow.tools.slice(0, 2), slow.tools.slice(2), [add]].map((tools) => tools.map(({ input_schema, ...tool }) => ({ ...tool, ...(input_schema ? { inputSchema: input_schema } : {}) })));
   const until = [14_000, 28_000, 29_400];
   let started = 0;
-  const server = createServer(async (req, res) => {
+  const server = createServer({ maxHeaderSize: 2 ** 17 }, async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
     const message = req.method === "POST" ? JSON.parse(body) : {};
@@ -252,7 +267,7 @@ test("a listing that leaves its check less than a second of its 30 s is refused 
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   t.after(() => new Promise((done) => server.close(done)));
   started = performance.now();
-  const error = await listServer(new URL(`http://127.0.0.1:${server.address().port}/mcp`), { authorization: `Bearer ${TOKEN}` }, "0.0.0").then(() => undefined, (refused) => refused);
+  const error = await listServer(new URL(`http://127.0.0.1:${server.address().port}/mcp`), headers, "0.0.0").then(() => undefined, (refused) => refused);
   const took = performance.now() - started;
   t.diagnostic(`refused at ${took.toFixed(0)} ms: ${error?.message}`);
   assert.equal(error?.code, "upstream_failed");
