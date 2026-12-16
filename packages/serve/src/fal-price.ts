@@ -2926,13 +2926,17 @@ const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
 };
 const receiptField = (key: string, value: unknown): boolean => Object.hasOwn(RECEIPT_FIELDS, key) && RECEIPT_FIELDS[key]!(value);
 
-// A new gateway can receive a poll without its submission. Only a compact owner/app[/path] fits that case.
+// Shadow keeps its existing check selection for unrecorded endpoints. Gate never delivers them on a receipt.
 const endpointPath = (value: string) => value.length <= 64 && value.includes("/") &&
   value.split("/").every(part => /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part));
 
 const pendingReceipt = (row: unknown): row is Record<string, unknown> => isObject(row) && row.has_result !== true && !ended(row) &&
   (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
   Object.entries(row).every(([key, value]) => receiptField(key, value));
+
+function strippedReceipt({ endpoint_id, status_url, response_url, cancel_url, ...safe }: Record<string, unknown>) {
+  return safe;
+}
 
 function answerBody(text: string): Record<string, unknown> | undefined {
   try {
@@ -2994,7 +2998,7 @@ export function falReceiptEndpoints() {
     if (byKey) {
       for (const [id, record] of recent) if (id.startsWith(prefix) && record.submission === outer) asked.add(id);
     }
-    const matchesEndpoint = (row: Record<string, unknown>, remember = true) => {
+    const matchesEndpoint = (row: Record<string, unknown>, remember = true): boolean | "recover" => {
       const key = row.request_id === undefined && !jobs && asked.size === 1 ? asked.values().next().value : identity(row.request_id);
       if (byKey && asked.size !== 1) return false;
       if (!jobs && row.request_id !== undefined && (!key || !asked.has(key))) return false;
@@ -3006,6 +3010,11 @@ export function falReceiptEndpoints() {
       if (row.submission_key !== undefined && (row.submission_key !== submission || (recorded && row.submission_key !== recorded))) return false;
       const expected = jobs ? single ?? sent.get(index) : record?.endpoint;
       const endpoint = row.endpoint_id;
+      // Only a receipt with its own explicitly requested UUID may lose its unbound handles.
+      // An anonymous row or an envelope cannot borrow the sole ID from the arguments.
+      if (gate && !jobs && !record && (endpoint !== undefined || row.status_url || row.response_url || row.cancel_url)) {
+        return remember && row.request_id !== undefined && row.all_terminal !== true ? "recover" : false;
+      }
       if (endpoint !== undefined) {
         if (typeof endpoint !== "string" || !endpoint) return false;
         if (jobs || expected) {
@@ -3028,8 +3037,7 @@ export function falReceiptEndpoints() {
     if (gate && byKey && !asked.size && recoverable(body)) {
       const id = identity(body.request_id);
       if (id && !recent.has(id) && (!extra || (recoverable(other) && identity(other.request_id) === id))) {
-        const { endpoint_id, status_url, response_url, cancel_url, ...safe } = body;
-        return { recovered: JSON.stringify(safe) };
+        return { recovered: JSON.stringify(strippedReceipt(body)) };
       }
     }
     if (jobs && !validSubmit([body, other], sent, localRejections)) return;
@@ -3041,22 +3049,42 @@ export function falReceiptEndpoints() {
 
 /** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
 function falResultParts(tool: string, text: string, body: Record<string, unknown> | undefined,
-  matchesEndpoint: (row: Record<string, unknown>, remember?: boolean) => boolean, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
+  matchesEndpoint: (row: Record<string, unknown>, remember?: boolean) => boolean | "recover",
+  localRejections?: ReadonlySet<string>): { text: string; pending?: string; projected?: string } {
   if (!body) return { text };
-  const receipt = (row: unknown): boolean => pendingReceipt(row) && matchesEndpoint(row);
-  if (receipt(body)) return { text: "", pending: text };
+  const receipt = (row: unknown) => {
+    if (!pendingReceipt(row)) return;
+    const match = matchesEndpoint(row);
+    if (match) return match === "recover" ? strippedReceipt(row) : row;
+  };
+  const single = receipt(body);
+  if (single) {
+    if (single === body) return { text: "", pending: text };
+    const projected = JSON.stringify(single);
+    return { text: "", pending: projected, projected };
+  }
   const key = Array.isArray(body.jobs) ? "jobs" : "results";
   const rows = body[key];
   if (!Array.isArray(rows)) return { text };
   const pending: unknown[] = [], check: unknown[] = [];
-  for (const row of rows) (receipt(row) ? pending : check).push(row);
+  let changed = false;
+  const delivered = rows.map(row => {
+    const safe = receipt(row);
+    if (!safe) check.push(row);
+    else {
+      pending.push(safe);
+      if (safe !== row) changed = true;
+    }
+    return safe ?? row;
+  });
   if (!pending.length) return { text };
   // A compacted submission can also include local budget rejections for jobs that never left.
   const onlyReceipts = body.has_result !== true && !ended(body) &&
     matchesEndpoint(body, false) && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
     Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
-  return onlyReceipts ? { text: "", pending: text }
-    : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }) };
+  const projection = changed ? { projected: JSON.stringify({ ...body, [key]: delivered }) } : {};
+  return onlyReceipts ? { text: "", pending: projection.projected ?? text, ...projection }
+    : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }), ...projection };
 }
 
 /** fal's tools whose answers say how a job its submit left running ended: wait_for_jobs' entries, and get_submission's
