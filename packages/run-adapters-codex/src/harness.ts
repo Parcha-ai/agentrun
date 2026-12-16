@@ -283,8 +283,10 @@ const APP_SERVER_GONE_MS = 2_000;
 export const CODEX_IDLE_MS = 10 * 60_000;
 /** How long a turn Codex went quiet in waits for Codex to end it on the interrupt, before the harness ends it itself. */
 export const CODEX_IDLE_GRACE_MS = 30_000;
-/** The item types that are work out of Codex's hands while they are open: its silence is not Codex's then. */
-const OUT_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall']);
+/** The item types that are work out of Codex's hands while they are open: its silence is not Codex's then. A dynamic tool
+ *  call is not one: it is out as the harness's request from Codex until the harness answers it, and an answer Codex drops
+ *  (one it cannot read) leaves its item open for good, with Codex quiet. */
+const OUT_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall']);
 /** How many of Codex's last notifications a quiet turn's line names (their methods and times only). */
 const IDLE_RECENT = 8;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
