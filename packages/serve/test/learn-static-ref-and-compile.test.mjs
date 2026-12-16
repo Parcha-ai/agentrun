@@ -292,3 +292,48 @@ test("tool-free learned workflow nodes tell the model submit is its only tool an
   assert.equal(seen[0].reasoning, "low", "fast-tier legwork defaults to low thinking");
   assert.equal(seen[1].reasoning, "medium", "strong-tier answering defaults to medium thinking");
 });
+
+test("learnedHost teaches compact workflow size and avoids tight intermediate schema bounds; workflow runner formats submit validation errors concisely", async () => {
+  const host = compile.learnedHost({ tools: ["fetch_page"], judges: false });
+  const joined = host.rules.join("\n");
+  assert.match(joined, /15-30 KB.*48 KB file cap/);
+  assert.match(joined, /avoid tight `maxLength` or `maxItems` bounds/);
+
+  const { createPiRunner } = await import("../dist/workflow/runner.js");
+  const seenResults = [];
+  const fakeModel = { id: "faux", provider: "faux", api: "anthropic-messages", name: "faux", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 4096 };
+  const runNode = createPiRunner({
+    model: fakeModel,
+    sessionFactory: async (prepared) => {
+      const submitTool = prepared.customTools.find((t) => t.name === "submit");
+      let turn = 0;
+      const listeners = new Set();
+      return {
+        session: {
+          subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          prompt: async () => {
+            turn++;
+            for (const fn of listeners) fn({ type: "turn_start" });
+            const val = turn === 1 ? { note: "x".repeat(500) } : { note: "short" };
+            const res = await submitTool.execute(`tc-${turn}`, { value: val });
+            seenResults.push(res.content[0].text);
+            for (const fn of listeners) fn({ type: "turn_end", message: { role: "assistant", stopReason: "toolUse" } });
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+      };
+    },
+  });
+  const out = await runNode({
+    label: "extract_step",
+    system: [],
+    user: "Write note.",
+    tools: [],
+    schema: { type: "object", properties: { note: { type: "string", maxLength: 10 } }, required: ["note"] },
+  });
+  assert.deepEqual(out, { note: "short" });
+  assert.equal(seenResults.length, 2);
+  assert.match(seenResults[0], /\/note: must not have more than 10 characters/);
+  assert.ok(!seenResults[0].includes("x".repeat(100)), "concise rejection omits raw long value payload");
+});

@@ -22,6 +22,19 @@ const reviewRejection = (message: unknown): string => {
   return said.trim() ? said : "the review rejected it without saying why";
 };
 
+function formatValidationErrors(errors: Iterable<{ instancePath?: string; path?: string; message?: string }>): string {
+  const items: string[] = [];
+  let total = 0;
+  for (const err of errors) {
+    total++;
+    if (items.length >= 10) continue;
+    const at = err.instancePath || err.path || "/";
+    items.push(`${at}: ${err.message ?? "invalid value"}`);
+  }
+  if (total > items.length) items.push(`...and ${total - items.length} more validation error(s)`);
+  return items.join("; ");
+}
+
 function positive(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
   return value;
@@ -100,8 +113,8 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
         try {
           const candidate = (original as { value?: unknown } | null)?.value;
           let message: string | undefined;
-          if (!envelopeValidator.Check(original)) message = JSON.stringify([...envelopeValidator.Errors(original)]);
-          else if (!validator.Check(candidate)) message = JSON.stringify([...validator.Errors(candidate)]);
+          if (!envelopeValidator.Check(original)) message = formatValidationErrors(envelopeValidator.Errors(original));
+          else if (!validator.Check(candidate)) message = formatValidationErrors(validator.Errors(candidate));
           else if (request.review) {
             const verdict = await request.review(candidate);
             if (!verdict.accepted) message = reviewRejection(verdict.message);
