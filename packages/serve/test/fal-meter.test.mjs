@@ -16,6 +16,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
@@ -74,7 +75,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -139,7 +140,7 @@ async function setup(t, { resultGuard, store = memorySessionStore(), capUsd = 1,
   const gateway = mcpGateway({
     resultGuard,
     run: runId,
-    redact: keepText,
+    redact,
     pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
@@ -1806,6 +1807,14 @@ for (const mode of ["gate", "shadow"]) {
   });
 }
 
+test("fal strips queue URLs on the batch envelope even when every pending row is clean", async t => {
+  const questions = [], results = [runningEntry(receiptId(1)), runningEntry(receiptId(2), 1)];
+  const run = await setup(t, { resultGuard: receiptGuard(questions),
+    run: () => asText({ results, status_url: "https://queue.fal.run/jobs/status", response_url: "https://queue.fal.run/jobs" }) });
+  assert.deepEqual(await run.call("submit_jobs", { requests: [NANO_JOB, NANO_JOB] }), asText({ results }));
+  assert.deepEqual(questions, []);
+});
+
 test("fal queue URLs are removed from the batch envelope and each pending job, including on refusal", async t => {
   const questions = [], request_id = receiptId(1);
   const urls = { status_url: "https://queue.fal.run/jobs/status", cancel_url: "https://queue.fal.run/jobs/cancel", response_url: "https://queue.fal.run/jobs" };
@@ -1852,6 +1861,32 @@ test("fal ID recovery leaves a cut structured result unfiled and keeps its pendi
   assert.match(textOf(reply), /rest of this result was not read/);
   assert.ok(textOf(reply).includes(pending.request_id));
   assert.deepEqual(await readdir(run.work), []);
+});
+
+test("fal key recovery strips matching and distinct structured receipts before filing", async t => {
+  const filing = t.mock.method(falResults, "of");
+  const questions = [], receipt = runningEntry(receiptId(1));
+  const { endpoint_id, ...safe } = receipt;
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  for (const extra of [{}, { queue_position: 2 }]) {
+    structuredContent = { ...receipt, ...extra };
+    assert.deepEqual(await run.call("get_submission", { submission_key: "key" }), asText(safe));
+    assert.deepEqual(filing.mock.calls.at(-1).arguments[1].structuredContent, { ...safe, ...extra });
+  }
+  assert.deepEqual(questions, []);
+});
+
+test("fal settles a mixed wait by the original job ID even when delivery redacts it", async t => {
+  const id = receiptId(1), pending = runningEntry(receiptId(2), 1);
+  const run = await setup(t, { resultGuard: receiptGuard([], "allow"), run: () => submittedReply(id),
+    ends: () => waitedReply(completedEntry(id, 1), pending),
+    redact: text => text.includes('"completed"') ? text.replaceAll(id, "[redacted]") : text });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), []);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, pending.request_id] });
+  assert.equal(JSON.parse(textOf(wait)).jobs[0].request_id, "[redacted]");
+  assert.deepEqual(await run.turns(), [0.15]);
 });
 
 test("fal key recovery checks a different structured ID", async t => {
