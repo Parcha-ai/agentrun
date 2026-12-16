@@ -1767,4 +1767,7 @@ test("network visibility never reads another workspace's launch even if a lookup
   assert.deepEqual(own.body.network, policy);
   const foreign = await inWorkspace("ws-b", () => routes.route("getHeldComputer", { id: own.body.id }));
   assert.deepEqual(foreign.body.network, { mode: "unknown" });
+  // An unscoped (operator) request reads every workspace's runs, so it sees the saved launch too.
+  const operator = await routes.route("getHeldComputer", { id: own.body.id });
+  assert.deepEqual(operator.body.network, policy);
 });

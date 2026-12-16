@@ -1694,9 +1694,13 @@ const volumeKey = (owner: VolumeOwner, name: string): string => `${ownerPrefix(o
 /** The owner of the request being served: its workspace, else the server's own (null). */
 const ownerNow = (): VolumeOwner => workspaceNow() ?? null;
 
-/** A walk can point at a later attempt. Scope the store lookup to its owner before reading any hosts. */
+/** A walk can point at a later attempt. Scope the store lookup to its owner before reading any hosts: a workspace's
+ * request reads its own runs alone, an unscoped (operator) request every run, and a run the store lacks reads nothing. */
 async function launchNetwork(deps: ComputersDeps, id: string | undefined): Promise<NetworkPolicy> {
-  if (!id || !deps.launchNetwork || await deps.runOwner(id) !== ownerNow()) return { mode: "unknown" };
+  if (!id || !deps.launchNetwork) return { mode: "unknown" };
+  const owner = await deps.runOwner(id);
+  const scope = workspaceNow();
+  if (owner === undefined || (scope !== undefined && owner !== scope)) return { mode: "unknown" };
   return await deps.launchNetwork(id) ?? { mode: "unknown" };
 }
 const volumeRowOf = (value: unknown): VolumeRow | undefined => {
