@@ -43,6 +43,7 @@ import { journalSessions } from "./sessions.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const MEDIA = "agentrun.media";
+const MEDIA_WAIT = "agentrun.media.wait";
 
 async function append(journal: Journal, kind: string, data: unknown, run?: RunPatch, command?: number) {
   const writes: StorageWrite[] = [];
@@ -172,12 +173,14 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       let harness: Harness | undefined;
       let end: EndData;
       let cancelled: boolean | undefined;
+      let budgetDelayMs = 5_000;
+      let activeTurn: string | undefined;
       try {
         await deps.delivered;
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
         const entries = await journalEntries(journal, ctx);
-        const activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
+        activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
         const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
           .map(entry => entry.data as MediaEntry & { turn_id?: string });
         // A new turn starts a new program history. Never skip an unresolved
@@ -190,6 +193,13 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
+        // A media run accepts no raise command. Back off across claims for
+        // the same unsubmitted job, resetting after a receipt or a new turn.
+        if (last?.type === "job" && !("request_id" in last.job)) {
+          const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
+            { budgetDelayMs?: number; turn_id?: string } | undefined;
+          if (wait?.budgetDelayMs && wait.turn_id === activeTurn) budgetDelayMs = Math.min(60_000, 2 * wait.budgetDelayMs);
+        }
         const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
           () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
         if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
@@ -206,14 +216,16 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
             await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
           }
           // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
-          await append(journal, "agentrun.media.wait", { wakeAt: outcome.wakeAt }, { summary });
+          await append(journal, MEDIA_WAIT, { wakeAt: outcome.wakeAt }, { summary });
           return { ...outcome, again: true };
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {
         if (error instanceof MediaWait && !signal.aborted && !stop.snapshot.reason) {
-          const wake = error.reason === "retry" ? { wakeAt: Date.now() + 5000 } : {};
-          await append(journal, "agentrun.media.wait", { ...wake, reason: error.reason }, { summary: "Waiting for media admission." });
+          const budget = error.reason === "pause_budget";
+          const wake = error.reason === "pause_balance" ? {} : { wakeAt: Date.now() + (budget ? budgetDelayMs : 5_000) };
+          await append(journal, MEDIA_WAIT, { ...wake, reason: error.reason,
+            ...(budget ? { budgetDelayMs, turn_id: activeTurn } : {}) }, { summary: "Waiting for media admission." });
           return { state: "parked", again: true, ...wake };
         }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.

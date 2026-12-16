@@ -964,9 +964,11 @@ async function followUp(t, f) {
 }
 
 for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
-  test("protected media loop keeps the original input through " + status, async t => {
+  const scenario = status === "fit" ? "pause_budget until room returns" : status;
+  test("protected media loop keeps the original input through " + scenario, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const inputs = [], sends = [], decisions = [];
+    let budgetAvailable = false;
     const f = await durable(t, 1, { log: value => t.diagnostic(value), admission(store, claim, launch, clock) {
       const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch,
         turn_id: status === "wrong_turn" ? "other" : status === "follow_up" ? "second" : "first" };
@@ -991,7 +993,7 @@ for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
         host: {
           async assessTool(c) {
             decisions.push(c);
-            const ok = decisions.length > 1 || status === "follow_up";
+            const ok = status === "fit" ? budgetAvailable : decisions.length > 1 || status === "follow_up";
             return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok ? "fit" : status,
               rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
               provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
@@ -1011,12 +1013,40 @@ for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
     assert.equal(sends.length, 0);
     if (status === "wrong_turn") return assert.equal(inputs.length, 0);
     assert.equal(end.state, "parked");
-    if (status !== "pending") {
+    if (status === "empty") {
       assert.equal(end.wakeAt, undefined);
       const waits = (await f.entries()).filter(e => e.kind === "agentrun.media.wait");
-      assert.equal(waits.at(-1).data.reason, status === "empty" ? "pause_balance" : "pause_budget");
+      assert.equal(waits.at(-1).data.reason, "pause_balance");
       return;
     }
+    if (status === "fit") {
+      // No command arrives. The store's wake queue alone must let a fresh
+      // claim assess the same step after room returns.
+      let paused = end;
+      const delays = [5000, 10000, 20000, 40000, 60000, 60000];
+      for (const delay of delays) {
+        assert.equal(paused.wakeAt, f.clock.now + delay);
+        const waits = (await f.entries()).filter(e => e.kind === "agentrun.media.wait");
+        assert.equal(waits.at(-1).data.reason, "pause_budget");
+        assert.equal(waits.at(-1).data.wakeAt, paused.wakeAt);
+        assert.equal(sends.length, 0);
+        await f.release(paused);
+        budgetAvailable = waits.length === delays.length;
+        paused = await f.start();
+      }
+      assert.equal(paused.state, "parked");
+      assert.equal(decisions.length, delays.length + 1);
+      assert.equal(new Set(decisions.map(c => c.decision_id)).size, decisions.length);
+      assert.equal(new Set(decisions.map(c => c.call_id)).size, 1);
+      assert.deepEqual(sends, [decisions.at(-1)]);
+      const accepted = (await f.entries()).findLast(e => e.kind === "agentrun.media" && e.data.type === "job");
+      assert.equal(accepted.data.job.request_id, "provider-01");
+      assert.equal(accepted.data.job.wakeAt, paused.wakeAt);
+      assert.deepEqual(inputs, decisions.map(() => ({ prompt: "one" })));
+      assert.equal(f.steps.length, 0);
+      return;
+    }
+    assert.equal(end.wakeAt, f.clock.now + 5000);
     await f.release(end);
     assert.equal((await f.start()).state, "parked");
     assert.deepEqual(inputs, [{ prompt: "one" }, { prompt: "one" }]);
