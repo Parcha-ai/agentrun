@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -1638,9 +1638,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // Whether the link was lost before this drive let go of it (a re-attach), and what the mirror read meanwhile, in the log.
       held.lost = machine.signal.aborted;
       // The app's tools still running in the Function (an email confirming) settle first, within the invocation: the next drive reads their real outcome, and no retry runs beside them.
-      if (invocation.inflight.size && !ctx.signal.aborted) {
+      // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
+      // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
+      if (invocation.inflight.size) {
+        const until = ctx.signal.aborted ? Date.now() + HOST_CALL_STOP_MS : deadline;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, deadline - Date.now()))))]);
+        await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - Date.now()))))]);
         clearTimeout(timer);
       }
       if (held.lost && !ctx.signal.aborted) await journal.flush().catch(() => {});

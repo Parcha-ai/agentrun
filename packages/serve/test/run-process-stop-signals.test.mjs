@@ -50,6 +50,16 @@ function treeUnder(root) {
   return out;
 }
 
+/** The pid written in `file`: 0 while it is not there or holds none yet. */
+function pidIn(file) {
+  try {
+    const pid = Number(readFileSync(file, "utf8"));
+    return Number.isInteger(pid) && pid > 0 ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
 const lines = (file) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
 
 /** The CLI on its own data root (`drain` its drain) with one run whose second model request is held `holdMs` in the
@@ -70,8 +80,10 @@ async function heldTurn(t, { drain, holdMs, linger = false }) {
   assert.equal((await api("POST", "/agents", agent("held"))).status, 201);
   const run = await api("POST", "/agents/held/runs", { input: { content: `Hold the second request in ${dir} for ${holdMs} ms${linger ? ", and leave a handle open" : ""}.` } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  await until(() => existsSync(join(dir, "asked")), `the run's second request started: ${out}`);
-  const runPid = Number(readFileSync(join(dir, "asked"), "utf8"));
+  // The faux makes the file, then writes its pid in it: a read between the two finds it empty. Waited for until it
+  // holds a pid, never taken at its first sight.
+  let runPid = 0;
+  await until(() => (runPid = pidIn(join(dir, "asked"))) > 0, `the run's second request started: ${out}`);
   tree = treeUnder(child.pid);
   assert.ok(tree.includes(runPid), `the run's process (pid ${runPid}) is under the CLI: ${tree.join(" ")}`);
   return {

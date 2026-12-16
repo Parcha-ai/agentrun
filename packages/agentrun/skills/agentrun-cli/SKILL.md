@@ -103,7 +103,7 @@ agentrun runs get "$run" > out.json && node -p 'JSON.stringify(require("./out.js
 
 ### 5. Raise a cap the person set, or approve a call
 
-A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json.
+A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud's `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it.
 
 When the person set a cap, one too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included. Here, a $0.05 cap the person asked for:
 

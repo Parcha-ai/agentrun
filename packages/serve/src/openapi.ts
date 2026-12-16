@@ -85,6 +85,7 @@ import { SLACK_EVENTS, SLACK_HOST, SLACK_MESSAGE_TYPES } from "./slack.js";
 import { DEFAULT_SCHEME, SCHEME_NAMES, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
+import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
@@ -3076,6 +3077,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       },
     },
   },
+  "/runs/media": {
+    post: {
+      operationId: "createMediaRun", tags: ["runs"], summary: "Start a media program with the server's own definition",
+      description: "For a backend with a server token on an API-only server, in its caller's workspace. Supply the reserved run id, input, program, cap and run key. The server grants fal alone. Follow the run and its usage by id. With AgentRun-Replay-Only: true, read the start kept under this workspace's Idempotency-Key without starting another run.",
+      parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string" }, description: "The backend’s unique key for this media run." }, REPLAY_ONLY_PARAMETER],
+      requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateMedia") } } },
+      responses: {
+        "202": { description: "The accepted run.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
+        ...errors(400, 401, 403, 404, 409, 422, 429, 500, 503),
+      },
+      "x-agentrun-serve": "inlinemedia/1",
+    },
+  },
   "/runs": {
     get: {
       operationId: "listAllRuns", tags: ["runs"], summary: "Every agent's runs, newest first",
@@ -5756,7 +5770,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
         model: { type: "string", description: "The model the job was sent to, as the program named it." },
         status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
-        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
         outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
         meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
         runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },
@@ -6173,6 +6187,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
+    inline_media_program: { type: "boolean", description: "Whether the backend can start a media program without a saved agent in a workspace.", "x-agentrun-serve": "inlinemedia/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key`, bounded by its own `max_cost_usd` and learning's safety bound past it (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
@@ -6511,6 +6526,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
+  schemas.RunCreateMedia = {
+    type: "object", additionalProperties: false, required: [...MEDIA_REQUIRED],
+    properties: Object.fromEntries(BODY_FIELDS.createMediaRun.map((field) => [field, runFields[field]])),
+    "x-agentrun-serve": "inlinemedia/1",
+  };
   schemas.RunCreateInline = {
     type: "object", additionalProperties: false, required: ["external", "definition", "input"],
     description: "A run of an agent another system owns, given inline (POST /runs): POST /agents/{agent_id}/runs' run fields, with the agent as POST /agents takes it and its reference in its source.",
@@ -7038,13 +7058,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
     doc.paths[path] = ops;
   }
-  // shed/1: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused 503
-  // `unavailable`, retryable, with Retry-After, while the server is behind: nothing of it was read.
+  // shed/2: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused,
+  // retryable, with Retry-After, nothing of it read: 503 `unavailable` while the server is behind or full, 429
+  // `rate_limited` while its caller has as many reads in flight as its lane takes.
   for (const [path, item] of Object.entries(doc.paths)) {
     const get = item.get as (Json & { responses?: Record<string, Json> }) | undefined;
-    if (!get?.responses || NEVER_SHED.has(get.operationId as string) || get.responses["503"] !== undefined) continue;
+    if (!get?.responses || NEVER_SHED.has(get.operationId as string)) continue;
+    const added = { ...(get.responses["429"] === undefined ? { "429": ref("responses/RateLimited") } : {}), ...(get.responses["503"] === undefined ? { "503": ref("responses/Unavailable") } : {}) };
+    if (!Object.keys(added).length) continue;
     const marks = (get["x-agentrun-serve-changed"] ?? {}) as Json;
-    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, "503": ref("responses/Unavailable") }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/1" } } : {}) } };
+    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, ...added }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/2" } } : {}) } };
     if (get["x-agentrun-serve"] === undefined && !changed.includes(`GET ${path}`)) changed.push(`GET ${path}`);
   }
   // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the

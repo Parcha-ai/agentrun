@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
+import { CONTENT_FILTERED } from "@parcha/agentrun-kernel";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { LoopStop } from "../dist/runner/loop/loop-stop.js";
@@ -42,7 +43,7 @@ function cli(events, opens, failed) {
                 return { status: "interrupted" };
               }
             }
-            const result = failed ? { status: "failed", error: "broken" } : { status: "completed" };
+            const result = failed ? { status: "failed", error: typeof failed === "string" ? failed : "broken" } : { status: "completed" };
             io.onEvent({ type: "turn_end", ...result });
             return result;
           })();
@@ -208,6 +209,12 @@ test("adapter trace Pi pairs its model span with the booked request", async (t) 
 
 test("adapter trace reports a failed end with its own code", async (t) => {
   assert.deepEqual((await drive(t, { failed: true })).events.slice(-2), [["end", "run-failed"], ["settled", "failed"]]);
+});
+
+// The provider's content filter stopping the answer is the run's `moderated` end, not a failure of the run's own: an
+// alert on failing runs tells the two apart only by the span's error.type.
+test("adapter trace ends a content-filtered run moderated", async (t) => {
+  assert.deepEqual((await drive(t, { failed: CONTENT_FILTERED })).events.slice(-2), [["end", "moderated"], ["settled", "failed"]]);
 });
 
 test("adapter trace retries a rejected end before propagating the same error", async (t) => {
