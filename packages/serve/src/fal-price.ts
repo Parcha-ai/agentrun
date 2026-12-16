@@ -3069,19 +3069,16 @@ function falResultParts(tool: string, text: string, body: Record<string, unknown
     if (match) return gate ? receiptFields(row, match === "recover") : row;
   };
   const single = receipt(body);
-  if (single) return single === body ? { text: "", pending: text } : projectedReceipt(single);
+  // Parsing discards duplicate keys. Gate delivers the parsed fields even when none need stripping.
+  if (single) return gate ? projectedReceipt(single) : { text: "", pending: text };
   const key = Array.isArray(body.jobs) ? "jobs" : "results";
   const rows = body[key];
   if (!Array.isArray(rows)) return { text };
   const pending: unknown[] = [], check: unknown[] = [];
-  let changed = false;
   const delivered = rows.map(row => {
     const safe = receipt(row);
-    if (!safe) check.push(row);
-    else {
-      pending.push(safe);
-      if (safe !== row) changed = true;
-    }
+    if (safe) pending.push(safe);
+    else check.push(row);
     return safe ?? row;
   });
   if (!pending.length) return { text };
@@ -3089,7 +3086,7 @@ function falResultParts(tool: string, text: string, body: Record<string, unknown
   const envelope = body.has_result !== true && !ended(body) && matchesEndpoint(body, false) &&
     Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
   const header = gate && envelope ? receiptFields(body, false) : body;
-  const projected = changed || header !== body ? { ...header, [key]: delivered } : undefined;
+  const projected = gate ? { ...header, [key]: delivered } : undefined;
   if (envelope && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row)))) {
     return projected ? projectedReceipt(projected) : { text: "", pending: text };
   }
