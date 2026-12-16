@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AppliedMigrationChanged, migrate, migrateMode, migrationsIn, openPostgresStore, openStore, SchemaVersionUnknown, StoreAwaitsMigration } from "../dist/store/index.js";
-import { fileOf, validateChecks } from "../dist/store/postgres/migrate.js";
+import { rollbackEvidence } from "../dist/store/postgres/migration-rollback.js";
+import { fileOf, VALIDATED_AT_OPEN, validateChecks } from "../dist/store/postgres/migrate.js";
 import { answerMs, migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
 import { readStoreSchema } from "../dist/store/store-schema.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
@@ -275,6 +276,156 @@ test("the CLI's JSON plan on an empty store reaches a pipe whole, including ever
     skipped: SHIPPED.filter((m) => m.check).map((m) => fileOf(m).replace(/\.sql$/, ".check.sql")), refusals: [], unchecked: [],
   });
   assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("an older JSON planner proves each completed expansion across two releases from the live ledger", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  const read = async () => {
+    const result = await main(t, schema, ["--plan", "--json"]);
+    assert.equal(result.code, 0, result.err);
+    return JSON.parse(result.out);
+  };
+  await migrate(sql, schema, at, SHIPPED);
+  await validateChecks(sql, schema);
+  const current = await read();
+  assert.ok(!("rollback" in current));
+  // A release without evidence. Only the next two installs can supply it.
+  await sql.query(`ALTER TABLE ${schema}.schema_migrations DROP COLUMN IF EXISTS rollback_evidence`);
+  const first = migration(KNOWN + 1, "run_note", `ALTER TABLE runs ADD COLUMN IF NOT EXISTS note TEXT COLLATE "C";
+UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`);
+  const second = migration(KNOWN + 2, "run_tags", `CREATE TABLE IF NOT EXISTS run_tags (id BIGINT PRIMARY KEY);
+UPDATE store_meta SET schema_version = ${KNOWN + 2} WHERE singleton = 1;`);
+  const files = [...SHIPPED, first, second];
+  const oldLedger = await snapshot(sql, schema);
+  const fail = migration(second.version, "failed", "SELECT 1 / 0");
+  await assert.rejects(migrate(sql, schema, at, [...SHIPPED, first, fail]), /division by zero/);
+  assert.deepEqual(await snapshot(sql, schema), oldLedger, "ledger column, evidence and DDL roll back together");
+  await migrate(sql, schema, at, [...SHIPPED, first]);
+  await migrate(sql, schema, at, files);
+  const before = await snapshot(sql, schema);
+  assert.deepEqual(await read(), {
+    ...current, version: KNOWN + 2, unknown: [KNOWN + 1, KNOWN + 2], ledgerSha256: digest(files),
+    rollback: { formatVersion: 1, compatible: true, prefixSha256: digest(SHIPPED), verifiedLedgerSha256: digest(files) },
+  });
+  assert.deepEqual(await snapshot(sql, schema), before);
+  assert.ok(before.ledger.slice(0, KNOWN).every(row => row.rollback_evidence === null));
+  const ledger = `${schema}.schema_migrations`;
+  const original = before.ledger.at(-2).rollback_evidence;
+  const record = JSON.parse(original);
+  for (const value of [null, "invalid", "null", "{}", JSON.stringify({ ...record, formatVersion: 2 }),
+    JSON.stringify({ ...record, checks: [] }), JSON.stringify({ ...record, extra: true }), before.ledger.at(-1).rollback_evidence]) {
+    await sql.query(`UPDATE ${ledger} SET rollback_evidence = $1 WHERE version = $2`, [value, first.version]);
+    const unproven = await read();
+    assert.ok(!("rollback" in unproven));
+    assert.deepEqual(unproven.unknown, [first.version, second.version]);
+    assert.equal(unproven.ledgerSha256, digest(files));
+  }
+  await sql.query(`UPDATE ${ledger} SET rollback_evidence = $1 WHERE version = $2`, [original, first.version]);
+  for (const [change, version] of [["name = 'renamed'", KNOWN], ["name = 'renamed'", first.version],
+    ["sha256 = repeat('0', 64)", second.version], ["runners_breaking = true", first.version]]) {
+    const old = files[version - 1];
+    await sql.query(`UPDATE ${ledger} SET ${change} WHERE version = $1`, [version]);
+    assert.ok(!("rollback" in await read()), change);
+    await sql.query(`UPDATE ${ledger} SET name = $1, sha256 = $2, runners_breaking = $3 WHERE version = $4`, [old.name, old.sha256, old.breaking, version]);
+  }
+  assert.ok((await read()).rollback);
+  await sql.query(`ALTER TABLE ${schema}.runners DROP CONSTRAINT runners_relay_pair`);
+  assert.ok(!("rollback" in await read()), "a known check is missing");
+  await sql.query(`ALTER TABLE ${schema}.runners ADD CONSTRAINT runners_relay_pair CHECK ((host IS NULL) = (port IS NULL))`);
+  assert.ok((await read()).rollback);
+  await sql.query(`ALTER TABLE ${ledger} DROP COLUMN rollback_evidence`);
+  assert.ok(!("rollback" in await read()));
+});
+
+test("only the applying release knows a new required check, which must exist and be validated", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  await validateChecks(sql, schema);
+  const check = { table: "runs", name: "run_id_present" };
+  const file = migration(KNOWN + 1, "run_id_present", `-- rollback: compatible
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'run_id_present') THEN
+    ALTER TABLE runs ADD CONSTRAINT run_id_present CHECK (id IS NOT NULL) NOT VALID;
+  END IF;
+END
+$$;
+UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`,
+    "SELECT 'missing run id' AS refusal FROM runs WHERE id IS NULL LIMIT 1");
+  // Model the newer release's registration only during apply. The planner runs with its own older registry.
+  VALIDATED_AT_OPEN.push(check);
+  try {
+    await migrate(sql, schema, at, [...SHIPPED, file]);
+  } finally {
+    VALIDATED_AT_OPEN.pop();
+  }
+  const read = async () => {
+    const plan = await planMigrations(sql, schema, SHIPPED);
+    assert.deepEqual(plan.validationPending, []);
+    return plan.rollback;
+  };
+  assert.equal(await read(), undefined);
+  await validateChecks(sql, schema, [check]);
+  assert.ok(await read());
+  await sql.query(`ALTER TABLE ${schema}.runs DROP CONSTRAINT run_id_present`);
+  assert.equal(await read(), undefined);
+});
+
+test("a reviewed expansion with a SELECT that changes a sequence applies without proving rollback", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  await validateChecks(sql, schema);
+  await sql.query(`CREATE SEQUENCE ${schema}.probe`);
+  const file = migration(KNOWN + 1, "run_note", `-- rollback: compatible
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS note TEXT COLLATE "C";
+UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`,
+    "SELECT 'failed' AS refusal WHERE setval('probe', 2) IS NULL");
+  await migrate(sql, schema, at, [...SHIPPED, file]);
+  assert.equal((await sql.query(`SELECT last_value FROM ${schema}.probe`)).rows[0].last_value, 2);
+  const plan = await planMigrations(sql, schema, SHIPPED);
+  assert.equal(plan.version, file.version);
+  assert.equal(plan.rollback, undefined);
+});
+
+test("an expansion on either side of a contract cannot authorize crossing it", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  const first = later();
+  const contract = migration(KNOWN + 2, "retire_note", `-- contract: runs.later_note_${first.version} unused since v1.2.3
+ALTER TABLE runs DROP COLUMN IF EXISTS later_note_${first.version};`);
+  const retired = [...SHIPPED, first, contract];
+  await migrate(sql, schema, at, retired);
+  await validateChecks(sql, schema);
+  assert.equal((await planMigrations(sql, schema, SHIPPED)).rollback, undefined);
+  await migrate(sql, schema, at, [...retired, later(KNOWN + 3)]);
+  assert.equal((await planMigrations(sql, schema, SHIPPED)).rollback, undefined);
+  assert.ok((await planMigrations(sql, schema, retired)).rollback);
+  const rewrite = migration(KNOWN + 4, "rewrite", "-- rollback: compatible\nUPDATE settings SET value = 'changed'");
+  await migrate(sql, schema, at, [...retired, later(KNOWN + 3), rewrite]);
+  assert.equal((await planMigrations(sql, schema, retired)).rollback, undefined);
+});
+
+test("an explicit review only covers registered constraints, never arbitrary SQL or rewrites", () => {
+  const header = "-- rollback: compatible\n";
+  const check = SHIPPED.find(m => m.version === 46).sql.replace(/UPDATE store_meta[^;]+;/, "");
+  const evidence = (sql, preflight) => {
+    const file = migration(KNOWN + 1, "example", sql, preflight);
+    return rollbackEvidence(file, [...SHIPPED, file], VALIDATED_AT_OPEN);
+  };
+  assert.ok(evidence(header + check));
+  assert.ok(evidence(header + check, SHIPPED.find(m => m.version === 46).check));
+  assert.equal(evidence(header + check, "SELECT 'missing' AS refusal FROM runs WHERE setval('probe', 2) IS NULL LIMIT 1"), null);
+  assert.equal(evidence(check), null);
+  assert.equal(evidence(header + check.replaceAll("runners_relay_pair", "other")), null);
+  assert.equal(evidence(header + check.replace("END IF", "DELETE FROM runs; END IF")), null);
+  assert.equal(evidence(header + check.replace("NOT VALID;", "NOT VALID, DROP COLUMN host;")), null);
+  assert.equal(evidence(header + check, "SELECT 1; DELETE FROM runs"), null);
+  for (const sql of ["UPDATE settings SET value = 'new'", "DELETE FROM runs", "TRUNCATE runs",
+    "DO $$ BEGIN DELETE FROM runs; END $$", "ALTER TABLE runs ADD note INT, DROP COLUMN state",
+    "ALTER TABLE runs ADD note INT; UPDATE settings SET value = 'new'", "ALTER TABLE runs ALTER COLUMN state DROP NOT NULL",
+    "ALTER TABLE runs ADD note INT; ALTER TABLE runs RENAME COLUMN note TO note2"]) {
+    assert.equal(evidence(sql), null, sql);
+    assert.equal(evidence(header + sql), null, sql);
+  }
 });
 
 test("the JSON plan hashes even unknown ledger entries, checks the known prefix and refuses gaps", ONLY, async (t) => {

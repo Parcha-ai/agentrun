@@ -1,5 +1,5 @@
-// The disk a run keeps its folder on, in Archil mode: the one its launch names (a disk per customer, run-launch.ts
-// archilDisk kind "launch"), else its agent's own. The claim resolves it before its mount credential is minted, so the
+// The disk a run keeps its folder on in Archil mode can belong to the caller, the workspace or the agent.
+// The claim resolves it before its mount credential is minted, so the
 // token is minted, mounted, revoked and reclaimed on that disk alone, and Archil refuses it on any other.
 // - A launch's disk is not agentrun's: it is read (GET /api/disks/{id}) to check it is in the account key's region, and
 //   never made, renamed or removed. The server reads it at the launch (a 422 before any run is made) and the claim
@@ -11,23 +11,20 @@
 //   agentrun-<server id>-i-<agent id> (diskNameOf), idempotent by that name. The plan's disk limit refuses the run in words.
 //   One it has is read at Archil at every claim (one GET), as a launch's is: a disk Archil no longer has, or one in
 //   another region, refuses the run in words naming the disk, the region and the way out, before any call on the disk.
-import { agentDiskOf, agentsOnDisk, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk } from "../archil-settings.js";
+import { agentDiskOf, agentDiskRow, agentsOnDisk, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storePendingDisk } from "../archil-settings.js";
 import type { Agents, Runs, Settings } from "../store/index.js";
 import type { LaunchDisk } from "../run-launch.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { ArchilDiskError, type ArchilDiskInfo, ArchilDiskLimit, availableDisk, ensureDisk, getDisk } from "./archil-disks.js";
 import type { ArchilControlOptions } from "./archil-mount-credential.js";
 
-/** The disk a run uses, and whose it is: the launch's (a customer's) or its agent's. */
-export interface RunDisk {
-  readonly diskId: string;
-  readonly kind: "launch" | "agent";
-}
+/** What can be pinned in a launch. With placement off the account is implicit. */
+export type RunDisk = LaunchDisk;
 
 export interface RunDiskOptions {
   /** The store's settings (the agent's stored disk, the server's id, a launch disk's workspace, every agent's disk), and the runs and agents a
    *  launch disk's workspace is read from (Runs.workspace, else Agents.workspace before the run's row is written). */
-  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "all">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
+  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "all" | "replaceIf">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
   readonly agentId: string;
   /** The run, when the claim is a run's: the agent's disk it first resolves to is kept for it (a reopened run mounts that one). */
   readonly runId?: string;
@@ -35,6 +32,10 @@ export interface RunDiskOptions {
   readonly launch?: LaunchDisk;
   /** The control plane of the account key's region, with the key. */
   readonly control: ArchilControlOptions;
+  /** A row from before placement belongs to this account even if a new disk would be placed elsewhere. */
+  readonly defaultRegion: string;
+  /** Only placement writers publish regional pins or compete with other accounts. */
+  readonly placement?: boolean;
   readonly signal?: AbortSignal;
   /** A runner prefetching the disk waits here before creating it or changing a binding. */
   readonly beforeDiskUse?: () => Promise<void>;
@@ -65,9 +66,12 @@ export async function launchDiskProblem(control: ArchilControlOptions, diskId: s
 /** The run's disk: the launch's, checked again to be in the key's region; else the agent's, made now when it has none.
  *  Refused in words (ArchilClaimRefused) naming the disk or the region, never a key. */
 export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
-  const { launch, control, signal, beforeDiskUse } = options;
+  const { launch, control, signal, beforeDiskUse, placement } = options;
   const region = control.region;
-  if (launch?.kind === "launch") {
+  // A saved disk in a different account still needs a pin when only its regional key remains.
+  const pin = placement || (options.defaultRegion && region !== options.defaultRegion) ? { region } : {};
+  if (launch?.region !== undefined && launch.region !== region) throw new ArchilClaimRefused(`The run's Archil disk ${launch.diskId} is pinned in ${launch.region}, not ${region}.`);
+  if (launch && launch.kind !== "agent") {
     const problem = await launchDiskProblem(control, launch.diskId, signal ? { signal } : {}).catch((error: unknown) => {
       throw new ArchilClaimRefused(`This run's Archil disk ${launch.diskId} could not be read: ${(error as Error).message}`, { cause: error });
     });
@@ -83,52 +87,60 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
       if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
       if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
     }
-    return { diskId: launch.diskId, kind: "launch" };
+    return { diskId: launch.diskId, kind: launch.kind, ...pin };
   }
-  const stored = await agentDiskOf(options.store, options.agentId);
+  const stored = await agentDiskOf(options.store, options.agentId, options.defaultRegion, placement);
+  if (stored && stored.region !== region) throw new ArchilClaimRefused(`The agent's Archil disk ${stored.diskId} needs the account in ${stored.region}.`);
   /** Waits for the disk to read available at Archil (one just made reads `creating` for a while; one made before reads
    *  available at once, one read), then clears a pending mark (unless it was removed or replaced meanwhile). */
   const ready = async (diskId: string, pending: boolean): Promise<ArchilDiskInfo> => {
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...(signal ? { signal } : {}) });
+    if (placement) checkRegion(diskId, disk);
     if (!pending) return disk;
     if (beforeDiskUse) await beforeDiskUse();
-    const now = await agentDiskOf(options.store, options.agentId);
-    if (now?.diskId === diskId && !now.removing) await storeAgentDisk(options.store, options.agentId, { diskId });
+    const now = await agentDiskRow(options.store, options.agentId, options.defaultRegion, placement);
+    if (now?.disk.diskId === diskId && now.disk.region === region && !now.disk.removing) {
+      await storeAgentDisk(options.store, options.agentId, { diskId, region }, placement || now.regional);
+    }
     return disk;
   };
+  function checkRegion(diskId: string, disk: ArchilDiskInfo): void {
+    if (disk.region !== "" && disk.region !== region) throw new ArchilClaimRefused(`This agent's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${region}: a run's folder is only on a disk in the key's region.`);
+  }
   /** The agent's disk made at an earlier claim, read at Archil again at this one, as a launch's is: one Archil no longer
    *  has, or one in another region than the key's, refuses the run in words before any call on it. A disk that is gone is
    *  never made again in its place: the agent's learning and its runs' folders were on it, and a new empty disk would
    *  hide that they are lost. Its owner drops it, and the next run makes a new one. */
   const readyReused = async (diskId: string, pending: boolean): Promise<void> => {
-    let disk: ArchilDiskInfo;
     try {
-      disk = await ready(diskId, pending);
+      const disk = await ready(diskId, pending);
+      if (!placement) checkRegion(diskId, disk);
     } catch (error) {
+      if (error instanceof ArchilClaimRefused) throw error;
       if (error instanceof ArchilDiskError && error.status === 404) {
         const agent = options.agentId;
         throw new ArchilClaimRefused(`This agent's Archil disk ${diskId} is gone: Archil has no disk ${diskId} in region ${region}. The agent's learning and its runs' folders were on it, so no new disk is made in its place. DELETE /v2/agents/${agent}/archil drops it (an agent made here is archived first, POST /v2/agents/${agent}/archive, and unarchived after), and the agent's next run makes a new one.`, { cause: error });
       }
       throw new ArchilClaimRefused(`This agent's Archil disk ${diskId} is not ready in region ${region}: ${(error as Error).message}`, { cause: error });
     }
-    if (disk.region !== "" && disk.region !== region) throw new ArchilClaimRefused(`This agent's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${region}: a run's folder is only on a disk in the key's region.`);
   };
   // A launch that names no disk resolved to its agent's on its first claim, and that disk was kept for the run: a later
   // claim of the same run (a reopened one) mounts it or is refused, never another disk.
   const kept = launch === undefined && options.runId !== undefined ? await runDiskKept(options.store, options.runId) : undefined;
-  const bound = launch?.kind === "agent" ? launch.diskId : kept;
+  const bound = launch?.kind === "agent" ? launch.diskId : kept?.diskId;
+  if (kept?.region !== undefined && kept.region !== region) throw new ArchilClaimRefused(`The run's Archil disk ${kept.diskId} is pinned in ${kept.region}, not ${region}.`);
   // The agent's disk as its launch recorded it is mounted only while it is still the agent's and not being removed: a
   // run launched while DELETE /v2/agents/{id}/archil ran is refused, never started on a disk being deleted.
   if (bound !== undefined) {
     if (stored?.diskId !== bound || stored.removing) throw new ArchilClaimRefused(`This run's Archil disk ${bound} was its agent's, and it ${stored?.diskId === bound ? "is being" : "has been"} removed: start a new run, and it gets the agent's new disk.`);
     await readyReused(bound, stored.pending === true);
     if (beforeDiskUse) await beforeDiskUse();
-    return { diskId: bound, kind: "agent" };
+    return { diskId: bound, kind: "agent", ...pin };
   }
   const keep = async (diskId: string): Promise<RunDisk> => {
     if (beforeDiskUse) await beforeDiskUse();
-    if (options.runId !== undefined) await keepRunDisk(options.store, options.runId, diskId);
-    return { diskId, kind: "agent" };
+    if (options.runId !== undefined) await keepRunDisk(options.store, options.runId, diskId, pin.region);
+    return { diskId, kind: "agent", ...pin };
   };
   if (stored?.removing) throw new ArchilClaimRefused(`This agent's Archil disk ${stored.diskId} is being removed: start a new run once that is done, and it gets a new disk.`);
   if (stored !== undefined) {
@@ -139,10 +151,16 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   const name = diskNameOf(await serverIdOf(options.store), options.agentId);
   let id: string;
   try {
-    id = (await ensureDisk(control, name, signal ? { signal } : {})).id;
+    const ensured = await ensureDisk(control, name, signal ? { signal } : {});
+    id = ensured.id;
     // Stored before the wait, as pending, so a disk that never becomes available is still the agent's (DELETE
     // /v2/agents/{id}/archil finds it, and the plan's slot it takes is never lost) and a claim that finds it waits.
-    await storeAgentDisk(options.store, options.agentId, { diskId: id, pending: true });
+    if (placement) {
+      await storePendingDisk(options.store, { diskId: id, region, scope: { kind: "agent", id: options.agentId } },
+        options.defaultRegion, ensured.discard);
+    } else {
+      await storeAgentDisk(options.store, options.agentId, { diskId: id, region, pending: true });
+    }
     await ready(id, true);
   } catch (error) {
     if (error instanceof ArchilDiskLimit) throw new ArchilClaimRefused(`This agent's Archil disk can't be made: ${diskLimitWords(error.limit)}.`, { cause: error });

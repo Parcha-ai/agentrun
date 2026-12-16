@@ -225,6 +225,40 @@ test("a missing sibling that appears during a read is either detected or copied 
   assert.equal((await rows())[0].state, "held");
 });
 
+test("a record appearing after its read prevents a hold-only copy", async t => {
+  const { store, rows, db, settings } = await fixture(t);
+  await store.settings.put("agent_computer_hold:a", hold);
+  const key = "agent_computer:a";
+  let inserted = false;
+  transactions(t, tx => ({
+    ...tx,
+    all: tx.all.bind(tx), runCounted: tx.runCounted.bind(tx),
+    async get(sql, ...args) {
+      const found = await tx.get(sql, ...args);
+      if (!inserted && args[0] === key && !found) {
+        // Postgres leaves the missing row unlocked. SQLite needs the current writer.
+        const writer = onPostgres ? db : tx;
+        await writer.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)", key, asText(held), T0);
+        inserted = true;
+      }
+      return found;
+    },
+  }));
+
+  const first = await page(store);
+  assert.equal(inserted, true);
+  const clean = { after: { hold: "", record: "" }, written: 0, invalid: 0, conflict: 0, failed: 0 };
+  assert.deepEqual({ ...first, rows: await rows() }, { ...clean, conflict: 1, rows: [] });
+  const source = await settings();
+  assert.deepEqual(await page(store), { ...clean, written: 1 });
+  const pair = [{ server_id: server, subject: "agent", owner_id: "a", resource_id: "", revision: 1, state: "held",
+    deadline_ms: null, record: asText({ imported: { hold: asText(hold), record: asText(held) } }) }];
+  assert.deepEqual(await rows(), pair);
+  assert.deepEqual(await page(store), clean);
+  assert.deepEqual(await rows(), pair);
+  assert.deepEqual(await settings(), source);
+});
+
 test("copies retain the exact settings text and leave native, foreign and unknown rows alone", async t => {
   const { store, db, rows } = await fixture(t);
   for (const [ownerId, serverId, evidence] of [

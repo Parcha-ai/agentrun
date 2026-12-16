@@ -3475,7 +3475,10 @@ export type StartHeldComputerBody = {
     gpu?: {
       type: string;
       count: number;
-    };
+    } | Array<{
+      type: string;
+      count: number;
+    }>;
     image?: string | {
       from: string;
       build?: Array<string>;

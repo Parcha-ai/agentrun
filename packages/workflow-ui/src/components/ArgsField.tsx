@@ -1,3 +1,4 @@
+import { format, type Labels, useLabels } from "../labels";
 import * as React from "react";
 import type { Completion } from "../lib/stateNames";
 import { Field } from "../ui/field";
@@ -32,25 +33,25 @@ const TYPED = "*", LITERAL = '"';
 
 /** What a typed value writes, as the argument's type reads it, or why it is not one. Text with a placeholder in it is
  *  written as it is: the run fills it. */
-function readArg(name: string, arg: ArgSchema, text: string): { ok: true; value: unknown } | { ok: false; message: string } {
+function readArg(name: string, arg: ArgSchema, text: string, words: Labels): { ok: true; value: unknown } | { ok: false; message: string } {
   const kinds = types(arg);
   if (text.trim() === "") return { ok: true, value: undefined };
   if (text.includes("{") || kinds.length === 0 || kinds.includes("string")) return { ok: true, value: text };
   if (kinds.includes("boolean") && (text === "true" || text === "false")) return { ok: true, value: text === "true" };
   const number = Number(text);
   if ((kinds.includes("integer") || kinds.includes("number")) && text.trim() !== "" && Number.isFinite(number)) {
-    if (!kinds.includes("number") && !Number.isInteger(number)) return { ok: false, message: `${name} takes a whole number.` };
-    if (arg.minimum !== undefined && number < arg.minimum) return { ok: false, message: `${name} takes a number of at least ${arg.minimum}.` };
-    if (arg.maximum !== undefined && number > arg.maximum) return { ok: false, message: `${name} takes a number of at most ${arg.maximum}.` };
+    if (!kinds.includes("number") && !Number.isInteger(number)) return { ok: false, message: format(words.integerError, { name }) };
+    if (arg.minimum !== undefined && number < arg.minimum) return { ok: false, message: format(words.minError, { name, min: arg.minimum }) };
+    if (arg.maximum !== undefined && number > arg.maximum) return { ok: false, message: format(words.maxError, { name, max: arg.maximum }) };
     return { ok: true, value: number };
   }
-  return { ok: false, message: `${name} takes ${kinds.includes("boolean") ? "true or false" : "a number"}.` };
+  return { ok: false, message: format(kinds.includes("boolean") ? words.booleanError : words.numberError, { name }) };
 }
 
 /** What an argument is for, its bounds and its default, under its name. */
-function noteOf(arg: ArgSchema): string | undefined {
-  const bounds = arg.minimum !== undefined && arg.maximum !== undefined ? `From ${arg.minimum} to ${arg.maximum}.` : arg.minimum !== undefined ? `At least ${arg.minimum}.` : arg.maximum !== undefined ? `At most ${arg.maximum}.` : "";
-  const fallback = arg.default !== undefined ? `Default ${JSON.stringify(arg.default)}.` : "";
+function noteOf(arg: ArgSchema, words: Labels): string | undefined {
+  const bounds = arg.minimum !== undefined && arg.maximum !== undefined ? format(words.range, { min: arg.minimum, max: arg.maximum }) : arg.minimum !== undefined ? format(words.minimum, { min: arg.minimum }) : arg.maximum !== undefined ? format(words.maximum, { max: arg.maximum }) : "";
+  const fallback = arg.default !== undefined ? format(words.defaultValue, { value: JSON.stringify(arg.default) }) : "";
   return [arg.description, bounds, fallback].filter(Boolean).join(" ") || undefined;
 }
 
@@ -59,6 +60,7 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
   onValue: (next: Record<string, unknown> | undefined) => void; onError: (message?: string) => void;
 }) {
   // The arguments a person chose to type a value for, kept until one is picked.
+  const words = useLabels();
   const [typing, setTyping] = React.useState<ReadonlySet<string>>(new Set());
   const names = complete("").map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
   const listed = new Set(names.map((option) => option.value));
@@ -81,10 +83,10 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
         const kinds = types(arg);
         return (
           <div key={name} data-arg={name} className="space-y-1.5">
-            <Field label={name} required={required} note={noteOf(arg)}>
-              <Picker label={`${name} argument`} value={choice} placeholder={required ? "Pick one" : "Not set"} className="w-full"
-                options={[...(required ? [] : [{ value: "", label: "Not set" }]), ...names, ...literals.map((one) => ({ value: `${LITERAL}${one}`, label: one })),
-                  { value: TYPED, label: "A value…", description: kinds.length ? `Typed: ${kinds.join(" or ")}.` : "Typed." }]}
+            <Field label={name} required={required} note={noteOf(arg, words)}>
+              <Picker label={format(words.argument, { name })} value={choice} placeholder={required ? words.pickOne : words.notSet} className="w-full"
+                options={[...(required ? [] : [{ value: "", label: words.notSet }]), ...names, ...literals.map((one) => ({ value: `${LITERAL}${one}`, label: one })),
+                  { value: TYPED, label: words.aValue, description: kinds.length ? format(words.typedAs, { type: kinds.join(` ${words.or} `) }) : words.manual }]}
                 onChange={(next) => {
                   setTyping((all) => new Set([...all].filter((at) => at !== name).concat(next === TYPED ? [name] : [])));
                   if (next !== TYPED) set(name, next === "" ? undefined : next.startsWith(LITERAL) ? next.slice(LITERAL.length) : next);
@@ -93,10 +95,10 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
             {choice === TYPED && (
               // Text may run to several lines (an llm call's prompt): Shift with Enter breaks the line, and Enter writes it,
               // as leaving it does, without a line break it ends on (a path's stray one would name another file).
-              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={`${name} argument, typed`} value={current === undefined ? "" : String(current)}
-                placeholder={kinds.includes("string") ? "Text, or {a name}" : kinds.join(" or ")}
+              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={format(words.typed, { name: format(words.argument, { name }) })} value={current === undefined ? "" : String(current)}
+                placeholder={kinds.includes("string") ? words.argText : kinds.join(` ${words.or} `)}
                 onCommit={(text) => {
-                  const read = readArg(name, arg, text);
+                  const read = readArg(name, arg, text, words);
                   if (!read.ok) { onError(read.message); return false; }
                   setTyping((all) => new Set([...all].filter((at) => at !== name)));
                   set(name, read.value);
