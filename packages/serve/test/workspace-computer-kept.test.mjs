@@ -2278,6 +2278,27 @@ test("a priced computer's time is booked each stretch, the next held; the rest i
   assert.deepEqual((await intervalsOf(one)).map((row) => [row.cpus, row.memoryMb, row.bookedMs, row.endedAt]), [[2, 4096, 345_000, T0 + 345_000]]);
 });
 
+test("a parked computer's time is booked by its settle, once, up to the settle: the meter stops there, so the park and the wait after it book nothing", async () => {
+  const one = await server();
+  const { ledger, admits } = ledgerOf();
+  const clock = ticker();
+  const held = await one.claim(3, { spec: SIZED, compute: { ledger, env: PRICES, every: clock.every } });
+  await clock.settle();
+  one.clock.now = T0 + 100_000;
+  await held.settle();
+  // 100 s of 2 vCPUs at $0.00001 is $0.002; of 4 GiB at $0.000002, $0.0008.
+  const settled = [["vcpu", 0.002], ["memory", 0.0008]];
+  assert.deepEqual(bookings(admits), settled, "the settle books the time up to it");
+  one.clock.now = T0 + 130_000;
+  await clock.tick();
+  assert.equal(await held.park(), true, "the park keeps it");
+  one.clock.now = T0 + 400_000;
+  await clock.tick();
+  assert.deepEqual(bookings(admits), settled, "nothing booked after the settle: not by the meter's next stretch, not by the park");
+  assert.equal(await bookedMsOf(one, 100_000), 100_000, "its interval's booked time is the time to the settle");
+  assert.deepEqual((await intervalsOf(one)).map((row) => [row.kept, row.endedAt]), [[true, null]], "kept, not ended");
+});
+
 test("a stretch a lost claim's ledger refused is kept owed on its computer, and the run's next claim books it with that claim's refs, its time then the interval's booked time", async () => {
   const one = await server();
   // Claim 3 lost the run while its computer ran: the run's ledger refuses every booking under it (its epoch is no
