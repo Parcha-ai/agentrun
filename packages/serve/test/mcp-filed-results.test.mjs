@@ -389,3 +389,12 @@ for (const filed of [undefined, () => SETTING]) test("result moderation checks a
   assert.match(questions[0], /RESULT-D/);
   assert.deepEqual(await readdir(work), []);
 });
+
+test("MCP result moderation with neither judge leaves configured filing intact", async t => {
+  const resultGuard = { runId: "run-a", agentId: "agent-a", mode: "gate" };
+  const { call, work } = await setup(t, { filed: () => SETTING, resultGuard });
+  await call("big");
+  const [name] = await filedIn(work, SETTING.folder);
+  assert.ok(name);
+  assert.equal(await readFile(join(work, SETTING.folder, name), "utf8"), BIG);
+});
