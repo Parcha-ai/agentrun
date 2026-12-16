@@ -62,10 +62,14 @@ test("an expired claim, missing proof and stale generation survive restart and c
   try { await db.run("UPDATE runs SET claimed_until = 0 WHERE id = ?", runId); } finally { await db.close(); }
   wall += 5000;
   tick += 1200;
+  const saved = async () => (await server.commands(runId, 0))[0].body;
+  await releasePending(server, async ({ resource }) => resource.kind === "browser"
+    ? { resource: { ...resource, startedAt: wall }, billingStoppedAt: wall }
+    : { resource: { ...resource, provider: "other" }, billingStoppedAt: wall }, clock);
+  assert.ok((await saved()).resources.every(r => r.closedAt === undefined));
   await releasePending(server, async ({ resource }) => resource.kind === "browser"
     ? { resource, billingStoppedAt: wall }
-    : { resource: { ...resource, startedAt: wall }, billingStoppedAt: wall }, clock);
-  const saved = async () => (await server.commands(runId, 0))[0].body;
+    : { resource: { ...resource, id: "another" }, billingStoppedAt: wall }, clock);
   const partial = await saved();
   assert.equal(partial.resources.find(r => r.kind === "browser").elapsedMs, 1200);
   assert.equal(releaseStats([partial]).unresolved, 1);

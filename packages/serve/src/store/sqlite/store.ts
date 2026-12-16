@@ -23,7 +23,7 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
-import { balanceControls, parkBalance, unfinished, type ReleaseRecord } from "../balance-control.js";
+import { balanceControls, parkBalance, priorGpuRelease, unfinished, type ReleaseRecord } from "../balance-control.js";
 import { gpuDeadlines, gpuClaimGate, unrecordedGpu } from "../gpu-deadlines.js";
 import { usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
@@ -3217,10 +3217,20 @@ class SqliteStore implements Store, LeaseStore {
 
     this.computerIntervals = {
       opened: async (row) => {
-        await db.write([{
-          sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, provider_id) DO NOTHING",
-          params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
-        }]);
+        const sql = `INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus,
+          memory_mb, disk_gb, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (provider, provider_id) DO NOTHING`;
+        const fields = [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb];
+        if (row.gpuType === null && !row.gpuCount) {
+          await db.write([{ sql, params: [...fields, row.startedAt, null] }]);
+          return;
+        }
+        await db.transaction(async tx => {
+          await d.lockRow(tx, "runs", "id", row.runId, "update");
+          const prior = await priorGpuRelease(tx, row.runId, row.provider, row.providerId);
+          await tx.run(sql, ...fields, prior?.startedAt ?? row.startedAt, prior?.closedAt ?? null);
+          if (prior?.closedAt !== undefined) await requireTimeSample(tx, d, row.runId, "compute_time", now());
+        }, { full: true });
       },
       kept: async (provider, providerId) => {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);

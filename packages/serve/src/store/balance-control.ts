@@ -106,8 +106,24 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
   }
 }
 
-export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider &&
-  a.kind === b.kind && a.id === b.id && a.startedAt === b.startedAt;
+// A GPU's kind is its provider class. The fallback and the eventual
+// computer interval share the provider's primary key but can differ in
+// class spelling and timestamp. Other handles still need their generation.
+const gpu = (kind: string) => !!kind && !["browser", "sandbox", "desktop", "phone"].includes(kind);
+export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider && a.id === b.id &&
+  ((gpu(a.kind) && gpu(b.kind)) || (a.kind === b.kind && a.startedAt === b.startedAt));
+
+/** Under the run lock, recover the original start and any proof that
+ * arrived before the delayed interval write, including finished commands. */
+export async function priorGpuRelease(tx: Tx, runId: string, provider: string, id: string) {
+  const releases = await tx.all<{ body: string }>(
+    "SELECT body FROM commands WHERE run_id = ? AND kind IN ('resource_release','balance_pause') ORDER BY id DESC", runId);
+  for (const row of releases) {
+    const record: ReleaseRecord = JSON.parse(row.body);
+    const match = record.resources?.find(r => gpu(r.kind) && r.provider === provider && r.id === id);
+    if (match) return match;
+  }
+}
 
 // An end can refuse the control, but its cleanup still owns everything opened
 // before the claim was released. Leave the disposition to the end transaction.

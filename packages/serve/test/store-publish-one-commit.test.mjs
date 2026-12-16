@@ -21,6 +21,7 @@ function crashingAtRunUpdate(connection) {
     if (armed.on && /^UPDATE runs SET state/.test(sql)) throw new Error("injected crash between the journal's writes and the run row's");
   };
   const wrap = (tx) => ({
+    dialect: tx.dialect,
     exec: async (sql) => (check(sql), tx.exec(sql)),
     run: async (sql, ...params) => (check(sql), tx.run(sql, ...params)),
     runCounted: async (sql, ...params) => (check(sql), tx.runCounted(sql, ...params)),

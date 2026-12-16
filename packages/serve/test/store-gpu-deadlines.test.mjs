@@ -6,6 +6,7 @@ import { raw } from "./store-target.mjs";
 import { gpuDeadline, gpuDecision } from "../dist/gpu-room.js";
 import { gpuGuard, watchGpuDeadlines } from "../dist/gpu-deadline.js";
 import { releasePending, releaseStart } from "../dist/balance-release.js";
+import { sameResource } from "../dist/store/balance-control.js";
 import { intervalWrites } from "../dist/workspace/computer-intervals.js";
 
 const runId = "run-1";
@@ -212,11 +213,13 @@ test("a due cut parks the claim and only confirmed closure plus a new funded cut
   await store.runs.wake(runId);
   clock.now += 1000;
   await releasePending(store, async ({ resource }) => ({
-    resource: { ...resource, startedAt: T0 - 1 }, billingStoppedAt: clock.now,
+    resource: { ...resource, id: "gpu-other" }, billingStoppedAt: clock.now,
   }), timer);
   assert.equal((await store.computerIntervals.forRun(runId))[0].endedAt, null);
   assert.deepEqual(await store.runs.claimable(), []);
-  await releasePending(store, async ({ resource }) => ({ resource, billingStoppedAt: clock.now }), timer);
+  await releasePending(store, async ({ resource }) => ({
+    resource: { ...resource, startedAt: T0 - 1 }, billingStoppedAt: clock.now,
+  }), timer);
   assert.equal((await store.computerIntervals.forRun(runId))[0].endedAt, clock.now);
   assert.equal((await store.commands(runId, 0))[0].body.finished, true);
   assert.deepEqual(await store.runs.claimable(), []);
@@ -444,6 +447,50 @@ for (const closed of [false, true]) test("a recorded " + (closed ? "closed" : "o
     return { resource, billingStoppedAt: clock.now };
   }, timer);
   assert.deepEqual(calls, closed ? [] : [{ provider: "example", id: "paid", kind: "h100", startedAt: T0 + 500 }]);
+});
+
+test("GPU classes share the provider key while browser and ordinary computer generations remain distinct", () => {
+  const device = { provider: "example", id: "one", kind: "h100", startedAt: T0 };
+  const later = { ...device, kind: "H100", startedAt: T0 + 1 };
+  assert.ok(sameResource(device, later));
+  assert.ok(!sameResource(device, { ...later, id: "two" }));
+  assert.ok(!sameResource(device, { ...later, provider: "other" }));
+  for (const kind of ["browser", "sandbox", "desktop", "phone", null]) {
+    assert.ok(!sameResource(device, { ...later, kind }));
+    assert.ok(!sameResource({ ...device, kind }, { ...later, kind }));
+  }
+});
+
+for (const confirmed of [false, true]) test("late GPU interval after fallback capture " +
+  (confirmed ? "after confirmation" : "before confirmation") + " leaves one release and permits purge", async t => {
+  const { store, claim, clock, timer, open, watch, commands } = await setup(t, { count: 0 });
+  const watcher = await watch();
+  const provider = gpuGuard({ create: async () => ({ ok: true, value: { id: "paid" } }) }, store, claim, "example");
+  const result = await provider.create({ gpu: { type: "h100", count: 1 } }, { requestId: "request" });
+  await timer.advance(54000);
+  const stopped = clock.now;
+  const calls = [];
+  const release = async ({ resource }) => {
+    calls.push(resource.id);
+    return { resource: { ...resource, startedAt: clock.now }, billingStoppedAt: stopped };
+  };
+  await store.release(claim);
+  if (confirmed) await releasePending(store, release, timer);
+  clock.now += 500;
+  await open(result.value.id);
+  await watcher.refresh(runId);
+  assert.deepEqual(await commands(), ["resource_release"]);
+  await releasePending(store, release, timer);
+  await releasePending(store, release, timer);
+  assert.deepEqual(calls, ["paid"]);
+  assert.deepEqual(await store.balance.pending(), []);
+  const [interval] = await store.computerIntervals.forRun(runId);
+  assert.equal(interval.startedAt, T0);
+  assert.equal(interval.endedAt, stopped);
+  await store.command(runId, { kind: "cancel" });
+  const final = await store.claim(runId, "cancel", { leaseMs: 60000 });
+  await store.runs.update(final, { state: "ended", costUsd: 0 });
+  await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
 });
 
 test("a surviving GPU keeps the shared deadline when a peer closes", async t => {
