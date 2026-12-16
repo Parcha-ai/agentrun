@@ -18,11 +18,15 @@ const SECOND_HOLD = { ...HOLD, id: "c3#size", call: "c3", holdUsd: 3 };
 const NEXT = { id: "c4#1", name: "mcp:media/submit_jobs", holdUsd: 0.5, basis: "a job", call: "c4", chargedBy: "media" };
 const STOPPED = /harness node stopped: the cost of a paid request could not be recorded/;
 
+/** One refused write as the booking sees it: refused on its first try (`mode`) and on each retry the runner makes of it
+ *  (runner.ts TURN_WRITE_RETRY_MS), which writes nothing. */
+const everyTry = (mode) => [mode, "before", "before"];
+
 /** The store, refusing runner.turn writes of the turns in `faults` ({ turn: ["before" | "after", ...] }, one mode per
  *  refusal, in order): "before" writes nothing, "after" writes the record and then answers refused. `lost` refuses every
  *  write from then on (the claim lost). */
 function refusing(inner, faults = {}) {
-  const left = Object.fromEntries(Object.entries(faults).map(([turn, modes]) => [turn, [...modes]]));
+  const left = Object.fromEntries(Object.entries(faults).map(([turn, modes]) => [turn, modes.flatMap(everyTry)]));
   const writer = {
     lost: false,
     key: inner.key,
