@@ -283,7 +283,7 @@ test("revokeInstallationToken revokes at GitHub's API with `Authorization: token
   assert.equal(await reads(), 200);
   await revokeInstallationToken(minted.token, github.url);
   assert.equal(await reads(), 401, "revoked");
-  assert.equal((await (await fetch(`${github.url}/_faux/state`)).json()).revoked, 1);
+  assert.equal((await (await fetch(`${github.url}/_faux/revoked`)).json()).revoked, 1);
   await revokeInstallationToken(minted.token, "http://127.0.0.1:9");
 });
 

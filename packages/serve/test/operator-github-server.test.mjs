@@ -168,7 +168,7 @@ for (const [name, childRuns] of [["in the runner's process", undefined], ["in a 
     // Released: revoked at GitHub.
     // The release follows the run's end: read until it has revoked (or the bound runs out).
     const state = await until(async () => {
-      const now = await (await fetch(`${github.url}/_faux/state`)).json();
+      const now = await (await fetch(`${github.url}/_faux/revoked`)).json();
       return now.revoked > 0 && now;
     }, 15_000, "the claim's release revoked no token");
     assert.equal(state.revoked, 1, JSON.stringify(state));
