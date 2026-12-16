@@ -1,3 +1,4 @@
+import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 // One run's journal in the one store: pi-durable 1.5's `Storage` over the store's connection, scoped by run_id. A port of
 // pi-durable's own SqliteStorage (MIT, see NOTICE): the same checks, writes and reads, with run_id on every row and in
 // every query (its tables are PI_DDL in store/schema.ts), the run's own id and seq namespaces (pi_metadata, one row per
@@ -503,14 +504,19 @@ export class RunStorage implements Journal {
         for (const write of writes) {
           if (write.type !== "entry") continue;
           const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
+            await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
+          }
           if (kind !== "agentrun.browser_session_open" && kind !== "agentrun.browser_session_ended") continue;
           const tag = (data as { tag?: unknown } | null)?.tag;
           if (typeof tag !== "string") continue;
           const { provider, opened_at: startedAt } = data as { provider: string; opened_at: number };
           const key = browserKey(this.#runId, tag);
-          if (kind === "agentrun.browser_session_ended") await writer.run(`DELETE FROM settings WHERE key = ?
+          if (kind === "agentrun.browser_session_ended") {
+            await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
+            await writer.run(`DELETE FROM settings WHERE key = ?
             AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = ? AND ${unfinished(this.#dialect)})`, key, this.#runId);
-          else await writer.run(`INSERT INTO settings (key, value, updated_at)
+          } else await writer.run(`INSERT INTO settings (key, value, updated_at)
             SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND (${this.#dialect.jsonText("body", ["features", "live_usage_v1"])} IS NOT NULL
               OR ${this.#dialect.jsonText("body", ["features", "turn_budget_v1"])} IS NOT NULL)
             ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId, provider, tag, startedAt }), this.#now(), this.#runId);

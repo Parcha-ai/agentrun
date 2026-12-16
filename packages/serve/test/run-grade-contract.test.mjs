@@ -71,11 +71,13 @@ async function fixture(t) {
     assert.equal(reply.status, 200);
   }
   const grades = () => gradesOf(store.learning, "reader");
-  async function seed(id, { path = "agent", metrics, price = 0.5, settings, running } = {}) {
+  async function seed(id, { path = "agent", metrics, price = 0.5, settings, running, protectedTurn } = {}) {
     const body = {
       input: { content: "Go." }, title: "Question", place: { mode: "runner" },
       model: { provider: "agent-model", modelId: "gpt-6-luna" },
       learning: { seed: null, section: "", settings },
+      ...(protectedTurn ? { features: { turn_budget_v1: true }, turn_id: "one",
+        host_scope: { source: "example", kind: "session", id: "test", version: "1" } } : {}),
     };
     await store.runs.create({ id, agentId: "reader", revisionId: "rev", startedAt: now - 1000 }, { body });
     const claim = await store.claim(id, "runner-one", { leaseMs: 60_000 });
@@ -147,6 +149,33 @@ test("eval and default feedback replace the record and preserve the response key
     run_id: "answer", correct: false, source: "feedback", ...tail,
   }));
   assert.deepEqual(await grades(), [{ run: "answer", correct: false, source: "feedback", at: stamp, path: "agent", feedback: null, seq: 2 }]);
+});
+
+test("managed correction keeps the protected turn, its spend and its baseline", async (t) => {
+  const { store, seed, grade, grades, gateway } = await fixture(t);
+  await gateway(key);
+  await seed("managed", { protectedTurn: true });
+  const { evidence } = await import("./turn-evidence.mjs");
+  const cut = await evidence(store, "managed", 5);
+  const before = await store.usageSnapshots.head("managed");
+  const { endedAt, epoch } = await store.runs.get("managed");
+  const steer = { kind: "steer", body: { text: "Again.", feedback: { round: "correction" } } };
+  // A command body alone cannot request an internal continuation.
+  await assert.rejects(store.runs.reopen("managed", steer, { endedAt }),
+    error => error.constructor.name === "TurnConflict");
+  await assert.rejects(store.runs.reopen("managed", steer, { endedAt, feedbackEpoch: epoch - 1 }),
+    error => error.constructor.name === "RunFinal");
+  const saved = JSON.parse(await grade("managed", { correct: false, label: "Check the sum." }));
+  assert.equal(saved.feedback, "correction");
+  const commands = await store.commands("managed", 0);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].body.feedback.round, "correction");
+  assert.equal((await grades())[0].feedbackCommand, commands[0].id);
+  assert.equal((await store.runs.get("managed")).state, "running");
+  assert.deepEqual(await store.usageSnapshots.head("managed"), before);
+  assert.deepEqual(await store.usageSnapshots.cut("managed", before.sequence), cut);
+  await assert.rejects(store.runs.reopen("managed", steer, { endedAt, feedbackEpoch: epoch }),
+    error => error.constructor.name === "RunFinal");
 });
 
 test("a live gateway change permits exactly one correction and its pending end refuses another grade", async (t) => {

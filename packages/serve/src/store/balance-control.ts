@@ -1,5 +1,6 @@
 // Balance controls share the run's command lock. Verification and resource
 // cleanup are external calls and must happen outside these transactions.
+import { requireTimeSample } from "./time-evidence.js";
 import { PI_TABLE } from "./schema.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
@@ -175,6 +176,7 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
               proof.elapsedMs === undefined || !Number.isFinite(proof.elapsedMs) || proof.elapsedMs < 0) return false;
           target.closedAt = proof.closedAt;
           target.elapsedMs = proof.elapsedMs;
+          await requireTimeSample(tx, tx.dialect, runId, target.kind === "browser" ? "browser_time" : "compute_time", now());
           if (target.kind === "browser") {
             const field = (name: string) => tx.dialect.jsonText("value", [name]);
             await tx.run(`DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND ${field("runId")} = ?

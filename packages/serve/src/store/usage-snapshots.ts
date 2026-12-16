@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { acknowledgeTime, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
 import type { RunUsageLine } from "../run-usage.js";
@@ -92,6 +93,9 @@ export interface UsageExposure {
   readonly reservedProviderMicros: number | null;
 }
 
+/** Private evidence attached only to the journal replacement that booked it. */
+export type LedgerCharge = { id: string; turnId: string; provider: string | null; providerMicros: number };
+
 export interface PinnedUsageCut extends UsageHead {
   readonly validUntil: string;
   readonly hostScope: HostScope;
@@ -99,6 +103,7 @@ export interface PinnedUsageCut extends UsageHead {
   readonly complete: boolean;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerCharges?: readonly LedgerCharge[];
 }
 
 export interface UsageTurnBoundary {
@@ -120,6 +125,7 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerCharges?: readonly LedgerCharge[];
 };
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
@@ -131,6 +137,7 @@ type Evidence = {
   complete: boolean;
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
+  ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
   head: UsageHead;
@@ -154,6 +161,9 @@ export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: st
   const turnId = "turn_id" in body && typeof body.turn_id === "string" && body.turn_id ? body.turn_id : randomUUID();
   const features = "features" in body ? body.features : undefined;
   const turnBudgetV1 = !!features && typeof features === "object" && "turn_budget_v1" in features && features.turn_budget_v1 === true;
+  if (features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true) {
+    await startBrowserIndex(tx, runId);
+  }
   await save(tx, {
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
@@ -199,6 +209,7 @@ function pinned(value: Saved): PinnedUsageCut {
     validUntil: new Date(complete ? until : 0).toISOString(),
     lines: parts.flatMap(p => p.lines),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
 }
 
@@ -221,9 +232,11 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(ledgerCharges?.length && { ledgerCharges }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
@@ -300,11 +313,17 @@ export async function consumeUsageEndCut(tx: Tx, request: AdvanceUsageTurn): Pro
 }
 
 export function usageSnapshots(db: StoreConnection) {
-  const publish = (sample: Sample) => db.transaction(async tx => {
+  const publish = (sample: Sample, pending?: string) => db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", sample.runId, "update");
-    return recordUsageSample(tx, sample);
+    const result = await recordUsageSample(tx, sample);
+    if (result === "stored" && sample.complete && pending &&
+        (sample.source === "browser_time" || sample.source === "compute_time")) {
+      await acknowledgeTime(tx, sample.runId, sample.source, pending);
+    }
+    return result;
   }, { full: true });
   return {
+    ...timeEvidence(db),
     latest: (runId: string, now: number) => db.transaction(async tx => {
       const value = await requireSaved(tx, runId);
       const cut = pinned(value);
@@ -322,7 +341,7 @@ export function usageSnapshots(db: StoreConnection) {
     cut: (runId: string, sequence: UsageSequence) => db.transaction(tx => readUsageCut(tx, runId, sequence), { read: true }),
     turns: (runId: string): Promise<readonly UsageTurnBoundary[]> =>
       db.transaction(async tx => (await requireSaved(tx, runId)).turns, { read: true }),
-    recordTimeSample: (sample: UsageTimeSample) => publish(sample),
+    recordTimeSample: (sample: UsageTimeSample, pending?: string) => publish(sample, pending),
     recordSource: (sample: UsageSourceSample) => publish(sample),
   };
 }

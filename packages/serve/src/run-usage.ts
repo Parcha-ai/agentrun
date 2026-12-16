@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { UsageCutLine, UsageSourceSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
+import type { LedgerCharge, UsageCutLine, UsageSourceSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
 // A run's cost, line by line (GET /runs/{run_id}/usage): what one run used and what it cost, by the model its requests
 // went to, by who charged for its paid tool calls, and by the browser provider whose session time it ran up. For the
 // person who runs AgentRun and wants to know what a run cost and whose invoice each part lands on; anyone who accounts
@@ -375,7 +375,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[] } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[] } = {}): { lines: RunUsageLine[]; total: CostWords } {
   const conversation = (key: string) => entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === key)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(conversation(TOOL_SESSION)?.conversation ?? Number.NaN);
   const conv = (e: EntryLike) => Number(e.conversationId);
@@ -587,6 +587,23 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // Its calls' holds beside an absorbed line: the most its cap let them spend, never what they cost.
       const holds = group.absorbed ? turns.map((turn) => heldOf.get(turn)) : [];
       const heldUsd = holds.every((hold) => typeof hold === "number" && Number.isFinite(hold) && hold >= 0) ? Math.round((holds as number[]).reduce((sum, hold) => sum + hold, 0) * 1e12) / 1e12 : null;
+      // A request alone proves no overlap. Attribute at most the amount in
+      // this billed line, and only to steps with a matching settled turn.
+      if (options.ledgerCharges && group.at.billable && !group.absorbed && words.usd !== null && !words.upper_bound) {
+        const ids = new Map<string, string>();
+        let left = actualMicros(words.usd) ?? 0;
+        for (const entry of booking.get(key) ?? []) {
+          if (conv(entry) !== paidConv || unused.has(turnOf(entry))) continue;
+          const data = entry.data as { ledgerId?: string; usd?: number };
+          if (entry.kind === RUNNER_RECORDS.request && typeof data.ledgerId === "string") ids.set(turnOf(entry), data.ledgerId);
+          const id = ids.get(turnOf(entry));
+          const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
+          if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn || typeof data.usd !== "number") continue;
+          const providerMicros = Math.min(left, actualMicros(data.usd) ?? 0);
+          if (providerMicros > 0) options.ledgerCharges.push({ id, turnId, provider: group.name, providerMicros });
+          left -= providerMicros;
+        }
+      }
       lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
@@ -889,7 +906,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
-async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[]): Promise<RunUsage | undefined> {
+async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[]): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
@@ -909,7 +926,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
-  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries });
+  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges });
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
@@ -1014,7 +1031,8 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const run = await snapshot.runs.get(runId);
     if (!head || !run || run.purgedAt !== null) return undefined;
     const boundaries = await snapshot.usageSnapshots.turns(runId);
-    const usage = await usageIn(snapshot, runId, boundaries);
+    const ledgerCharges: LedgerCharge[] = [];
+    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges);
     let complete = !!usage?.lines;
     const lines: UsageCutLine[] = [];
     for (const line of usage?.lines ?? []) {
@@ -1035,7 +1053,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       });
     }
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
-      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [] };
+      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(ledgerCharges.length && { ledgerCharges }) };
   });
 }
 
