@@ -135,7 +135,6 @@ export default function browser(env = process.env, vendor = "browserbase", signI
   const stateFile = process.env.FAUX_BROWSER_STATE;
   const saved = stateFile ? (() => { try { return JSON.parse(readFileSync(stateFile, "utf8")); } catch { return []; } })() : [];
   for (const { id, tag, url } of saved) backend.sessions.set(id, { id, tag, metadata: {}, state: "running", url, broker: false, plane: "default" });
-  const save = () => { if (stateFile) writeFileSync(stateFile, JSON.stringify(backend.live().map(({ id, tag }) => ({ id, tag, url: backend.sessions.get(id)?.url ?? start })))); };
   const fake = backend.provider;
   const keeps = vendor !== "kernel";
   const id = process.env.FAUX_BROWSER_PROVIDER || vendor;
@@ -149,8 +148,13 @@ export default function browser(env = process.env, vendor = "browserbase", signI
     return fail(status === 401 || status === 403 ? "denied" : status === 404 ? "not_found" : "unreachable", error instanceof Error ? error.message : String(error));
   };
   const refOf = (sessionId) => ({ id: sessionId, tag: backend.sessions.get(sessionId)?.tag ?? "" });
-  /** Each session's labels and when it was made, by id (a session the last process left carries its tag alone). */
-  const madeUnder = new Map();
+  // A vendor still lists the original assignment and creation time after the runner restarts.
+  const madeUnder = new Map(saved.filter((one) => one.labels).map(({ id, labels, createdAt }) => [id, { labels, createdAt: new Date(createdAt) }]));
+  const save = () => {
+    if (!stateFile) return;
+    const live = backend.live().map(({ id, tag }) => ({ id, tag, url: backend.sessions.get(id)?.url ?? start, ...madeUnder.get(id) }));
+    writeFileSync(stateFile, JSON.stringify(live));
+  };
   /** A session nobody holds (FAUX_BROWSER_UNHELD), by id: the session it came with, until whose release it is not listed. */
   const late = new Map();
   const unheldAgeS = Number(process.env.FAUX_BROWSER_UNHELD || 0);
