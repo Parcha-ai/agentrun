@@ -121,6 +121,9 @@ export interface SessionMachine {
   onAnswered?(listener: (callIds: readonly string[]) => void): void;
   /** Told each line the rollout's tail reads, as it reads it: the harness's view of code mode follows the log from here. */
   onRolloutLine?(listener: (line: string) => void): void;
+  /** Told how many of Codex's requests the model proxy has forwarded and not yet finished, each time that changes: the
+   *  harness counts a request the model is still on as Codex at work, never as its silence (CODEX_IDLE_MS). */
+  onModelInflight?(listener: (open: number) => void): void;
   /** Told when the model proxy reads that the provider cut the turn's answer at its output limit, before Codex has the
    *  piece that carries the stop (its output tokens, when the answer said them): the harness ends the turn there. */
   onCut?(listener: (stop: { outputTokens?: number; capCut?: CapCut }) => void): void;
