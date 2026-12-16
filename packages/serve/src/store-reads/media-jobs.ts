@@ -24,9 +24,9 @@ export const MEDIA_RUN_TOOL = "media.run";
 export const mediaCallId = (step: string): string => `media-${step}`;
 
 // The refusals a job can meet after its intent is journaled (media-job.ts persists the intent before its paid admission and
-// its submit): the cap's room (budget), the gateway's refusal of its input (submission), and the gateway's answer that fal
-// does not serve the model (model_unserved). Each says no job was made.
-const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "model_unserved"]);
+// its submit): the cap's room (budget), the refusal of its input (submission; prompt_empty, a prompt its model requires
+// left empty), and the gateway's answer that fal does not serve the model (model_unserved). Each says no job was made.
+const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "prompt_empty", "model_unserved"]);
 // The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), and an output fal
 // made that could not be saved to the run's files (output_unsaved, media-effects.ts).
 const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "output_unsaved"]);

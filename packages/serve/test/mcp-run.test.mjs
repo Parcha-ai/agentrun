@@ -625,12 +625,21 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
   assert.ok(!logs.some(line => line.includes("event=result_guard_no_judges ")));
 });
 
-test("an MCP gate requested without any active judges warns once and stays off without a hook", async t => {
-  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
+test("an MCP gate requested without any active judges warns once and stays off without a hook", { timeout: 90_000 }, async t => {
+  const checkLocal = localResultChecks(t);
+  const { CANARY } = await import("./fixtures/faux-jev.mjs");
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "0", TYPESAFE_API_KEY: CANARY });
   const logs = [];
-  const { api } = await serve(t, { runner: false, log: line => logs.push(line) });
+  const { api } = await serve(t, { log: line => logs.push(line), faux: FAUX_MCP, fauxJev: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname, harnesses: true });
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "off", injection: "off" });
   assert.match(logs.find(line => line.includes("event=result_guard_config ")), /mode=off harm=no injection=no/);
+  await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  checkLocal();
+  assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: 5");
+  assert.ok(!logs.some(line => line.includes(CANARY)));
   const warnings = logs.filter(line => line.includes("event=result_guard_no_judges "));
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /mode=gate .*level=warn/);

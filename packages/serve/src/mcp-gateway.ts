@@ -35,7 +35,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, falResultParts, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -687,18 +687,30 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
-    const replacement = async (text: string, isError: boolean, extra?: string): Promise<McpCallResult | undefined> => {
+    const replacement = async (text: string, isError: boolean, extra?: string, fal = false): Promise<McpCallResult | undefined> => {
       if (!moderation || moderation.mode === "off") return;
-      const candidate = extra ? text + "\n" + extra : text;
+      let suffix = "";
+      if (fal && !isError) {
+        const primary = falResultParts(tool.name, text);
+        const secondary = extra ? falResultParts(tool.name, extra) : undefined;
+        const pending = [...new Set([primary.pending, secondary?.pending].filter(Boolean))].join("\n");
+        if (pending) {
+          text = primary.text;
+          extra = secondary?.text;
+          if (!text && !extra) return;
+          suffix = "\n" + pending;
+        }
+      }
+      const candidate = extra && text ? text + "\n" + extra : extra || text;
       const checked = await guardResult({
         surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
         runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
       }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
-      if (checked.action === "withhold") return said(checked.text, true);
+      if (checked.action === "withhold") return said(checked.text + suffix, true);
       // A cut result has no whole file. Keep file-only metadata out of the answer.
       if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
         const note = checked.text.slice(checked.sentChars);
-        return said(text.slice(0, checked.sentChars) + note, isError);
+        return said(text.slice(0, checked.sentChars) + note + suffix, isError);
       }
     };
     hold(server, queryOf(server));
@@ -725,7 +737,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer.
         const extra = answer.other ? filedJson(result, clean, own, undefined, true)
           : meters.get(server)?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
-        const checked = await replacement(answer.text, result.isError === true, extra === answer.text ? undefined : extra);
+        const checked = await replacement(answer.text, result.isError === true, extra === answer.text ? undefined : extra, !answer.other && !!meters.get(server));
         if (checked) return checked;
       }
       // Filed before the answer is given, so a model that reads it next finds it.
