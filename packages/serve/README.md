@@ -7309,8 +7309,10 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   `unpriced` and `upper_bound` beside it; the `tools` lines sum to `cost.tools_usd`, with one exception. When an off-key
   paid call was acknowledged with an amount or receipt other than the provider amount this server's runner recorded for
   it (a charge mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total`
-  follows it. `cost.usd`, `cost.tools_usd`, `cost.billable_usd` and the cap's spend keep the journal's booking, the
-  acknowledged amount. Only acknowledgements written after this server records mismatches are corrected.
+  follows it. `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged amount.
+  The runner's own check against the cap does not: it counts the runner's amount at the run's rate, so after a mismatch
+  the room it leaves can differ from what those fields show. Only acknowledgements written after this server records
+  mismatches are corrected.
 - For a host that meters the run's model key itself, the off-key `tools` lines are the run's paid tools when this read
   serves them. With no lines (a run the server cannot split), `cost.tools_usd` on the run read is the fallback. The
   figure for a run with no meter of its own on the host and the learning split (`cost.learning_spend`) read `cost.usd`:

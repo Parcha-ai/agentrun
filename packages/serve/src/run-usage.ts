@@ -15,10 +15,12 @@
 // not the run's task, and `cost.usd` leaves it out the same way. One exception: when an off-key paid call was
 // acknowledged with an amount or receipt other than the provider amount this server's runner recorded for it (a charge
 // mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total` follows it
-// (reportedTools). `cost.usd`, `cost.tools_usd`, `cost.billable_usd` and the cap's spend keep the journal's booking, the
-// acknowledged amount. Only acknowledgements written after this server records mismatches are corrected. Unknown is
-// never $0: a line whose charge is unknown says so (`usd` null, what is known beside it), and a run the server cannot
-// split says why (`reason`) with no lines.
+// (reportedTools). `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged
+// amount. The runner's own check against the cap does not: its ledger counts the runner's amount at the run's rate
+// (runner-ledger.ts amend), so after a mismatch the room it leaves can differ from what those fields show. Only
+// acknowledgements written after this server records mismatches are corrected. Unknown is never $0: a line whose
+// charge is unknown says so (`usd` null, what is known beside it), and a run the server cannot split says why
+// (`reason`) with no lines.
 //
 // Beside the lines, each computer the run made (`computer_intervals`, store computer_intervals): its provider's own id,
 // what it was made with, when it was made and when its provider's delete answered ok (null while none did). Its time is on
