@@ -240,6 +240,16 @@ test("a priced fal MCP job a lost claim left open: both ledgers keep its receipt
   assert.equal((await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge").length, 1, "one report");
 });
 
+test("a recovered priced fal MCP job's report above its hold changes neither ledger, and a lower after it still applies once", async () => {
+  const { booking, own, paid } = await leftOpen(CUSTODY);
+  assert.equal(await booking.amend("receipt", () => 0.4), undefined, "a report above its hold");
+  near(await own.spentUsd(), 0.3, "the runner's tally at its hold");
+  near(paid.spentUsd(), 0.3, "the run's spend at its hold");
+  near(await booking.amend("receipt", () => 0.15), 0.15, "then lowered");
+  near(await own.spentUsd(), 0.15, "the runner's tally");
+  near(paid.spentUsd(), 0.15, "the run's spend");
+});
+
 for (const [why, receipt] of [
   ["no source", (({ source: _s, ...rest }) => rest)(CUSTODY)],
   ["another source", { ...CUSTODY, source: "browser" }],

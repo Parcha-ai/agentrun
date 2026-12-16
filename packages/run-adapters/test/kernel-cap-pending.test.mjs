@@ -124,6 +124,16 @@ test("a priced fal MCP job a lost claim left open comes back at its hold beside 
   near((await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION))).spentUsd(), 0.15, "a third claim reads it lowered");
 });
 
+test("a recovered receipt's turn takes only its first report below its hold, however many are written", async () => {
+  const { store, next } = await leftOpen(custody);
+  near(await next.amend("receipt-1", () => 0.15), 0.15, "lowered");
+  const writer = await store.open(cap.TOOL_SESSION);
+  await writer.append([{ kind: "runner.charge", data: { turn: 1, key: "receipt-1", usd: 0.05 } }]);
+  const records = await store.read(cap.TOOL_SESSION);
+  assert.deepEqual(adapters.reportedTurns(records).filter((row) => row.kind === RUNNER_RECORDS.turn).map((row) => row.data.usd), [0.15], "the first report");
+  near((await capOf(store, 1).tools(await store.open(cap.TOOL_SESSION))).spentUsd(), 0.15, "a later claim reads the first");
+});
+
 for (const [why, receipt] of [
   ["no source", (({ source: _s, ...rest }) => rest)(custody)],
   ["another source", { ...custody, source: "browser" }],

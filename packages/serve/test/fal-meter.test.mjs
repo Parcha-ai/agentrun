@@ -1888,6 +1888,14 @@ test("MCP, a claim change: the same fal request id answered in another run does 
   assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
 });
 
+test("MCP, a claim change: a job held at a tier above its listed rate is lowered at the rate it was charged, not the rate listed", async (t) => {
+  const ideogram = { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a poster", rendering_speed: "QUALITY", num_images: 2 } };
+  const next = await acrossClaims(t, { job: ideogram, submitted: () => submittedReply("job-1", ideogram.endpoint_id), answer: { ...completedEntry("job-1", 1), endpoint_id: ideogram.endpoint_id, billable_units: 1 } });
+  near(next.spent(), 0.18, "2 images at QUALITY's $0.09");
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.09, "1 image at the $0.09 it was charged, never the $0.03 listed");
+});
+
 test("MCP: a job settled by its own answer at exactly its hold keeps no receipt, so a later claim's other answer changes nothing", async (t) => {
   const first = await setup(t, { runId: "jobs", capUsd: 8, run: () => submittedReply("job-1"), ends: () => waitedReply({ ...completedEntry("job-1", 2), billable_units: 2 }) });
   await first.call("submit_job", NANO_JOB);
