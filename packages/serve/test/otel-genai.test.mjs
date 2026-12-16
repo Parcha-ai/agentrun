@@ -1959,3 +1959,49 @@ test("a request still open when the claim ends has its chat span ended interrupt
   assert.equal(chat.attributes["error.type"], "interrupted");
   assert.deepEqual(Object.keys(chat.attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], "no usage on a request that never answered");
 });
+
+test("text a tool call types into a page is on no span: a fill or type action's value (into a password field or a plain one), a typing tool's fields and a code-mode script's typing actions are each a length marker on gen_ai.tool.call.arguments; the selector, the action and every other argument are as given", async () => {
+  const typed = { password: `synthetic-${"pass"}-123`, name: "synthetic name 456", query: "synthetic query 789", form: "synthetic form 000", code: "synthetic code 111" };
+  const marker = (text) => `[typed text, ${text.length} chars]`;
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  const calls = [
+    ["run", { actions: [{ op: "click", id: "e1" }, { op: "fill", id: "e2", value: typed.name }, { op: "fill", id: "e3", value: typed.password }, { op: "click", id: "e4" }, { op: "wait", seconds: 2 }] }],
+    ["browser_type", { element: "Search box", ref: "e7", text: typed.query, submit: true }],
+    ["mcp__browser__fill_form", { fields: [{ name: "Password", type: "password", ref: "e9", value: typed.form }] }],
+    ["execute", { code: `await page.run({ actions: [{ op: "fill", id: "e5", value: "${typed.password}" }, { "action": 'type', "selector": "#q", "text": \`${typed.code}\` }, { op: "click", id: "e6" }] });` }],
+    ["write", { line: "keep this line", op: "append" }],
+  ];
+  calls.forEach(([name, args], n) => {
+    trace.event({ type: "tool_start", callId: `call-${n}`, name, args: JSON.stringify(args) });
+    trace.event({ type: "tool_end", callId: `call-${n}`, isError: false, result: "done" });
+  });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String)).join("\n");
+  for (const [field, text] of Object.entries(typed)) assert.ok(!values.includes(text), `${field}: the typed text is on no span`);
+  const argsOf = (n) => spans.find((span) => span.attributes["gen_ai.tool.call.id"] === `call-${n}`)?.attributes["gen_ai.tool.call.arguments"];
+  assert.deepEqual(JSON.parse(argsOf(0)), { actions: [{ op: "click", id: "e1" }, { op: "fill", id: "e2", value: marker(typed.name) }, { op: "fill", id: "e3", value: marker(typed.password) }, { op: "click", id: "e4" }, { op: "wait", seconds: 2 }] });
+  assert.deepEqual(JSON.parse(argsOf(1)), { element: "Search box", ref: "e7", text: marker(typed.query), submit: true });
+  assert.deepEqual(JSON.parse(argsOf(2)), { fields: [{ name: "Password", type: "password", ref: "e9", value: marker(typed.form) }] });
+  assert.equal(JSON.parse(argsOf(3)).code, `await page.run({ actions: [{ op: "fill", id: "e5", value: "${marker(typed.password)}" }, { "action": 'type', "selector": "#q", "text": \`${marker(typed.code)}\` }, { op: "click", id: "e6" }] });`);
+  assert.deepEqual(JSON.parse(argsOf(4)), { line: "keep this line", op: "append" }, "a call that types nothing is as given");
+});
+
+test("maskTypedText: an action named by op, action, kind, command or type, in any case and at any depth, and a tool named for typing past its server prefix; a script's typing action with bare or quoted keys; nothing else changes, and arguments that are no JSON keep their script masking", async () => {
+  const { capturedArguments, maskTypedText, typedTextMarker } = await import("../dist/otel/content.js");
+  const secret = `synthetic-${"secret"}-42`;
+  const m = typedTextMarker(secret);
+  assert.equal(m, `[typed text, ${secret.length} chars]`);
+  assert.deepEqual(maskTypedText("anything", { steps: [{ nested: { kind: "FILL", input: secret } }] }), { steps: [{ nested: { kind: "FILL", input: m } }] });
+  assert.deepEqual(maskTypedText("x", { command: "send_keys", keys: ["s", "e", "c"] }), { command: "send_keys", keys: typedTextMarker("sec") });
+  assert.deepEqual(maskTypedText("mcp__playwright__browser_fill_form", { fields: [{ name: "a", value: secret }] }), { fields: [{ name: "a", value: m }] });
+  assert.deepEqual(maskTypedText("click", { op: "click", value: "kept", text: "kept" }), { op: "click", value: "kept", text: "kept" });
+  assert.deepEqual(maskTypedText("search", { query: secret }), { query: secret }, "a tool that types nothing keeps its arguments");
+  assert.equal(maskTypedText("execute", `shop: "fill", value: "${secret}"`), `shop: "fill", value: "${secret}"`, "a key ending in an action word is no action key");
+  assert.equal(capturedArguments(`page.fill({op:'fill', value:'${secret}'})`, "execute"), `page.fill({op:'fill', value:'${m}'})`);
+  assert.equal(capturedArguments(JSON.stringify({ op: "fill", value: secret }), "run", (text) => text.replaceAll("chars", "c")), JSON.stringify({ op: "fill", value: `[typed text, ${secret.length} c]` }), "the run's redactor still runs on what is kept");
+});

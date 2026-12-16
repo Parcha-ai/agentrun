@@ -11,7 +11,8 @@
 //                 gen_ai.input.messages       each message the run's model was given in the claim (its input, a
 //                                             follow-up, a steer), as role `user`
 //                 gen_ai.output.messages      each message of the model's text in the claim, as role `assistant`
-//   execute_tool  gen_ai.tool.call.arguments  the call's arguments, as JSON
+//   execute_tool  gen_ai.tool.call.arguments  the call's arguments, as JSON, the text each typing action types into a
+//                                             page in place of its marker (maskTypedText)
 //                 gen_ai.tool.call.result     its result, for a call that succeeded (the conventions' rule)
 // A chat span carries none: a request's body is its harness's wire, which the runner's proxy passes on unread.
 //
@@ -115,6 +116,81 @@ export function capturedValue(text: string, redact: Redact = same): string {
   }
   if (cut) return CUT_MARK;
   return checked(cutBytes(JSON.stringify(cutDeep(value, redact, true))), redact);
+}
+
+/** The actions that type text into a page: a tool call's object naming one of these (its `op`, `action`, `kind`,
+ *  `command` or `type`) has typed text in its TYPED_TEXT_KEYS. */
+export const TYPING_OPS: ReadonlySet<string> = new Set(["fill", "type", "type_text", "insert_text", "press_text", "send_keys", "fill_form"]);
+/** Tools named for typing (`browser_type`, `mcp__browser__fill_form`, `fill`, the name after its last `__` and any
+ *  `browser_` prefix): their TYPED_TEXT_KEYS hold typed text, at the top and in each object of a list (a form's fields). */
+const TYPING_TOOLS: ReadonlySet<string> = new Set(["fill", "type", "type_text", "insert_text", "send_keys", "fill_form"]);
+const TYPED_TEXT_KEYS = ["value", "text", "keys", "input"] as const;
+const ACTION_KEYS = ["op", "action", "kind", "command", "type"] as const;
+const alternatives = (words: Iterable<string>) => [...words].sort().join("|");
+/** The same actions written inside a script string (a code-mode program): quoted or bare keys, `'`, `"` or a backtick. */
+const SCRIPT_TYPING = new RegExp(
+  `(?<head>(?<![\\w$])["']?(?:${alternatives(ACTION_KEYS)})["']?\\s*[:=]\\s*["'](?:${alternatives(TYPING_OPS)})["'][^{}\\[\\]]*?(?<![\\w$])["']?(?:${alternatives(TYPED_TEXT_KEYS)})["']?\\s*[:=]\\s*)(?<quote>["'\`])(?<text>(?:\\\\.|(?!\\k<quote>)[\\s\\S])*)\\k<quote>`,
+  "g",
+);
+
+/** What stands in for typed text on a span: a fixed marker and the text's length. */
+export function typedTextMarker(text: unknown): string {
+  return `[typed text, ${typeof text === "string" ? text.length : 0} chars]`;
+}
+
+type Node = Record<string, unknown>;
+const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && !Array.isArray(value);
+
+function maskFields(node: Node): void {
+  for (const key of TYPED_TEXT_KEYS) {
+    const value = node[key];
+    if (typeof value === "string") node[key] = typedTextMarker(value);
+    else if (Array.isArray(value)) node[key] = typedTextMarker(value.map(String).join(""));
+  }
+}
+
+function maskScript(text: string): string {
+  return text.replace(SCRIPT_TYPING, (...match) => {
+    const groups = match.at(-1) as { head: string; quote: string; text: string };
+    return `${groups.head}${groups.quote}${typedTextMarker(groups.text)}${groups.quote}`;
+  });
+}
+
+function maskNode(node: unknown): unknown {
+  if (typeof node === "string") return maskScript(node);
+  if (Array.isArray(node)) return node.map(maskNode);
+  if (!isNode(node)) return node;
+  const out: Node = Object.fromEntries(Object.entries(node).map(([key, value]) => [key, maskNode(value)]));
+  if (ACTION_KEYS.some((key) => typeof out[key] === "string" && TYPING_OPS.has((out[key] as string).toLowerCase()))) maskFields(out);
+  return out;
+}
+
+/** `value` (a tool call's arguments, read as JSON) with the text of every typing action in place of its marker: an
+ *  object naming a TYPING_OPS action, every field of a tool named for typing, and such an action inside a script string.
+ *  Text typed into a page (a password, a one-time code, an address) is data no secret list holds, so a span keeps where
+ *  the text went and drops what it was. Everything else is as given. */
+export function maskTypedText(tool: string | undefined, value: unknown): unknown {
+  const masked = maskNode(value);
+  const short = (tool ?? "").split("__").at(-1)!.toLowerCase().replace(/^browser_/, "");
+  if (TYPING_TOOLS.has(short) && isNode(masked)) {
+    maskFields(masked);
+    for (const item of Object.values(masked)) if (Array.isArray(item)) for (const entry of item) if (isNode(entry)) maskFields(entry);
+  }
+  return masked;
+}
+
+/** A tool call's arguments as gen_ai.tool.call.arguments holds them: capturedValue's, with the text it types into a
+ *  page masked first (maskTypedText) by its tool's name (`tool`). */
+export function capturedArguments(text: string, tool: string | undefined, redact: Redact = same): string {
+  const cut = text.length >= HELD_MAX;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return cutBytes(redacted(maskScript(text), redact, cut));
+  }
+  if (cut) return CUT_MARK;
+  return checked(cutBytes(JSON.stringify(cutDeep(maskTypedText(tool, value), redact, true))), redact);
 }
 
 /** `texts` (each redacted already) as the conventions' JSON of `shape`, at most CONTENT_MAX bytes: the newest of them
