@@ -49,7 +49,8 @@ async function falRun({ model = TURBO, route = "gateway", text = CLIP, input = {
   const pricing = `${route === "gateway" ? `${base}${FAL_PRICING_PATH}` : FAL_PRICING}?endpoint_id=${encodeURIComponent(model)}`;
   const output = model === FLUX ? { images: [] } : { audio: { url: "https://v3.fal.media/files/x/out.mp3", content_type: "audio/mpeg" } };
   const routes = {
-    [`GET ${pricing}`]: priceOf(model, rate, unit),
+    // `rate` null: fal's price never answers (a read made of it runs out its time).
+    [`GET ${pricing}`]: rate === null ? (init) => new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason))) : priceOf(model, rate, unit),
     [`POST ${submit}/${model}${step === undefined ? "" : `?media_step=${step}`}`]: json({ request_id: REQ }, 200, cost === undefined ? {} : { [FAL_COST_HEADER]: cost }),
     [`GET ${results}/status`]: json({ status: "COMPLETED" }),
     [`GET ${results}`]: json(resultStatus === 200 || resultStatus === 202 ? output : { detail: "the model failed" }, resultStatus, units(billed)),
@@ -164,6 +165,14 @@ test("an operator's flat $0.05 hold, 1,001 characters charged $0.10 on 2 quoted 
   assert.equal((await charges()).length, 1);
 });
 
+test("an operator's flat $0.05 with no quote read at the submit (the read timed out), billed 0.034: no runner amend, its keyed line kept and tools_usd 0", async () => {
+  const { paid, charges, store } = await falRun({ operator: 0.05, rate: null, cost: "0.05", billed: "0.034" });
+  near(paid.spentUsd(), 0.05, "the charge");
+  assert.equal((await charges()).length, 0, "no report");
+  const bill = await billOf(store);
+  assert.deepEqual([bill.keyed, bill.toolsUsd], [[0.05], 0], "the key's meter carries the one correction");
+});
+
 test("code mode: a parked job collected on its wake is lowered once to $0.0017", async () => {
   const { answer, paid, collect, charges } = await falRun({ step: createHash("sha256").update("run-1 1").digest("hex") });
   assert.equal(answer.pending, true, JSON.stringify(answer));
@@ -180,7 +189,7 @@ test("code mode: a receipt parked across the deploy, with no listed rate in it, 
   const { answer, store, collect } = await falRun({ step: createHash("sha256").update("run-1 1").digest("hex") });
   assert.equal(answer.pending, true, JSON.stringify(answer));
   // The rows as a submit that kept no listed rate wrote them: the same records, read back as stored, those fields left out.
-  const unlisted = (data) => JSON.parse(JSON.stringify(data, (field, value) => (field === "listedUsd" || field === "listedUnit" ? undefined : value)));
+  const unlisted = (data) => JSON.parse(JSON.stringify(data, (field, value) => (["listedUsd", "listedUnit", "quotedUnits"].includes(field) ? undefined : value)));
   const parked = memorySessionStore();
   await (await parked.open(TOOL_SESSION)).append((await store.read(TOOL_SESSION)).map((record) => ({ ...record, data: unlisted(record.data) })));
   const paid = await runCap({ sessions: parked, capUsd: () => 10, modelOf: () => undefined }).tools(await parked.open(TOOL_SESSION));
