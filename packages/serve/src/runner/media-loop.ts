@@ -13,6 +13,7 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
+import { hasActiveBalanceStop } from "../store/balance-stop.js";
 import { readUsageHead } from "../store/usage-snapshots.js";
 import { MediaWait } from "../media-tools.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
@@ -115,6 +116,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
     const read = tools.read;
     tools = { ...tools, read: async (tx, id) => {
       if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
+      if (await hasActiveBalanceStop(tx, id)) throw new MediaWait("pause_balance", "Waiting for funding.");
       return read(tx, id);
     } };
   }
@@ -193,12 +195,14 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
-        // A media run accepts no raise command. Back off across claims for
-        // the same unsubmitted job, resetting after a receipt or a new turn.
+        // Media accepts no raise command. Poll until room returns, cancellation
+        // or program end. A different wait or a new turn resets the delay.
         if (last?.type === "job" && !("request_id" in last.job)) {
           const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
             { budgetDelayMs?: number; turn_id?: string } | undefined;
-          if (wait?.budgetDelayMs && wait.turn_id === activeTurn) budgetDelayMs = Math.min(60_000, 2 * wait.budgetDelayMs);
+          if (wait?.budgetDelayMs && Number.isSafeInteger(wait.budgetDelayMs) && wait.turn_id === activeTurn) {
+            budgetDelayMs = Math.max(5_000, Math.min(60_000, 2 * wait.budgetDelayMs));
+          }
         }
         const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
           () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
