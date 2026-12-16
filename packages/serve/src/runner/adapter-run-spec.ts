@@ -97,7 +97,7 @@ import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
 import { archilClaim, archilWhereHeld, type ArchilClaimOptions, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { agentDiskOf, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
@@ -1250,7 +1250,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
     ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
     : undefined;
-  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { disk: archil.disk.id } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1695,7 +1695,7 @@ export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue
  *  session's viewer over through (the store, never files), and the run's own Workspace (`workspace`: in Mode 2 its folder
  *  on the run's disk), where a tool files what the run's read finds later. */
 export function buildToolHost(opts: {
-  readonly disk?: string;
+  readonly archilRun?: { agentId: string; disk: string | null };
   readonly root: string;
   readonly workspace: Workspace;
   readonly claim: Claim;
@@ -1742,7 +1742,12 @@ export function buildToolHost(opts: {
       falDelivery: run.falDelivery,
       falWorkspace: async () => {
         const workspace = await opts.store.runs.workspace(claim.runId);
-        return workspace === undefined ? undefined : JSON.stringify([workspace, opts.disk ?? root]);
+        // A separate run process has the workspace, while its parent owns the disk handle.
+        // Read the same launch or agent disk identity the runner used to open the folder.
+        const location = opts.archilRun
+          ? opts.archilRun.disk ?? (await agentDiskOf(opts.store, opts.archilRun.agentId))?.diskId
+          : root;
+        return workspace === undefined || !location ? undefined : JSON.stringify([workspace, location]);
       },
     } : {}),
     beforeResume: life.register.beforeResume,

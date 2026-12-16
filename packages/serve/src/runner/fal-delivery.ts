@@ -1,5 +1,6 @@
 // A tool call can finish before its file is ready. The host remembers only jobs it submitted.
 // Neither the original input nor a credential goes into a delivery entry.
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { bookedIn, type PaidBooking } from "../paid-calls.js";
 import type { FalAnswer, FalJobDeps } from "../fal-gateway.js";
@@ -95,13 +96,29 @@ export class FalDelivery {
     return answer;
   }
 
-  /** A single GET pass per pending job on a fresh claim. The runner releases its slot between attempts. */
-  async finish(paid: PaidBooking): Promise<number | undefined> {
+  /** An owner holding the computer already keeps this claim live. Parking it would lose the hold.
+   *  Check files during that wait, stopping on hand-back, a cut, or the original delivery deadline. */
+  async duringHold<T>(paid: PaidBooking, released: Promise<T>): Promise<T> {
+    const end = new AbortController();
+    const wait = released.finally(() => end.abort());
+    const signal = AbortSignal.any([this.host.signal, end.signal]);
+    while (this.outstanding && !signal.aborted) {
+      const wake = await this.finish(paid, true);
+      if (wake === undefined || signal.aborted) break;
+      await delay(Math.max(1, wake - this.host.now()), undefined, { signal }).catch(error => {
+        if (!signal.aborted) throw error;
+      });
+    }
+    return wait;
+  }
+
+  /** A single GET pass per pending job. Only a live computer hold prevents parking between attempts. */
+  async finish(paid: PaidBooking, holding = false): Promise<number | undefined> {
     const { epoch, now, signal } = this.host;
     for (const item of this.pending.values()) {
       if (signal.aborted) break;
       if (now() >= item.expires) await this.done(item, "delivery expired before the output was saved");
-      else if (item.epoch !== epoch) {
+      else if (holding || item.epoch !== epoch) {
         const tool = this.tool;
         if (!tool) await this.done(item, "delivery stopped because the tool is unavailable");
         else {
@@ -138,7 +155,9 @@ export class FalDelivery {
       await this.done(item, refused);
       return { ok: false, ...args, refused };
     }
-    const timeout = AbortSignal.timeout(Math.max(0, Math.min(once ? 30_000 : 600_000, item.expires - now())));
+    // Each status and result GET already has its own timeout. Downloads use web_save's
+    // file limit with the remaining delivery time as an outer bound.
+    const timeout = AbortSignal.timeout(Math.max(0, item.expires - now()));
     const stop = AbortSignal.any([signal, timeout, ...(deps.signal ? [deps.signal] : [])]);
     const checkDelivery = async () => {
       stop.throwIfAborted();

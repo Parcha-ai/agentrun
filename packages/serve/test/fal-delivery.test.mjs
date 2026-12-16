@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { heldIn } from "../dist/computer-held.js";
+import { entriesOf } from "../dist/computer-commands.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
@@ -27,6 +29,11 @@ async function job(t, ready, mode = "ok", child) {
   const dir = child?.dir ?? mkdtempSync(join(tmpdir(), "fal-delivery-"));
   const park = mode === "cancel" || mode === "steer";
   // A replacement process sees the crashed runner's lease as expired.
+  const slow = new AbortController();
+  if (mode === "slow") {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", ms => ms === 30_000 ? slow.signal : timeout(ms));
+  }
   const db = child
     ? { runners: [await openSqliteStore({ file: child.file, role: "runner", now: () => Date.now() + (child.resume ? 120_000 : 0) })] }
     : await stores({ runners: mode === "loss" ? 2 : 1, time: () => park ? 600_000 : Date.now() });
@@ -79,6 +86,7 @@ async function job(t, ready, mode = "ok", child) {
         if (later && mode === "race" && !explicit) {
           explicit = tool.execute({ model, request_id }, { callId: "explicit" }, { abortSignal: signal });
         }
+        if (mode === "transient" && !later && now > 600_000) return new Response(null, { status: 503 });
         if (later && mode === "missing") return new Response(null, { status: 404 });
         if (later && mode === "cancel-between" && url.endsWith("/status")) {
           await db.server.command("run-1", { kind: "cancel" });
@@ -98,6 +106,10 @@ async function job(t, ready, mode = "ok", child) {
         lookup: async () => ["93.184.216.34"],
         fetchImpl: async () => {
           if (child?.cut === "get") process.exit(71);
+          if (mode === "slow") {
+            now += 45_000;
+            slow.abort();
+          }
           downloads++;
           if (later && mode === "cancel-save") await db.server.command("run-1", { kind: "cancel" });
           return new Response(SAMPLES.mp4.bytes, { headers: { "content-type": "video/mp4" } });
@@ -107,6 +119,11 @@ async function job(t, ready, mode = "ok", child) {
     const tool = falTool(() => deps, [model], "gateway", prices, undefined, false, false, run.falDelivery);
     const call = async (_, context) => {
       const result = await tool.execute({ model, input: { prompt: "A cloud" } }, { callId: context.callId }, { abortSignal: context.signal });
+      if (mode === "owner") now = ready * 1000;
+      if (mode === "transient") {
+        now = ready * 1000;
+        await tool.execute({ model, request_id }, { callId: "collect" }, { abortSignal: context.signal });
+      }
       if (mode === "replay") {
         now = ready * 1000;
         for (const callId of ["collect", "replay"]) {
@@ -119,6 +136,7 @@ async function job(t, ready, mode = "ok", child) {
       ...base,
       modelKey: { fresh: async () => {} },
       release: async () => { live.delete(claim.epoch); },
+      ...(mode === "owner" ? { held: { minutes: 30 } } : {}),
       ...(mode === "held" ? { keptWords: () => "Kept computer" } : {}),
       session: { ...base.session, tools: [{ ...base.session.tools[0], call }] },
     };
@@ -146,6 +164,17 @@ async function job(t, ready, mode = "ok", child) {
     await release(db);
     rmSync(dir, { recursive: true, force: true });
   });
+  if (mode === "owner") {
+    const state = async () => heldIn(await entriesOf(db.server, "run-1", { context: BACKGROUND_CONTEXT, pollMs: 10, takeMs: 1000 }))?.state;
+    await until(async () => (await state()) === "waiting", "owner can start", 5000);
+    await db.server.command("run-1", { kind: "computer_start" });
+    await until(async () => (await state()) === "ended", "owner still holds computer", 5000);
+    try {
+      await until(() => downloads === 1, "file delivered before hand-back", 5000);
+    } finally {
+      await db.server.command("run-1", { kind: "computer_release" });
+    }
+  }
   if (mode === "loss") {
     await until(() => calls.some(c => c.epoch !== epochs[0]), "claim in poll", 15_000);
     await inFlight.promise;
@@ -226,6 +255,25 @@ if (process.env.FAL_TEST_CUT) {
     assert.equal(result.epochs.length, 1);
     assert.equal(result.downloads, 1);
     assert.equal(result.calls.filter(c => c.method === "GET" && !c.url.endsWith("/status")).length, 1);
+  });
+
+  test("a slow download has the remaining delivery time after the status GET", async (t) => {
+    const result = await job(t, 601, "slow");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.downloads, 1);
+  });
+
+  test("an owner still holding the computer receives the file before release", async (t) => {
+    const result = await job(t, 601, "owner");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.epochs.length, 1);
+  });
+
+  test("a temporary error on an explicit read leaves the job for a fresh claim", async (t) => {
+    const result = await job(t, 601, "transient");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.epochs.length, 2);
+    assert.equal(result.downloads, 1);
   });
 
   test("an explicit collection during a wake shares the read, save and charge", async (t) => {

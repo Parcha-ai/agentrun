@@ -953,13 +953,15 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   const now = deps.now ?? Date.now;
   const wait = deps.wait ?? ((ms: number, signal?: AbortSignal) => sleep(ms, undefined, signal ? { signal } : {}));
   const deadline = now() + (deps.deadlineMs ?? FAL_DEADLINE_MS);
+  // An explicit read can race a deferred read. A temporary error on either must leave the receipt open.
+  const retryReads = deps.deadlineMs === 0 || deps.checkDelivery !== undefined;
   const charged = usd === undefined ? "" : ` It is charged ${money(usd)}.`;
   for (let poll = 0; ; poll += 1) {
     let status: { status: number; text: string; over?: true };
     try {
       status = await ask(deps, key, "GET", `${at}/status`);
     } catch (error) {
-      return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+      return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
     }
     if (!known && status.status === 404) {
       // A gateway with no request routes: the job is read on its queue route (legacy), once.
@@ -968,7 +970,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       continue;
     }
     known = true;
-    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(status.status) ? { retryable: true } : {}), error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
+    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, ...(retryReads && temporaryRead(status.status) ? { retryable: true } : {}), error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
     let state = "";
     try {
       state = String((JSON.parse(status.text) as { status?: unknown }).status ?? "");
@@ -991,7 +993,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
     const charge = error instanceof AnswerCut && (error.status < 200 || error.status >= 300)
       ? failedResultCharge(billable_units) : charged;
-    return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
+    return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
@@ -999,7 +1001,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     const detail = answered.over ? `an answer ${overWords}` : detailOf(answered.text);
     return {
       ok: false, model, request_id: id, billable_units,
-      ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}),
+      ...(retryReads && temporaryRead(answered.status) ? { retryable: true } : {}),
       error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${detail}.${failedResultCharge(billable_units)}`, key),
     };
   }

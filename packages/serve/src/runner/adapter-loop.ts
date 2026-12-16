@@ -3522,6 +3522,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // No turn is sent after this one: a message from here on waits for the run's end (steer).
         turnsOver = true;
         if (parkOn !== undefined) return await parkOnAsk(harness, root, gate, parkOn);
+        const delivering = falDelivery.outstanding && data.state === "ended" && !lookingBack && !feedbackNow && !loopStop.snapshot.reason;
         // A person who holds the run's desktop or phone keeps it (#2134): the run's end, and its computer's release after
         // it, wait for the hand-back or the hold's idle bound, the Timeline saying why. A stop ends the run stopped at
         // once, and a lost claim or a closing runner leaves it for the next claim, as during the end-of-run step.
@@ -3529,7 +3530,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           // Until the run returns: a steer after the hand-back would start a turn its end then cuts, too.
           handingBack = true;
-          await computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const handBack = computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          if (delivering && spec.computer?.hold && spec.computer.hold.state() !== "agent") await falDelivery.duringHold(paidUnder, handBack);
+          else await handBack;
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -3541,7 +3544,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (heldNow) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           handingBack = true;
-          const waited = await heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const release = heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
+          const waited = delivering && heldNow.state() !== "released" ? await falDelivery.duringHold(paidUnder, release) : await release;
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
@@ -3551,7 +3555,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const failingStop = data.state === "failed" ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
         // The turn is complete. Leave its answer in place while this run collects outstanding files.
-        if (falDelivery.outstanding && data.state === "ended" && !lookingBack && !feedbackNow && !loopStop.snapshot.reason) {
+        if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
           const wakeAt = await falDelivery.finish(paidUnder);
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
