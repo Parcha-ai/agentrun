@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
-import { createHarnessRunner, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { createHarnessRunner, HOST_CALL_STOP_MS, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { foldSession, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
 import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -407,13 +407,13 @@ test("an interrupt as a never tool's outcome is still being written: the next tu
   const session = await adapter.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
   await session.send('pay');
   await until(() => held, 'the charge outcome in flight');
-  // The interrupt halts the drive; the harness gives a call in flight 5 s (harness.ts, `settled`), and the next turn
-  // opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
+  // The interrupt halts the drive; the harness gives a call in flight HOST_CALL_STOP_MS (harness.ts, `settled`), and the
+  // next turn opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
   // harness's last flush writes through the same drive's queue, behind the held outcome, so it cannot finish (and the
   // next drive cannot open) before the outcome lands. The serialized writer (serial.ts, K11 in serial.test.mjs) makes
   // that ordering the writer's, not the harness's habit; this test keeps the end-to-end property.
   const next = (async () => { await session.interrupt(); await session.send('and then?'); return session.turnEnd(); })();
-  await new Promise((resolve) => setTimeout(resolve, 6_000));
+  await new Promise((resolve) => setTimeout(resolve, HOST_CALL_STOP_MS + 1_000));
   release();
   await next;
   await session.close();
@@ -515,6 +515,14 @@ test("a turn a halt ended with a reason (the transcript mirror's) ends failed an
     assert.equal((await ending).status, 'interrupted', stop);
     if (stop === 'interrupt') await b.close();
   }
+});
+
+test("a stopped drive gives a call still running HOST_CALL_STOP_MS before its own teardown, as the other harnesses do", () => {
+  // Structural: the kernel holds a stop for a host call still running whatever this grace is (a call landing 8 s after
+  // an interrupt ends the turn at 8 s with a 5 s grace too), so only the drive's teardown (the CLI and the VM's
+  // processes) waits on it, and no run-level row can tell it from 5 s.
+  const source = readFileSync(new URL('../src/harness.ts', import.meta.url), 'utf8');
+  assert.match(source, /if \(calls\.size\) await settled\(\[\.\.\.calls\], ctx\.signal, HOST_CALL_STOP_MS\);/);
 });
 
 test("the adapter ends an aborted turn only through the kernel's abortedOutcome, and keeps no interrupted end of its own", () => {

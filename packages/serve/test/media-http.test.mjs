@@ -119,6 +119,7 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
   const inputs = [];
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     const { pathname, searchParams } = new URL(url);
@@ -154,6 +155,7 @@ test("a media program's jobs read as one call and one span each, with their char
   const costs = ["0.1", "0.125"];
   let made = 0;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     const { pathname } = new URL(url);
@@ -257,6 +259,9 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
     const asked = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
     t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+    // An unlisted model also looks for a default size and a ceiling on the job.
+    t.mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "no default in this fixture" }));
+    t.mock.method(FAL_LENGTH_RULES, "worstFor", async () => ({ why: "no bound in this fixture" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       const { pathname } = new URL(url);

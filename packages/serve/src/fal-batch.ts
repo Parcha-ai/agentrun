@@ -86,6 +86,7 @@ export const givingBackTwice = (booking: PaidBooking): PaidBooking => ({
 export type FalProjection = {
   reply(raw: Row): Row;
   localRejections: ReadonlySet<string>;
+  indices: number[];
 };
 
 export async function sendFalBatch(options: {
@@ -137,6 +138,7 @@ export async function sendFalBatch(options: {
     if (collide) for (const one of held) one.request = { ...one.request, index: one.item.index };
     return await options.send({ ...args, requests: held.map((one) => one.request) }, unknown, {
       reply: (raw) => batchReply(raw, held, items, shares, replies),
+      indices: held.map(({ item }) => item.index),
       // Match only the exact rows sharesOf built for omitted jobs, including their original indices.
       localRejections: new Set(shares.flatMap(share => "rejected" in share ? [JSON.stringify(share.rejected)] : [])),
     });

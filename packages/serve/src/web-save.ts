@@ -91,6 +91,11 @@ const MEDIA: readonly Kind[] = [
   // An ID3 tag, or an MPEG audio frame's sync: eleven set bits, then a layer that is not the reserved 00 (which is AAC's).
   { types: ["audio/mpeg"], test: (b) => ascii(b, 0, "ID3") || (b.length >= 2 && b[0] === 0xff && (b[1]! & 0xe0) === 0xe0 && (b[1]! & 0x06) !== 0) },
   { types: ["audio/ogg"], test: (b) => ascii(b, 0, "OggS") },
+  // FLAC: its stream marker, "fLaC", first.
+  { types: ["audio/flac"], test: (b) => ascii(b, 0, "fLaC") },
+  // AAC in ADTS frames: the same twelve-bit sync, layer 00, and a whole seven-byte header whose sampling rate is not one
+  // of the reserved three (13 to 15).
+  { types: ["audio/aac"], test: (b) => b.length >= 7 && b[0] === 0xff && (b[1]! & 0xf6) === 0xf0 && ((b[2]! >> 2) & 0x0f) < 13 },
   // ISO media: an ftyp box first. Its brand says audio (M4A, M4B) or not; either type may be declared or named.
   { types: ["video/mp4", "audio/mp4"], test: (b) => ascii(b, 4, "ftyp") && !(ascii(b, 8, "M4A ") || ascii(b, 8, "M4B ")) },
   { types: ["audio/mp4", "video/mp4"], test: (b) => ascii(b, 4, "ftyp") },
@@ -102,7 +107,9 @@ const MEDIA: readonly Kind[] = [
 /** Every type MEDIA checks: one of these declared must carry its signature. */
 const MEDIA_TYPES = new Set(MEDIA.flatMap((kind) => kind.types));
 /** Names hosts give some of those types besides the one file-types.ts serves. */
-const ALIASES: ReadonlyMap<string, string> = new Map([["image/jpg", "image/jpeg"], ["image/pjpeg", "image/jpeg"], ["audio/mp3", "audio/mpeg"], ["audio/x-wav", "audio/wav"], ["audio/wave", "audio/wav"], ["audio/vnd.wave", "audio/wav"], ["audio/x-m4a", "audio/mp4"], ["audio/m4a", "audio/mp4"]]);
+const ALIASES: ReadonlyMap<string, string> = new Map([["image/jpg", "image/jpeg"], ["image/pjpeg", "image/jpeg"], ["audio/mp3", "audio/mpeg"], ["audio/x-wav", "audio/wav"], ["audio/wave", "audio/wav"], ["audio/vnd.wave", "audio/wav"], ["audio/x-m4a", "audio/mp4"], ["audio/m4a", "audio/mp4"], ["audio/x-flac", "audio/flac"], ["audio/x-aac", "audio/aac"], ["audio/aacp", "audio/aac"],
+  // Opus is saved in Ogg alone: a host's audio/opus must be Ogg's bytes (OggS), never bare Opus packets.
+  ["audio/opus", "audio/ogg"]]);
 /** Declared types that say nothing about the bytes. */
 const UNTYPED = new Set(["", "application/octet-stream", "binary/octet-stream", "application/binary"]);
 /** Declared XML: saved as plain text alone (.txt), so no browser parses it as XML or XHTML. */
@@ -115,7 +122,7 @@ const startsPdf = (bytes: Uint8Array): boolean => ascii(bytes, 0, "%PDF-");
 /** Bytes that are text: no NUL anywhere in the whole file, and UTF-8 throughout (a BOM is UTF-8). */
 const isText = (bytes: Uint8Array): boolean => bytes.indexOf(0) === -1 && isUtf8(bytes);
 /** A Content-Type as its bare type, lower case, its parameters dropped and its aliases resolved. */
-const bare = (type: string | undefined): string => {
+export const bare = (type: string | undefined): string => {
   const plain = (type ?? "").split(";")[0]!.trim().toLowerCase();
   return ALIASES.get(plain) ?? plain;
 };
@@ -291,7 +298,7 @@ export const savedText = (answer: Saved | Unsaved): string => JSON.stringify(ans
 export function webSaveTool(work: () => Promise<Workspace> | Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> | Omit<PublicFetchOptions, "maxBytes" | "signal">, slots?: SaveSlots, robots?: Robots): ToolRegistration<TSchema, JsonValue> {
   return defineTool({
     name: WEB_SAVE_TOOL,
-    description: `Download one file from a public URL into this run's folder, where it stays (the run's Files show and play it): use it for a generated image, audio or video a service answered with a link that expires. path is where to save it, relative to the run's folder; a bare name (cat.png) goes under ${MEDIA_DIR}/. A path that already holds a file is refused, never overwritten. The file must be a type its bytes show: an image (png, jpeg, gif, webp), audio (mp3, wav, ogg, m4a), video (mp4, webm) or a 3D model (binary glTF, its bytes starting glTF: saved to a .glb, which the run's Files offer as a download), and the path must have an extension of that type (cat.png, mesh.glb, not cat or cat.bin); any other type (a page, a PDF, text) is saved only to a path whose extension names the type the host declares, except a PDF, which its bytes show (they start %PDF-): it saves to a .pdf whatever type other than an image, audio, video or 3D model the host gives it; and except text: a file the host sends with no type (application/octet-stream or none) saves to a .txt or a .csv, and one it declares XML saves to a .txt alone, each only when its bytes are UTF-8 text with no NUL. At most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB and ${SAVE_TIMEOUT_MS / 60_000} minutes. A private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, at every redirect too. Answers JSON: { ok: true, path, bytes, content_type, duration_s?, url } (url the final one, after redirects; duration_s an audio or video file's length in seconds, when its bytes give it: ${LENGTH_TYPES}), or { ok: false, url, refused } when it was refused, { ok: false, url, error } when it failed; nothing is left at the path when it does not save.`,
+    description: `Download one file from a public URL into this run's folder, where it stays (the run's Files show and play it): use it for a generated image, audio or video a service answered with a link that expires. path is where to save it, relative to the run's folder; a bare name (cat.png) goes under ${MEDIA_DIR}/. A path that already holds a file is refused, never overwritten. The file must be a type its bytes show: an image (png, jpeg, gif, webp), audio (mp3, wav, ogg, m4a, flac, aac), video (mp4, webm) or a 3D model (binary glTF, its bytes starting glTF: saved to a .glb, which the run's Files offer as a download), and the path must have an extension of that type (cat.png, mesh.glb, not cat or cat.bin); any other type (a page, a PDF, text) is saved only to a path whose extension names the type the host declares, except a PDF, which its bytes show (they start %PDF-): it saves to a .pdf whatever type other than an image, audio, video or 3D model the host gives it; and except text: a file the host sends with no type (application/octet-stream or none) saves to a .txt or a .csv, and one it declares XML saves to a .txt alone, each only when its bytes are UTF-8 text with no NUL. At most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB and ${SAVE_TIMEOUT_MS / 60_000} minutes. A private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, at every redirect too. Answers JSON: { ok: true, path, bytes, content_type, duration_s?, url } (url the final one, after redirects; duration_s an audio or video file's length in seconds, when its bytes give it: ${LENGTH_TYPES}), or { ok: false, url, refused } when it was refused, { ok: false, url, error } when it failed; nothing is left at the path when it does not save.`,
     parameters: {
       type: "object",
       additionalProperties: false,
