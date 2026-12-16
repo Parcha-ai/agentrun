@@ -14,7 +14,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { type Allowance, type TurnBudget, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
+import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -28,6 +28,8 @@ export interface RunCapOptions {
   readonly sessions: RunSessions;
   /** The run's cap, read before every check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
+  /** The admission ceiling during host-funded learning, otherwise the run cap. */
+  learningCeilingUsd?(capUsd: number): number;
   /** Read under the booking's admission queue, including on every retry. */
   turnBudget?(): Promise<TurnBudget>;
   /** The run's model requests' models, by id and route (BeforeRequestOptions.modelOf; its decisions' are the cap's own). */
@@ -181,6 +183,7 @@ export function runCap(options: RunCapOptions): RunCap {
   const makeRule = (turn?: TurnBudget) => beforeRequestOf({
     turn,
     capUsd: options.capUsd,
+    ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
@@ -257,7 +260,7 @@ export function runCap(options: RunCapOptions): RunCap {
     }
     const alone = await without({ ...request, inFlight });
     if (!(alone && "refuse" in alone)) return { ...refused, waits: true };
-    const capUsd = options.capUsd() ?? turn?.guardUsd;
+    const { capUsd } = admissionLimit(options, turn);
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
     // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it
