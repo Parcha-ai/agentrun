@@ -2023,10 +2023,13 @@ region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws
 Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
 `user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
 
-Placement is off by default. Without a rule, new disk rows and run pins keep their original format,
-the janitor skips unused disk cleanup, and deleting a run that names a disk also removes its agent's
-legacy learning files there. With placement enabled, deleting a run on a workspace disk removes only
-that run's folder. Keep placement configured on all servers and runners using the same store.
+Placement is off by default. With neither a rule nor a regional key, new disk rows and run pins keep their
+original format, the janitor skips unused disk cleanup, and deleting a run that names a disk also removes
+its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
+removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
+
+Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
+disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
 
 With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
 Existing disks stay in place. Older records without a region use the default region, with no migration.

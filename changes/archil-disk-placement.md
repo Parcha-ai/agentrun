@@ -10,6 +10,8 @@ When two regions race to create a disk with different IDs, Serve removes the unu
 retries any unconfirmed deletion. Matching IDs and disks bound to a workspace or named by a launch
 are protected from cleanup. If the owner row is missing, the janitor drops the cleanup record after
 seven days and keeps the disk. Serve logs an error if the owner names a disk when its deletion finishes.
-With placement enabled, panes on workspace disks keep the agent's learning. Deleting a run there
-removes only that run's folder. With placement unset, disk writes and run deletion keep their previous
-behavior and the janitor skips unused disk cleanup.
+Removing a placement rule leaves existing disks in their recorded regions. Keep each regional key
+available so Serve can reach those disks and the janitor can retry unused disk deletions.
+With placement or a regional key configured, deleting a run on a workspace disk removes only that
+run's folder. With neither configured, new disk writes and run deletion keep their previous behavior
+and the janitor skips unused disk cleanup.

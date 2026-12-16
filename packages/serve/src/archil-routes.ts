@@ -30,7 +30,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { type AgentDisk, agentDiskOf, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilPlacementEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
+import { type AgentDisk, agentDiskOf, agentDiskRow, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilPlacementEnabled, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
@@ -243,17 +243,20 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   }
 
   /** The disk row put back as the agent's, when it is still this removal's (marked removing, naming `diskId`). */
-  async function giveBack(agentId: string, disk: AgentDisk): Promise<void> {
-    const now = await agentDiskOf(store, agentId, disk.region, archilPlacementEnabled(env));
-    if (now?.diskId === disk.diskId && now.region === disk.region && now.removing) await storeAgentDisk(store, agentId, { ...disk, removing: undefined }, archilPlacementEnabled(env));
+  async function giveBack(agentId: string, disk: AgentDisk, defaultRegion: string): Promise<void> {
+    const now = await agentDiskRow(store, agentId, defaultRegion, archilRegionsEnabled(env));
+    if (now?.disk.diskId === disk.diskId && now.disk.region === disk.region && now.disk.removing) {
+      await storeAgentDisk(store, agentId, { ...now.disk, removing: undefined }, now.regional || archilPlacementEnabled(env));
+    }
   }
 
   async function removeAgentDiskNow(agent: RemovingAgent, signal?: AbortSignal): Promise<AgentArchilView & { removed: { disk_id: string } | null }> {
     const settings = await loadArchilSettings(store, env);
-    const disk = settings === undefined ? undefined : await agentDiskOf(store, agent.id, settings.region, archilPlacementEnabled(env));
-    if (settings === undefined || disk === undefined) return { ...(await agentView(agent.id)), removed: null };
+    const row = settings && await agentDiskRow(store, agent.id, settings.region, archilRegionsEnabled(env));
+    if (!settings || !row) return { ...(await agentView(agent.id)), removed: null };
+    const { disk } = row;
     if (!agent.archived && !agent.external) throw new ApiError("precondition_failed", `the agent ${agent.id} is not archived: archive it first (POST /v2/agents/${agent.id}/archive), then remove its disk`);
-    await storeAgentDisk(store, agent.id, { ...disk, removing: true }, archilPlacementEnabled(env));
+    await storeAgentDisk(store, agent.id, { ...disk, removing: true }, row.regional || archilPlacementEnabled(env));
     try {
       const live = await agent.liveOn(disk.diskId);
       if (live > 0) throw new ApiError("precondition_failed", `${live} live run${live === 1 ? " is" : "s are"} on the agent ${agent.id}'s disk ${disk.diskId}: stop ${live === 1 ? "it" : "them"} first`);
@@ -264,10 +267,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         throw new ApiError("upstream_failed", `Archil did not remove the agent's disk ${disk.diskId}: ${describe(error).split(account.control.key()).join("[the key]")}`);
       }
     } catch (error) {
-      await giveBack(agent.id, disk);
+      await giveBack(agent.id, disk, settings.region);
       throw error;
     }
-    await forgetAgentDisk(store, agent.id, disk.diskId, disk.region, archilPlacementEnabled(env));
+    await forgetAgentDisk(store, agent.id, disk.diskId, disk.region, archilRegionsEnabled(env), settings.region);
     return { ...(await agentView(agent.id)), removed: { disk_id: disk.diskId } };
   }
 
@@ -285,7 +288,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (settings === undefined) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps run folders on its own disk (Mode 1): a run names an Archil disk only in Archil mode (PUT /v2/workspace/archil).", fix: "Remove archil_disk." }]);
     // A caller supplies only an id. Resolve a managed disk within the caller's scope. An external
     // disk or one hidden from this caller is checked in the default account as before.
-    const managed = unseen || !archilPlacementEnabled(env) ? undefined : owner !== undefined ? await agentDiskOf(store, owner, settings.region, true)
+    const managed = unseen || !archilRegionsEnabled(env) ? undefined : owner !== undefined ? await agentDiskOf(store, owner, settings.region, true)
       : launch && await workspaceDiskOf(store, launch.workspace ?? null, settings.region, true);
     const region = managed?.diskId === diskId ? managed.region : undefined;
     let on: ArchilAccount["control"];
@@ -316,14 +319,20 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  is gone needs no more work. Archil off or a missing key gives 503. An upstream failure
    *  gives 424 so the next DELETE can finish the job. */
   async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
-    const placed = archilPlacementEnabled(env);
+    const regional = archilRegionsEnabled(env);
     const dir = agentDirName(agentId);
-    // Without placement, purge the run and legacy learning in their original order, each with its
+    // With a single account, purge the run and legacy learning in their original order, each with its
     // own account lookup and failure message. A refused cleanup can be retried on the next DELETE.
     async function remove(what: string, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
       const settings = await loadArchilSettings(store, env);
       if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
-      const account = await accountFor(settings, region ?? settings.region, `${what} can't be deleted`);
+      // An older launch or claim may have kept only the id. A 404 in the default account
+      // says nothing about a disk whose owner row names another region.
+      const owner = regional && !region ? (whose === "agent"
+        ? await agentDiskOf(store, agentId, settings.region, true)
+        : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, settings.region, true)) : undefined;
+      const target = region ?? (owner?.diskId === diskId ? owner.region : settings.region);
+      const account = await accountFor(settings, target, `${what} can't be deleted`);
       const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
       // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
       const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
@@ -339,8 +348,8 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       await on(`agents/${dir}/runs`).remove(runId, { recursive: true, force: true });
       // A caller can also name the workspace's disk explicitly. Its agent folders are user-visible,
       // including any files named like the learning folders on older launch disks.
-      if (placed && (whose === "workspace" || (whose === "launch" && await workspaceOfDisk(store, diskId) !== undefined))) return;
-      if (placed && whose === "launch") await removeLearningFolder(on(`agents/${dir}`));
+      if (regional && (whose === "workspace" || (whose === "launch" && await workspaceOfDisk(store, diskId) !== undefined))) return;
+      if (regional && whose === "launch") await removeLearningFolder(on(`agents/${dir}`));
       for (const [root, name] of [[`agents/${dir}`, "runs"], ["agents", dir]] as const) {
         try {
           await on(root).remove(name, { force: true });
@@ -351,7 +360,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         }
       }
     });
-    if (!placed && whose === "launch") {
+    if (!regional && whose === "launch") {
       await remove(`The agent ${agentId}'s learning folder on the Archil disk ${diskId}`, on => removeLearningFolder(on(`agents/${dir}`)));
     }
   }

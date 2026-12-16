@@ -154,6 +154,105 @@ test("an agent placement survives a new placement rule, a refused deletion and a
   assert.deepEqual([...new Set(fake.requests.map((request) => request.authorization))], [`Bearer ${API}`]);
 });
 
+test("after placement is turned off a live run blocks deletion without losing the agent disk's account", async t => {
+  const { store, control } = await setup(t);
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API };
+  const home = archilControlFetch({ region: env.AGENTRUN_ARCHIL_REGION, strict: true });
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? control : home).fetch(url, init);
+  const routes = createArchilRoutes({ store, env, sealKey: Buffer.alloc(32), control: { fetch } });
+  const key = "archil.agent.agent-a";
+  const record = agentA(CUSTOMER);
+  await store.settings.put(key, record);
+  let during;
+  const agent = { id: "agent-a", archived: true, external: false, liveOn: async () => {
+    during = await store.settings.get(key);
+    return 1;
+  } };
+  await assert.rejects(routes.removeAgentDisk(agent), error => error instanceof ApiError && error.status === 412);
+  assert.deepEqual(during, { ...record, removing: true });
+  assert.deepEqual(await store.settings.get(key), record);
+  const claim = await archilClaim({
+    settings: await loadArchilSettings(store, env), keys: store.sealedKeys, sealKey: undefined, env, control: { fetch },
+    signal: new AbortController().signal, run: { agentId: agent.id, store }, makeDisk: options => ({ id: options.disk }),
+  });
+  assert.equal(claim.region, REGION);
+  claim.release();
+  delete env.ARCHIL_API_KEY_AWS_US_EAST_1;
+  await assert.rejects(routes.removeAgentDisk({ ...agent, liveOn: async () => 0 }), error => error.status === 503);
+  assert.deepEqual(await store.settings.get(key), record, "a missing regional key must leave a retryable row");
+  env.ARCHIL_API_KEY_AWS_US_EAST_1 = API;
+  await routes.removeAgentDisk({ ...agent, liveOn: async () => 0 });
+  assert.deepEqual(home.requests, [], "a 404 in the default account cannot confirm the deletion");
+  assert.equal(control.disks.has(CUSTOMER), false);
+  assert.equal(await store.settings.get(key), undefined);
+});
+
+test("clearing pending after placement is turned off keeps the agent disk's region and scope", async t => {
+  const { store, control } = await setup(t);
+  const record = agentA(CUSTOMER);
+  await store.settings.put("archil.agent.agent-a", { ...record, pending: true });
+  await runDiskOf({ store, agentId: "agent-a", defaultRegion: "gcp-us-central1",
+    control: { region: REGION, key: () => API, fetch: control.fetch } });
+  assert.deepEqual(await store.settings.get("archil.agent.agent-a"), record);
+});
+
+test("a 404 for the removed disk cannot forget a same-id replacement in the default account", async t => {
+  const { store, control } = await setup(t, { disks: [] });
+  const key = "archil.agent.agent-a";
+  await store.settings.put(key, agentA(CUSTOMER));
+  const replacement = { diskId: CUSTOMER };
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    assert.equal(response.status, 404);
+    await store.settings.put(key, replacement);
+    return response;
+  };
+  const routes = createArchilRoutes({ store, env, sealKey: Buffer.alloc(32), control: { fetch } });
+  await routes.removeAgentDisk(agentOf("agent-a", { archived: true }));
+  assert.deepEqual(await store.settings.get(key), replacement);
+  assert.deepEqual(control.requests.map(r => [r.method, r.authorization]), [["DELETE", `Bearer ${API}`]]);
+});
+
+test("a replacement after the last agent disk read survives the old account's 404", async t => {
+  const { store, control } = await setup(t, { disks: [] });
+  const key = "archil.agent.agent-a";
+  await store.settings.put(key, agentA(CUSTOMER));
+  const replacement = { diskId: CUSTOMER, region: "gcp-us-central1", scope: { kind: "agent", id: "agent-a" } };
+  const settings = { ...store.settings, get: async name => {
+    const row = await store.settings.get(name);
+    if (name === key && row?.removing && control.requests.length) await store.settings.put(key, replacement);
+    return row;
+  } };
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API };
+  const routes = createArchilRoutes({ store: { ...store, settings }, env, sealKey: Buffer.alloc(32), control: { fetch: control.fetch } });
+  await routes.removeAgentDisk(agentOf("agent-a", { archived: true }));
+  assert.deepEqual(await store.settings.get(key), replacement);
+});
+
+test("with regional keys alone an archived agent keeps its disk after a 412 and new runs pin the saved region", async t => {
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API },
+    ["AGENTRUN_ARCHIL_PLACEMENT"]);
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true });
+  const east = archilControlFetch({ region: REGION, strict: true, disks: [{ id: CUSTOMER }] });
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init);
+  const { api, store } = await serve(t, { runner: false, archilControl: { fetch } });
+  assert.equal((await api("POST", "/agents", agent("agent-a"))).status, 201);
+  await store.settings.put("archil.agent.agent-a", agentA(CUSTOMER));
+  const start = await api("POST", "/agents/agent-a/runs", { input: { content: "Hi" } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  assert.equal((await api("POST", "/agents/agent-a/archive")).status, 200);
+  const refused = await api("DELETE", "/agents/agent-a/archil");
+  assert.equal(refused.status, 412, JSON.stringify(refused.body));
+  assert.deepEqual(await store.settings.get("archil.agent.agent-a"), agentA(CUSTOMER));
+  const run = start.body.run_id;
+  assert.deepEqual((await store.runs.launch(run)).body.archil_disk, { disk_id: CUSTOMER, kind: "agent", region: REGION });
+  await store.runs.update(await store.claim(run, "test", { leaseMs: 60_000 }), { state: "ended" });
+  assert.equal((await api("DELETE", "/agents/agent-a/archil")).status, 200);
+  assert.deepEqual(home.requests, []);
+  assert.equal(east.disks.has(CUSTOMER), false);
+});
+
 test("two agents get two disks, each made on its agent's first run and named for the server and the agent; no default token stands", async (t) => {
   const env = await setup(t);
   const a = await claimOf(env, { agentId: "agent-a" });

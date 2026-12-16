@@ -229,11 +229,12 @@ export interface ArchilDiskRecord<K extends DiskKind = DiskKind> {
   readonly pending?: true;
 }
 
-/** The settings key determines ownership. Older rows have neither scope nor region. Never apply the
- *  placement rule to an existing row, even if its first wait for availability was interrupted. */
-export async function storedDiskOf<K extends DiskKind>(
+/** The settings key determines ownership. Keep track of whether the row actually named a region.
+ *  Updating a flag must preserve that binding even after placement has been turned off, while
+ *  legacy rows still use the default region without writing it back. */
+export async function storedDiskRow<K extends DiskKind>(
   store: { settings: Pick<Settings, "get"> }, key: string, scope: ArchilDiskRecord<K>["scope"], defaultRegion?: string, placement = false,
-): Promise<(ArchilDiskRecord<K> & { readonly removing?: true }) | undefined> {
+) {
   const read = await store.settings.get(key);
   const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
   if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
@@ -241,7 +242,10 @@ export async function storedDiskOf<K extends DiskKind>(
   if (placement && saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
   const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
-  return { diskId: row.diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}) };
+  const disk: ArchilDiskRecord<K> & { readonly removing?: true } = {
+    diskId: row.diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}),
+  };
+  return { disk, regional: nonEmpty(row.region), value: read };
 }
 
 /** The disk agentrun made for an agent, stored on the agent (never its revision: a rollback moves no files). `removing`:
@@ -253,9 +257,13 @@ export interface AgentDisk extends ArchilDiskRecord<"agent"> {
 /** The settings key agent `agentId`'s disk is stored under. */
 export const agentDiskKey = (agentId: string): string => `${ARCHIL_SETTINGS_KEY}.agent.${agentId}`;
 
+export function agentDiskRow(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string, placement = false) {
+  return storedDiskRow(store, agentDiskKey(agentId), { kind: "agent", id: agentId }, defaultRegion, placement);
+}
+
 /** The disk stored on agent `agentId`, or undefined when it has none yet (made on its first run that uses it). */
-export function agentDiskOf(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string, placement = false): Promise<AgentDisk | undefined> {
-  return storedDiskOf(store, agentDiskKey(agentId), { kind: "agent", id: agentId }, defaultRegion, placement);
+export async function agentDiskOf(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string, placement = false): Promise<AgentDisk | undefined> {
+  return (await agentDiskRow(store, agentId, defaultRegion, placement))?.disk;
 }
 
 /** A pinned launch keeps its region. Only a new agent disk consults placement. An external disk
@@ -303,13 +311,13 @@ export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; run
   if (!owner || !scope || !nonEmpty(diskId) || !ARCHIL_DISK_ID.test(diskId) || !nonEmpty(region) ||
       key !== unusedDiskKey(region, diskId)) throw new Error("invalid unused disk record");
   if (await launchUsesDisk(store, diskId)) return undefined;
-  const current = await storedDiskOf(store, owner, scope, defaultRegion, true);
+  const current = await storedDiskRow(store, owner, scope, defaultRegion, true);
   if (!current) {
-    // storedDiskOf also returns undefined for an unreadable id. Keep that record for repair.
+    // An unreadable id also gives undefined. Keep that record for repair.
     if (await store.settings.get(owner) === undefined) return "missing" as const;
     throw new Error(`cannot confirm a different disk in ${owner}`);
   }
-  return current.diskId === diskId ? undefined : { diskId, region, owner };
+  return current.disk.diskId === diskId ? undefined : { diskId, region, owner };
 }
 
 /** Archil's delete and the settings read cannot be atomic. Flag an owner that now points at the
@@ -471,9 +479,16 @@ export const sharedLaunchDiskWords = (diskId: string): string =>
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses
  *  it makes a new one, and a disk stored since (a run's, after an earlier removal) is kept. */
-export async function forgetAgentDisk(store: { settings: Pick<Settings, "get" | "remove"> }, agentId: string, diskId: string, region?: string, placement = false): Promise<void> {
-  const stored = await agentDiskOf(store, agentId, region, placement);
-  if (stored?.diskId === diskId && (region === undefined || stored.region === region)) await store.settings.remove(agentDiskKey(agentId));
+export async function forgetAgentDisk(
+  store: { settings: Pick<Settings, "get" | "remove" | "removeIf"> }, agentId: string, diskId: string,
+  region?: string, regional = false, defaultRegion = region,
+): Promise<void> {
+  const row = await agentDiskRow(store, agentId, defaultRegion, regional);
+  if (row?.disk.diskId !== diskId || (region !== undefined && row.disk.region !== region)) return;
+  // A 404 confirms absence only in the queried account. A replacement, even with the
+  // same id, may have arrived between that answer, our last read and this removal.
+  if (regional) await store.settings.removeIf(agentDiskKey(agentId), row.value);
+  else await store.settings.remove(agentDiskKey(agentId));
 }
 
 /** The settings key of this server's id. */

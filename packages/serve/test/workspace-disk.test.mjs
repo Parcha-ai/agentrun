@@ -72,10 +72,13 @@ test("placement creates the workspace disk in its own account, and retries and f
   const first = await routes.ensureWorkspaceDisk("team-a", []);
   const diskId = first.workspace_disk.disk_id;
   assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
+  // The server can stop between publishing the disk and seeing it become available.
+  await store.settings.put("archil.workspace-disk.team-a", { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" }, pending: true });
   delete env.AGENTRUN_ARCHIL_PLACEMENT;
   const again = await routes.ensureWorkspaceDisk("team-a", []);
   assert.equal(again.made, false);
   assert.equal(again.workspace_disk.disk_id, diskId);
+  assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
   env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
   const region = await routes.checkLaunchDisk(diskId, { launch: { workspace: "team-a" } });
   assert.equal(region, REGION, "a named workspace disk pins its region for the claim and cleanup");

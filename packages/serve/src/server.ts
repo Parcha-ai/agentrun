@@ -315,7 +315,7 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskKey, agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { agentDiskKey, agentDiskRow, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2473,10 +2473,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      const placement = archilPlacementEnabled(process.env);
-      const own = await agentDiskOf(store, agentId, settings.region, placement);
-      if (own?.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${own.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
-      return own ? { diskId: own.diskId, kind: "agent", ...(placement ? { region: own.region } : {}) } : undefined;
+      const regional = archilRegionsEnabled(process.env);
+      const row = await agentDiskRow(store, agentId, settings.region, regional);
+      if (!row) return undefined;
+      const { disk } = row;
+      if (disk.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${disk.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
+      const pin = archilPlacementEnabled(process.env) || (regional && row.regional);
+      return { diskId: disk.diskId, kind: "agent", ...(pin ? { region: disk.region } : {}) };
     },
     workflowTitle,
     serverSecrets,

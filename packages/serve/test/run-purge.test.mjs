@@ -615,6 +615,37 @@ for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
   });
 }
 
+test("a default-account 404 cannot purge a run whose id-only pin names a regional agent disk", async t => {
+  const diskId = "dsk-a9e0d15c00000002", region = "aws-us-east-1";
+  const homeKey = "fake-home-account", eastKey = "fake-east-account";
+  withEnv(t, { ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+    ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true });
+  const east = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const disk = new FakeArchilDisk();
+  disk.id = diskId;
+  disk.gone = { region, words: "bucket unavailable" };
+  const accounts = [];
+  const { api, store } = await serve(t, { runner: false, archilControl: {
+    fetch: (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init),
+    makeDisk: options => { accounts.push(options.region); return disk; },
+  } });
+  const { run_id: run } = await startRun(api, "notes", "Hi");
+  await store.runs.update(await store.claim(run, "test", { leaseMs: 60_000 }), { state: "ended" });
+  await saveArchilSettings(store, { region: "gcp-us-central1", s3Url: "https://s3.default.example" });
+  await storeAgentDisk(store, "notes", { diskId, region }, true);
+  await keepRunDisk(store, run, diskId);
+  const refused = await api("DELETE", `/runs/${run}`);
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual(await store.settings.get(runDiskKey(run)), { diskId });
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  east.disks.delete(diskId);
+  assert.equal((await api("DELETE", `/runs/${run}`)).status, 204, "the disk's own account now confirms it is gone");
+  assert.deepEqual(accounts, [region, region]);
+  assert.deepEqual(home.requests, []);
+  assert.deepEqual(east.requests.map(r => [r.method, r.authorization]), Array(2).fill(["GET", `Bearer ${eastKey}`]));
+});
+
 test("a run on its agent's own Archil disk: its folder there is deleted, the disk, the agent's folder and its sibling's folder kept; while Archil refuses, 503 with the run not purged, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
   const own = "dsk-a9e0d15c00000001";
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: own, name: "its-agents-disk" }] });
