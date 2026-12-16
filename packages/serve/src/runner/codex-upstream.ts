@@ -88,6 +88,10 @@ export type UpstreamOptions = {
   /** The longest line read (MAX_LINE); smaller in tests. */
   readonly maxLine?: number;
   readonly log?: (line: string) => void;
+  /** Each message as app-server can read it: the Codex adapter's `wellFormed`. Text cut by UTF-16 index through an emoji
+   *  holds half a character, which JSON.stringify writes as a `\udXXX` escape; app-server refuses a line with one, drops
+   *  the whole message and says nothing, so a request sent that way is never answered. */
+  readonly wellFormed: <T>(value: T) => T;
 };
 
 type Client = {
@@ -137,7 +141,7 @@ export function startUpstream(opts: UpstreamOptions): Upstream {
 
   const write = (message: RpcMessage) => {
     if (ended || opts.input.destroyed || !opts.input.writable) return;
-    opts.input.write(`${JSON.stringify(message)}\n`);
+    opts.input.write(`${JSON.stringify(opts.wellFormed(message))}\n`);
   };
   const deliver = (client: Client, message: RpcMessage) => {
     if (client.open) client.handlers.message(message);
