@@ -19,6 +19,9 @@
 // the owner's Archil plan takes no network policy, with it open and a line saying so (archil.ts). Only the shell's
 // commands: the server's own execs on the folder (a checkout's fetch) keep theirs. TMPDIR is .agentrun/tmp in
 // the run's folder, and bash's full output goes to .agentrun/output/<id> there; the run's end sweeps both.
+// A run started with `github: "operator"` (`commandEnv`, runner/operator-github.ts) adds the run's GitHub token to each
+// command as it starts: bash's, the kernel's exec, a background process's, a computer's shell op. Never under a bash
+// policy, whose git has no transport (protocol.allow never): a stricter policy is never loosened.
 //
 // The computer's check: `check` is the mount check attach takes (attach.ts MountCheck), which the caller builds with
 // the claim's epoch bound in, so a read-back under another epoch is refused.
@@ -57,6 +60,7 @@ import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
+import type { CommandEnv } from "../runner/operator-github.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
@@ -421,7 +425,7 @@ export type RunHands = {
  *  (agentsShut). `mark`: the run's step marks (step-marks.ts), told the attach and the scratch folder's make.
  *  `agentless`: the run is a computer held with no agent (run-launch.ts hold.agent false), whatever its kind: no shell, and
  *  nothing of the run's (its scratch folder) made or swept in its folder. */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean }): Promise<RunHands> {
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -459,17 +463,21 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
   const prelude = policyPrelude(options.bashPolicy);
+  // Each command's own additions, asked as it starts (a run's GitHub token from its operator, runner/operator-github.ts):
+  // none under a bash policy, whose git has no transport at all (protocol.allow never), so a stricter policy stays strict.
+  const commandEnv = options.bashPolicy === undefined ? options.commandEnv : undefined;
+  const perCommand = commandEnv ? { commandEnv } : {};
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
   // What the run's tools write through: never under .agents/, and read there from the claim's skills (agentsShut).
   const tooled = agentsShut(attached, options.skills);
-  const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
+  const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...perCommand });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
   // The computer's own shell (a script's computer.shell and computer.processes) gets the policy's environment and prelude
   // too.
-  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude });
+  const own = await portsOf(computer, mounted !== undefined, options.replaced === true, { env: policyEnv(options.bashPolicy), prelude, ...perCommand });
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
     workspace: tooled,
@@ -478,7 +486,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     filed: options.mode === 2 ? (lazy ? agentsShut(lazy.following, options.skills) : tooled) : agentsShut(workspace, options.skills),
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
-    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
+    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
     kinds,
     groups,
@@ -644,7 +652,7 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const grep = grepOn(options.mode, options.noExec, options.agentless);
   const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors });
