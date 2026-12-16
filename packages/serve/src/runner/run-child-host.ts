@@ -973,7 +973,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= (async () => {
     const keys = await planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId);
     const browserRun = { runId: claim.runId, epoch: claim.epoch, server: await serverIdOf(store), startedAt: run.startedAt };
-    return planeBrowsersOn(keys, claimed, browserRun, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) });
+    return planeBrowsersOn(keys, claimed, browserRun, { store, redact: cut, signIn: (vendor) => handedSignIns.get(vendor) });
   })());
   const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.(), viewers.released];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
