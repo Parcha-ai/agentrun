@@ -119,6 +119,9 @@ for (const [scenario, childUsd, expected] of [
     if (redirected) assert.equal(lines.find((line) => line.charged_by === "other").usd, independent ? 0.4 : null);
     assert.equal(total.usd, expected);
     if (expected === null) {
+      const unmatched = lines.find((line) => line.charged_by === "other");
+      assert.deepEqual([unmatched.absorbed, unmatched.billable, unmatched.held_usd], ["cut_unpriced", false, 2]);
+      assert.equal(lines.find((line) => line.charged_by === "fal").billable, true);
       assert.equal(total.so_far_usd, 1.5);
       assert.equal(total.unpriced, 1);
     }
