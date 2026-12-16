@@ -4,6 +4,7 @@ import type { Revision } from "./agent-rows.js";
 import { ApiError, type InputIssue, invalid, sentence } from "./errors.js";
 import type { mcpCatalog } from "./mcp-catalog.js";
 import { carriedTools, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { inListingTurns } from "./mcp-listing-pool.js";
 import { pinFirst as pinFirstOf, type PinListing } from "./mcp-pin-first.js";
 import { boundTool } from "./mcp-probe.js";
 import type { NewRevision, Store } from "./store/index.js";
@@ -46,17 +47,21 @@ export function mcpRevisionPins(deps: PinDeps) {
       return all;
     };
     const refused: InputIssue[] = [];
-    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
+    // A few servers at a time (inListingTurns), so a save that grants many never takes more of its workspace's listing
+    // checks than that.
+    await inListingTurns([...new Set(granted.map((tool) => mcpServerOf(tool)!))], async (server) => {
       try {
-        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace);
+        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace, granted);
         if (listing) listings.set(server, listing);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         if (carry(server)) return;
+        // The workspace's other listings hold its checks: the save is one to send again (429, Retry-After), as it says.
+        if (error.code === "rate_limited") throw error;
         const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
         refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
       }
-    }));
+    }, workspace);
     if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
     const toolsCarried = (kept: McpPin[string], name: string) => carriedTools(kept, deps.metaOf(name, workspace)?.url);
     const bound = (server: string) => {
@@ -99,9 +104,10 @@ export function mcpRevisionPins(deps: PinDeps) {
     const workspace = (await deps.store.agents.workspace(agent)) ?? null;
     const pin = await pinFirstOf(revision, {
       saved: (server) => deps.metaOf(server, workspace) !== undefined,
-      pinListing: (server) => deps.pinListingOf(server, deps.stopping.signal, workspace),
+      pinListing: (server, grants) => deps.pinListingOf(server, deps.stopping.signal, workspace, grants),
       pinOnce: (id, made) => deps.store.agents.pinOnce(id, made),
       leaveOut: retypedBy(revision),
+      workspace,
     });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }

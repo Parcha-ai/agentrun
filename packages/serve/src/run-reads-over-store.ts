@@ -21,7 +21,7 @@ import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
 import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
-import { cutsAsText, entryAt, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -111,10 +111,13 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
   const cut = url.searchParams.get("cut");
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  if (res.destroyed) return;
   const rel = checkedPath(decodedPath(rawPath), "the run's own, not a file it wrote");
   const recording = rel.startsWith(`${RECORDINGS}/`) ? rel.slice(RECORDINGS.length + 1) : undefined;
   return unlessPurged(store, runId, deps, async () => {
+    if (res.destroyed) return;
     const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
+    if (res.destroyed) return;
     if (!workspace) throw new ApiError("not_found", "no such file");
     if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
     return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
@@ -157,8 +160,9 @@ export const WITHHELD_UNCOUNTED = "This run was handed secrets of its own, and i
  *  whole file. */
 async function cutRunFile(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, req: IncomingMessage, res: ServerResponse, deps: RunReadsDeps): Promise<void> {
   const unreadable = () => new ApiError("system_file_forbidden", "This file was created private by a tool in the run's box: this server cannot read it.", { details: { reason: "unreadable" } });
-  const entry = await entryAt(workspace, rel);
-  if (entry?.kind !== "file") throw new ApiError("not_found", "no such file");
+  const entry = await fileEntry(workspace, rel);
+  if (res.destroyed) return;
+  if (!entry) throw new ApiError("not_found", "no such file");
   if (entry.unreadable) throw unreadable();
   const type = typeOf(rel);
   if (!cutsAsText(type)) throw new ApiError("unsupported_media_type", `a cut read answers text, and this file is ${type}`);
@@ -168,6 +172,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
     if (isWorkspaceError(error) && (error.code === "NOT_FOUND" || error.code === "ESCAPE")) throw new ApiError("not_found", "no such file");
     throw error;
   });
+  if (res.destroyed) return;
   let text: string;
   try {
     // A byte order mark is kept as the character it is: the text is the file's bytes, as the census counted them.
@@ -197,13 +202,17 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const late = new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(unmade(lateRead)), timeMs);
   });
-  const made = underCut(() => deps.cutValues(store, runId), async (cut): Promise<{ withheld: string } | { text: string }> => {
+  // Once the reader leaves, let underCut settle on a closed result without another store read.
+  const readCut = async (): Promise<RunCut> => res.destroyed ? "unreadable" : deps.cutValues(store, runId);
+  const made = underCut(readCut, async (cut): Promise<{ withheld: string } | { text: string } | undefined> => {
+    if (res.destroyed) return;
     if (cut === "unreadable") return { withheld: WITHHELD_SIGN_IN };
     if (cut.censusDigest === undefined) return { text: await cutText(cut.values) };
     // The run's end erased what its caller handed it: where those sat in this file is its census's to say. Read here, the
     // one read that cuts by it; the cut names it by digest, so a census written since withholds this answer and the cut
     // read again after it (underCut) builds it anew.
     const census = await store.runs.launch(runId).then((row) => row.census, () => null);
+    if (res.destroyed) return;
     if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
     const held = censusCut(census, rel, bytes, text, deps.sealKey);
     if (held === "unreadable") return { withheld: WITHHELD_UNCOUNTED };
@@ -211,6 +220,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   });
   // Whichever settles first. A read refused at its deadline leaves underCut to finish on its own, its answer dropped.
   const shown = await Promise.race([made, late]).finally(() => clearTimeout(deadline));
+  if (res.destroyed || shown === undefined) return;
   if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld);
   const body = Buffer.from(shown.text);
   res.writeHead(200, {

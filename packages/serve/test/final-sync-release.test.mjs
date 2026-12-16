@@ -8,6 +8,7 @@ import * as durable from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { FINAL_SYNC_MS, finalSyncRelease, registerComputerRelease } from "../dist/runner/final-sync.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
+import { hostLifecycle } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 
@@ -115,8 +116,8 @@ test("a hung final sync does not hold the run's release: the hooks after it run,
   const lines = [];
   const ran = [];
   const one = computer(() => new Promise(() => {}));
-  const life = { beforeRelease: [] };
-  registerComputerRelease((hook) => void life.beforeRelease.push(hook), { finalSync: one.finalSync, settle: async () => void ran.push("settle") }, { ...told(lines), deadlineMs: 100 });
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: one.finalSync, settle: async () => void ran.push("settle") }, { ...told(lines), deadlineMs: 100 });
   const window = createReleaseWindow({ releaseBoundMs: 5_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
   const began = Date.now();
   await window.hooksFor(root.harness)();
@@ -129,29 +130,47 @@ test("a hung final sync does not hold the run's release: the hooks after it run,
 
 test("the final sync runs before the computer's time is booked, so the booking holds the sync's time", async () => {
   const order = [];
-  const hooks = [];
-  registerComputerRelease((hook) => void hooks.push(hook), { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, told([]));
-  for (const hook of hooks) await hook({ commit: async () => assert.fail("nothing to say") });
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, told([]));
+  for (const hook of life.beforeRelease) await hook({ commit: async () => assert.fail("nothing to say") });
   assert.deepEqual(order, ["sync", "settle"]);
 });
 
 test("parity: a computer with no synced folder registers what it did before the final sync moved, its booking alone, and one with nothing to book registers nothing", async () => {
   const booked = [];
-  const hooks = [];
+  const life = registered();
   const settle = async () => void booked.push("settle");
-  registerComputerRelease((hook) => void hooks.push(hook), { settle }, told([]));
-  assert.equal(hooks.length, 1, "the booking alone");
-  await hooks[0]({ commit: async () => assert.fail("nothing is written") });
+  registerComputerRelease(life.register, { settle }, told([]));
+  assert.deepEqual([life.beforeRelease.length, life.settle.length], [1, 1], "the booking alone, among the release's hooks and as the end's settle");
+  await life.beforeRelease[0]({ commit: async () => {} });
   assert.deepEqual(booked, ["settle"]);
-  const none = [];
-  registerComputerRelease((hook) => void none.push(hook), {}, told([]));
-  assert.deepEqual(none, [], "nothing at all");
+  const none = registered();
+  registerComputerRelease(none.register, {}, told([]));
+  assert.deepEqual([none.beforeRelease, none.settle], [[], []], "nothing at all");
 });
 
 test("every run with a synced folder registers its final sync and then its booking, a run that captures a moved project too: the guard on the folder's queue (synced-folder.ts finalGuarded), not a skip, keeps a hung final sync from holding the capture", async () => {
-  const hooks = [];
+  const life = registered();
   const order = [];
-  registerComputerRelease((hook) => void hooks.push(hook), { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, { ...told([]), capturesProject: true });
-  for (const hook of hooks) await hook({ commit: async () => {} });
+  registerComputerRelease(life.register, { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, told([]));
+  for (const hook of life.beforeRelease) await hook({ commit: async () => {} });
   assert.deepEqual(order, ["sync", "settle"]);
+});
+
+/** A spec's lifecycle as the loop makes it (adapter-loop.ts hostLifecycle), for registerComputerRelease to fill. */
+const registered = () => hostLifecycle();
+
+test("the release's phases: a park's runs the settle where it was registered, before a tool host registered after it; the end's stops the meters first and skips the settle; the settle after the capture books it", async (t) => {
+  const root = await runRoot(t);
+  const order = [];
+  const life = hostLifecycle();
+  life.register.settle({ ending: () => void order.push("ending"), settle: async () => void order.push("settle") });
+  life.register.beforeRelease(() => void order.push("host"));
+  const window = () => createReleaseWindow({ releaseBoundMs: 5_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  await window().hooksFor(root.harness)();
+  assert.deepEqual(order.splice(0), ["settle", "host"], "a park, a shutdown, a lost claim: in the order registered");
+  await window().hooksFor(root.harness, "end")();
+  assert.deepEqual(order.splice(0), ["ending", "host"], "the run's end: the meters stop, the settle is left for after the capture");
+  await window().hooksFor(root.harness, "settle")();
+  assert.deepEqual(order.splice(0), ["settle"], "after the capture: the settle alone");
 });

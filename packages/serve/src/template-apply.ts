@@ -1,3 +1,4 @@
+import { becameAgentic } from "./agent-edits.js";
 import type { AgentEntry } from "./agents-store.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { logLine } from "./print.js";
@@ -45,7 +46,6 @@ interface TemplateApplyDeps {
   prepareApply(template: Package, body: Json, options: { plan: false }): Promise<PreparedApply>;
   twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
-  becameAgentic(entry: AgentEntry, definition: Json): boolean;
   createAgentOf(body: Json, origin: TemplatePackage, options: { toolsUnnamed: boolean }): Promise<Saved>;
   reviseAgentOf(entry: AgentEntry, body: Json, options: { template: TemplatePackage; fromPackage: true; ifCurrent: string | null; toolsUnnamed: boolean }): Promise<Saved>;
   readonly triggers: Pick<Triggers, "sourceAsKept" | "update" | "remove" | "create" | "agentArchived">;
@@ -59,7 +59,7 @@ interface TemplateApplyDeps {
 
 /** One update queue per agent on this server, shared by suggestions and HTTP applies. */
 export function templateApply({
-  prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
+  prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
   told, log, onGitHubApp, installationPermissions, givenSecret, withSecretOf,
 }: TemplateApplyDeps) {
   /** A template package applied: its parameters and the owner's grants checked (422), then the secrets and required MCP

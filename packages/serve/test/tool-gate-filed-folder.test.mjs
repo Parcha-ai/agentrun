@@ -35,6 +35,14 @@ test("read, write and edit (path) are refused at or under a filed folder, in wor
   assert.equal(await verdictOf(gate, "write", { path: "./stripe/pages/a.json", content: "x" }), refusal("write", "./stripe/pages/a.json"));
 });
 
+test("grep reads recursively, so a search that includes a filed folder is refused too", async () => {
+  const gate = gateOn("pi");
+  for (const path of [undefined, ".", "", "Stripe", "stripe/pages", "stripe/pages/a.json"]) {
+    assert.match(await verdictOf(gate, "grep", { pattern: "x", path }), /stripe\/pages/, String(path));
+  }
+  assert.equal(await verdictOf(gate, "grep", { pattern: "x", path: "stripe/other" }), "allow");
+});
+
 test("claude-agent's Read, Write and Edit (file_path) are refused alike", async () => {
   const gate = gateOn("claude-agent");
   assert.equal(await verdictOf(gate, "Read", { file_path: "/workspace/stripe/pages/a.json" }), refusal("read", "/workspace/stripe/pages/a.json"));

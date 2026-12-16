@@ -9,7 +9,14 @@ import { agent, call, flowAgent, scratch, serve } from "./support.mjs";
 
 const requestId = "issues";
 const privateText = "synthetic-unpublished-instruction";
+const storedName = "synthetic-workspace-display-name";
 const good = { name: "Unit", instructions: "Answer.", tools: [] };
+
+function checkLogs(lines) {
+  const text = lines.join("\n");
+  assert.ok(!text.includes(privateText));
+  assert.ok(!text.includes(storedName), "stored name in server logs or warnings");
+}
 
 beforeEach((t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 1) });
@@ -19,7 +26,7 @@ beforeEach((t) => {
   t.mock.method(console, "warn", record);
   t.after(() => {
     process.off("warning", record);
-    assert.ok(!warnings.join("\n").includes(privateText));
+    checkLogs(warnings);
   });
 });
 
@@ -42,7 +49,7 @@ async function fixture(t, options = {}) {
     assert.ok(!JSON.stringify([reply.headers, reply.text]).includes(privateText));
     return reply;
   }
-  return { db, send, store: server.store };
+  return { db, send, store: server.store, lines };
 }
 
 function refusal(reply, status, code, message, extra = {}) {
@@ -155,6 +162,40 @@ test("wrapped and bare edits name the stored agent, even when its id differs", a
   }
 });
 
+test("only the agent's workspace gets its stored name in a definition repair", async (t) => {
+  const options = { apiOnly: true, workspaceTokens: ["default"] };
+  const seeded = await fixture(t, options);
+  const empty = await fixture(t, options);
+  // Check after both servers close so a failed assertion cannot skip either shutdown.
+  t.after(() => checkLogs([...seeded.lines, ...empty.lines]));
+  const owner = { "agentrun-workspace": "org:owner" };
+  const outside = { "agentrun-workspace": "org:other" };
+  const path = "/agents/sample";
+  const created = await seeded.send("POST", "/agents", agent("sample", { name: storedName }), owner);
+  assert.equal(created.status, 201, created.text);
+  assert.ok(created.headers.etag);
+
+  async function edit(server, headers) {
+    const reply = await server.send("PUT", path + "/definition", { definition: { ...good, name: 5 } }, headers);
+    assert.equal(reply.json.error.request_id, requestId);
+    assert.equal(reply.headers["agentrun-workspace"], headers["agentrun-workspace"]);
+    assert.ok(!JSON.stringify(reply.headers).includes(storedName), "stored name in response headers");
+    return reply;
+  }
+
+  // Ask as the owner first so a suggestion left over from that request would be visible.
+  invalid(await edit(seeded, owner), [badName(storedName)]);
+  const hidden = await edit(seeded, outside);
+  const missing = await edit(empty, outside);
+  refusal(missing, 404, "not_found", "no agent sample");
+  assert.equal(hidden.status, missing.status);
+  assert.equal(hidden.text, missing.text, "another workspace must see the exact missing-agent response");
+  assert.ok(!hidden.text.includes(storedName));
+
+  const after = await seeded.send("GET", path, undefined, owner);
+  assert.deepEqual([after.status, after.headers.etag, after.json.revisions], [200, created.headers.etag, 1]);
+});
+
 test("wrapped version follows the current revision for a no-op and the count after a restore", async (t) => {
   const { send } = await fixture(t);
   const first = await send("POST", "/agents", agent("edit"));
@@ -260,6 +301,40 @@ test("previewing a version does not read the clock or allocate a revision id", a
     assert.equal(now.mock.callCount(), 0);
   } finally {
     now.mock.restore();
+  }
+});
+
+test("a bare edit refused for its version also hears about its name, and both repairs pass together", async (t) => {
+  const { send } = await fixture(t);
+  let etag = (await send("POST", "/agents", agent("bare"))).headers.etag;
+  const put = (body) => send("PUT", "/agents/bare/definition", body, { "if-match": etag });
+  const version = (current, sent) => ({
+    field: "definition.version", reason: sent === undefined ? "missing" : "not_an_option",
+    message: `definition.version must be greater than the current one, ${current}`,
+    fix: `Send a version past ${current}, such as ${current + 1}.`, example: current + 1,
+  });
+  const name = (reason) => ({ field: "definition.name", reason, message: 'definition.name is not a non-empty string, e.g. "bare"', example: "bare" });
+  // Without a version, and with one the agent is already past: the fast path's refusal now carries the name's too.
+  for (const [sentName, reason, sentVersion] of [["", "too_short", undefined], [5, "wrong_type", undefined], [5, "wrong_type", 1]]) {
+    const current = (await send("GET", "/agents/bare")).json.revisions;
+    const body = { instructions: `Bare ${current}.`, tools: [], name: sentName, ...(sentVersion === undefined ? {} : { version: sentVersion }) };
+    const [v, n] = invalid(await put(body), [version(current, sentVersion), name(reason)]);
+    const replay = await put({ ...body, version: v.example, name: n.example });
+    assert.deepEqual([replay.status, replay.json.definition?.version], [200, current + 1], replay.text);
+    etag = replay.headers.etag;
+  }
+  // A rename is told in the same reply: the name cannot take another value here.
+  const current = (await send("GET", "/agents/bare")).json.revisions;
+  const [v] = invalid(await put({ instructions: "Renamed.", tools: [], name: "Renamed" }), [version(current), {
+    field: "definition.name", reason: "not_allowed",
+    message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name.",
+  }]);
+  const replay = await put({ instructions: "Renamed.", tools: [], version: v.example });
+  assert.deepEqual([replay.status, replay.json.definition?.version], [200, current + 1], replay.text);
+  etag = replay.headers.etag;
+  // A valid name, kept or left out, adds nothing to the version's refusal.
+  for (const kept of [{ name: "bare" }, {}]) {
+    invalid(await put({ instructions: "Kept.", tools: [], ...kept }), [version(current + 1)]);
   }
 });
 

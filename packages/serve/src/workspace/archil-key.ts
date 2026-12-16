@@ -1,17 +1,16 @@
-// The Archil account key, resolved one way for every reader: the Archil routes' test, the server's read-only view of a
-// run's folder (server-run-workspace.ts) and the claim with its per-run mount credential (archil-claim.ts). The server's
-// environment first: an ARCHIL_API_KEY variable, not empty, wins (source "env", the secrets plan's rule 4). Else the
-// sealed "archil.api_key" row, opened with the seal key (source "console"). A key that cannot be had is refused in words
-// naming what to save, never a value. The environment is passed in: process.env is never read here.
-import { ARCHIL_API_KEY_ROW } from "../archil-settings.js";
-import type { KeyEnv } from "../key-meta.js";
-import { envValue } from "../key-meta.js";
+// The default Archil account uses ARCHIL_API_KEY, then the sealed "archil.api_key" row.
+// Each additional account uses its own environment variable and the region's published endpoints.
+import { ARCHIL_API_KEY_ROW, type ArchilSettings, regionS3Url } from "../archil-settings.js";
+import { envValue, type KeyEnv } from "../key-meta.js";
 import { sealedAt, unsealColumn } from "../store/seal.js";
 import type { SealedKeys } from "../store/store.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
+import { type ArchilControlOptions, archilHasExec } from "./archil-mount-credential.js";
 
 /** The environment variable that sets the account key. */
 export const ARCHIL_API_KEY_ENV = "ARCHIL_API_KEY";
+
+export const archilKeyEnv = (region: string): string => `${ARCHIL_API_KEY_ENV}_${region.toUpperCase().replaceAll("-", "_")}`;
 
 export interface ArchilKeyOptions {
   /** The server's environment. */
@@ -37,4 +36,36 @@ export async function archilApiKey(options: ArchilKeyOptions): Promise<{ value: 
   } catch {
     throw new ArchilClaimRefused(`the saved ${ARCHIL_API_KEY_ROW} key does not open under this server's seal key (it was saved under another key, or for another row): save it again.`);
   }
+}
+
+export interface ArchilAccountOptions {
+  readonly defaults: ArchilSettings;
+  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get"> };
+  readonly env?: KeyEnv;
+  readonly sealKey: Buffer | undefined;
+  readonly control?: Pick<ArchilControlOptions, "baseUrl" | "fetch">;
+}
+
+/** One account for all operations on a disk. The key stays behind the control plane's callback. */
+export interface ArchilAccount extends ArchilSettings {
+  readonly control: Omit<ArchilControlOptions, "key"> & { readonly key: () => string };
+  readonly hasExec: boolean;
+}
+
+export async function archilAccount(region: string, options: ArchilAccountOptions): Promise<ArchilAccount> {
+  const { defaults, store, sealKey, env } = options;
+  const home = region === defaults.region;
+  const s3Url = home ? defaults.s3Url : regionS3Url(region);
+  if (s3Url === undefined) throw new ArchilClaimRefused(`Unknown Archil region ${region}.`);
+  let value: string;
+  if (home) {
+    value = (await archilApiKey({ env, keys: store.sealedKeys, sealKey })).value;
+  } else {
+    const name = archilKeyEnv(region);
+    const key = envValue(env ?? {}, name);
+    if (key === undefined) throw new ArchilClaimRefused(`Set ${name} for Archil region ${region}.`);
+    value = key.trim();
+  }
+  const control = { region, key: () => value, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
+  return { ...defaults, region, s3Url, control, hasExec: archilHasExec(region) };
 }

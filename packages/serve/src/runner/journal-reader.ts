@@ -85,6 +85,21 @@ export async function journalEntries(journal: JournalReads, context: Context): P
   return entries;
 }
 
+/** Whether the run's journal holds nothing yet: no entry in any conversation and no submission. At most one row is read
+ *  of each, stopping at the first found, so a long journal costs no more to tell than a short one. */
+export async function journalEmpty(journal: JournalReads, context: Context): Promise<boolean> {
+  for (let cursor: unknown = undefined; ; ) {
+    const page = await journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context);
+    for (const conversation of page.items) {
+      const { items } = await journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, 1, undefined, context);
+      if (items.length > 0) return false;
+    }
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  return (await journal.scanSubmissions({ order: "ascending" } as never, 1, undefined, context)).items.length === 0;
+}
+
 /** A page of the newest-first read (newestRootEntryOf). */
 const TAIL_PAGE = 50;
 

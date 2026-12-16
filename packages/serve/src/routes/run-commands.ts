@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
@@ -7,11 +8,11 @@ import { DEFAULT_HARNESS } from "../harness.js";
 import type { createIdempotency } from "../idempotency.js";
 import { SAID_MAX } from "../learning.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import type { LaunchSealed, Store } from "../store/index.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { type Json, unknownFields } from "../validate.js";
+import { ID, type Json, unknownFields } from "../validate.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
@@ -36,6 +37,7 @@ interface RunCommandDeps<Handed> {
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
+  purgeInTurn(agentId: string, id: string): Promise<void>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -48,7 +50,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
-  triggers, targets, runWrite, cutHeld, beforeSubmit,
+  triggers, targets, runWrite, cutHeld, beforeSubmit, purgeInTurn,
 }: RunCommandDeps<Handed>) {
   async function stop(res: ServerResponse, id: string) {
     const run = await needRun(id);
@@ -80,6 +82,29 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const run = await needRun(id);
     await archiveRun(store, run.id, operation === "archiveRun");
     return send(res, 200, await readView(req, run.id));
+  }
+
+  function empty(res: ServerResponse) {
+    res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
+    return void res.end();
+  }
+
+  async function deleteRun(res: ServerResponse, id: string) {
+    // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
+    // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
+    // its learning rows' delete, again).
+    const row = ID.test(id) ? await store.runs.get(id) : undefined;
+    if (!row) throw new ApiError("not_found", `no run ${id}`);
+    // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
+    // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
+    await purgeInTurn(row.agentId, id);
+    return empty(res);
+  }
+
+  async function cancelRun(res: ServerResponse, id: string) {
+    const run = await needRun(id);
+    const requested = await cancel(store, run);
+    return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
   }
 
   async function sendMessage(req: IncomingMessage, res: ServerResponse, id: string) {
@@ -188,10 +213,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
     const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
-    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeURIComponent(second!), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
-    res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-    return void res.end();
+    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
+    return empty(res);
   }
 
-  return { stop, pauseOrResume, archive, sendMessage, answerApproval };
+  return { stop, pauseOrResume, archive, deleteRun, cancelRun, sendMessage, answerApproval };
 }

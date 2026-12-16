@@ -1776,6 +1776,7 @@ export type Features = {
   tool_quota_check?: boolean;
   operator_system?: boolean;
   media_program?: boolean;
+  inline_media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -6882,7 +6883,8 @@ export type GetRunUsageResponse = {
     basis: "reported" | "estimate" | "unpriced";
     attempt: number | null;
     billable: boolean;
-    absorbed?: "create_race";
+    absorbed?: "create_race" | "cut_unpriced";
+    held_usd?: number | null;
     on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;

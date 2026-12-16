@@ -106,6 +106,8 @@ export type RunWhere = { readonly ref: { readonly id: string }; readonly root: s
 
 /** What a tool's binding gets from the run's process. */
 export type ToolHost = {
+  falDelivery?: import("./runner/fal-delivery.js").FalDelivery;
+  falWorkspace?: () => Promise<string | undefined>;
   where: RunWhere;
   /** The run's environment: the server's, without the server's token. */
   env: NodeJS.ProcessEnv;
@@ -297,7 +299,7 @@ const emailTool = (name: string): ToolEntry => ({
 
 /** web_fetch, bound under `name`. */
 const webFetchEntry = (name: string): ToolEntry => ({
-  summary: `The built-in web fetch (web_fetch): one public web page from a public host, a part at a time. Its engine: Parallel's extract where the server holds a Parallel key (the default), falling back to the guarded direct fetch, saying why, when Parallel answers no page; else Firecrawl's keyless fetch (each URL sent to Firecrawl, never a private or local one), the guarded direct fetch when Firecrawl answers no page or its free limit is spent; or the guarded direct fetch alone where it is picked. Each part by offset and max_chars, the page fetched once a run: { ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error? }; html_chars, the page's whole length, when its HTML was cut at ${HTML_READ_CHARS.toLocaleString("en-US")} characters before it was read, so its text is only the start of the page; cut_bytes, the bytes read, when the direct fetch read only the first ${PAGE_MAX_BYTES / (1024 * 1024)} MiB of a longer page, so its text is only the start of the page; converted: "text" when the text is plain text, its conversion to markdown having run out of time; a private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, never sent to Parallel.`,
+  summary: `The built-in web fetch (web_fetch): one public web page from a public host, a part at a time. Its engine: Parallel's extract where the server holds a Parallel key (the default), falling back to the guarded direct fetch, saying why, when Parallel answers no page; else Firecrawl's keyless fetch (each URL sent to Firecrawl, never a private or local one), the guarded direct fetch when Firecrawl answers no page or its free limit is spent; or the guarded direct fetch alone where it is picked. Each part by offset and max_chars, the page fetched once a run: { ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, cut_reset?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error? }; html_chars, the page's whole length, when its HTML was cut at ${HTML_READ_CHARS.toLocaleString("en-US")} characters before it was read, so its text is only the start of the page; cut_bytes, the bytes read, when the direct fetch read only the first ${PAGE_MAX_BYTES / (1024 * 1024)} MiB of a longer page, so its text is only the start of the page; cut_reset when the direct fetch's host reset the connection before closing it, so the page may end early; converted: "text" when the text is plain text, its conversion to markdown having run out of time; a private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, never sent to Parallel.`,
   needs: [],
   nodes: true,
   bind: async (host) => {

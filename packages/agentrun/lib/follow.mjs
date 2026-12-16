@@ -211,12 +211,19 @@ function settle(client, run, id) {
   const go = `then \`agentrun runs wait ${id}\``;
   const why = run.status === "paused" ? `is paused: resume it with \`agentrun runs resume ${id}\``
     : run.pending?.kind === "question" ? `asked a question: answer it with \`agentrun runs message ${id} --content TEXT\``
-    : run.pending?.kind === "budget" ? `is paused at its spend cap: raise it with \`agentrun runs raise-cap ${id} --max-cost-usd ${Number.isFinite(run.pending.suggested_cap_usd) ? run.pending.suggested_cap_usd : "N"}\``
+    : run.pending?.kind === "budget" ? capWords(id, run.pending)
     : run.pending?.kind === "stopped" ? `was stopped by a person: send it a message with \`agentrun runs message ${id} --content TEXT\``
     : run.pending?.kind ? `waits on a person (${run.pending.kind})`
     : `ended its turn: send it a message with \`agentrun runs message ${id} --content TEXT\``;
   client.io.stderr.write(`Run ${id} ${why}, ${go}.\n`);
   return EXIT.person;
+}
+
+/** What `runs wait` says of a run paused at its spend cap: what it spent of which cap, and the raise-cap command with the
+ *  suggested cap when the server names one. */
+function capWords(id, pending) {
+  const { spent, suggested, command } = capPause(id, pending);
+  return `is paused at its spend cap${spent ? ` (${spent})` : ""}: raise it with \`${command}\`${suggested === undefined ? "" : " (the suggested cap)"}`;
 }
 
 /** A person's message row: a `user_message`, never a grade's words (an id ending `:feedback`), which no turn took. */
@@ -300,6 +307,9 @@ async function waitFor(client, runId, timeoutMs, turn, failed) {
   const pace = paced();
   let after = turn?.mark?.after ?? 0;
   let last;
+  // A pause for funds said (fundsPaused): the wait stays with the run, which resumes by itself once the workspace is
+  // funded, and reads the run again only when its timeline changes.
+  let funds = false;
   const late = async () => {
     // One read, bounded, past the wait's end: not held for the pace, which could hold it past its bound.
     const run = await getJson(client, `/runs/${id}`, reached, Date.now() + LAST_READ_MS);
@@ -319,14 +329,23 @@ async function waitFor(client, runId, timeoutMs, turn, failed) {
     if (got.code !== undefined) return failed(got.code);
     const page = got.value;
     after = page.next_after;
+    if (funds && !PERSON.has(page.status)) {
+      funds = false;
+      client.io.stderr.write(`Run ${runId} resumed.\n`);
+    }
     const ended = (status) => (TERMINAL.has(status) && page.final) || PERSON.has(status);
-    if (ours(page, ended(page.status)) && ended(page.status)) {
+    const mine = ours(page, ended(page.status));
+    if (mine && ended(page.status) && !(funds && page.unchanged)) {
       const run = await getJson(client, `/runs/${id}`, reached, deadline, pace);
       if (run.late) return late();
       if (run.code !== undefined) return failed(run.code);
       last = run.value;
-      // A message can reopen the run between the two reads: then it is waited for again.
-      if (ended(run.value.status)) return settle(client, run.value, runId);
+      // A message can reopen the run between the two reads: then it is waited for again. A pause for funds is waited
+      // through: said once, then the timeline read on until the run resumes.
+      if (fundsPaused(run.value)) {
+        if (!funds) client.io.stderr.write(`${fundsPauseLines(runId, run.value.pending).join("\n")}\n`);
+        funds = true;
+      } else if (ended(run.value.status)) return settle(client, run.value, runId);
     }
     // Nothing new (unchanged, or a page with no rows: a queued run's timeline answers at once, its long poll not held
     // yet): its poll_after_ms before the next read, so a wait does not read as fast as the server answers.
@@ -378,6 +397,58 @@ const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,
 /** Dollars to four places; `upper_bound` (a request counted at the most it could have cost) reads "at most". */
 const money = (usd, upperBound) => `${upperBound === true ? "at most " : ""}$${usd.toFixed(4)}`;
 
+/** A link for a person to open, from the server's answer: an http or https URL of printable characters on one line;
+ *  undefined for anything else, which is never printed. */
+export const linkOf = (value) =>
+  typeof value === "string" && /^[\x21-\x7e]{1,2048}$/.test(value) && URL.canParse(value) && /^https?:$/.test(new URL(value).protocol) ? value : undefined;
+/** A short text of the server's (a next step's description) made safe to print on one line; undefined when there is none. */
+const wordsOf = (value) => (typeof value === "string" ? printable(value).slice(0, 200).replace(/\.$/, "") || undefined : undefined);
+const isUsd = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+/** Dollars as a cap reads: to the cent, or to four places when that is what it holds ($0.05, $0.0512, $2.00). */
+export const dollars = (usd) => `$${usd.toFixed(4).replace(/0{1,2}$/, "")}`;
+
+/** Whether `run` is paused because its workspace is out of credits (hosted's pending kind balance): a pause that ends by
+ *  itself once the workspace is funded, so a wait stays with it. The open-source server has no such pause. */
+export const fundsPaused = (run) => run?.status === "input_required" && run.pending?.kind === "balance";
+
+/** The lines that say a run paused for funds: the banner, where to add them (the pending's next_action URL, with its
+ *  description) and that the run resumes by itself once the workspace is funded. */
+export function fundsPauseLines(runId, pending) {
+  const url = linkOf(pending?.next_action?.url) ?? linkOf(pending?.top_up_url) ?? linkOf(pending?.console_url);
+  const about = wordsOf(pending?.next_action?.description);
+  return [
+    "Workspace out of credits — run paused.",
+    url ? `  Add funds: ${url}${about ? ` (${about})` : ""}` : "  Add funds to the workspace in its console.",
+    `  Run ${runId} resumes automatically once the workspace is funded; still attached, waiting for it.`,
+  ];
+}
+
+/** A pause at the run's spend cap (pending kind budget) as words: `spent` ("$0.05 spent of its $0.05 cap", or the cap
+ *  alone, or undefined), the `suggested` cap when the server names one, the raise-cap `command` and the run's
+ *  `console` page. Words only: nothing here raises a cap. */
+export function capPause(runId, pending) {
+  const cap = isUsd(pending?.cap_usd) ? pending.cap_usd : undefined;
+  const spent = cap === undefined ? undefined : isUsd(pending.spent_usd) ? `${dollars(pending.spent_usd)} spent of its ${dollars(cap)} cap` : `its cap of ${dollars(cap)}`;
+  const suggested = isUsd(pending?.suggested_cap_usd) && pending.suggested_cap_usd > 0 ? pending.suggested_cap_usd : undefined;
+  return { spent, suggested, command: `agentrun runs raise-cap ${runId} --max-cost-usd ${suggested ?? "N"}`, console: linkOf(pending?.console_url) };
+}
+
+/** The line said after a refusal for funds (a 402 insufficient_credits, `details.reason` balance_exhausted or
+ *  insufficient_credits), from its error: where to add funds (its next_action URL, else its top_up_url, else
+ *  `consoleUrl`) and `then`, what to do after. Undefined for any other refusal, a balance held by other runs going on
+ *  (`details.reason` held_by_other_runs, or `details.held_elsewhere`, which frees by itself) among them. */
+export function fundsLine(error, consoleUrl, then = "then run the command again") {
+  const reason = error?.details?.reason;
+  if (!(error?.code === "insufficient_credits" || reason === "balance_exhausted" || reason === "insufficient_credits")) return undefined;
+  if (reason === "held_by_other_runs" || error.details?.held_elsewhere === true) return undefined;
+  if (error.status !== undefined && error.status !== 402) return undefined;
+  const next = error.next_action ?? error.details?.next_action;
+  const url = linkOf(next?.url) ?? linkOf(error.top_up_url) ?? linkOf(error.details?.top_up_url);
+  const about = url ? wordsOf(next?.description) : undefined;
+  const where = url ? `at ${url}${about ? ` (${about})` : ""}` : linkOf(consoleUrl) ? `in the console at ${consoleUrl}` : "to the workspace";
+  return `The workspace is out of credits: add funds ${where}, ${then}.`;
+}
+
 /** A timeline row as one line for a person: its time (UTC, to the second), the subagent that wrote it when one did, its
  *  kind, and what it says. A tool call names its tool and input, a tool result its tool, `ok` or `failed`, and output, a
  *  usage row its dollars when priced ("at most" when that is an upper bound); any other row its summary, else its text. */
@@ -424,19 +495,57 @@ function forPerson(stdout) {
   };
 }
 
+/** How long `--follow` waits for its read of a run that came to wait on a person, to say why. */
+const PAUSE_READ_MS = 10_000;
+
+/** `--follow`'s words, on stderr, for a run that pauses where a person can end it: `(status, before)` with each page's
+ *  status and the one before it. A run that comes to input_required is read once (GET /runs/{id}; the timeline's pages
+ *  name no pending): paused for funds, it says where to add them and that the run resumes by itself; at its spend cap,
+ *  what it spent of which cap and the raise-cap command. Once the run leaves the pause, it says the run resumed. A read
+ *  that fails says nothing: the stream goes on as before. A reconnect's first page, its status unchanged, reads nothing. */
+function pauseNotes(client, path) {
+  const runPath = path.split("?")[0].replace(/\/timeline$/, "");
+  const runId = decodeURIComponent(runPath.split("/").at(-1));
+  let paused;
+  return async (status, before) => {
+    if (paused && status !== "input_required") {
+      paused = undefined;
+      client.io.stderr.write(`Run ${runId} resumed.\n`);
+    }
+    if (status !== "input_required" || before === "input_required") return;
+    let run;
+    try {
+      const response = await client.fetch(runPath, { signal: AbortSignal.timeout(PAUSE_READ_MS) });
+      run = response.ok ? jsonOf(Buffer.from(await response.arrayBuffer()).toString("utf8"))?.value : undefined;
+    } catch {
+      return;
+    }
+    if (fundsPaused(run)) {
+      paused = "balance";
+      client.io.stderr.write(`${fundsPauseLines(runId, run.pending).join("\n")}\n`);
+    } else if (run?.status === "input_required" && run.pending?.kind === "budget") {
+      paused = "budget";
+      const { spent, suggested, command, console } = capPause(runId, run.pending);
+      client.io.stderr.write(`Run ${runId} is paused at its spend cap${spent ? `: ${spent}` : ""}. Raise it with \`${command}\`${suggested === undefined ? "" : " (the suggested cap)"}${console ? `, or in the console at ${console}` : ""}; it goes on from where it stopped.\n`);
+    }
+  };
+}
+
 /** `runs timeline RUN_ID --follow`: the route's event stream, each `rows` event's page as one line of JSON on stdout, as
  *  the server sent it (its rows, its drops, `reset` when the rows held are to go first). A dropped connection, or the
  *  server's `end` with `reason: reconnect`, or a stream silent past three keepalives, reconnects with `Last-Event-ID`, so
  *  no change comes twice; tries that get no event back off (the server's `retry` the least wait) and give up after a few
  *  in a row, exit 3. It ends with the server's `end` with `reason: terminal`, which comes right after the first page with
  *  `final: true`: exit 0 when the run completed, 1 when it failed or was cancelled. A run that waits on a person keeps
- *  the stream open, as the server does. `path` is the route with its query (`after` is where it starts), and `headers`
+ *  the stream open, as the server does; one paused for funds or at its spend cap is said on stderr as the pause starts,
+ *  and its resume once it goes on (pauseNotes). `path` is the route with its query (`after` is where it starts), and `headers`
  *  the command's (its `--last-event-id` wins over `after`, as the route says). On a terminal it prints for a person
  *  instead: each row as one line (`rowLine`) when it comes and again when its line changes, and the run's status when it
  *  changes and on the final page. */
 export async function followTimeline(client, path, headers = {}) {
   const { "Last-Event-ID": from, ...rest } = headers;
   const show = client.io.stdout.isTTY === true ? forPerson(client.io.stdout) : (page) => client.io.stdout.write(`${JSON.stringify(page)}\n`);
+  const pauses = pauseNotes(client, path);
   let reached = false;
   let last = from;
   let retryMs = 0;
@@ -469,6 +578,7 @@ export async function followTimeline(client, path, headers = {}) {
         if (event === "rows") {
           const page = json.value;
           show(page);
+          await pauses(page.status, status);
           status = page.status;
           progress = true;
         }

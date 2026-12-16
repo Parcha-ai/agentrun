@@ -45,7 +45,7 @@ import { deleteDisk, getDisk, listOneDisk } from "./workspace/archil-disks.js";
 import { archilWorkspace, spillFolderOf } from "./workspace/archil.js";
 import { agentDirName } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
-import { ARCHIL_API_KEY_ENV, archilApiKey } from "./workspace/archil-key.js";
+import { ARCHIL_API_KEY_ENV, archilAccount, archilApiKey } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
 import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, ensureWorkspaceDisk, WORKSPACE_FOLDERS, WorkspaceDiskRefused, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import type { Workspace } from "./workspace/workspace.js";
@@ -185,17 +185,17 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   async function test(signal?: AbortSignal): Promise<ArchilTest> {
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) return { ok: false, why: OFF };
-    let key: string;
+    let account;
     try {
-      key = (await archilApiKey({ env, keys: store.sealedKeys, sealKey })).value;
+      account = await archilAccount(settings.region, { defaults: settings, store, env, sealKey, control: options.control });
     } catch (error) {
       if (error instanceof ArchilClaimRefused) return { ok: false, why: error.message };
       return { ok: false, why: `This server's Archil key can't be read: ${describe(error)}` };
     }
-    const scrub = (text: string): string => text.split(key).join("[the key]");
+    const scrub = (text: string): string => text.split(account.control.key()).join("[the key]");
     try {
       if (signal?.aborted) return { ok: false, why: "The test of Archil was cancelled." };
-      const count = await listOneDisk(control(settings, key), signal ? { signal } : {});
+      const count = await listOneDisk(account.control, signal ? { signal } : {});
       return { ok: true, detail: `Archil's ${settings.region} control plane listed the account's disks (${count} so far)` };
     } catch (error) {
       const status = statusOf(error);
