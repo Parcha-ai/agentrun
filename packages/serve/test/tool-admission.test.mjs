@@ -6,7 +6,8 @@ import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call, cases, read, request, response, scenario } from "./tool-admission-support.mjs";
 
-const tools = () => import("../dist/tool-admission.js");
+import { admitTool, cancelTool, deliverToolOutcomes } from "../dist/tool-admission.js";
+import { toolHost } from "../dist/tool-host.js";
 const amounts = ({ rated_cost_micros, rated_cash_micros, covered_provider_micros, provider_ceiling_micros, reserved_provider_micros }) =>
   ({ rated_cost_micros, rated_cash_micros, covered_provider_micros, provider_ceiling_micros, reserved_provider_micros });
 
@@ -42,7 +43,6 @@ async function setup(t, name = "equality") {
 for (const name of ["equality", "refused", "cash_and_budget_zero", "both_short_cash_tighter", "batch", "batch_short",
   "contention", "unknown", "rounding"]) {
   test(`the host assesses once, including after restart: ${name}`, async (t) => {
-    const { admitTool } = await tools();
     const { options, send, input, sent, assessed, restart } = await setup(t, name);
     const first = await admitTool(options, input, send);
     const expected = response(name);
@@ -65,7 +65,6 @@ for (const name of ["equality", "refused", "cash_and_budget_zero", "both_short_c
 }
 
 test("two sibling calls compete for the last 20000 with one compare-and-register each", async (t) => {
-  const { admitTool } = await tools();
   const { options, send, sent, input, file, clock } = await setup(t, "contention");
   const other = await storeOn(t, { file, clock, role: "runner" });
   let room = 20000;
@@ -94,7 +93,6 @@ test("two sibling calls compete for the last 20000 with one compare-and-register
 
 for (const change of ["room", "source", "expiry", "stop", "turn", "gap", "guard", "cap"]) {
   test(`final claim proves unsent and releases both ledgers on changed ${change}`, async (t) => {
-    const { admitTool } = await tools();
     const { options, cut, clock, send, sent } = await setup(t);
     const assess = options.host.assessTool;
     options.host.assessTool = async (c) => {
@@ -126,7 +124,6 @@ for (const change of ["room", "source", "expiry", "stop", "turn", "gap", "guard"
 
 for (const registered of [true, false]) {
   test(`lost assessment reuses identical bytes and registers once, original registered = ${registered}`, async (t) => {
-    const { admitTool } = await tools();
     const { options, send, sent, restart } = await setup(t);
     let original, entry, writes = 0, requests = 0;
     options.host.assessTool = async (c) => {
@@ -154,7 +151,6 @@ for (const registered of [true, false]) {
   });
 
   test(`unsent after a lost assessment never registers, original registered = ${registered}`, async (t) => {
-    const { admitTool, cancelTool, deliverToolOutcomes } = await tools();
     const { options, send, sent, restart } = await setup(t);
     let original, active = false, requests = 0, retired = 0;
     options.host.assessTool = async (c) => {
@@ -186,7 +182,6 @@ for (const registered of [true, false]) {
 }
 
 test("changed fingerprint is a hard host conflict without a retry", async () => {
-  const { toolHost } = await import("../dist/tool-host.js");
   const secret = "whsec_" + Buffer.alloc(32, 2).toString("base64");
   const registered = request("assessment");
   let requests = 0;
@@ -203,7 +198,6 @@ test("changed fingerprint is a hard host conflict without a retry", async () => 
 });
 
 test("unknown prices still respect independent stops and stale quotes never reach the host", async (t) => {
-  const { admitTool } = await tools();
   const { options, input, cut, clock, send, sent, assessed } = await setup(t, "unknown");
   cut.stopped = true;
   await assert.rejects(admitTool(options, input, send), /inactive/);
@@ -214,7 +208,6 @@ test("unknown prices still respect independent stops and stale quotes never reac
 });
 
 test("a committed balance pause between assessment and claim stops a free or unknown call", async (t) => {
-  const { admitTool } = await tools();
   const { store, options, input, send, sent } = await setup(t, "unknown");
   const assess = options.host.assessTool;
   options.host.assessTool = async (c) => {
@@ -228,7 +221,6 @@ test("a committed balance pause between assessment and claim stops a free or unk
 });
 
 test("a budget tie uses fit with a ceiling below the price, an unread source cannot pause", async (t) => {
-  const { admitTool } = await tools();
   const { options, sent, send, cut } = await setup(t);
   cut.capRemainingMicros = 100000;
   for (const [coverage_status, decision] of [["fit", "pause_budget"], ["unavailable", "retry"]]) {
@@ -239,14 +231,12 @@ test("a budget tie uses fit with a ceiling below the price, an unread source can
 });
 
 test("reject a partial estimate until a trusted carrier supports it", async (t) => {
-  const { admitTool } = await tools();
   const { options, input, send, sent } = await setup(t, "estimate");
   await assert.rejects(admitTool(options, input, send), /invalid tool assessment/);
   assert.equal(sent.length, 0);
 });
 
 test("expired host evidence cannot establish an empty balance", async (t) => {
-  const { admitTool } = await tools();
   const { options, input, send, sent } = await setup(t, "cash_and_budget_zero");
   options.host.assessTool = async (c) => ({ ...assessment("cash_and_budget_zero", c), valid_until: "2026-01-01T00:00:00Z" });
   assert.equal((await admitTool(options, input, send)).decision.decision, "retry");
@@ -254,7 +244,6 @@ test("expired host evidence cannot establish an empty balance", async (t) => {
 });
 
 test("an uncertain submit retains exposure and retries only the outcome until its exact acknowledgment", async (t) => {
-  const { admitTool, deliverToolOutcomes } = await tools();
   const { options, restart, send, sent, assessed } = await setup(t);
   await assert.rejects(admitTool(options, call, async (c) => {
     await send(c);
@@ -279,7 +268,6 @@ test("an uncertain submit retains exposure and retries only the outcome until it
 });
 
 test("ordered batch fails closed on mismatched host attribution or incomplete ledger writes", async (t) => {
-  const { admitTool } = await tools();
   const { options, input, send, sent } = await setup(t, "batch");
   const assess = options.host.assessTool;
   options.host.assessTool = async (c) => {
@@ -313,7 +301,6 @@ for (const [name, price, before, after, covered] of [
   ["maximum at 120001 cash", 60000, 0, 120000, 0],
 ]) {
   test(`use the incremental rating once for both ledgers: ${name}`, async (t) => {
-    const { admitTool } = await tools();
     const { options, send, sent, cut } = await setup(t);
     cut.capRemainingMicros = after - before;
     const input = { ...call, route: "direct", provider_micros: price, unit_price_micros: price, quantity: "1" };
@@ -332,7 +319,6 @@ for (const [name, price, before, after, covered] of [
 }
 
 test("fractional units bind the rounded-up quote and settle the smaller actual once", async (t) => {
-  const { admitTool } = await tools();
   const { options, send, sent } = await setup(t);
   const input = { ...call, route: "direct", unit: "1000 tokens", quantity: "87.086", unit_price_micros: 21400, provider_micros: 1863641 };
   const sessions = memorySessionStore();
@@ -352,7 +338,6 @@ test("fractional units bind the rounded-up quote and settle the smaller actual o
 });
 
 test("a trusted hook signs the canonical candidate and never follows a redirect", async () => {
-  const { toolHost } = await import("../dist/tool-host.js");
   const { verify } = await import("../dist/standard-webhooks.js");
   const secret = "whsec_" + Buffer.alloc(32, 1).toString("base64");
   const candidate = request("assessment");
@@ -374,6 +359,10 @@ test("a trusted hook signs the canonical candidate and never follows a redirect"
   const large = toolHost(hook, async () => new Response("a".repeat(2 ** 20 + 1)));
   await assert.rejects(large.assessTool(candidate, signal), /too large/);
   const retired = ids => toolHost(hook, async () => Response.json({ decision_id: candidate.decision_id, retired: true, replayed: true, ...ids }));
+  const combined = { coverage_status: "retired", call_id: candidate.call_id };
+  assert.equal((await retired(combined).assessTool(candidate, signal)).coverage_status, "retired");
+  await assert.rejects(retired({ ...combined, call_id: "other" }).assessTool(candidate, signal), /invalid/);
+  await assert.rejects(retired({ ...combined, retired: undefined, call_id: "other" }).assessTool(candidate, signal), /invalid/);
   const batch = { ...request("batch"), decision_id: candidate.decision_id };
   const call_ids = batch.items.map(i => i.call_id);
   assert.equal((await retired({ call_id: candidate.call_id }).assessTool(candidate, signal)).coverage_status, "retired");
@@ -382,7 +371,6 @@ test("a trusted hook signs the canonical candidate and never follows a redirect"
 });
 
 test("stale evidence is acknowledged before re-quote under the same call and new decision", async (t) => {
-  const { admitTool, deliverToolOutcomes } = await tools();
   const { options, send, sent, assessed, restart } = await setup(t);
   options.roomRevision = () => 46;
   const first = await admitTool(options, call, send);
@@ -403,7 +391,6 @@ test("stale evidence is acknowledged before re-quote under the same call and new
 });
 
 test("a gateway acceptance with missing cost keeps the handle and coverage obligation on replay", async (t) => {
-  const { admitTool } = await tools();
   const { options, send, sent, restart, reclaim } = await setup(t);
   await admitTool(options, call, async (c, booking) => {
     await send(c);
@@ -425,7 +412,6 @@ test("a gateway acceptance with missing cost keeps the handle and coverage oblig
 });
 
 test("a priced zero is distinct from an unknown price, even with zero budget", async (t) => {
-  const { admitTool } = await tools();
   const { options, cut, send, sent } = await setup(t);
   cut.capRemainingMicros = 0;
   options.host.assessTool = async (c) => ({
@@ -439,7 +425,6 @@ test("a priced zero is distinct from an unknown price, even with zero budget", a
 });
 
 test("one micro beyond the floored ceiling cannot send", async (t) => {
-  const { admitTool } = await tools();
   const { options, send, sent } = await setup(t);
   options.host.assessTool = async (c) => ({
     ...assessment("refused", c), provider_ceiling_micros: 60000, rated_cash_micros: 120002, rated_cost_micros: 120002,
@@ -450,7 +435,6 @@ test("one micro beyond the floored ceiling cannot send", async (t) => {
 });
 
 test("a stale registration recovered after restart is retired before a new generation", async (t) => {
-  const { admitTool } = await tools();
   const { options, sent, send, restart } = await setup(t);
   let entry;
   options.host.assessTool = async (c) => {
@@ -469,7 +453,6 @@ test("a stale registration recovered after restart is retired before a new gener
 });
 
 for (const reversed of [false, true]) test(`only the original sends in an overlap, reversed registration = ${reversed}`, async (t) => {
-  const { admitTool } = await tools();
   const { options, sent, send, restart, cut } = await setup(t);
   cut.validUntil = "2026-01-01T00:00:05Z";
   const registered = Promise.withResolvers();
@@ -498,7 +481,6 @@ for (const reversed of [false, true]) test(`only the original sends in an overla
 });
 
 test("a delayed cancel names its original decision even when the next quote is identical", async (t) => {
-  const { cancelTool } = await tools();
   const { journal } = await scenario(t);
   const first = await journal.begin(call, read);
   await cancelTool(journal, first.candidate);
@@ -511,7 +493,6 @@ test("a delayed cancel names its original decision even when the next quote is i
 });
 
 test("lost replies cannot extend source validity to the longer host lease", async (t) => {
-  const { admitTool } = await tools();
   const { options, input, send, sent, cut, clock, restart } = await setup(t, "cash_and_budget_zero");
   cut.validUntil = new Date(clock.now + 5000).toISOString();
   let entry;
@@ -530,7 +511,6 @@ test("lost replies cannot extend source validity to the longer host lease", asyn
 
 for (const status of ["fit", "positive_shortfall", "empty"]) {
   test("a decided refusal needs a fresh generation after funding changes: " + status, async t => {
-    const { admitTool } = await tools();
     const { options, send, sent, cut } = await setup(t);
     cut.capRemainingMicros = 100000;
     options.host.assessTool = async c => ({ ...assessment("refused", c), coverage_status: status });
@@ -546,7 +526,6 @@ for (const status of ["fit", "positive_shortfall", "empty"]) {
 }
 
 test("recovery uses the new fence after a lost reply and a reclaim", async t => {
-  const { admitTool } = await tools();
   const { options, send, sent, reclaim } = await setup(t);
   await options.journal.begin(call, read);
   const input = { ...call, claim_epoch: await reclaim() };
@@ -556,7 +535,6 @@ test("recovery uses the new fence after a lost reply and a reclaim", async t => 
 });
 
 test("a fenced final claim retires a ready decision even after losing the lease", async t => {
-  const { admitTool } = await tools();
   const { options, sent, send, store } = await setup(t);
   const take = options.paid.admit;
   options.paid.admit = async request => {
@@ -570,7 +548,6 @@ test("a fenced final claim retires a ready decision even after losing the lease"
 });
 
 test("a crash after decide cannot strand a ready exposure", async t => {
-  const { admitTool } = await tools();
   const { options, send, sent, restart } = await setup(t);
   const { candidate } = await options.journal.begin(call, read);
   await options.journal.decide(candidate, { ...response("equality"), decision_id: candidate.decision_id });
@@ -581,7 +558,6 @@ test("a crash after decide cannot strand a ready exposure", async t => {
 });
 
 test("a retired host replay cancels locally and permits a new decision after ack", async t => {
-  const { admitTool } = await tools();
   const { options, send, sent } = await setup(t);
   options.host.assessTool = async c => ({ decision_id: c.decision_id, coverage_status: "retired", replayed: true });
   assert.equal((await admitTool(options, call, send)).decision.reason, "retired");
@@ -593,7 +569,6 @@ test("a retired host replay cancels locally and permits a new decision after ack
 });
 
 test("expired shortfalls retry and a host fit above the current cap is invalid", async t => {
-  const { admitTool } = await tools();
   const { options, send, sent, cut, clock } = await setup(t);
   for (const coverage_status of ["fit", "positive_shortfall"]) {
     options.host.assessTool = async c => ({ ...assessment("refused", c), coverage_status, valid_until: new Date(clock.now).toISOString() });
@@ -606,15 +581,24 @@ test("expired shortfalls retry and a host fit above the current cap is invalid",
 });
 
 test("a rejected proof surfaces a terminal error while preserving the outbox", async t => {
-  const { toolHost } = await import("../dist/tool-host.js");
-  const { cancelTool, deliverToolOutcomes } = await tools();
   const { options } = await setup(t);
   const { candidate } = await options.journal.begin(call, read);
   await cancelTool(options.journal, candidate);
-  for (const status of [400, 401, 409, 422]) {
+  for (const status of [400, 401, 403, 409, 422]) {
     const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
       async () => new Response(null, { status }));
     await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
   }
   assert.equal((await options.journal.pending(call)).length, 1);
+});
+
+test("a resolver denial closes the step even after restart", async t => {
+  const { options, send, sent, restart } = await setup(t);
+  let requests = 0;
+  options.host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
+    async () => { requests++; return new Response(null, { status: 403 }); });
+  const denied = { status: 403, retryable: false, hook: "assessTool" };
+  await assert.rejects(admitTool(options, call, send), denied);
+  await assert.rejects(admitTool({ ...options, journal: await restart() }, call, send), denied);
+  assert.deepEqual([requests, sent.length], [1, 0]);
 });

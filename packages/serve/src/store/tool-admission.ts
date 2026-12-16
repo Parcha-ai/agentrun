@@ -84,8 +84,9 @@ export type ReadTurnLimits = (tx: Tx, runId: string) => Promise<{
 }>;
 
 type Saved = { sourceExpiry: string; retired: boolean; candidate: Candidate; decision?: ToolDecision; state: State; generation: number };
-type Row = { candidate: string; decision: string | null; state: State | "retired"; generation: number };
+type Row = { candidate: string; decision: string | null; state: State | "retired" | "denied"; generation: number };
 function decode(row: Row): Saved {
+  if (row.state === "denied") throw Object.assign(new Error("tool host denied assessment"), { status: 403, retryable: false, hook: "assessTool" });
   // Source validity belongs to the local decision. Keep it off the wire on replay.
   const { sourceExpiry = new Date(0).toISOString(), ...candidate } = JSON.parse(row.candidate);
   return {
@@ -134,7 +135,7 @@ async function current(tx: Tx, candidate: Candidate): Promise<Saved> {
   return saved;
 }
 
-async function setState(tx: Tx, c: Candidate, state: State | "retired") {
+async function setState(tx: Tx, c: Candidate, state: Row["state"]) {
   await tx.run("UPDATE tool_decisions SET state = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
     state, ...key(c), c.decision_id);
 }
@@ -236,7 +237,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (reconcile && !launch) {
         // A tombstone can still receive corrections. Never recreate a launch or a dispatch right.
         const row = await tx.get<Row>("SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? LIMIT 1", ...key(r));
-        requireThat(row && same(decode(row).candidate.host_scope, r.host_scope), "scope");
+        requireThat(row && same(JSON.parse(row.candidate).host_scope, r.host_scope), "scope");
       } else {
         requireThat(body?.host_scope && same(body.host_scope, r.host_scope), "scope");
         requireThat(body.features?.tool_admission_v1 === true, "tool admission disabled");
@@ -375,10 +376,12 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
 
     // A failed owner can surrender only its exact unconsumed generation, even
     // after losing its lease. Winning dispatch makes this a no-op forever.
-    surrender(c: Candidate) {
+    surrender(c: Candidate, denied = false) {
       return locked(c, async tx => {
         const saved = await latest(tx, c);
-        if (saved?.state === "ready" && same(saved.candidate, c)) await retire(tx, c, "owner_failed");
+        if (!saved || !same(saved.candidate, c)) return;
+        if (denied && !saved.decision && !saved.retired) await setState(tx, c, "denied");
+        else if (saved.state === "ready" && !denied) await retire(tx, c, "owner_failed");
       });
     },
 

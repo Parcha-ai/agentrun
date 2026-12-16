@@ -181,9 +181,10 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
       throw error;
     }
   } catch (error) {
-    if (owner) {
-      owners.delete(c.decision_id);
-      await journal.surrender(c);
+    const denied = error instanceof Error && "status" in error && error.status === 403 && "hook" in error && error.hook === "assessTool";
+    if (owner || denied) {
+      if (owner) owners.delete(c.decision_id);
+      await journal.surrender(c, denied);
     }
     throw error;
   } finally {
