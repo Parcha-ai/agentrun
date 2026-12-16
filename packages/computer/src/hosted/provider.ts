@@ -489,10 +489,13 @@ function specUserOf(value: unknown): string | undefined {
 	return uid <= MAX_ID && gid <= MAX_ID ? `${uid}:${gid}` : undefined;
 }
 
-/** The GPUs a machine's GPU_LABEL records (type:count), as a spec's gpu field; none where it records none. */
-function gpuOf(written: string | undefined): { gpu?: { type: string; count: number } } {
-	const at = written?.lastIndexOf(":") ?? -1;
-	if (written === undefined || at < 1) return {};
+/** Keep the GPU as requested, even when the vendor names a more specific model.
+ * A machine without the create label can still report its assigned resources. */
+function gpuOf(machine: Machine): Pick<ComputerSpec, "gpu"> {
+	const written = machine.labels[GPU_LABEL];
+	if (written === undefined) return machine.resources?.gpu ? { gpu: machine.resources.gpu } : {};
+	const at = written.lastIndexOf(":");
+	if (at < 1) return {};
 	const count = Number(written.slice(at + 1));
 	return isWhole(count) ? { gpu: { type: written.slice(0, at), count } } : {};
 }
@@ -2842,7 +2845,8 @@ export class HostedProvider implements ComputerProvider {
 		const image = machine.labels[IMAGE_LABEL] ?? "";
 		const labels = callerLabels(machine.labels);
 		if (lease) for (const key of OWNER_KEYS) delete labels[key];
-		const spec = { image, ...(owner ? { owner: owner.value } : { lifetimeMs: 1 }), network, labels } as ComputerSpec;
+		const gpu = gpuOf(machine);
+		const spec = { image, ...gpu, ...(owner ? { owner: owner.value } : { lifetimeMs: 1 }), network, labels } as ComputerSpec;
 		found.push(...this.check(spec).map(({ field, message }) => `${field}: ${message}, read back from the computer`));
 		let kind: AttachedComputer["spec"]["kind"];
 		let notes: string[] = [];
@@ -2885,7 +2889,7 @@ export class HostedProvider implements ComputerProvider {
 				...(owner ? { owner: owner.value } : { deadline }),
 				...(kind === undefined ? {} : { kind }),
 				...(mount === undefined ? {} : { mount }),
-				...gpuOf(machine.labels[GPU_LABEL]),
+				...gpu,
 			},
 			...(notes.length > 0 ? { notes } : {}),
 		});

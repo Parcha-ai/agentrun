@@ -234,6 +234,35 @@ test("ownership requires the exact scoped run hash and all five well-formed tags
 	assert.deepEqual(f.killed, []);
 });
 
+// Only the guest's exec is a stand-in. Reopen the actual provider on the saved
+// credentials and vendor response, including attach's lookup, check and probe.
+for (const recorded of [true, false]) {
+	test(`attach by id and labels checks the GPU from the ${recorded ? "created spec" : "vendor report"} after restart`, async (t) => {
+		const { fakeHost } = await import("./fake-host.mjs");
+		const f = fakeLambda();
+		const saved = { ...labels, "agentrun.computer.image": req.image };
+		if (recorded) saved["agentrun.computer.gpu"] = "H100:1";
+		const { id } = await (await create(f.options)).host.create({ ...req, labels: saved }, ctx);
+		const provider = await create(f.options);
+		t.after(() => provider.host.delete(id, ctx));
+		const guest = fakeHost();
+		const machine = guest.add({ labels: saved, image: req.image });
+		machine.init = { deadline: req.backstopAt, user: "2510:2510", display: "" };
+		t.mock.method(provider.host, "exec", (target, argv, call) => {
+			assert.equal(target, id);
+			return guest.host.exec(machine.id, argv, call);
+		});
+		const byId = await provider.attach({ id });
+		const byLabels = await provider.attach({ labels: { "agentrun.run": "train" } });
+		for (const attached of [byId, byLabels]) {
+			assert.equal(attached.ok, true, attached.error?.message);
+			assert.equal(attached.value.id, id);
+			assert.deepEqual(attached.value.spec.gpu, recorded ? gpu : { type: "H100-PCIe", count: 1 });
+		}
+	});
+}
+
+
 test("only SSH material reaches the store, and a restarted connect and attach select the actual instance architecture", async (t) => {
 	const f = fakeLambda();
 	const saved = [];
