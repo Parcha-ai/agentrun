@@ -34,7 +34,7 @@ import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
-import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { archilPlacementEnabled, archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
@@ -431,11 +431,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const noExec = noExecRegionOf(archilSettings);
             // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
             // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
-            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId);
+            const placement = archilPlacementEnabled(host.env);
+            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId, archilSettings.region, placement);
             // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
             // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
-            if (paneDisk !== undefined && launch.archilDisk?.kind === "launch" && launch.archilDisk.diskId !== paneDisk) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk));
-            const diskOfRun = paneDisk !== undefined ? { launch: { kind: "launch" as const, diskId: paneDisk } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
+            if (paneDisk && launch.archilDisk && launch.archilDisk.kind !== "agent" && launch.archilDisk.diskId !== paneDisk.diskId) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk.diskId));
+            const diskOfRun = paneDisk ? { launch: placement
+              ? { kind: "workspace" as const, diskId: paneDisk.diskId, region: paneDisk.region }
+              : { kind: "launch" as const, diskId: paneDisk.diskId } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
               : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });

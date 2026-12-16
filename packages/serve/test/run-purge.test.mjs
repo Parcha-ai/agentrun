@@ -24,7 +24,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { purgeRun } from "../dist/agent-delete.js";
-import { keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { agentsOnDisk, keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { shadowRunId } from "../dist/learn/audit.js";
 import { appendCorrection, learningCommit } from "../dist/learn/commit.js";
 import { learningOf, runMergeOf } from "../dist/learn/rows.js";
@@ -569,6 +569,180 @@ test("a console session that is no owner's (accounts off on a server bound off l
   const refused = await at("DELETE", `/v2/runs/${run}`, { cookie: cookieOf(link), origin: `http://${host}:${server.port}`, "content-type": "application/json" });
   assert.deepEqual([refused.status, refused.json?.error?.code], [403, "forbidden"], refused.text);
   assert.equal((await server.store.runs.get(run)).purgedAt, null, "nothing purged");
+});
+
+for (const pinned of [false, true]) {
+  test(`a stale first disk row cannot hide a live owner in another workspace from a ${pinned ? "region-pinned" : "legacy"} launch purge`, async t => {
+    const disk = new FakeArchilDisk(), region = "aws-us-east-1", other = "aws-us-west-2";
+    const homeKey = "fake-home-account", eastKey = "fake-east-account";
+    withEnv(t, { AGENTRUN_ARCHIL_REGION: other, ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+      ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+    const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+    const opened = [];
+    const { api, store } = await serve(t, { runner: false, archilControl: {
+      fetch: control.fetch, makeDisk: options => { opened.push(options.region); return disk; },
+    } });
+    for (const id of ["notes", "owner"]) assert.equal((await api("POST", "/agents", agent(id))).status, 201);
+    const run = "run-1";
+    await storedRun(store, "notes", run, { state: "ended" }, { input: {}, title: "Test", place: { mode: "runner" },
+      archil_disk: { disk_id: disk.id, kind: "launch", ...(pinned ? { region } : {}) } });
+    await storeAgentDisk(store, "former", { diskId: disk.id, region: other }, true);
+    await storeAgentDisk(store, "owner", { diskId: disk.id, region }, true);
+    await store.agents.adoptWorkspace("owner", "east");
+    assert.deepEqual(await agentsOnDisk(store, disk.id), ["former", "owner"]);
+    const file = `agents/${agentDirOf("notes")}/runs/${run}/work/keep.txt`;
+    await disk.putObject(file, Buffer.from("data"));
+    const refused = await api("DELETE", `/runs/${run}`);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.retryable, false);
+    assert.match(refused.body.error.message, /another workspace/);
+    assert.deepEqual(opened, []);
+    assert.equal(control.requests.length, 0);
+    assert.ok(disk.files.has(file));
+    assert.equal((await store.runs.get(run)).purgedAt, null);
+    // Once the workspace is correct, only the live owner's account can authorize cleanup.
+    await store.agents.adoptWorkspace("notes", "east");
+    assert.equal((await api("DELETE", `/runs/${run}`)).status, 204);
+    assert.deepEqual(opened, [region]);
+    assert.equal(disk.files.has(file), false);
+  });
+}
+
+for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
+  const label = pane ? "a pane" : "a non-pane run naming the workspace disk";
+  test(`deleting ${label} ${placement ? "with placement keeps shared files" : "without placement removes legacy learning and empty folders"}`, async (t) => {
+    const region = "aws-us-east-1";
+    const workspaceKey = "fake-workspace-key";
+    withEnv(t, { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: workspaceKey,
+      ...(pane ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}),
+      ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}),
+    }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
+    const control = archilControlFetch({ region, strict: true });
+    const disk = new FakeArchilDisk();
+    const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch, makeDisk: () => disk } });
+    const setup = await api("POST", "/workspace/disk");
+    assert.equal(setup.status, 200, JSON.stringify(setup.body));
+    const diskId = setup.body.workspace_disk.disk_id;
+    for (const id of ["notes", "empty"]) {
+      assert.equal((await api("POST", "/agents", agent(id, { computer: { kind: "sandbox", provider: "archil" } }))).status, 201);
+      const dir = `agents/${agentDirOf(id)}`;
+      const paths = id === "notes" ? ["learning/notes.md", "learning.exec-out/plan.txt", "workspace/report.md"] : [];
+      for (const path of paths) await disk.putObject(`${dir}/${path}`, Buffer.from("keep"));
+      const start = pane ? { pane: "codex" } : { archil_disk: { disk_id: diskId } };
+      const run = await api("POST", `/agents/${id}/runs`, { input: { content: "Hi" }, ...start });
+      assert.equal(run.status, 202, JSON.stringify(run.body));
+      const runId = run.body.run_id;
+      const launched = (await store.runs.launch(runId)).body.archil_disk;
+      await store.runs.update(await store.claim(runId, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
+      const work = `${dir}/runs/${runId}/work/result.txt`;
+      await disk.putObject(work, Buffer.from("private"));
+      const gone = await api("DELETE", `/runs/${runId}`);
+      assert.equal(gone.status, 204, JSON.stringify(gone.body));
+      assert.equal(disk.files.has(work), false, "the deleted run's files are gone");
+      for (const path of paths) {
+        if (placement || path === "workspace/report.md") assert.equal(Buffer.from(disk.files.get(`${dir}/${path}`)).toString(), "keep", path);
+        else assert.equal(disk.files.has(`${dir}/${path}`), false, path);
+      }
+      assert.equal(disk.dirs.has(`${dir}/runs`), placement);
+      assert.equal(disk.dirs.has(dir), placement || id === "notes");
+      assert.deepEqual(launched, {
+        disk_id: diskId, kind: pane ? "workspace" : "launch", ...(placement ? { region } : {}),
+      });
+    }
+  });
+}
+
+for (const named of [false, true]) test(`a default-account 404 cannot purge a run whose id-only ${named ? "launch" : "pin"} names a regional agent disk`, async t => {
+  const diskId = "dsk-a9e0d15c00000002", region = "aws-us-east-1";
+  const homeKey = "fake-home-account", eastKey = "fake-east-account";
+  withEnv(t, { ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
+    ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true });
+  const east = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const disk = new FakeArchilDisk();
+  disk.id = diskId;
+  disk.gone = { region, words: "bucket unavailable" };
+  const accounts = [];
+  const { api, store } = await serve(t, { runner: false, archilControl: {
+    fetch: (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init),
+    makeDisk: options => { accounts.push(options.region); return disk; },
+  } });
+  // The run predates placement. Its launch can name the disk explicitly, or its claim can pin it.
+  if (named) await saveArchilSettings(store, { region, s3Url: "https://s3.east.example" });
+  assert.equal((await api("POST", "/agents", agent("notes"))).status, 201);
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, ...(named ? { archil_disk: { disk_id: diskId } } : {}) });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const run = start.body.run_id;
+  await store.runs.update(await store.claim(run, "test", { leaseMs: 60_000 }), { state: "ended" });
+  if (named) assert.deepEqual((await store.runs.launch(run)).body.archil_disk, { disk_id: diskId, kind: "launch" });
+  else await keepRunDisk(store, run, diskId);
+  const before = east.requests.length;
+  await saveArchilSettings(store, { region: "gcp-us-central1", s3Url: "https://s3.default.example" });
+  if (named) {
+    // The launch named a second agent's disk. Backfilling its workspace first must not
+    // let this run remove files there before the run's own agent joins that workspace.
+    assert.equal((await api("POST", "/agents", agent("archive"))).status, 201);
+    await storeAgentDisk(store, "archive", { diskId, region }, true);
+    await store.agents.adoptWorkspace("archive", "east");
+    const mismatch = await api("DELETE", `/runs/${run}`);
+    assert.equal(mismatch.status, 403, JSON.stringify(mismatch.body));
+    assert.equal(mismatch.body.error.code, "forbidden");
+    assert.equal(mismatch.body.error.retryable, false);
+    assert.equal(mismatch.body.error.retry_after_ms, undefined);
+    assert.match(mismatch.body.error.message, /another workspace/);
+    assert.doesNotMatch(mismatch.body.error.message, /send the DELETE again/);
+    assert.equal((await store.runs.get(run)).purgedAt, null);
+    assert.deepEqual(accounts, []);
+    await store.agents.adoptWorkspace("notes", "east");
+  } else await storeAgentDisk(store, "notes", { diskId, region }, true);
+  const refused = await api("DELETE", `/runs/${run}`);
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  if (!named) assert.deepEqual(await store.settings.get(runDiskKey(run)), { diskId });
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  east.disks.delete(diskId);
+  assert.equal((await api("DELETE", `/runs/${run}`)).status, 204, "the disk's own account now confirms it is gone");
+  assert.deepEqual(accounts, [region, region]);
+  assert.deepEqual(home.requests, []);
+  assert.deepEqual(east.requests.slice(before).map(r => [r.method, r.authorization]), Array(2).fill(["GET", `Bearer ${eastKey}`]));
+});
+
+test("an old launch can purge its run folder in the recorded region after the disk's owning agent was removed", async t => {
+  const diskId = "dsk-a9e0d15c00000003", region = "aws-us-east-1";
+  const homeKey = "fake-home-account", eastKey = "fake-east-account";
+  withEnv(t, { ARCHIL_API_KEY: homeKey }, ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_PLACEMENT",
+    "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_")),
+    "ARCHIL_API_KEY_AWS_US_EAST_1"]);
+  const east = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const disk = new FakeArchilDisk();
+  disk.id = diskId;
+  const accounts = [];
+  const archilControl = { fetch: east.fetch, makeDisk: options => { accounts.push(options.region); return disk; } };
+  const first = await serve(t, { runner: false, archilControl });
+  const { api, store } = first;
+  await saveArchilSettings(store, { region, s3Url: "https://s3.east.example" });
+  for (const id of ["notes", "archive"]) assert.equal((await api("POST", "/agents", agent(id))).status, 201);
+  await storeAgentDisk(store, "archive", { diskId });
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, archil_disk: { disk_id: diskId } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const run = start.body.run_id;
+  assert.deepEqual((await store.runs.launch(run)).body.archil_disk, { disk_id: diskId, kind: "launch" });
+  await store.runs.update(await store.claim(run, "test", { leaseMs: 60_000 }), { state: "ended" });
+  await storeAgentDisk(store, "archive", { diskId, region }, true);
+  await store.agents.remove("archive");
+  assert.equal(await store.agents.workspace("archive"), undefined);
+  await saveArchilSettings(store, { region: "gcp-us-central1", s3Url: "https://s3.default.example" });
+  await first.stop();
+  process.env.ARCHIL_API_KEY_AWS_US_EAST_1 = eastKey;
+  const next = await serve(t, { data: first.data, runner: false, archilControl });
+  const own = `agents/${agentDirOf("notes")}/runs/${run}/work/result.txt`;
+  const other = `agents/${agentDirOf("archive")}/keep.txt`;
+  for (const path of [own, other]) await disk.putObject(path, Buffer.from("data"));
+  const deleted = await next.api("DELETE", `/runs/${run}`);
+  assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+  assert.deepEqual(accounts, [region]);
+  assert.equal(disk.files.has(own), false);
+  assert.equal(disk.files.has(other), true);
+  assert.notEqual((await next.store.runs.get(run)).purgedAt, null);
 });
 
 test("a run on its agent's own Archil disk: its folder there is deleted, the disk, the agent's folder and its sibling's folder kept; while Archil refuses, 503 with the run not purged, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
