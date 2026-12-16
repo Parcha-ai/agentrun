@@ -218,3 +218,41 @@ test("a stop refused by a final commit cannot replay as active", async t => {
   await store.runs.update(claim, { state: "ended", summary: "Done." });
   assert.equal((await pause()).status, 409);
 });
+
+for (const cancel of [false, true]) test(`a browser opened after a stop is captured at ${cancel ? "cancel" : "end"}`, async t => {
+  const { store, pause } = await setup(t);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  assert.equal((await pause()).status, 202);
+  const journal = store.journal(claim);
+  const startedAt = Date.now();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
+      data: { tag: "late", provider: "sample", opened_at: startedAt } } },
+  ], BACKGROUND_CONTEXT);
+  if (cancel) await store.command(id, { kind: "cancel" });
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const resource = { kind: "browser", id: "late", provider: "sample", startedAt };
+  const { releasePending } = await import("../dist/balance-release.js");
+  await releasePending(store);
+  assert.deepEqual((await store.balance.pending()).flatMap(r => r.pause.resources), [resource]);
+  await releasePending(store, async () => ({ resource, billingStoppedAt: Date.now() }));
+  assert.deepEqual(await store.balance.pending(), []);
+  assert.equal((await pause()).status, 409);
+});
+
+test("the balance controls describe their optional bodies and successful replies", async () => {
+  const { openapiDocument } = await import("../dist/openapi.js");
+  const { paths } = openapiDocument(() => undefined);
+  for (const [verb, field] of [["pause", "stop_id"], ["resume", "pause_id"]]) {
+    const operation = paths["/runs/{run_id}/" + verb].post;
+    assert.ok(operation.requestBody);
+    assert.notEqual(operation.requestBody.required, true);
+    const schema = operation.requestBody.content["application/json"].schema;
+    assert.deepEqual(schema.required, ["expected_turn_id", field]);
+    assert.equal(schema.additionalProperties, false);
+    assert.ok(operation.responses[200]);
+    if (verb === "pause") assert.ok(operation.responses[202]);
+    else assert.ok(operation.responses[200].content["application/json"].schema.oneOf.some(s => s.properties?.resumed));
+  }
+});

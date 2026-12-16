@@ -36,7 +36,15 @@ test("the runner drains after commit, leaving the generation billable until conf
   assert.equal((await server.commands(runId, 0))[0].body.finished, false);
 });
 
-test("an expired claim, missing proof and stale generation survive restart and cancellation", async () => {
+test("an expired claim, missing proof and stale generation survive restart and cancellation", async t => {
+  // An unpriced final sample would keep its retry marker by design.
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, {
+    AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0001",
+    AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_SAMPLE: "0.00002",
+    AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384",
+    AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36",
+  });
   const { releasePending, releaseStats } = await import("../dist/balance-release.js");
   let wall = Date.now(), tick = 0;
   const now = () => wall;

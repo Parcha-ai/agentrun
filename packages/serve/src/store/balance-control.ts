@@ -98,6 +98,19 @@ async function capture(tx: Tx, runId: string, pause: ReleaseRecord) {
 export const sameResource = (a: Resource, b: Resource) => a.provider === b.provider &&
   a.kind === b.kind && a.id === b.id && a.startedAt === b.startedAt;
 
+// An end can refuse the control, but its cleanup still owns everything opened
+// before the claim was released. Leave the disposition to the end transaction.
+export async function captureFinalReleases(tx: Tx, runId: string) {
+  const rows = await tx.all<Row>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL
+    AND refused IS NULL AND ${unfinished(tx.dialect)}`, runId);
+  for (const row of rows) {
+    const pause: ReleaseRecord = JSON.parse(row.body);
+    const before = pause.resources.length;
+    await capture(tx, runId, pause);
+    if (pause.resources.length !== before) await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(pause), row.id);
+  }
+}
+
 /** The runner relinquishes its claim in this transaction. A concurrent
  * budget or question park still needs its own answer after funding. */
 export async function parkBalance(tx: Tx, runId: string, at: number, parked: boolean) {
