@@ -428,3 +428,40 @@ test("lookup returns the durable cost through an outage and still propagates a t
   await assert.rejects(f.run(), error => error === denied);
   assert.equal(f.sends.length, 1);
 });
+
+test("restart between replacement and saving its media binding recovers only the proven successor", async t => {
+  const f = await fixture(t);
+  const dispatch = f.adapter.dispatchTool;
+  f.adapter.dispatchTool = async (c, d, signal) => {
+    if (f.sends.length) return dispatch(c, d, signal);
+    f.sends.push(c);
+    return [f.event(c, "stale_unsent")];
+  };
+  const persist = f.job.persist;
+  f.job.persist = async state => {
+    if (f.prior()?.decision_id && state.decision_id !== f.prior().decision_id) throw new Error("interrupted handoff");
+    await persist(state);
+  };
+  await assert.rejects(f.run(), /interrupted handoff/);
+  const previous = f.prior();
+  const next = await f.tools.journal.lookup(f.sends[0]);
+  assert.equal(previous.decision_id, f.sends[0].decision_id);
+  assert.notEqual(next.candidate.decision_id, previous.decision_id);
+  assert.equal(next.decision, undefined);
+  await f.reopen();
+  freshTerms(f);
+  const preflight = f.adapter.preflight;
+  f.adapter.preflight = async (...args) => ({ ...await preflight(...args), quote_id: "fresh-after-reclaim" });
+  f.job.persist = persist;
+  for (const prior of [{ ...previous, decision_id: "unrelated" }, { ...previous, request_id: "provider-01" }]) {
+    await assert.rejects(driveMediaJob({ ...f.job, prior }), /decision binding/);
+  }
+  assert.equal((await f.run()).state, "parked");
+  assert.equal(f.prior().request_id, "provider-01");
+  assert.equal(f.prior().decision_id, f.sends[1].decision_id);
+  assert.deepEqual(f.delivered.map(e => e.outcome), ["unsent", "unsent", "accepted"]);
+  assert.equal(f.delivered[1].decision_id, next.candidate.decision_id);
+  assert.equal(f.assessments.length, 2);
+  assert.equal(f.sends.length, 2);
+  await assert.rejects(driveMediaJob({ ...f.job, prior: previous }), /decision binding/);
+});

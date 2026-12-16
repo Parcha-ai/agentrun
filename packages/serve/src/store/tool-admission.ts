@@ -264,6 +264,19 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
+    // begin only advances a group after acknowledged non-dispatch with
+    // unchanged identity. A reclaim may finish binding its unanswered successor.
+    unusedReplacement(c: Candidate, previous: string, epoch: number) {
+      return locked(c, async tx => {
+        await fence(tx, c.run_id, epoch);
+        const saved = await current(tx, c);
+        if (c.claim_epoch >= epoch || saved.decision || saved.retired || saved.state !== "unsent") return false;
+        return !!await tx.get(`SELECT 1 FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+          AND generation = ? AND decision_id = ? AND state IN ('unsent', 'retired')`,
+          ...key(c), group(c), saved.generation - 1, previous);
+      });
+    },
+
     begin(r: ToolRequest, read: ReadTurnLimits, replace?: string) {
       return locked(r, async (tx) => {
         const items = itemsOf(r);
