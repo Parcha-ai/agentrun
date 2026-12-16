@@ -57,6 +57,54 @@ const row = (letter, more = {}) => ({ url: `https://${letter}.example/`, title: 
 const firecrawlRows = (rows) => json({ success: true, data: { web: rows } });
 const SCRAPE = { formats: ["markdown"], onlyMainContent: true };
 
+const leapDay = "2024-02-29";
+const parallelDays = (...days) => ({
+  keys: { parallel: KEY },
+  send: { parallel: keyed(() => json({ results: days.map((publish_date, i) => row(i, { publish_date, excerpts: ["An excerpt."] })) })).send },
+});
+
+test("web_search result moderation can withhold a Parallel hit by its publish_date alone", async () => {
+  const w = web.createWeb({
+    order: { search: ["parallel"], fetch: [] }, ...parallelDays(leapDay),
+    judge: { decider: () => undefined, resultGuard: "gate", async checkResult({ text }) {
+      if (text.includes(leapDay)) return { withheld: "LINE-A" };
+    } },
+  });
+  const { answer, receipt } = await w.search({ objective: OBJECTIVE });
+  assert.equal(answer.error, "LINE-A");
+  assert.equal(receipt.unsifted, undefined);
+  assert.doesNotMatch(web.searchText(answer), /2024-02-29/);
+});
+
+test("Parallel drops an invalid publish_date and keeps a real ISO day", async () => {
+  const w = web.createWeb({
+    order: { search: ["parallel"], fetch: [] }, ...parallelDays(leapDay, "2023-02-29", "2024-02-29 Notes", "Notes"),
+  });
+  const { answer } = await w.search({ objective: OBJECTIVE });
+  assert.deepEqual(answer.results.map(hit => hit.published), [leapDay, undefined, undefined, undefined]);
+});
+
+for (const [provider, config] of [
+  ["parallel", parallelDays(leapDay)],
+  ["exa", { keys: { exa: KEY }, send: { exa: keyed(() => json({ results: [row("a", { highlights: ["An excerpt."] })] })).send } }],
+  ["exa-keyless", { send: { "exa-keyless": mcp(() => toolText("Title: A\nURL: https://a.example/\nPublished: N/A\nAuthor: N/A\nHighlights:\nAn excerpt.")).send } }],
+  ["firecrawl", { keys: { firecrawl: KEY }, send: { firecrawl: keyed(() => firecrawlRows([row("a")])).send } }],
+  ["firecrawl-keyless", { send: { "firecrawl-keyless": mcp(() => toolText({ success: true, data: { web: [row("a")] } })).send } }],
+  ["native", { native: async query => ({ answer: { provider: "native", objective: query, queries: [query], results: [row("a", { snippet: "An excerpt." })] } }) }],
+]) {
+  test(`web_search result moderation checks the exact model answer for ${provider}`, async () => {
+    const calls = [];
+    const w = web.createWeb({
+      order: { search: [provider], fetch: [] }, ...config,
+      judge: { decider: () => undefined, resultGuard: "gate", async checkResult(read) { calls.push(read); } },
+    });
+    const { answer } = await w.search({ objective: OBJECTIVE, queries: [QUERIES[0]] });
+    assert.equal(answer.provider, provider);
+    assert.ok(answer.results.length || answer.text);
+    assert.deepEqual(calls.map(({ url, text }) => [url, text]), [["", web.searchText(answer)]]);
+  });
+}
+
 test("searchArgs: the objective cut at 1,000 characters, up to 5 queries each cut at 200 with blanks dropped, none giving the objective's first 200; a query alone is the objective and the one query", () => {
   assert.equal(web.OBJECTIVE_MAX, 1_000, "the objective's bound");
   const asked = web.searchArgs({ objective: `  ${"o".repeat(1_200)} `, queries: [" a b c ", "", "  ", "q".repeat(250), "d", "e", "f", "g"], n: 4 });

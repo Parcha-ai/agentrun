@@ -109,7 +109,7 @@ for (const mode of modes) for (const verdict of [allow, refuse]) {
     const [q] = calls;
     assert.equal(q.tool, "web_search");
     assert.deepEqual(q.arguments, {});
-    for (const hit of hits) for (const field of [hit.title, hit.url, hit.snippet]) if (field) assert.ok(q.result_text.includes(field));
+    assert.equal(q.result_text, expected.output[0].text);
     const { attributes } = logRecordOf(logs()[0], "info");
     assert.equal(attributes["agentrun.surface"], "agentrun_web");
     assert.equal(attributes["agentrun.run_id"], "run-a");
@@ -118,7 +118,7 @@ for (const mode of modes) for (const verdict of [allow, refuse]) {
     assert.equal(attributes["agentrun.action"], verdict === allow ? "deliver" : held ? "withhold" : "would_withhold");
     assert.equal(Number(attributes["agentrun.judged_chars"]), q.result_text.length);
     assert.ok(attributes["agentrun.reason_class"]);
-    assert.doesNotMatch(logs()[0], /registry.example|Excerpt|RESULT-LINE-A/);
+    assert.doesNotMatch(logs()[0], /registry.example|Excerpt|RESULT-LINE-A|Notes|Sample/);
   });
 }
 

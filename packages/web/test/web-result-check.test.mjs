@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import { webFetchText } from "../dist/index.js";
+import { searchText, webFetchText } from "../dist/index.js";
 import { deciderFrom } from "../dist/server.js";
 import { pagesOf, scoringProvider } from "./fixtures/decide-runs.mjs";
 import { fakeWeb, PUBLIC } from "./fixtures/web-runs.mjs";
@@ -23,6 +23,7 @@ function watchRejections(t) {
 }
 
 async function read(web, tool) {
+  if (tool === "web_search") return searchText((await web.search({ objective: "Notes" })).answer);
   if (tool === "web_fetch") {
     const { answer, receipt } = await web.fetch(PUBLIC);
     if (answer.withheld) {
@@ -35,14 +36,14 @@ async function read(web, tool) {
   return { message: reply.withheld ?? reply.show(text), retryable: reply.retryable };
 }
 
-for (const tool of ["web_fetch", "browser_read"]) for (const ms of [50, undefined]) {
+for (const tool of ["web_fetch", "browser_read", "web_search"]) for (const ms of [50, undefined]) {
   test(`${tool} delivers before a stalled shadow check and aborts at the ${ms ?? "default"} bound`, async t => {
     watchRejections(t);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const started = Promise.withResolvers(), events = [];
     const make = checkResult => fakeWeb({
       judge: { decider: decider(), pageGuard: "off", resultGuard: "shadow", checkResult },
-      send: { parallel: pagesOf(text) }, bounds: { decideMs: ms },
+      ...(tool === "web_search" ? {} : { send: { parallel: pagesOf(text) } }), bounds: { decideMs: ms },
       log(event, fields) { if (event === "result_guard") events.push(fields); },
     });
     const expected = await read(make(), tool);
@@ -187,5 +188,5 @@ test("web_search result moderation judges the selected hits and withholds their 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].tool, "web_search");
   assert.match(calls[0].text, /registry.example/);
-  assert.doesNotMatch(calls[0].text, /Notes/);
+  assert.match(calls[0].text, /Notes/);
 });
