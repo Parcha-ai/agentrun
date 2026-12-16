@@ -1,9 +1,19 @@
 // Model page and OpenAPI for kling/v4.5-preview/image-to-video. No network reads.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { falMeter, falQuote, FAL_OMITTED_PRICES } from "../dist/fal-price.js";
 import { quoteFalJob } from "../dist/fal-quote.js";
+
+// Discovery can convert a failed fetch into an unpriceable answer. Count even
+// those attempts so an assertion on an unpriceable result cannot hide a read.
+const originalFetch = globalThis.fetch;
+let attempts = 0;
+globalThis.fetch = async () => {
+  attempts++;
+  throw new Error("offline test");
+};
+after(() => { globalThis.fetch = originalFetch; });
 
 const endpoint = "kling/v4.5-preview/image-to-video";
 const price = { unit: "seconds", unitPrice: 0.197 };
@@ -25,8 +35,7 @@ for (const [settings, seconds, resolution, usd] of [
   [{ duration: 45, resolution: "480p" }, 45, "480p", 2.205],
   [{ duration: 45 }, 45, "1080p", 8.865],
 ]) {
-  test(`Kling preview quotes ${JSON.stringify(settings)} in video seconds`, async (t) => {
-    t.mock.method(globalThis, "fetch", async () => { throw new Error("offline test"); });
+  test(`Kling preview quotes ${JSON.stringify(settings)} in video seconds`, async () => {
     const body = Object.freeze({ ...input, ...settings });
     const quote = await quoteFalJob({
       endpoint, input: body, price: { unit: "seconds", unit_price: price.unitPrice },
@@ -94,4 +103,8 @@ test("a prompt-selected duration is never an exact charge with estimation enable
   });
   assert.match(quote.words, /^estimated:/);
   assert.equal(quote.usd, 8.865);
+});
+
+test("no Kling quote or meter attempted network discovery", () => {
+  assert.equal(attempts, 0);
 });
