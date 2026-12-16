@@ -187,11 +187,15 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   const seen = [];
   let resumed = false;
   let hung = false;
+  const answerOut = Promise.withResolvers();
   const fetch = async (_url, init) => {
     seen.push(JSON.parse(init.body));
     const n = seen.length;
     // `waitOut`: the model's answer to the yield (its wait on the cell) is still out when the process dies.
-    if (waitOut && !resumed && n === 2) return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    if (waitOut && !resumed && n === 2) {
+      answerOut.resolve();
+      return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    }
     if (again && resumed && !hung) {
       hung = true;
       return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
@@ -212,6 +216,12 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   for (let i = 0; yielded && !waitOut && !(await waitLogged(store, spec.key)); i++) {
     assert.ok(i < 600, 'setup: the model waited on the cell before the crash');
     await new Promise((r) => setTimeout(r, 50));
+  }
+  if (waitOut) {
+    let timer;
+    const asked = await Promise.race([answerOut.promise.then(() => 'out'), new Promise((r) => { timer = setTimeout(r, 30_000, 'not asked'); })]);
+    clearTimeout(timer);
+    assert.equal(asked, 'out', "setup: the model's answer to the yield is out when the process dies");
   }
   // Under an answer the proxy could not read to its end the never call is declined, never run.
   assert.equal(charged, pad ? 0 : 1, pad ? 'the never call was declined' : 'the charge completed before the crash');
