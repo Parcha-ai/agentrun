@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
-import { createHarnessRunner, HOST_CALL_STOP_MS, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { foldSession, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
+import { createHarnessRunner, HOST_CALL_STOP_MS, LET_GO_TEXT, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { foldSession, INTERRUPTED_TEXT, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
 import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ClaudeAgentThinkingOff, claudeAgentAdapter, thinkingOf } from '@parcha/agentrun-harness-claude';
@@ -420,6 +420,97 @@ test("an interrupt as a never tool's outcome is still being written: the next tu
   assert.equal(charged, 1, 'the charge ran once');
   const outcome = [...foldSession(spec.key, await raw.read()).effects.values()].find((e) => e.name === 'tool.charge');
   assert.equal(outcome?.status, 'completed', `the charge ran and paid, but the log says ${outcome?.status}${outcome?.error ? ` (${outcome.error.message.slice(0, 60)})` : ''}`);
+});
+
+test("a stopped call that ignores its stop is let go at HOST_CALL_STOP_MS: the CLI is answered once in the let-go words, the stop returns at the bound, and the log keeps one interrupted outcome for the call", async (t) => {
+  let charged = 0;
+  let inside;
+  const reached = new Promise((resolve) => { inside = resolve; });
+  const gone = new AbortController();
+  t.after(() => gone.abort());
+  // A paid call that ignores its abort and never answers on its own.
+  const charge = { name: 'charge', description: 'Charge the card.', inputSchema: { type: 'object' }, replay: 'never', call: () => { charged += 1; inside(); return new Promise((resolve) => gone.signal.addEventListener('abort', () => resolve({ text: 'never' }), { once: true })); } };
+  const spec = { key: 'step:let-go', label: 'pay', system: [], tools: [charge], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const answered = [];
+  const events = [];
+  const { adapter } = await claude(t, { script: ['call charge {"amount":5}', 'say done'], sdk: { onCallEnd: (call) => answered.push(call) } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  await session.send('pay');
+  await reached;
+  const ending = session.turnEnd();
+  const stoppedAt = Date.now();
+  await session.interrupt();
+  const took = Date.now() - stoppedAt;
+  assert.ok(took >= HOST_CALL_STOP_MS - 500 && took < HOST_CALL_STOP_MS + 5_000, `the stop returned ${took} ms after it, at the ${HOST_CALL_STOP_MS} ms bound`);
+  assert.equal((await ending).status, 'interrupted');
+  // A person's stop: the host settles the turn the stop left open.
+  if (session.state === 'open_turn') await session.settleOpenTurn();
+  await session.close();
+
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(answered.map(({ isError, text }) => ({ isError, text })), [{ isError: true, text: `charge was ${LET_GO_TEXT}` }], 'the CLI was answered once, in the let-go words');
+  assert.deepEqual(events.filter((e) => /^tool_/.test(e.type)).map((e) => e.type), ['tool_start'], 'one tool_start and no tool_end');
+  assert.deepEqual(events.filter((e) => e.type === 'error'), [], 'no error on the live stream');
+  const records = await store.read(spec.key);
+  const outcomes = [...foldSession(spec.key, records).effects.values()].filter((e) => e.name === 'tool.charge');
+  assert.deepEqual(outcomes.map((e) => [e.status, e.error?.interrupted, e.error?.message]), [['failed', true, INTERRUPTED_TEXT]], 'one interrupted outcome, the kernel\'s');
+  const written = JSON.stringify(records);
+  assert.equal(written.split(INTERRUPTED_TEXT).length - 1, 1, 'the interrupted outcome is written once');
+  assert.ok(!/was not run|let go/.test(written), 'no raw error, and nothing of the answer the log never mirrored');
+});
+
+/** A stop of a `charge` call whose CLI stream ends at the stop (the SDK's process transport closes the CLI on the query's
+ *  abort), the call answering `answerAfterMs` after the stop, or never. The ms from the stop to `interrupt()`'s return,
+ *  how often the charge ran, and the call's outcomes in the log. */
+async function stoppedWithClosedCli(t, answerAfterMs) {
+  let charged = 0;
+  let inside;
+  const reached = new Promise((resolve) => { inside = resolve; });
+  let answer;
+  const gone = new AbortController();
+  t.after(() => gone.abort());
+  // A paid call that ignores its abort: it answers when the test says, or never.
+  const charge = { name: 'charge', description: 'Charge the card.', inputSchema: { type: 'object' }, replay: 'never', call: () => {
+    charged += 1;
+    inside();
+    return new Promise((resolve) => { answer = resolve; gone.signal.addEventListener('abort', () => resolve({ text: 'never' }), { once: true }); });
+  } };
+  const spec = { key: 'step:closed-cli', label: 'pay', system: [], tools: [charge], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { adapter } = await claude(t, { script: ['call charge {"amount":5}', 'say done'], sdk: { endOnAbort: true } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  await session.send('pay');
+  await reached;
+  const ending = session.turnEnd();
+  const stoppedAt = Date.now();
+  if (answerAfterMs !== undefined) setTimeout(() => answer({ text: 'charged $5' }), answerAfterMs);
+  await session.interrupt();
+  const took = Date.now() - stoppedAt;
+  assert.equal((await ending).status, 'interrupted');
+  if (session.state === 'open_turn') await session.settleOpenTurn();
+  await session.close();
+  const outcomes = [...foldSession(spec.key, await store.read(spec.key)).effects.values()].filter((e) => e.name === 'tool.charge');
+  return { took, charged, outcomes };
+}
+
+test("a stop whose CLI stream ends at once waits for a call still running that answers 8 s later, inside HOST_CALL_STOP_MS: its own outcome is kept, once", async (t) => {
+  // 8 s is past the 5 s a stopped drive gave a call before, and inside HOST_CALL_STOP_MS: the drive's own end waits for it.
+  const LATE_MS = 8_000;
+  assert.ok(LATE_MS > 5_000 && LATE_MS < HOST_CALL_STOP_MS);
+  const { took, charged, outcomes } = await stoppedWithClosedCli(t, LATE_MS);
+  assert.ok(took >= LATE_MS - 500 && took < HOST_CALL_STOP_MS, `the stop waited for the call's answer: ${took} ms after the stop`);
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(outcomes.map((e) => e.status), ['completed'], "the call's own outcome, once");
+});
+
+test("a stop whose CLI stream ends at once lets a call that never answers go at HOST_CALL_STOP_MS: the log keeps one interrupted outcome for it", async (t) => {
+  const { took, charged, outcomes } = await stoppedWithClosedCli(t, undefined);
+  assert.ok(took >= HOST_CALL_STOP_MS - 500 && took < HOST_CALL_STOP_MS + 5_000, `the stop returned ${took} ms after it, at the ${HOST_CALL_STOP_MS} ms bound`);
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(outcomes.map((e) => [e.status, e.error?.interrupted, e.error?.message]), [['failed', true, INTERRUPTED_TEXT]], "one interrupted outcome, the kernel's");
 });
 
 test("a crash inside a never tool's call: the next process recovers the turn, and the call is reported, never run again", async (t) => {

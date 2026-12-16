@@ -344,6 +344,23 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
  && cp LICENSE.md COPYING.GPLv2 /opt/ffmpeg/share/doc/ffmpeg/ \
  && cp /tmp/x/COPYING /opt/ffmpeg/share/doc/ffmpeg/COPYING.x264 && cp /tmp/z/LICENSE /opt/ffmpeg/share/doc/ffmpeg/LICENSE.zlib
 
+# The audio reader is a separate executable. Build the same pinned sources again
+# with no protocols and no CLI. Only the MOV demuxer and AAC decoder are linked.
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) exit 1 ;; esac \
+ && mkdir /tmp/audio && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/audio --strip-components=1 && cd /tmp/audio \
+ && ./configure --enable-cross-compile --arch="$a" --target-os=linux --cross-prefix="$t-" \
+      --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-programs \
+      --disable-avdevice --disable-swresample --disable-swscale --disable-avfilter --disable-protocols \
+      --disable-x86asm --enable-demuxer=mov --enable-decoder=aac >/dev/null \
+ && make -j"$(nproc)" libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a >/dev/null \
+ && cp COPYING.LGPLv2.1 /opt/ffmpeg/share/doc/ffmpeg/
+COPY packages/serve/docker/audio-samples.c /tmp/audio/
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gnu ;; *) exit 1 ;; esac \
+ && cd /tmp/audio && "$t-gcc" -std=c17 -O2 -static -s -I. audio-samples.c \
+      libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+      -lm -pthread -o /opt/ffmpeg/bin/agentrun-audio-samples \
+ && /usr/bin/test -s /opt/ffmpeg/bin/agentrun-audio-samples
+
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
 # Node's libatomic comes from Debian's libatomic1 below (apt), not copied: the image ships it, so it has a dpkg record and
@@ -394,7 +411,7 @@ RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/
 # The Docker client on PATH (the docker stage), the one docker in the image.
 COPY --from=docker /opt/docker/docker /usr/local/bin/docker
 RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
-# The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). It is checked below, once the recorder is in.
+# The recorder and the protocol-free audio helper, with their respective GPL and LGPL licences.
 COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
 # The run helper (the runas stage): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
@@ -442,6 +459,7 @@ RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/ag
 # The build fails unless the recorder, run on the ffmpeg above, turns PNG frames and then JPEG frames into H.264 files
 # (docker/ffmpeg-check.mjs).
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
+RUN node /opt/agentrun/packages/serve/docker/audio-samples-check.mjs
 # The programs that hold a secret while they run are root's and 0711: their users may execute them, not read them.
 # node is the server, its runner and each run's process; sh is the launcher and docker/start.sh; tini is PID 1, which
 # keeps the launcher's pipe; perl is the subreaper shim each run's process starts under where runs share the server's
