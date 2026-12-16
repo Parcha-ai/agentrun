@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { serve } from "./support.mjs";
 
 const { falQuote } = await import("../dist/fal-price.js");
@@ -43,6 +44,24 @@ test("the operator's token is answered the job's price by serve's pricer: the co
   }
   assert.equal((await quote(server, FLUX)).body.usd, 0.006, "two square_hd images: 1024x1024 is fal's megapixel, 2 at $0.003");
   assert.equal((await quote(server, KLING)).body.usd, 1.68);
+});
+
+test("the operator quotes an omitted image size at the endpoint's stated default", async (t) => {
+  const server = await hosted(t);
+  const asked = [];
+  t.mock.method(FAL_LENGTH_RULES, "worstFor", async () => ({ why: "no bound in this fixture" }));
+  t.mock.method(FAL_LENGTH_RULES, "sizeFor", async (id) => {
+    asked.push(id);
+    return { size: "landscape_4_3" };
+  });
+  const implicit = await quote(server, { ...FLUX, input: { prompt: "a zebra" } });
+  const explicit = await quote(server, { ...FLUX, input: { prompt: "a zebra", image_size: "landscape_4_3" } });
+  assert.equal(implicit.status, 200);
+  assert.equal(implicit.body.usd, 0.003);
+  assert.equal(implicit.body.units, 1);
+  assert.equal(implicit.body.usd, explicit.body.usd);
+  assert.match(implicit.body.words, /default/);
+  assert.deepEqual(asked, [FLUX.endpoint]);
 });
 
 test("a job serve can't price is answered 200 with its worst case, or with why where the operator turned estimates off", { timeout: 120_000 }, async (t) => {

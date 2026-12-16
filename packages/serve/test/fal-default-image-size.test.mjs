@@ -11,6 +11,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_PRICING_PATH, FAL_UNPRICED_HOLD_USD, falJob } from "../dist/fal-gateway.js";
 import { falImageSizeDefaultOf, falLengthRules } from "../dist/fal-length-rule.js";
+import { falQuote } from "../dist/fal-price.js";
 
 const KEY = "sk-run-key-size";
 const MODEL = "blackforestlabs/flux-3/klein/text-to-image";
@@ -55,6 +56,72 @@ function run(base, gw, rules, input, extra = {}) {
   return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input }, deps)) };
 }
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
+
+const schnell = "fal-ai/flux/schnell";
+const list = { unit: "megapixels", unitPrice: 0.003 };
+
+test("a fixed admission sends the original input and the gateway prices Schnell at its OpenAPI default", async () => {
+  const base = baseOf();
+  const book = ledger();
+  const schema = lengths({ size: "landscape_4_3" });
+  const input = { prompt: "a red bicycle" };
+  const posts = [];
+  const fetch = async (url, init = {}) => {
+    if (init.method === "POST") {
+      const sent = JSON.parse(init.body);
+      posts.push(sent);
+      const quote = await falQuote(schnell, sent, list, { lengths: schema.rules, estimate: true });
+      const cost = "unpriceable" in quote || quote.words.startsWith("estimated:") ? 0 : quote.usd;
+      return Response.json({ request_id: REQ }, { headers: { "x-litellm-response-cost": String(cost) } });
+    }
+    if (String(url).endsWith("/status")) return Response.json({ status: "COMPLETED" });
+    if (String(url).endsWith(REQ)) return Response.json({ seed: 1 }, { headers: { "x-litellm-response-cost": "0", "x-fal-billable-units": "1" } });
+    throw new Error("unexpected gateway request");
+  };
+  const answer = await bookedIn({ call: "render", paid: book.paid }, () => falJob({ model: schnell, input }, {
+    base, key: () => KEY, wait: async () => {}, fetch, work: work(), models: [schnell],
+    prices: { prices: new Map([[schnell, 0.003]]) }, lengths: schema.rules,
+  }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(posts, [{ prompt: "a red bicycle" }]);
+  assert.equal(book.admits[0].holdUsd, 0.003);
+  assert.equal(answer.usd, 0.003);
+  assert.deepEqual(schema.asked, [schnell]);
+});
+
+test("the size fallback neither repairs a bad count nor overrides another unit or an explicit size", async () => {
+  const schema = lengths({ size: { width: 2048, height: 2048 } });
+  const quote = (input, price = list) => falQuote(schnell, input, price, { lengths: schema.rules });
+  assert.equal((await quote({ image_size: "square_hd" })).units, 1);
+  assert.ok((await quote({ image_size: "invalid" })).unpriceable);
+  assert.equal((await quote({}, { unit: "images", unitPrice: 0.25 })).usd, 0.25);
+  assert.deepEqual(schema.asked, []);
+  assert.ok((await quote({ num_images: "lots" })).unpriceable);
+  const unknown = lengths({ size: "auto" });
+  assert.ok((await falQuote(schnell, {}, list, { lengths: unknown.rules })).unpriceable);
+});
+
+test("Schnell quotes count images at the declared default and leave the caller's object intact", async () => {
+  const input = Object.freeze({ num_images: 2 });
+  const schema = lengths({ size: { width: 2048, height: 1024 } });
+  for (const estimate of [false, true]) {
+    const quote = await falQuote(schnell, input, list, { lengths: schema.rules, estimate });
+    assert.equal(quote.units, 4, JSON.stringify(quote));
+    assert.equal(quote.usd, 0.012);
+    assert.doesNotMatch(quote.words, /^estimated:/);
+  }
+  assert.deepEqual(input, { num_images: 2 });
+});
+
+test("an explicit size wins and an unavailable default never becomes a guessed charge", async () => {
+  const schema = lengths({ why: "no usable default" });
+  const quote = (input) => falQuote(schnell, input, list, { lengths: schema.rules });
+  assert.equal((await quote({ image_size: "square_hd" })).usd, 0.003);
+  assert.ok((await quote({ image_size: null })).unpriceable);
+  assert.deepEqual(schema.asked, []);
+  assert.ok((await quote({})).unpriceable);
+  assert.deepEqual(schema.asked, [schnell]);
+});
 
 test("per megapixel, no image_size: priced and sent at the model's own default size, read from its OpenAPI", async () => {
   const base = baseOf();
