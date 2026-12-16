@@ -14,6 +14,8 @@ export type PoolOptions<Value> = {
   noun: string;
   /** The error a job not served is refused with, from its words. */
   unserved: (why: string) => Error;
+  /** The error a job past its deadline is refused with, from its words, when it is not unserved's. */
+  late?: (why: string) => Error;
   /** A reply the worker posted (one that carries its job's `id`) read as its answer. */
   answer: (reply: { id: number }) => PoolAnswer<Value>;
   /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
@@ -60,7 +62,7 @@ export class WorkerPool<Job extends object, Value> {
       this.#worker = undefined;
       void stopped?.terminate();
     } else return;
-    pending.reject(this.#options.unserved(`the ${this.#options.noun} did not finish within ${timeMs} ms`));
+    pending.reject((this.#options.late ?? this.#options.unserved)(`the ${this.#options.noun} did not finish within ${timeMs} ms`));
     this.#pump();
   }
 

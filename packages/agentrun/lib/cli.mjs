@@ -18,11 +18,11 @@ import { homedir, constants as osConstants } from "node:os";
 import { basename, delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
-import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, fundsLine, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
-import { apiBase, checkedBase, entitlementLine } from "./target.mjs";
+import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
@@ -404,8 +404,12 @@ function clientOf(target, io) {
       if (!bytes.length || bytes.at(-1) !== 10) io.stderr.write("\n");
       // The server's answer stays first and whole; the CLI's own line follows it.
       if (response.status === 401 && target.keyFrom) io.stderr.write(`${keyRefused(target)}\n`);
-      const unentitled = entitlementLine(target.base, response.status, jsonOf(bytes)?.value?.error);
+      const error = jsonOf(bytes)?.value?.error;
+      const unentitled = entitlementLine(target.base, response.status, error);
       if (unentitled) io.stderr.write(`${unentitled}\n`);
+      // A start or a message refused for funds (402 insufficient_credits): where to add them.
+      const funds = response.status === 402 ? fundsLine(error, consoleOf(target.base)) : undefined;
+      if (funds) io.stderr.write(`${funds}\n`);
       return refusalExit(response.status);
     },
     print: (value) => io.stdout.write(`${io.stdout.isTTY ? JSON.stringify(value, null, 2) : JSON.stringify(value)}\n`),
