@@ -22,10 +22,12 @@ const REAL = 'Real words.';
 
 /** The scripted SDK, its first turn's answer replaced by `plan`: `syn` the CLI's own answer, `stream` the model's streamed
  *  text, `result` the turn's result (an error unless `error` is false), `hang` until the turn is cut, `exit` the CLI's
- *  output ending. `reached` resolves once a hang or exit is reached. */
+ *  output ending. `reached` resolves once a hang or exit is reached; `attempts()` counts the CLI's runs that said the plan
+ *  (each restart of the CLI after an exit runs it again). */
 function scripted(plan) {
   const inner = fakeSdk({ script: ['hello there'] });
   let reachedResolve;
+  let planned = 0;
   const reached = new Promise((resolve) => (reachedResolve = resolve));
   const id = (prefix) => `${prefix}${Math.random().toString(36).slice(2, 8)}`;
   const sdk = {
@@ -43,6 +45,7 @@ function scripted(plan) {
           if (m?.session_id) sessionId = m.session_id;
           if (!replaced && (m.type === 'stream_event' || m.type === 'assistant')) {
             replaced = true;
+            planned += 1;
             for (const step of plan) {
               if (step.syn !== undefined) yield { type: 'assistant', parent_tool_use_id: null, uuid: id('u'), session_id: sessionId, message: { id: id('msg_syn'), model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: step.syn }] } };
               else if (step.stream !== undefined) {
@@ -77,15 +80,16 @@ function scripted(plan) {
       });
     },
   };
-  return { sdk, reached };
+  return { sdk, reached, attempts: () => planned };
 }
 
 /** One turn on `plan`, cut as `cut` says ('interrupt', 'close', 'abort', or 'none': the plan ends it). The live text
- *  the host saw, in order, and the transcript's text of the CLI's and model's answers, in order. */
+ *  the host saw, in order, the transcript's text of the CLI's and model's answers, in order, and how many of the CLI's runs
+ *  said the plan. */
 async function turn(t, plan, cut) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
-  const { sdk, reached } = scripted(plan);
+  const { sdk, reached, attempts } = scripted(plan);
   const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, standIn: { command: process.execPath }, sdk });
   const store = memorySessionStore();
   const events = [];
@@ -110,7 +114,7 @@ async function turn(t, plan, cut) {
   const live = events.filter((e) => e.type === 'text').map((e) => e.delta);
   const words = new RegExp([OTHER, TOO_LONG, READING, REAL].map((one) => one.replace(/[.]/g, '\\.')).join('|'), 'g');
   const written = JSON.stringify(await store.read('s1').catch(() => [])).match(words) ?? [];
-  return { live, written, end };
+  return { live, written, end, attempts: attempts() };
 }
 
 for (const cut of ['interrupt', 'close', 'abort']) {
@@ -121,15 +125,17 @@ for (const cut of ['interrupt', 'close', 'abort']) {
 }
 
 test("the CLI's own answer, then the CLI exiting mid-turn: said to the host live, as the CLI said it", { timeout: 60_000 }, async (t) => {
-  const { live, end } = await turn(t, [{ syn: OTHER }, { exit: true }], 'none');
-  assert.ok(live.length > 0 && live.every((one) => one === OTHER), `said live (once per restart of the CLI): ${JSON.stringify(live)}`);
+  const { live, end, attempts } = await turn(t, [{ syn: OTHER }, { exit: true }], 'none');
+  assert.ok(attempts > 0, 'the CLI said its answer');
+  assert.deepEqual(live, Array(attempts).fill(OTHER), `said live once for each of the CLI's ${attempts} runs`);
   assert.match(String(end?.error ?? ''), /claude exited mid-turn/, JSON.stringify(end));
 });
 
 test("the CLI's own answer in an error's words, cut before any result: no result said it was the echo, so it is said live", { timeout: 60_000 }, async (t) => {
   assert.deepEqual((await turn(t, [{ syn: TOO_LONG }, { hang: true }], 'interrupt')).live, [TOO_LONG], 'interrupted');
-  const exited = (await turn(t, [{ syn: TOO_LONG }, { exit: true }], 'none')).live;
-  assert.ok(exited.length > 0 && exited.every((one) => one === TOO_LONG), `the CLI exited: ${JSON.stringify(exited)}`);
+  const exited = await turn(t, [{ syn: TOO_LONG }, { exit: true }], 'none');
+  assert.ok(exited.attempts > 0, 'the CLI said its answer');
+  assert.deepEqual(exited.live, Array(exited.attempts).fill(TOO_LONG), `the CLI exited: said once for each of its ${exited.attempts} runs`);
 });
 
 test('the model streamed text, then the CLI its own answer, then the turn was cut: both said live, in order', { timeout: 60_000 }, async (t) => {
