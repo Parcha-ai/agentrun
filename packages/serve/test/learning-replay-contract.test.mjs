@@ -117,7 +117,7 @@ test("replay refusals leave no reservation and read the current gateway setting"
   await refused(401, {}, replays, {});
   await refused(403, {}, replays, { authorization: "Bearer " + token });
   await refused(422, { extra: true }, bad);
-  await refused(400, { inputs: 0 }, bad);
+  assert.match((await refused(400, { inputs: 0 }, bad)).json.error.message, /^inputs is "held"/);
   const malformed = '{"error":{"code":"bad_request","message":"the path is not percent-encoded right","retryable":false,"request_id":"learning-contract"}}';
   assert.equal((await refused(400, {}, bad)).text, malformed);
   assert.equal((await request(bad + "/missing", 400)).text, malformed);
