@@ -133,6 +133,17 @@ test("a step refused as a $0 give-back and retried as something else, or the oth
   }
 });
 
+test("after a refused $0 give-back stopped it, a second step refused at a charge and retried as a $0 give-back keeps the booking stopped", async () => {
+  const { tools } = await toolsOn({ 1: ["before"], 2: ["before"] });
+  await tools.admit(HOLD);
+  await tools.admit(CALL);
+  await refused(giveBack(tools, HOLD));
+  await refused(tools.settle(CALL.id, 0.3));
+  await giveBack(tools, HOLD);
+  await giveBack(tools, CALL);
+  await stays(tools, NEXT, "the charge's refusal holds, whatever its retry was");
+});
+
 test("a $0 give-back that landed and then answered refused, retried: the booking admits again, and its journal holds at most one extra $0 record of that turn", async () => {
   const { inner, tools } = await toolsOn({ 1: ["after"] });
   await tools.admit(HOLD);
