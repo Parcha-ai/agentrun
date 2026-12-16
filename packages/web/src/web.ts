@@ -15,7 +15,7 @@ import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebCl
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
 import { type FetchProvider, type KeyedProvider, type ProviderId, providerOf, type ProviderSettings, type SearchProvider, settingsProblemsOf } from "./providers/registry.js";
-import { type Breaker, breakers, fitSearch, type Holding, type Limit, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
+import { type Breaker, breakers, fitSearch, type Holding, type Limit, renderSearch, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
 
 /** What an answer took and cost. `asked`: a search's objective, a fetch's URL as its page names it (no user name or
  *  password); `queries`, a search's keyword queries.
@@ -525,7 +525,8 @@ export function createWeb(config: WebConfig): Web {
       let answer = selected;
       if (!("error" in selected) && (selected.results.length || selected.text)) {
         if (checkResult) {
-          const text = searchText(selected);
+          // Fit with the caller's words present, then omit only those fields from result moderation.
+          const text = renderSearch({ ...selected, objective: "", queries: [] });
           const stop = gateResult && signal ? signal : new AbortController().signal;
           const verdict = await checkRead("web_search", "", text, stop, unjudged);
           if (verdict.refusal) {

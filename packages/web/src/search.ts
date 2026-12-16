@@ -231,6 +231,11 @@ export function fitSearch(answer: Search): Search {
 export function searchText(answer: Search): string {
   const fitted = fitSearch(answer);
   if ("error" in fitted) return fitted.withheld ? fitted.error : JSON.stringify(fitted);
+  return renderSearch(fitted);
+}
+
+/** Render an already fitted result set so delivery and result moderation use the same lines. */
+export function renderSearch(fitted: Exclude<Search, { error: string }>): string {
   return [JSON.stringify(fitted), ...droppedLine(fitted), CITE].join("\n");
 }
 
