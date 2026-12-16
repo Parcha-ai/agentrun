@@ -3,8 +3,27 @@
 // them causes names it, the value that allows it and the restart it takes (restartWith).
 
 import { BOX_ALLOW_ENV, boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { API_ONLY_MCP_ORIGINS_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { switchFrom, API_ONLY_MCP_ORIGINS_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { PRIVATE_HOSTS_ENV, privateHostsSwitchValue } from "./mcp-private-hosts.js";
+
+/** Operator intent is fixed at startup. Each feature also needs its own readiness check. */
+export function runFeatureSwitches(env: NodeJS.ProcessEnv) {
+  return {
+    tool_admission_v1: switchFrom("AGENTRUN_TOOL_ADMISSION_V1", env),
+    live_usage_v1: switchFrom("AGENTRUN_LIVE_USAGE_V1", env),
+    turn_budget_v1: switchFrom("AGENTRUN_TURN_BUDGET_V1", env),
+  };
+}
+
+type RunSwitches = ReturnType<typeof runFeatureSwitches>;
+
+export function runFeatures(enabled: RunSwitches, ready: Partial<RunSwitches>) {
+  const features: Partial<Record<keyof RunSwitches, true>> = {};
+  for (const name of Object.keys(enabled) as (keyof RunSwitches)[]) {
+    if (enabled[name] && ready[name]) features[name] = true;
+  }
+  return features;
+}
 
 /** The env that says this server is a local install (cli.ts), the one kind an MCP server may be on loopback for. */
 export const MCP_ALLOW_LOOPBACK_ENV = "AGENTRUN_MCP_ALLOW_LOOPBACK";

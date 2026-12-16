@@ -1033,6 +1033,31 @@ heartbeat: it exits 0 when both hold, 1 when either does not, and 2 when no name
 environment alone, and `--check --heartbeat` the heartbeat alone ([deploy/README.md](../../deploy/README.md#the-runners-environment-runner---check)). Name a runner you start yourself with
 `agentrun-serve runner --data DIR --name N`.
 
+## Host references on runs
+
+A host can attach an opaque reference to one run, including an inline or media run. For example,
+
+```json
+{ "host_scope": { "source": "example", "kind": "session", "id": "session-42", "version": "01" } }
+```
+
+Send it alongside the usual start fields with a server token and no `AgentRun-Caller`. Use names like the
+inline agent's external source and kind. The id is 1–255 characters and the version is text of 1–128 characters.
+Keep credentials out of the reference. Retries use the same reference. A follow-up, a resume and a runner
+change keep it automatically. Runs sharing one agent can have different references.
+
+Three independent startup settings default to off. Setting any one to `1` allows the server to store references.
+When all are off, a start that supplies `host_scope` returns 422. A delegated caller supplying it gets 403.
+
+| Setting | Field under `GET /v2/capabilities` → `features` |
+| --- | --- |
+| `AGENTRUN_TOOL_ADMISSION_V1` | `tool_admission_v1` |
+| `AGENTRUN_LIVE_USAGE_V1` | `live_usage_v1` |
+| `AGENTRUN_TURN_BUDGET_V1` | `turn_budget_v1` |
+
+Clients should send a reference only when each feature they need is `true`. An absent feature is off.
+This version stores the reference and leaves all three features absent even with the settings enabled.
+
 ## Start-time switches
 
 Some of what the server reaches is set only by its operator, in its environment when it starts. No route and no console
