@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, limits } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, limits, code = twice } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -261,14 +261,14 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits,
     ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
-    mediaProgram: { version: 1, language: "javascript", code: twice },
+    mediaProgram: { version: 1, language: "javascript", code },
   });
   const launch = readLaunchBody(body);
   assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
   assert.deepEqual(body.media_place, { mode: "runner" });
   assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
   assert.equal(readLaunchBody({ ...body, media_program: undefined }), undefined);
-  assert.equal(launch.mediaProgram.code, twice);
+  assert.equal(launch.mediaProgram.code, code);
   assert.equal(readLaunchBody({ ...body, media_program: { ...body.media_program, version: 0 } }), undefined);
   await store.agents.create({ id: agentId, name: "Edit" }, { id: revisionId, kind: "agentic", body: {
     instructions: "Edit.", tools: ["fal"], toolSettings: { fal: { models: [model.id] } },
@@ -1095,5 +1095,76 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
     assert.notEqual(decisions[0].decision_id, decisions[1].decision_id);
     assert.equal(sends.length, 1);
     assert.equal(f.steps.length, 0);
+  });
+}
+
+for (const status of [503, 403]) {
+  test("final media receipts survive an outage without another collection: " + status, async t => {
+    const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+    const sent = [], delivered = [];
+    let lookups = 0, failure = 503;
+    const f = await durable(t, 1, {
+      code: 'return (await media.run({model:"demo/edit",input:{prompt:"one"}})).data.text',
+      log: message => t.diagnostic(message),
+      admission(store, claim, launch, clock) {
+        const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch, turn_id: "first" };
+        const until = new Date(clock.now + 60000).toISOString();
+        return {
+          key, journal: store.toolAdmissions, runner: runnerLedger(store, claim, 1), now: () => clock.now, roomRevision: () => 1,
+          read: async () => ({ turnId: "first", stopped: false, complete: true, usageSequence: 1, capRemainingMicros: 1000000, validUntil: until }),
+          adapter: {
+            async preflight(k, model) {
+              return { call_id: k.call_id, carrier: "fal", provider: "fal", operation: model, route: "gateway",
+                input_digest: "a".repeat(64), quote_id: "quote", quote_basis: "live", provider_micros: 125000, estimated: false, valid_until: until };
+            },
+            async dispatchTool(c) {
+              const receipt = { ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest,
+                quote_id: c.quote_id, provider_request_id: "provider-01" };
+              sent.push(receipt);
+              return [{ ...receipt, outcome: "accepted", record_id: "accept" }];
+            },
+            async lookup() {
+              if (++lookups === 1) return [];
+              return [{ ...sent[0], outcome: "metered", record_id: "meter", actual_provider_micros: 125000 },
+                { ...sent[0], outcome: "credited", record_id: "credit", credit_provider_micros: 25000 }];
+            },
+          },
+          host: {
+            async assessTool(c) {
+              return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: "fit",
+                rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
+                provider_ceiling_micros: 125000, reserved_provider_micros: 125000 };
+            },
+            async toolOutcome(e) {
+              if (failure && e.outcome !== "accepted") throw Object.assign(new Error("offline"), { status: failure });
+              delivered.push(e.record_id);
+              return { call_id: e.call_id, sequence: e.sequence };
+            },
+          },
+        };
+      },
+    });
+    await f.release(await f.start());
+    const waiting = await f.start();
+    assert.equal(waiting.state, "parked");
+    assert.ok(waiting.wakeAt > f.clock.now);
+    assert.equal((await f.row()).endedAt, null);
+    assert.equal((await f.entries()).filter(e => e.kind === "agentrun.media" && e.data.type === "answer").length, 1);
+    assert.deepEqual((await f.store.toolAdmissions.pending(sent[0])).map(e => e.record_id), ["meter", "credit"]);
+    const reads = f.calls.slice();
+    const history = async () => (await f.entries()).filter(e => e.kind === "agentrun.media" || e.kind === "agentrun.media.wait");
+    const saved = await history();
+    assert.equal(saved.at(-1).data.type, "delivery");
+    assert.equal(saved.at(-1).data.turn_id, "first");
+    await f.release(waiting);
+    await f.release(await f.start());
+    failure = status === 403 ? 403 : 0;
+    assert.equal((await f.start()).state, status === 403 ? "failed" : "ended");
+    assert.deepEqual(await history(), saved);
+    assert.equal((await f.store.toolAdmissions.pending(sent[0])).length, status === 403 ? 2 : 0);
+    if (status !== 403) assert.equal((await f.entries()).find(e => e.kind === "agentrun.end").data.output, "two");
+    assert.deepEqual(delivered, status === 403 ? ["accept"] : ["accept", "meter", "credit"]);
+    assert.deepEqual(f.calls, reads);
+    assert.deepEqual([sent.length, lookups], [1, 2]);
   });
 }
