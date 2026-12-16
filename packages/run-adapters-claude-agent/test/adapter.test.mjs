@@ -517,6 +517,14 @@ test("a turn a halt ended with a reason (the transcript mirror's) ends failed an
   }
 });
 
+test("a stopped drive gives a call still running HOST_CALL_STOP_MS before its own teardown, as the other harnesses do", () => {
+  // Structural: the kernel holds a stop for a host call still running whatever this grace is (a call landing 8 s after
+  // an interrupt ends the turn at 8 s with a 5 s grace too), so only the drive's teardown (the CLI and the VM's
+  // processes) waits on it, and no run-level row can tell it from 5 s.
+  const source = readFileSync(new URL('../src/harness.ts', import.meta.url), 'utf8');
+  assert.match(source, /if \(calls\.size\) await settled\(\[\.\.\.calls\], ctx\.signal, HOST_CALL_STOP_MS\);/);
+});
+
 test("the adapter ends an aborted turn only through the kernel's abortedOutcome, and keeps no interrupted end of its own", () => {
   // Structural: a halt with a reason the fakes cannot raise mid-turn still ends this adapter's turn as every other's.
   const source = readFileSync(new URL('../src/adapter.ts', import.meta.url), 'utf8');
