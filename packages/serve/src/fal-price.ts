@@ -1027,7 +1027,7 @@ export const IMAGE_SIDE_MAX = 100_000;
 export const FAL_DATA_MAX_BYTES = 64_000;
 
 /** A copy of `bytes` on fal's storage, through fal's upload_file, never a URL (fal would fetch the file again), named by
- *  their kind (an MP3 or a PCM WAV, the only media voiceSeconds reads). Up to FAL_DATA_MAX_BYTES the bytes go as base64
+ *  their measured type (image, MP3, PCM WAV or M4A). Up to FAL_DATA_MAX_BYTES the bytes go as base64
  *  `data`; a larger file is prepared (`prepare_upload` with its name and size), and its bytes are PUT through `upload` to
  *  the `upload_url` fal signed, once the `file_url` it will have is known to be on fal's own media. The copy's URL when
  *  fal answers one on its own media (onFalMedia: cdn_url for a file sent as data, file_url for one PUT), else why there
@@ -1035,7 +1035,8 @@ export const FAL_DATA_MAX_BYTES = 64_000;
 async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2], upload: MediaUploader | undefined, signal: AbortSignal): Promise<{ url: string } | { why: string }> {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const wav = data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WAVE";
-  const fileName = imageFileName(bytes) ?? (wav ? "input.wav" : "input.mp3");
+  const m4a = data.toString("latin1", 4, 8) === "ftyp";
+  const fileName = imageFileName(bytes) ?? (wav ? "input.wav" : m4a ? "input.m4a" : "input.mp3");
   const put = data.byteLength > FAL_DATA_MAX_BYTES;
   if (put && !upload) return { why: `the file is ${data.byteLength} bytes, over the ${FAL_DATA_MAX_BYTES} upload_file takes as data, and this server can't PUT it to fal's storage` };
   const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });

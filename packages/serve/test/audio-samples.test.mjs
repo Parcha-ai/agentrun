@@ -149,4 +149,18 @@ test("only clean audio asks for decoded M4A samples and keeps uncertain lengths 
   assert.equal(quote.holdUsd, 0.0375);
   await falQuote("fal-ai/elevenlabs/speech-to-text", job, { unit: "minutes", unitPrice: 0.03 }, { media });
   assert.equal(runs, 8, "no decoder for other models");
+
+  const copied = "https://v3b.fal.media/files/b/up/input.m4a";
+  const uploads = [];
+  const ask = async (tool, args) => {
+    if (tool === "get_pricing") return price();
+    assert.equal(tool, "upload_file");
+    uploads.push(args);
+    return { structuredContent: { cdn_url: copied } };
+  };
+  const external = { audio_url: "https://media.example/clip" };
+  const measured = await falMeter({ media }).quote("run_model", { endpoint_id: model, input: external }, ask, new AbortController().signal);
+  assert.deepEqual(uploads, [{ file_name: "input.m4a", data: input.toString("base64") }]);
+  assert.equal(measured.holdUsd, 0.0375);
+  assert.equal(measured.args.input.audio_url, copied);
 });
