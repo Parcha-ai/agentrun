@@ -136,6 +136,7 @@ import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.
 import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { traceFailure } from "./loop-trace.js";
 import { serveFile, servePath } from "../serve-file.js";
 import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
@@ -2231,14 +2232,14 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // How the claim's trace ends where its process did not end it (its spans end with the claim): by how the claim
         // ended, as the in-process loops end theirs (adapter-loop.ts traced, loop-trace.ts). A claim handed back
         // (interrupted: a drain, a lost claim, a death under the turn's budget) and any end but a failure end it with no
-        // error; a failed end with its code; a throw (the run's process gone with no end, or dead past its budget) as a
-        // run error.
+        // error; a failed end with its code (traceFailure: `moderated` where the content filter stopped it); a throw (the
+        // run's process gone with no end, or dead past its budget) as a run error.
         let traceFailed: string | undefined = "run-error";
         // A throw the runner may still hand back for its own close (closeMayHandBack): the trace's end is the runner's,
         // once it has decided (runner.ts endTraceAfter).
         let leftToRunner: Error | undefined;
         const settled = (end: LoopEnd): LoopEnd => {
-          traceFailed = end.state === "failed" ? end.error.code : undefined;
+          traceFailed = traceFailure(end);
           return end;
         };
         // Whether this runner keeps content on its traces (otel/content.ts): the process is told, never handed the variable.
