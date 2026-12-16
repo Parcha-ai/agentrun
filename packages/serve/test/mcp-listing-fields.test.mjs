@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, retried, serve, withEnv } from "./support.mjs";
 
-const { listingKeep, unechoed } = await import("../dist/mcp-probe.js");
+const { listingKeep, MAX_CHECKED_TOOL_BYTES, unechoed } = await import("../dist/mcp-probe.js");
 const { MIN_SECRET, valueMatcher } = await import("../dist/redact/secrets.js");
 
 const TOKEN = ["Zq8VbN3x", "LmT6pR2w", "Yk9H/sD4+f="].join("");
@@ -95,8 +95,10 @@ test("fields that hold the same text count as one, as many times as there are: a
 });
 
 test("a tool whose schema holds a very long array is read field by field", () => {
-  const listed = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "number", enum: Array.from({ length: 300_000 }, (_, at) => at % 10) } }) });
-  assert.equal(unechoed(listed, SENT), listed);
+  // As many fields as the checked size takes (MAX_CHECKED_TOOL_BYTES): more than a call's arguments take.
+  const listed = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "number", enum: Array.from({ length: 262_000 }, (_, at) => at % 10) } }) });
+  assert.ok(Buffer.byteLength(JSON.stringify(listed.tools[0])) <= MAX_CHECKED_TOOL_BYTES);
+  assert.ok(unechoed(listed, SENT) === listed, "answered as listed");
 });
 
 /** The token's forms the matcher finds as they stand, each in two pieces across a description and a title. */
@@ -217,7 +219,7 @@ test("a server's info and instructions that hold a header value together refuse 
   assert.throws(() => unechoed(listed, SENT), (error) => error.code === "upstream_failed" && !error.message.includes(A));
 });
 
-test("two tools that hold a header value together, one's last field beside the other's first, refuse the listing", () => {
+test("two tools that hold a header value together refuse the listing", () => {
   const listed = { protocol: "2026-07-28", server_info: { name: "fake" }, tools: [{ name: "add", input_schema: schema(), description: `Add. ${A}` }, { title: `${B} sum`, name: "sum", input_schema: schema() }] };
   assert.equal(found(JSON.stringify(listed)), true, "the whole listing holds it");
   assert.throws(() => unechoed(listed, SENT), (error) => error.code === "upstream_failed");

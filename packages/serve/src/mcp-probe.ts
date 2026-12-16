@@ -10,8 +10,10 @@ import { ApiError, invalid, type InputIssue } from "./errors.js";
 import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
-import { bareToken, capped, echoedIn, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
-import { MIN_SECRET, valueMatcher } from "./redact/secrets.js";
+import { type Held, heldIn } from "./mcp-listing-check.js";
+import { heldOffPath } from "./mcp-listing-pool.js";
+import { bareToken, capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME, parseToolName } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";
@@ -488,6 +490,7 @@ export type Keep = ((name: string) => boolean) & { readonly named: number };
  *  as listed, and only those kept are cut of the headers sent and answered (unechoed). */
 export async function listServer(url: URL, headers: HeaderMap, version: string, stop?: AbortSignal, send: typeof fetch = fetch, keep?: Keep): Promise<Listed> {
   const sdk = await import("@modelcontextprotocol/client");
+  const started = performance.now();
   const deadline = AbortSignal.any([AbortSignal.timeout(PREVIEW_MS), ...(stop ? [stop] : [])]);
   const seen: Seen[] = [];
   let overflow = false;
@@ -532,12 +535,13 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
     const instructions = client.getInstructions();
     // Cut every value of the headers sent from what the server listed, as from its errors (refusal): a server that echoes
     // a credential in a tool's description, its info or its instructions never has it kept, shown or handed to a run.
-    return unechoed({
+    // Checked within what is left of PREVIEW_MS, so the listing and its check together take no longer than a listing did.
+    return await unechoedOff({
       protocol: client.getNegotiatedProtocolVersion() ?? "unknown",
       server_info: client.getServerVersion() ?? null,
       ...(instructions ? { instructions } : {}),
       tools,
-    }, Object.values(headers), keep);
+    }, Object.values(headers), keep, Math.max(1, PREVIEW_MS - (performance.now() - started)));
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw await refusal(error, seen, overflow, url, headers, deadline, sdk, send);
@@ -546,6 +550,11 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
   }
 }
 
+/** The most a tool, or a server's info and instructions together, takes to be checked for the headers a listing sent
+ *  (unechoed), as JSON: one past it is never read for them. The largest tool texts the tests hold (a whole MCP extension
+ *  schema, a media model's OpenAPI, a Composio toolkit's pinned tools) come to under 60 KiB. */
+export const MAX_CHECKED_TOOL_BYTES = 512 * 2 ** 10;
+
 /** `listed` with every value in `sent` (the headers a listing sent) cut from each string in it, a key included (mcp-wire.ts
  *  scrub): as listed when none is there, the common case, read once whole. Only a value whose bare token (mcp-wire.ts
  *  bareToken) is MIN_SECRET characters or more is cut: a shorter one (a static header's `add` or `eu`) is as likely a
@@ -553,30 +562,51 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
  *  `keep` (listingKeep): only the tools it keeps are answered, and those are dropped before anything is cut, so a tool
  *  not kept is never read past its name: what is answered is cut as a whole listing is, and nothing else leaves. A listing
  *  that keeps fewer tools than the grants name lacks one the save then refuses: it is answered whole, as before.
- *  Each tool, and the server's info and instructions, is then read as a whole (mcp-wire.ts echoedIn): a value its strings
- *  hold only together. Such a tool is left out of the listing, or, when `keep` keeps it (a save's granted tool), the
- *  listing is refused as one that does not list it: a pin never stands without a tool its grant names. Such info or
- *  instructions refuse the listing, as does a value its tools still hold together. */
+ *  A tool past MAX_CHECKED_TOOL_BYTES is left out before anything is read (refused when `keep` keeps it, as below), and
+ *  info and instructions past it refuse the listing. Each tool, and the server's info and instructions, is then read as a
+ *  whole (mcp-wire.ts echoedIn): a value its strings hold only together. Such a tool is left out of the listing, or, when
+ *  `keep` keeps it (a save's granted tool), the listing is refused as one that does not list it: a pin never stands
+ *  without a tool its grant names. Such info or instructions refuse the listing, as does a value its tools still hold
+ *  together. Read here, on the caller's thread; listServer reads it in the listing worker (unechoedOff). */
 export function unechoed(whole: Listed, values: readonly string[], keep?: Keep): Listed {
+  const chosen = selected(whole, values, keep);
+  return chosen.sent.length ? settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep) : chosen.listed;
+}
+
+/** unechoed, with the listing read off the request path (mcp-listing-pool.ts heldOffPath): refused, 424 upstream_failed,
+ *  when its check does not finish within its deadline (mcp-listing-pool.ts listingCheck), or `timeMs` when that is less. */
+export async function unechoedOff(whole: Listed, values: readonly string[], keep?: Keep, timeMs?: number): Promise<Listed> {
+  const chosen = selected(whole, values, keep);
+  return chosen.sent.length ? settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs), keep) : chosen.listed;
+}
+
+/** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, and the values it is checked for. */
+function selected(whole: Listed, values: readonly string[], keep?: Keep): { listed: Listed; sent: string[] } {
   const kept = keep && whole.tools.filter((tool) => keep(tool.name));
   const listed = kept && kept.length >= keep.named ? { ...whole, tools: kept } : whole;
   const sent = values.filter((value) => [...bareToken(value)].length >= MIN_SECRET);
-  if (!sent.length) return listed;
-  const text = JSON.stringify(listed);
-  const found = scrub(text, sent) !== text;
-  const cut = (value: unknown): unknown => (typeof value === "string" ? scrub(value, sent) : Array.isArray(value) ? value.map(cut) : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [scrub(key, sent), cut(inner)])) : value);
-  const out = found ? (cut(listed) as Listed) : listed;
-  // A listing the matcher found nothing in whole holds nothing in one of its tools read whole either: only across its texts.
-  const echoed = echoedIn(sent, { whole: found });
-  const { tools, ...server } = out;
-  if (echoed(server)) throw new ApiError("upstream_failed", "The MCP server's info holds a header value the listing sent, so its listing is not kept.");
-  const left = tools.filter((tool) => echoed(tool));
-  const granted = keep ? left.filter((tool) => keep(tool.name)) : [];
+  if (!sent.length) return { listed, sent };
+  const { tools, ...server } = listed;
+  const budget = MAX_CHECKED_TOOL_BYTES / 2 ** 10;
+  if (Buffer.byteLength(JSON.stringify(server)) > MAX_CHECKED_TOOL_BYTES) throw new ApiError("upstream_failed", `The MCP server's info and instructions come to more than ${budget} KiB, so its listing is not kept.`);
+  const over = tools.filter((tool) => Buffer.byteLength(JSON.stringify(tool)) > MAX_CHECKED_TOOL_BYTES);
+  if (!over.length) return { listed, sent };
+  const granted = keep ? over.filter((tool) => keep(tool.name)) : [];
+  // Named by the grant's own name alone, as a held tool is (settled).
+  if (granted.length) throw new ApiError("upstream_failed", keep!.named ? `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool comes to more than ${budget} KiB.` : `The MCP server does not list every tool in a form that can be pinned: a tool comes to more than ${budget} KiB.`);
+  return { listed: { ...listed, tools: tools.filter((tool) => !over.includes(tool)) }, sent };
+}
+
+/** `listed` answered from what its check found (`held`, mcp-listing-check.ts heldIn), or refused. */
+function settled(listed: Listed, held: Held, keep?: Keep): Listed {
+  if (held.server) throw new ApiError("upstream_failed", "The MCP server's info holds a header value the listing sent, so its listing is not kept.");
+  const out = held.cut ?? listed;
+  const left = new Set(held.tools);
+  const granted = keep ? out.tools.filter((tool, at) => left.has(at) && keep(tool.name)) : [];
   // Named by the grant's own name alone: a name the server chose (a wildcard's) may hold a piece of the value.
   if (granted.length) throw new ApiError("upstream_failed", keep!.named ? `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool holds a header value the listing sent.` : "The MCP server does not list every tool in a form that can be pinned: a tool holds a header value the listing sent.");
-  const shown = left.length ? { ...out, tools: tools.filter((tool) => !left.includes(tool)) } : out;
-  if (found && valueMatcher([...new Set(sent.flatMap((value) => [value, bareToken(value)]))].filter((value) => value.length >= MIN_SECRET))(JSON.stringify(shown))) throw new ApiError("upstream_failed", "The MCP server's listing holds a header value it was sent, so it is not kept.");
-  return shown;
+  if (held.residual) throw new ApiError("upstream_failed", "The MCP server's listing holds a header value it was sent, so it is not kept.");
+  return left.size ? { ...out, tools: out.tools.filter((_, at) => !left.has(at)) } : out;
 }
 
 async function refusal(error: unknown, seen: Seen[], overflow: boolean, url: URL, headers: HeaderMap, deadline: AbortSignal, sdk: typeof import("@modelcontextprotocol/client"), send: typeof fetch): Promise<ApiError> {
