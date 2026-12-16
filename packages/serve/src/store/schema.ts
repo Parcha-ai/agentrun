@@ -718,6 +718,41 @@ export function listingUpgrade(runColumns: ReadonlySet<string>): readonly string
   ];
 }
 
+export const TOOL_ADMISSION: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS tool_intents (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  PRIMARY KEY (run_id, turn_id, call_id),
+  UNIQUE (run_id, turn_id, group_id, ordinal)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_decisions (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  decision_id TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  decision TEXT,
+  state TEXT NOT NULL,
+  PRIMARY KEY (run_id, turn_id, group_id, generation),
+  UNIQUE (run_id, turn_id, decision_id)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_outcomes (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, turn_id, call_id, sequence),
+  UNIQUE (run_id, turn_id, call_id, record_id)
+)`,
+];
+
 export const STORE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS store_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -1101,6 +1136,7 @@ export const STORE_DDL: readonly string[] = [
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,
   ...COMPUTER_LEASES,
+  ...TOOL_ADMISSION,
   RUN_ATTEMPTS,
   LEARNING_LEDGER,
   LEARNING_LEDGER_AGENT,

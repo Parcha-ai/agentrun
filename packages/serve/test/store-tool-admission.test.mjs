@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { queued, storeOn } from "./store-helpers.mjs";
+import { sqliteOnly } from "./store-target.mjs";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
 
 async function ready(journal, name = "equality") {
@@ -113,4 +116,71 @@ test("an invalid binding, stop or expired lease cannot win dispatch", async (t) 
   await assert.rejects(journal.claim(candidate, read, current), /fenced/i);
   clock.now += 60_001;
   await assert.rejects(journal.begin(call, read), /fenced/i);
+});
+
+test("the same logical call keeps numbering after proof, re-quote and a delayed duplicate", async (t) => {
+  const { journal } = await scenario(t);
+  const first = await ready(journal);
+  const proof = evidence("stale_unsent", first);
+  await journal.record(proof);
+  await assert.rejects(journal.begin(request("requote"), read, first.decision_id), /proof pending/);
+  await journal.ack(proof);
+  const { candidate } = await journal.begin(request("requote"), read, first.decision_id);
+  await journal.decide(candidate, { ...response("requote"), decision_id: candidate.decision_id });
+  await assert.rejects(journal.claim(first, read, current), /call_conflict/);
+  assert.equal((await journal.claim(candidate, read, () => 46)).won, true);
+  assert.deepEqual(await journal.record(proof), proof);
+  await assert.rejects(journal.record({ ...evidence("accepted", candidate), sequence: 2 }), /call_conflict/);
+  const next = await journal.record({ ...evidence("accepted", candidate), quote_id: candidate.quote_id, sequence: undefined });
+  assert.equal(next.sequence, 2);
+  assert.deepEqual(await journal.pending(call), [next]);
+});
+
+test("a failure reading current limits leaves no orphaned call ids", async (t) => {
+  const { journal } = await scenario(t);
+  await assert.rejects(journal.begin(request("batch"), async () => { throw new Error("read failed"); }), /read failed/);
+  const retry = await journal.begin(request("batch"), read);
+  assert.equal(retry.replayed, false);
+  await assert.rejects(journal.begin({ ...call, call_id: retry.candidate.items[0].call_id }, read), /call_conflict/);
+});
+
+test("only dispatch terms and digests cross the journal boundary", async (t) => {
+  const { journal } = await scenario(t);
+  const { candidate } = await journal.begin({ ...call, arguments: { raw: "private" }, cap_remaining_micros: 1 }, read);
+  assert.equal(candidate.cap_remaining_micros, null);
+  assert.ok(!Object.hasOwn(candidate, "arguments"));
+  await assert.rejects(journal.begin({ ...call, call_id: "invalid", provider_micros: -1 }, read), /call_conflict/);
+});
+
+test("server open expands an older SQLite file without changing an existing run", sqliteOnly("SQLite server open"), async (t) => {
+  const { store, file } = await storeOn(t);
+  await queued(store);
+  const before = await store.runs.get("run-1");
+  await store.close();
+  const db = new DatabaseSync(file);
+  db.exec("DROP TABLE tool_decisions; DROP TABLE tool_intents; DROP TABLE tool_outcomes");
+  db.close();
+  const upgraded = (await storeOn(t, { file })).store;
+  assert.deepEqual(await upgraded.runs.get("run-1"), before);
+  const check = new DatabaseSync(file, { readOnly: true });
+  try {
+    for (const table of ["tool_intents", "tool_decisions", "tool_outcomes"]) {
+      assert.equal(check.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
+    }
+  } finally {
+    check.close();
+  }
+});
+
+test("recovery finds the accepted provider handle after the host has acknowledged it", async (t) => {
+  const { journal, restart } = await scenario(t);
+  const candidate = await ready(journal);
+  await journal.claim(candidate, read, current);
+  const event = await journal.record(evidence("accepted", candidate));
+  await journal.ack(event);
+  const next = await restart();
+  const recovered = await next.history(call);
+  assert.equal(recovered[0].provider_request_id, "provider-01");
+  assert.deepEqual(await next.pending(call), []);
+  await assert.rejects(next.history({ ...call, host_scope: { ...call.host_scope, id: "other" } }), /scope/);
 });
