@@ -26,6 +26,7 @@ const vendorCitations = [
 // These files exist to exercise an exact credential shape. The exact path, family and line digest make any change
 // to the reviewed fixture a new finding instead of exempting a directory or kind of test.
 const credentialFixtures = new Map([
+  [['packages/computer/test/lambda-provider.test.mjs', 'private-key-block', 'ae23cf8d4046079df932ba2100e440f62b969be790cff0381b4785a147022484'].join('\0'), 'Test regex that extracts the generated throwaway test key from the fake launch user_data; no key material.'],
   [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'google-api-key', '6e77b41df2a619bdc87e832397387c1b794c540f92f0ab4e946a882b8daed384'].join('\0'), 'Known-shape boundary negative fixture.'],
   [['packages/serve/test/fixtures/scrub-negatives/code.txt', 'url-credential', '166d8142c81e0804fe2666ee6a2631a3371970be9c7e29d69b8725d7a79837bc'].join('\0'), 'Variable-reference negative fixture.'],
   [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'url-credential', '11cb880c4fa3d2789683b04d0571c7f579eb9f9a628dd8e9d9a248fcf124e3ef'].join('\0'), 'Variable-reference negative fixture.'],

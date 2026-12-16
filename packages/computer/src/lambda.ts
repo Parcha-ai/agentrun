@@ -428,7 +428,7 @@ class LambdaHost implements MachineHost {
 			if (winner) return winner.opened;
 			throw new HostError("gone", "Lambda port closed");
 		}
-		const opened = { url: `http://127.0.0.1:${at.port}`, auth };
+		const opened = { url: `http://${at.address}:${at.port}`, auth };
 		ports.set(port, { server, opened });
 		return opened;
 	}

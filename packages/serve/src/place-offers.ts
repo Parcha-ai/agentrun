@@ -29,6 +29,7 @@ import { withoutSecrets } from "./secrets.js";
  * - a Linux shell with files and processes, for bash and the background tools: the provider serves the sandbox kind;
  * - the run's folder in that shell: it takes a bind, an Archil mount or a synced folder (its derived mounts; a provider
  *   whose machines keep their own disk where the folder would be takes none);
+ * - a start without a GPU request: a place cannot select a required GPU shape;
  * - an image with none named: its default sandbox image, or the one its prepareImage() makes;
  * - what places.allow says: its computers keep to a host list, or reach nothing (its network forms hold allow or none).
  *   One that reaches only its vendor's own network can't be held to the list.
@@ -37,6 +38,7 @@ import { withoutSecrets } from "./secrets.js";
  */
 export const isBox = (entry: ProviderEntry): boolean =>
   entry.kinds.includes("sandbox") &&
+  entry.gpuShapes === undefined &&
   entry.mounts.length > 0 &&
   (entry.defaultImage?.sandbox !== undefined || entry.prepareImage === true) &&
   (entry.network.includes("allow") || entry.network.includes("none"));

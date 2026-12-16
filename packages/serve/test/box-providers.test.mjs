@@ -16,7 +16,8 @@ test("every provider whose descriptor gives a box's needs is a box, in Settings'
   assert.deepEqual([...BOX_IDS], BOXES);
   // A browser and a phone serve no sandbox, Orgo serves desktops alone, and smol cloud's machines take no run's folder
   // (their own disk sits where it would be).
-  const not = ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"];
+  // Lambda requires a GPU type and count. A place names a box alone.
+  const not = ["lambda", "orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"];
   for (const id of not) assert.ok(!BOX_IDS.includes(id), `${id} is not a box`);
   assert.deepEqual(PROVIDERS.map((entry) => entry.id).filter((id) => !BOX_IDS.includes(id)), not, "every other provider is a box");
 });
