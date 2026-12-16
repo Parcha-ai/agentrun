@@ -35,6 +35,53 @@ async function read(web, tool) {
   return { message: reply.withheld ?? reply.show(text), retryable: reply.retryable };
 }
 
+for (const tool of ["web_fetch", "browser_read"]) for (const ms of [50, undefined]) {
+  test(`${tool} delivers before a stalled shadow check and aborts at the ${ms ?? "default"} bound`, async t => {
+    watchRejections(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const started = Promise.withResolvers(), events = [];
+    const make = checkResult => fakeWeb({
+      judge: { decider: decider(), pageGuard: "off", resultGuard: "shadow", checkResult },
+      send: { parallel: pagesOf(text) }, bounds: { decideMs: ms },
+      log(event, fields) { if (event === "result_guard") events.push(fields); },
+    });
+    const expected = await read(make(), tool);
+    const pending = read(make(({ signal }) => {
+      started.resolve(signal);
+      return new Promise(() => {});
+    }), tool);
+    const signal = await started.promise;
+    assert.deepEqual(await Promise.race([pending, tick()]), expected);
+    t.mock.timers.tick((ms ?? 30_000) - 1);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    await tick();
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(events, [{ mode: "shadow", surface: "web", tool, harm: "unjudged", action: "would_withhold" }]);
+  });
+}
+
+test("a late shadow refusal logs once without the text, even when logging rejects", async t => {
+  watchRejections(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Promise.withResolvers(), events = [];
+  const web = fakeWeb({
+    judge: { decider: decider(), pageGuard: "off", resultGuard: "shadow", checkResult: () => pending.promise },
+    log(event, fields) {
+      if (event !== "result_guard") return;
+      events.push(fields);
+      return Promise.reject(new Error("LOG-A"));
+    },
+  });
+  const delivery = await Promise.race([read(web, "browser_read"), tick()]);
+  assert.match(delivery?.message ?? "", /PAGE-A/);
+  assert.deepEqual(events, []);
+  pending.resolve({ withheld: "LINE-A" });
+  await tick();
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(events, [{ mode: "shadow", surface: "web", tool: "browser_read", harm: "refuse", action: "would_withhold" }]);
+});
+
 for (const tool of ["web_fetch", "browser_read"]) {
   test(`${tool} defaults to shadow for result moderation even with a page gate`, async () => {
     const web = fakeWeb({
