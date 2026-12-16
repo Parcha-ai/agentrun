@@ -337,7 +337,11 @@ const CUT_LINE = `The page was cut at ${HTML_READ_CHARS.toLocaleString("en-US")}
 
 /** The last part's line for a page whose body ran past the bytes the direct fetch reads. */
 const BYTES_LINE = `The page is longer than the ${PAGE_MAX_BYTES / (1024 * 1024)} MiB web_fetch reads, so its text here is only the start; the rest wasn't read.`;
-/** Whether some of the page is beyond web_fetch's reach: body or HTML cut, or text past PAGE_READ_MAX_CHARS. */
+/** The last part's line for a page whose host reset the connection before closing it. */
+const RESET_LINE = "The host reset the connection before the page was closed, so the page may end early.";
+/** Whether some of the page is beyond web_fetch's reach, so a file saved whole would hold more: body or HTML cut, or
+ *  text past PAGE_READ_MAX_CHARS. A reset connection alone is not: a save reads the same reply the same way, and its
+ *  file would be no surer to be whole. */
 const outOfReach = (page: Page): boolean => page.cut_bytes !== undefined || page.html_chars !== undefined || page.beyond_read === true || (page.original_chars ?? 0) > PAGE_READ_MAX_CHARS;
 
 /** Where this part sits in the page, for the model; names `save` when some of the page is out of reach. */
@@ -347,9 +351,14 @@ function partLine(page: Page, name: string, save?: string): string | undefined {
   return `${line}${saveWords(save)}`;
 }
 
-/** What an objective's answer says of a page only partly read: the rest was never searched. */
+/** An objective's answer's line for a page whose host reset the connection before closing it: no save tool named, as
+ *  for its last part (outOfReach). */
+const FOUND_RESET_LINE = "The host reset the connection before the page was closed, so the page may end early: these chunks are from the part that came.";
+
+/** What an objective's answer says of a page only partly read: the rest was never searched; or, for a page whose
+ *  connection was reset, that it may end early. */
 function foundLine(page: FoundPage, save?: string): string | undefined {
-  if (!outOfReach(page as unknown as Page)) return undefined;
+  if (!outOfReach(page as unknown as Page)) return page.cut_reset ? FOUND_RESET_LINE : undefined;
   const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
   return save ? `${line}${saveWords(save)}` : line;
 }
@@ -374,6 +383,7 @@ function placeLine(page: Page, name: string): string | undefined {
   if (page.html_chars !== undefined) return CUT_LINE;
   if (page.beyond_read) return `Characters ${start}-${end}${page.original_chars === undefined ? "" : ` of ${page.original_chars}`}: the page goes on, but web_fetch reads only a page's first ${PAGE_READ_MAX_CHARS.toLocaleString("en-US")} characters.`;
   if (page.cut_bytes !== undefined) return BYTES_LINE;
+  if (page.cut_reset) return RESET_LINE;
   if (page.original_chars === undefined) return undefined;
   if (page.chars === 0) return `Nothing at offset=${start}: the page has ${page.original_chars} characters.`;
   return `Characters ${start}-${end} of ${page.original_chars}: the end of the page.`;

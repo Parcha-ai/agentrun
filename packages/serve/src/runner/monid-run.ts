@@ -25,7 +25,7 @@
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, rateWaitOf, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -256,7 +256,8 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
   const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
+    // A run monid gave no charge for keeps its run's id as its receipt (monidReceipt), beside its unknown figure.
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true, awaitingCharge: monidReceipt }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       if (repriced(outcome.result)) return GIVEN_BACK;
       const usd = chargeOf(outcome.result);

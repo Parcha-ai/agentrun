@@ -368,7 +368,7 @@ test("start: an unmounted desktop, a phone and a browser launch with no mount; t
   const root = scratch();
   for (const [setting, mode, tools] of [
     [{ kind: "desktop", provider: "e2b" }, 1, kindTools("desktop")],
-    [{ kind: "phone", provider: "phone-harness" }, 2, ["bash", ...kindTools("phone")]],
+    [{ kind: "phone", provider: "phone-harness" }, 2, ["grep", "bash", ...kindTools("phone")]],
   ]) {
     const side = claim(root);
     const started = await (await resolveComputer(setting, mode, KIND_REGISTRY, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });

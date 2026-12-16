@@ -89,7 +89,7 @@ import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
-import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder } from "./synced-folder.js";
+import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, syncedWithin } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
@@ -347,9 +347,14 @@ export interface ClaimComputer {
    *  does. */
   readonly keeps?: KeptKind;
   /** Books the time of every computer this claim holds up to now on the run's ledger, its holds let go, its meter
-   *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's beforeRelease), so the end's
-   *  cost holds it. Absent where nothing is metered. */
+   *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's lifecycle's settle,
+   *  runner/final-sync.ts), so the end's cost holds it; at the run's end, after its project capture. Absent where
+   *  nothing is metered. */
   settle?(): Promise<void>;
+  /** The run is ending (its settle comes after its project capture): the meter's stretches stop, so none is held again
+   *  and a refused one never pauses the run; the settle books the time since the last booking (ComputeMeter.ending).
+   *  Absent where nothing is metered, as `settle` is. */
+  ending?(): void;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
@@ -2396,7 +2401,11 @@ export async function computerForClaim(
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
       if (finalTaken && finalTaken.answered !== "ok") return undefined;
-      if (started.sync && !(await started.sync()).ok) return undefined;
+      // A synced folder's own sync at the keep (what was written since its final sync landed; `final` is a synced
+      // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
+      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
+      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
+      if (started.sync && !(started.final ? await syncedWithin(started.sync, FINAL_SYNC_MS) : (await started.sync()).ok)) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();
@@ -2421,7 +2430,7 @@ export async function computerForClaim(
     ...(meter ? { settle: async () => {
       await meter.stopAll();
       await bookOwedTime(false);
-    } } : {}),
+    }, ending: () => meter.ending() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),

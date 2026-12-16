@@ -687,7 +687,8 @@ test("what a run charged: its cost; nothing when monid charged nothing; unknown,
   assert.deepEqual(await Promise.all(["/wallet", "/budget"].map((endpoint) => charged(endpoint))), [undefined, undefined], "refused as sent, or blocked: never ran");
   assert.equal(await charged("/person/enrich", { key: "not-a-secret" }), undefined, "a wrong key runs nothing");
   assert.deepEqual(await Promise.all(["/broken", "/late"].map((endpoint) => charged(endpoint))), [null, null], "FAILED and TIMED_OUT say no cost");
-  assert.equal(await charged("/slow", {}, AbortSignal.abort()), null, "stopped by its caller: it may have used some");
+  assert.equal(await charged("/slow", {}, AbortSignal.abort()), undefined, "stopped by its caller and read to its end: monid's record says STOPPED with no cost, which it bills nothing for");
+  assert.equal(await charged("/slow", { stopReadMs: 0 }, AbortSignal.abort()), null, "stopped by its caller and not read after: it may have used some");
   assert.equal(await charged("/person/enrich", { fetch: async () => { throw new Error("offline"); } }), null, "it may have gone ahead");
 });
 
@@ -945,22 +946,65 @@ test("/usage by meter during a monid run in flight: tokens are the run's model c
   assert.ok((await api("POST", `/runs/${id}/cancel`, {})).status < 300);
 });
 
+// The read after a stop monid took is bounded (STOP_READ_MS, 15 s), and so is each read in it (what is left of the 15 s,
+// at most a stop's own limit): the caller is gone, so nothing else ends it. Each row runs on a clock the test moves, from
+// monid's default bound (no stopReadMs given), and asserts the answer lands within 16 s of the stop.
+for (const { row, after } of [
+  { row: "its every read RUNNING", after: "running" },
+  { row: "its every read hanging unanswered", after: "hang" },
+]) {
+  test(`a run its caller stopped, its stop taken and then ${row}, is answered within 16 s of the stop, its run's id kept`, async (t) => {
+    let wall = 1_000_000;
+    let stoppedAt;
+    const limits = new Map();
+    const reads = [];
+    t.mock.method(Date, "now", () => wall);
+    // A request's own limit, kept with its signal: a read left hanging ends at it, the clock moved by it.
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      const limit = new AbortController();
+      limits.set(limit.signal, { limit, ms });
+      return limit.signal;
+    });
+    const fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (/^\/v1\/runs\/[^/]+\/stop$/.test(path)) stoppedAt ??= wall;
+      if (stoppedAt === undefined || init.method !== "GET" || !/^\/v1\/runs\//.test(path)) return fakeMonid(url, init);
+      reads.push(wall - stoppedAt);
+      assert.ok(reads.length < 50, `read past its bound: ${reads.join(", ")}`);
+      if (after === "running") return Response.json({ runId: path.split("/")[3], status: "RUNNING" });
+      const held = limits.get(init.signal);
+      assert.ok(held, "a read after the stop has its own limit");
+      wall += held.ms;
+      held.limit.abort(new DOMException("the read timed out", "TimeoutError"));
+      throw init.signal.reason;
+    };
+    const answered = await monidClient({ key: KEY, fetch, sleep: async (ms) => void (wall += ms) }).run({ provider: "faux", endpoint: "/slow" }, AbortSignal.abort());
+    const took = wall - stoppedAt;
+    assert.ok(took <= 16_000, `answered ${took} ms after the stop (reads at ${reads.join(", ")})`);
+    assert.ok(took >= 14_000, `read for its bound, not cut short: ${took} ms`);
+    assert.match(answered.error ?? "", /monid was asked to stop it/, JSON.stringify(answered));
+    assert.match(String(answered.runId ?? ""), /^run\d+$/, "its run's id kept, to read it back by");
+  });
+}
+
 test("a run its caller stops is asked to stop at monid and answers so; one that outlasts the wait is stopped too", async () => {
   const controller = new AbortController();
   const from = calls.length;
   const stopped = await monid({ sleep: async () => controller.abort() }).run({ provider: "faux", endpoint: "/slow" }, controller.signal);
-  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it/);
-  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`], "never read again, never sent again");
+  assert.match(stopped.error, /was stopped by the caller; monid was asked to stop it, and then: the run was stopped before it completed \(STOPPED\)/);
+  // Read once more after the stop monid took, for how it ended and what it charged; never sent again.
+  assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${stopped.runId}/stop`, `GET /v1/runs/${stopped.runId}`], "read to its end, never sent again");
   const outlasted = await monid({ waitMs: 50, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(outlasted.error, /did not end in 0\.05 s; monid was asked to stop it/);
-  assert.equal(calls.at(-1).path, `/v1/runs/${outlasted.runId}/stop`);
+  assert.deepEqual(calls.slice(-2).map((call) => `${call.method} ${call.path}`), [`POST /v1/runs/${outlasted.runId}/stop`, `GET /v1/runs/${outlasted.runId}`]);
 });
 
 test("at the deadline the stop goes at once: after a sleep that spent the whole wait nothing is read, and a slow read is cut at the deadline", async () => {
   const waitMs = 300;
   let from = calls.length;
   let start = Date.now();
-  const spent = await monid({ waitMs, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
+  // The deadline's own timing: the read after a stop monid took (stopReadMs) is left out here.
+  const spent = await monid({ waitMs, stopReadMs: 0, sleep: () => new Promise((resolve) => setTimeout(resolve, waitMs + 20)) }).run({ provider: "faux", endpoint: "/slow" });
   assert.match(spent.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${spent.runId}/stop`], "no read past the deadline");
   assert.ok(Date.now() - start < waitMs + 200, `stopped ${Date.now() - start} ms after the start`);
@@ -976,7 +1020,7 @@ test("at the deadline the stop goes at once: after a sleep that spent the whole 
   start = Date.now();
   // A read's limit is an unref'd timer, as a socket would hold the loop: this holds it in the socket's place.
   const held = setInterval(() => {}, 1_000);
-  const slow = await monid({ waitMs, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
+  const slow = await monid({ waitMs, stopReadMs: 0, fetch: slowReads }).run({ provider: "faux", endpoint: "/slow" }).finally(() => clearInterval(held));
   assert.match(slow.error, /did not end in 0\.3 s; monid was asked to stop it/);
   assert.deepEqual(sent(from), ["POST /v1/run", `POST /v1/runs/${slow.runId}/stop`]);
   assert.ok(reads.length >= 1 && reads.every((read) => read.cut !== undefined && read.cut - start <= waitMs + 150), JSON.stringify(reads.map((read) => [read.at - start, read.cut - start])));

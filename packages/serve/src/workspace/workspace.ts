@@ -194,6 +194,9 @@ export interface Workspace {
   /** What is at `path`, never following it (a link as its last part is "link"; one on the way is ESCAPE), or undefined
    *  when nothing is there (a folder on the way not there, or a file in its place, included). "" is the root. */
   stat(path: string): Promise<Stat | undefined>;
+  /** One file's entry as returned by list, including any unreadable flag. Absent for a directory or missing file.
+   *  Optional for backends that can look up a file without listing its siblings. */
+  fileEntry?(path: string): Promise<Entry | undefined>;
   /** The files and directories in directory `dir` ("" or "." for the root), sorted by name. */
   list(dir: string): Promise<Entry[]>;
   /** Optional, on a backend that lists a whole folder in one call a page (a disk's file API): everything under directory

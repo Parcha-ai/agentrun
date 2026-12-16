@@ -2034,6 +2034,38 @@ test("a park after a final sync that landed keeps the computer as before", async
   assert.equal((await readKept(one.store.settings, "run-1")).folder, "sync");
 });
 
+test("a park after a final sync that landed, whose keep's own sync never answers, keeps nothing once the final sync's bound passes: the computer goes as at the run's end, the park never held", async (t) => {
+  const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  assert.equal((await a.finalSync.sync()).ok, true, "the final sync landed");
+  // Written after it: the keep's sync has a delta to land, and the disk never answers it.
+  one.account.computer.plant.file("/workspace/after-final.log", "x");
+  let putAsked = false;
+  one.disk.putObject = () => ((putAsked = true), new Promise(() => {}));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let parked;
+  const turns = async (n) => {
+    for (let turn = 0; turn < n; turn++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  try {
+    void a.park("approval").then((kept) => (parked = { kept }));
+    // The keep's sync is under way (its bound's timer set before it was asked), with the clock not yet moved.
+    for (let turn = 0; turn < 200 && !putAsked; turn++) await turns(1);
+    assert.equal(putAsked, true, "the keep's sync asked the disk");
+    t.mock.timers.tick(FINAL_SYNC_MS - 1);
+    await turns(20);
+    assert.equal(parked, undefined, "the park still waits for its sync just before the bound");
+    t.mock.timers.tick(1);
+    await turns(20);
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.deepEqual(parked, { kept: false }, "the park answered at the bound, keeping nothing");
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no row");
+  assert.deepEqual(deletes(one.account), ["c1"], "the computer went");
+});
+
 test("a claim whose computer holds no synced folder has no final sync", async () => {
   const plain = await server();
   assert.equal((await plain.claim(3)).finalSync, undefined, "a desktop with no synced folder");
@@ -2244,6 +2276,27 @@ test("a priced computer's time is booked each stretch, the next held; the rest i
   const holdIds = admits.filter((one) => one.hold).map((one) => one.id);
   assert.ok(holdIds.every((id) => settles.some(([settled, usd, back]) => settled === id && usd === 0 && back)), `every hold given back: ${JSON.stringify(settles)}`);
   assert.deepEqual((await intervalsOf(one)).map((row) => [row.cpus, row.memoryMb, row.bookedMs, row.endedAt]), [[2, 4096, 345_000, T0 + 345_000]]);
+});
+
+test("a parked computer's time is booked by its settle, once, up to the settle: the meter stops there, so the park and the wait after it book nothing", async () => {
+  const one = await server();
+  const { ledger, admits } = ledgerOf();
+  const clock = ticker();
+  const held = await one.claim(3, { spec: SIZED, compute: { ledger, env: PRICES, every: clock.every } });
+  await clock.settle();
+  one.clock.now = T0 + 100_000;
+  await held.settle();
+  // 100 s of 2 vCPUs at $0.00001 is $0.002; of 4 GiB at $0.000002, $0.0008.
+  const settled = [["vcpu", 0.002], ["memory", 0.0008]];
+  assert.deepEqual(bookings(admits), settled, "the settle books the time up to it");
+  one.clock.now = T0 + 130_000;
+  await clock.tick();
+  assert.equal(await held.park(), true, "the park keeps it");
+  one.clock.now = T0 + 400_000;
+  await clock.tick();
+  assert.deepEqual(bookings(admits), settled, "nothing booked after the settle: not by the meter's next stretch, not by the park");
+  assert.equal(await bookedMsOf(one, 100_000), 100_000, "its interval's booked time is the time to the settle");
+  assert.deepEqual((await intervalsOf(one)).map((row) => [row.kept, row.endedAt]), [[true, null]], "kept, not ended");
 });
 
 test("a stretch a lost claim's ledger refused is kept owed on its computer, and the run's next claim books it with that claim's refs, its time then the interval's booked time", async () => {
