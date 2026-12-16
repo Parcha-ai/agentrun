@@ -518,6 +518,10 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     await p.show(waiting("budget"));
     await settle(60);
     expect(p.panel()!.textContent).toContain(`Waiting for you to raise the spend cap. The desktop is kept until ${at}.`);
+    await p.show(waiting("balance"));
+    await settle(60);
+    expect(p.panel()!.textContent).toContain("Waiting for the host to confirm funding.");
+    expect(p.panel()!.textContent).not.toMatch(/kept until|raise the spend cap/);
     // Its time passed: not kept, and a new one starts when the run goes on.
     read = { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: UNTIL, why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." } };
     await settle(100);

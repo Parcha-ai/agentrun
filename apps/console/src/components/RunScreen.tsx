@@ -369,12 +369,13 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
   );
 }
 
-/** What a waiting run waits on its person for: its pending's kind. */
-export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer";
+/** A wait can require a person or the host to act. */
+export type WaitsFor = Exclude<NonNullable<Run["pending"]>["kind"], "stopped">;
 const WAITING: Record<WaitsFor, string> = {
   approval: "Waiting for your approval.",
   question: "Waiting for your answer.",
   budget: "Waiting for you to raise the spend cap.",
+  balance: "Waiting for the host to confirm funding.",
   browser: "Waiting for you.",
   computer: "Waiting for you.",
 };
@@ -406,6 +407,8 @@ function words(kind: Kind, screen: ScreenView | null, machine: RunMachine | unde
   if (screen?.state === "signed_out") return "Signed out: sign in to watch.";
   if (kind === "sandbox") return "A sandbox has no screen. What the agent runs in it is on the timeline.";
   if (machine?.state === "failed") return `The ${kind} didn't start.${machine.why ? ` ${machine.why}` : ""}`;
+  // A balance stop requests release even if an earlier park kept the machine.
+  if (opens && waitsFor === "balance" && screen?.state === "none" && !screen.ended) return WAITING.balance;
   // Parked with its desktop or phone kept for the resume (its park's row on the timeline): what the run waits for, and
   // until when it is kept. Never "ended" or "released": an answer in time goes on on the same one. A page that never saw
   // it live reads it opening (held to the run's end), and says the same.
