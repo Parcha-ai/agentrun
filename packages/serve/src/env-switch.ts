@@ -11,8 +11,8 @@ export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
 
 const warned = new Set<string>();
-function resultModeFrom(env: NodeJS.ProcessEnv, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
-  const mode = env[name]?.trim() || "shadow";
+function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
+  const mode = value?.trim() || "shadow";
   if (mode === "off" || mode === "shadow" || mode === "gate") return mode;
   if (!warned.has(name)) {
     warned.add(name);
@@ -21,8 +21,8 @@ function resultModeFrom(env: NodeJS.ProcessEnv, name: "AGENTRUN_RESULT_GUARD" | 
   return "shadow";
 }
 
-export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env, "AGENTRUN_RESULT_GUARD");
-export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env, "AGENTRUN_WEB_RESULT_GUARD");
+export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
+export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
 
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
