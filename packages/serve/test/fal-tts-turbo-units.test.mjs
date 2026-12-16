@@ -171,6 +171,7 @@ test("an operator's flat $0.05 hold, 1,001 characters charged $0.10, billed 1.00
   assert.equal((await charges()).length, 0, "no report");
   const reads = calls.flatMap((call, at) => (call.url.includes("endpoint_id=") ? [at] : []));
   const submitted = calls.findIndex((call) => call.method === "POST");
+  assert.equal(reads.length, 1, "one price read");
   assert.ok(reads.every((at) => at < submitted), "fal's price is read before admission alone, none for its fraction");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=unknown route=gateway endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });

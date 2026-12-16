@@ -722,8 +722,9 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
 }
 
 /** fal's exact quote of `input` for a job of `model` (liveQuote's price and the units it pins), read within
- *  FAL_UNITS_QUOTE_MS, and none past it, on any failure, for an estimate, or for a quote that pins no units: a bound
- *  (a model page's most for one job, its length unread or the model's to pick) is no quote of the input. An input naming no image_size that can't be
+ *  FAL_UNITS_QUOTE_MS, and none past it, on any failure, for an estimate, or for a quote that pins no units. A price
+ *  from a model page's table (its rate for a length read from the input, or its most for one job where the length is
+ *  unread or the model's to pick) pins none, so it is no quote of the input here. An input naming no image_size that can't be
  *  priced without one is quoted at the size fal makes the model at by default (its OpenAPI, sizedByDefault), on a copy:
  *  the job is sent as it was given. */
 async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<{ holdUsd: number; quotedUnits: number } | undefined> {
@@ -752,9 +753,9 @@ async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: 
  *  input at. The hold is cap-room accounting alone: it is booked as the paid step's hold and never sent upstream.
  *  - The operator's flat entry (AGENT_FAL_PRICES), on the gateway: the larger of that price and fal's exact quote of the
  *    input (unitsQuoted, within FAL_UNITS_QUOTE_MS), so a job whose input costs more than one flat job (more images, a
- *    larger size) is held at what it costs. No quote (a failure, its bound passed, an estimate, a model page's bound
- *    for one job): the operator's price, as before, never refused as unpriced. A submit with no stated charge settles
- *    at the operator's price, never at the larger hold.
+ *    larger size) is held at what it costs. No quote (a failure, its bound passed, an estimate, a model page's price
+ *    that pins no units): the operator's price, as before, never refused as unpriced. A submit with no stated charge
+ *    settles at the operator's price, never at the larger hold.
  *  - Else fal's list price for the input (liveQuote), at fal's default size where the input names none and can't be
  *    priced without one, at its worst case where estimates are on, else unpriced (held at 0, counted by its job). */
 async function admissionOf(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, operator: number | undefined): Promise<{ hold: number; basis: string; settleUsd: number; sent: Record<string, unknown>; sized?: string; unpriced: boolean; unitUsd?: number; quotedUnits?: number; listing?: { listedUsd: number; listedUnit: string } }> {
