@@ -551,6 +551,8 @@ export function createWeb(config: WebConfig): Web {
           if (verdict.refusal) {
             const { withheld, retryable } = verdict.refusal;
             answer = { error: withheld, withheld: true, ...(retryable && { retryable }) };
+          } else if (gateResult && signal?.aborted) {
+            answer = { error: withheldLine("web_search", true), withheld: true, retryable: true };
           }
         } else unchecked("web_search");
       }
