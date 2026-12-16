@@ -13,6 +13,7 @@ import { falRouteOf } from "../fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
 import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
+import { MediaWait } from "../media-tools.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
@@ -106,7 +107,9 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   let tools: MediaHost["tools"];
   if (launch.features?.tool_admission_v1) {
     tools = await host.mediaTools?.(claim, launch, gateway);
-    if (!tools || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
+    if (!tools || !launch.initialTurnId || tools.key.turn_id !== launch.initialTurnId ||
+        tools.key.turn_id !== (await host.store.usageSnapshots.head(runId))?.turnId ||
+        (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
         !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
   }
   const writer = await sessions.open(TOOL_SESSION);
@@ -195,6 +198,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
       } catch (error) {
+        if (error instanceof MediaWait && !signal.aborted && !stop.snapshot.reason) {
+          const wake = error.reason === "retry" ? { wakeAt: Date.now() + 5000 } : {};
+          await append(journal, "agentrun.media.wait", { ...wake, reason: error.reason }, { summary: "Waiting for media admission." });
+          return { state: "parked", again: true, ...wake };
+        }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
         const summary = error instanceof MediaProblem ? error.message

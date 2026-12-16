@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission } = {}) {
   const { store, dir, clock } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -259,6 +259,8 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
   const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
   const body = launchBody({
     title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd,
+    ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
+      source: "example", kind: "scope", id: "test", version: "1" } } : {}),
     mediaProgram: { version: 1, language: "javascript", code: twice },
   });
   const launch = readLaunchBody(body);
@@ -309,7 +311,8 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     claim = await store.claim(id, "runner-" + clock.now, { leaseMs: 60_000 });
     assert.ok(claim, "a fresh runner claimed the run");
     controller = new AbortController();
-    const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env, ...(log ? { log } : {}) })({
+    const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env,
+      ...(admission ? { mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: Promise.resolve(), signal: controller.signal,
     });
@@ -930,3 +933,59 @@ test("a media run whose output is refused fails as the platform's, its run error
   assert.match(lines[0], /^media run run-1 failed: cause=platform kind=output_unsaved error=Error: fal finished this media job.* unsaved=\["refused: not saved: fal says it is application\/x-unknown/);
   assert.doesNotMatch(lines[0], /https?:|cdn\.example| at=/);
 });
+
+for (const status of ["pending", "empty", "fit", "wrong_turn"]) {
+  test("protected media loop keeps the original input through " + status, async t => {
+    const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+    const inputs = [], sends = [], decisions = [];
+    const f = await durable(t, 1, { admission(store, claim, launch, clock) {
+      const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch,
+        turn_id: status === "wrong_turn" ? "other" : "first" };
+      const until = new Date(clock.now + 60_000).toISOString();
+      return {
+        key, journal: store.toolAdmissions, runner: runnerLedger(store, claim), now: () => clock.now, roomRevision: () => 1,
+        read: async () => ({ turnId: key.turn_id, stopped: false, complete: true, usageSequence: 1,
+          capRemainingMicros: 1000000, validUntil: until }),
+        adapter: {
+          async preflight(k, model, input) {
+            inputs.push(input);
+            return { call_id: k.call_id, carrier: "fal", provider: "fal", operation: model, route: "gateway",
+              input_digest: "a".repeat(64), quote_id: "quote-" + inputs.length, quote_basis: "live",
+              provider_micros: 125000, estimated: false, valid_until: until };
+          },
+          async dispatchTool(c) {
+            sends.push(c);
+            return [{ ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest, quote_id: c.quote_id,
+              outcome: "accepted", record_id: "accept", provider_request_id: "provider-01" }];
+          },
+        },
+        host: {
+          async assessTool(c) {
+            decisions.push(c);
+            const ok = decisions.length > 1;
+            return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok ? "fit" : status,
+              rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
+              provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
+          },
+          async toolOutcome(e) { return { call_id: e.call_id, sequence: e.sequence }; },
+        },
+      };
+    } });
+    const end = await f.start();
+    assert.equal(sends.length, 0);
+    if (status === "wrong_turn") return assert.equal(inputs.length, 0);
+    assert.equal(end.state, "parked");
+    if (status !== "pending") {
+      assert.equal(end.wakeAt, undefined);
+      const waits = (await f.entries()).filter(e => e.kind === "agentrun.media.wait");
+      assert.equal(waits.at(-1).data.reason, status === "empty" ? "pause_balance" : "pause_budget");
+      return;
+    }
+    await f.release(end);
+    assert.equal((await f.start()).state, "parked");
+    assert.deepEqual(inputs, [{ prompt: "one" }, { prompt: "one" }]);
+    assert.notEqual(decisions[0].decision_id, decisions[1].decision_id);
+    assert.equal(sends.length, 1);
+    assert.equal(f.steps.length, 0);
+  });
+}

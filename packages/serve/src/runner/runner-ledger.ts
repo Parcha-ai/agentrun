@@ -56,6 +56,7 @@ export interface RunnerLedger {
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
+  releaseUnusedTool?(id: string): Promise<void>;
 }
 
 const micro = (usd: number): number => Math.round(usd * 1e6);
@@ -128,13 +129,17 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     stored = was;
     let settled = was?.settled ?? 0;
     const awaiting = { ...was?.awaiting };
+    // A keyed dispatch may still prove nonexecution. Keep it counted and
+    // addressable across a reclaim until that exact generation is retired.
+    const open: Record<string, Open> = {};
     for (const [id, step] of Object.entries(was?.open ?? {})) {
+      if (step.admittedUsd !== undefined) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       const { receipt, ...amount } = step;
       if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) };
     }
-    const fresh: Row = { epoch: claim.epoch, settled, open: {}, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+    const fresh: Row = { epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
@@ -214,14 +219,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number): Promise<void> => inTurn(async () => {
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    // An unchanged provider amount keeps the host's exact increment, including
-    // per-call floors and coverage. Only a different actual needs a new figure.
+    // Provider actuals cannot reconstruct floors or sponsorship. Keep the
+    // registered rating until the host supplies an exact correction.
     const charge = options?.givenBack ? 0
-      : usd === step.admittedUsd || usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
+      : step.admittedUsd !== undefined ? ratedMicros ?? step.usd
+      : usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
       : micro(step.rate === undefined ? usd : usd * step.rate);
     const { [id]: _closed, ...open } = at.open;
     // A receipt beside an unknown figure, or beside a known charge it names as its ceiling (lowered once at most).
@@ -348,7 +354,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         },
         async settle(id, usd, options) {
           // The run's ledger hears the settle at once; the runner's tally closes the step beside it.
-          const closing = close(id, usd, options);
+          const closing = close(id, usd, options, rated?.get(id));
           try {
             return child ? await child.settle(id, usd, options) : usd;
           } finally {
@@ -356,6 +362,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           }
         },
       };
+    },
+    async releaseUnusedTool(id) {
+      const current = row ?? await load();
+      if (current.open[id]?.admittedUsd !== undefined) await close(id, 0, { givenBack: true });
+      await writes;
     },
     async spentUsd() {
       await queue;

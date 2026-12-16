@@ -20,10 +20,9 @@ export function toolHost(config: LaunchHook, fetch = post, now = Date.now): Tool
     const response = await fetch(url, { method: "POST", body, headers, signal, redirect: "manual" });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
-      if (response.status === 409) {
-        throw Object.assign(new Error("tool host fingerprint conflict"), { status: 409, retryable: false });
-      }
-      throw new Error(`tool host answered ${response.status}`);
+      const { status } = response;
+      const message = status === 409 ? "tool host fingerprint conflict" : `tool host answered ${status}`;
+      throw Object.assign(new Error(`${hook}: ${message}`), { status, hook, retryable: status < 400 || status >= 500 });
     }
     const chunks: Uint8Array[] = [];
     let size = 0;
