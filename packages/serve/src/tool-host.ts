@@ -40,9 +40,13 @@ export function toolHost(config: LaunchHook, fetch = post, now = Date.now): Tool
   }
   return {
     async assessTool(c, signal) {
-      type Retired = { retired: true; replayed: true; decision_id: string; call_id?: string; call_ids?: string[] };
-      const reply = await request<Coverage | Retired>("assessTool", c, signal);
-      if (!("retired" in reply)) return reply;
+      type Retirement = { coverage_status?: "retired"; retired: true; replayed: true; decision_id: string; call_id?: string; call_ids?: string[] };
+      const reply = await request<Coverage | Retirement | { coverage_status: "retired" }>("assessTool", c, signal);
+      if (!("retired" in reply)) {
+        if (reply.coverage_status === "retired") throw new Error("invalid retirement");
+        return reply;
+      }
+      if (reply.coverage_status !== undefined && reply.coverage_status !== "retired") throw new Error("invalid retirement");
       const bound = "items" in c ? !("call_id" in reply) && isDeepStrictEqual(reply.call_ids, c.items.map(i => i.call_id))
         : !("call_ids" in reply) && reply.call_id === c.call_id;
       if (!bound || reply.decision_id !== c.decision_id || reply.retired !== true || reply.replayed !== true) throw new Error("invalid retirement");
