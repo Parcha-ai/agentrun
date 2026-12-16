@@ -931,3 +931,22 @@ test("every fractional memory fit the router offers passes the adapter's exact c
 	}
 	assert.equal(rest.calls.length, 0);
 });
+
+test("a tunnel error on the certificate transport closes that connection and leaves the server running", { timeout: 10_000 }, async (t) => {
+	const { certificateSsh } = await import("../dist/hosted/certificate-ssh.js");
+	const { PassThrough } = await import("node:stream");
+	const sock = new PassThrough();
+	const client = new certificateSsh.Client();
+	t.after(() => client.destroy());
+	const errors = [];
+	client.on("error", (error) => errors.push(error.message));
+	const closed = new Promise((resolve) => client.once("close", resolve));
+	const host = keyPair().public.split("\n")[0];
+	client.connect({ sock, privateKey: keyPair().private, hostVerifier: () => true,
+		certificate: { line: host, host: "ssh-ed25519 " + Buffer.from("host key").toString("base64") } });
+	sock.destroy(new Error("WebSocket failed"));
+	await closed;
+	assert.deepEqual(errors, ["could not connect the SSH stream"]);
+	sock.emit("error", new Error("a late tunnel error"));
+	assert.deepEqual(errors, ["could not connect the SSH stream"], "a closed connection reports nothing more");
+});

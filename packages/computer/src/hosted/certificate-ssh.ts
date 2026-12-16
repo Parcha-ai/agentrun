@@ -34,6 +34,9 @@ class CertificateClient extends EventEmitter {
 		if (!certificate || !privateKey || !hostVerifier?.(Buffer.from(certificate.host.split(" ")[1]!, "base64"))) {
 			throw new Error("SSH host key verification failed");
 		}
+		// The tunnel destroys the stream with an error when its WebSocket fails. Unheard, that error would
+		// crash the server, so it closes this connection like any other failure.
+		sock.on("error", () => this.#ready ? this.end() : this.#fail("could not connect the SSH stream"));
 		const directory = mkdtempSync(join(tmpdir(), "tl-"));
 		this.#directory = directory;
 		const save = (file: string, text: string) => writeFileSync(join(directory, file), text.trim() + "\n", { mode: 0o600, flag: "wx" });
