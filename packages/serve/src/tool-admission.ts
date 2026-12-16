@@ -18,7 +18,7 @@ export type Coverage = {
 } & (Amounts | { items: (Amounts & { call_id: string })[] });
 
 export interface ToolHost {
-  assessTool(candidate: Candidate, signal: AbortSignal): Promise<Coverage>;
+  assessTool(candidate: Candidate, signal: AbortSignal): Promise<Coverage | { coverage_status: "retired"; decision_id: string; replayed: true }>;
   toolOutcome(event: Receipt, signal: AbortSignal): Promise<{ call_id: string; sequence: number }>;
 }
 
@@ -111,6 +111,10 @@ function retry(reason: string, proof: Receipt) {
 
 type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>, decision: ToolDecision) => Promise<T>;
 
+// Only a live original can still consume an allow. This hint prevents a
+// concurrent duplicate from retiring it. The database alone grants dispatch.
+const owners = new Set<string>();
+
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;
   const read: ReadTurnLimits = async (tx, runId) => {
@@ -124,54 +128,66 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     return cut;
   }, replace);
   const c = saved.candidate;
-  if (saved.decision) {
-    return { decision: { ...saved.decision, dispatch_state: saved.state, replayed: true } };
-  }
-  signal.throwIfAborted();
-  // On an unanswered assessment, resend only the saved candidate. The host
-  // either returns its original registration or registers a miss exactly once.
-  const reply = await host.assessTool(c, signal);
-  const decision = decisionFor(c, reply, saved.sourceExpiry, now());
-  await journal.decide(c, decision);
-  const replayed = saved.replayed || reply.replayed === true;
-  if (decision.decision !== "allow") return { decision: { ...decision, replayed } };
-  if (replayed) {
-    const checked = await journal.claim(c, read, () => options.roomRevision(), { epoch: input.claim_epoch });
-    if (checked.reason) return { decision: retry(checked.reason, checked.proofs[0]!) };
-    return { decision: { ...decision, dispatch_state: checked.state, replayed: true } };
-  }
-
-  const booking = await bookToolDecision(options.runner, options.paid, c, decision).catch(async (error) => {
-    await journal.retire(c, c.claim_epoch, "booking_failed");
-    throw error;
-  });
-  const claim = await journal.claim(c, read, () => options.roomRevision()).catch(async (error) => {
-    await booking.release();
-    throw error;
-  });
-  if (!claim.won) {
-    await booking.release();
-    if (claim.reason) {
-      return { decision: retry(claim.reason, claim.proofs[0]!) };
-    }
-    return { decision: { ...decision, dispatch_state: claim.state, replayed: true } };
-  }
+  const owner = !saved.replayed;
+  if (owner) owners.add(c.decision_id);
   try {
-    return { decision, result: await send(c, booking, decision) };
+    const recover = async (decision: ToolDecision) => {
+      if (c.claim_epoch === input.claim_epoch && owners.has(c.decision_id)) return { decision: { ...decision, replayed: true } };
+      const checked = await journal.claim(c, read, () => options.roomRevision(), { epoch: input.claim_epoch });
+      if (checked.reason) return { decision: retry(checked.reason, checked.proofs[0]!) };
+      return { decision: { ...decision, dispatch_state: checked.state, replayed: true } };
+    };
+    if (saved.decision) return saved.state === "ready" ? await recover(saved.decision)
+      : { decision: { ...saved.decision, dispatch_state: saved.state, replayed: true } };
+    signal.throwIfAborted();
+    const reply = await host.assessTool(c, signal);
+    if (reply.coverage_status === "retired") {
+      check(reply.replayed === true && reply.decision_id === c.decision_id);
+      await journal.cancelAssessment(c);
+      return { decision: { decision: "retry", decision_id: c.decision_id, reason: "retired", dispatch_state: "unsent" } as const };
+    }
+    const decision = decisionFor(c, reply, saved.sourceExpiry, now());
+    await journal.decide(c, decision);
+    if (decision.decision !== "allow") return { decision: { ...decision, replayed: !owner || reply.replayed === true } };
+    if (!owner) return await recover(decision);
+
+    const booking = await bookToolDecision(options.runner, options.paid, c, decision);
+    const claim = await journal.claim(c, read, () => options.roomRevision()).catch(async (error) => {
+      await booking.release();
+      throw error;
+    });
+    if (!claim.won) {
+      await booking.release();
+      if (claim.reason) {
+        return { decision: retry(claim.reason, claim.proofs[0]!) };
+      }
+      return { decision: { ...decision, dispatch_state: claim.state, replayed: true } };
+    }
+    try {
+      return { decision, result: await send(c, booking, decision) };
+    } catch (error) {
+      const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
+      for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
+        await journal.record({
+          host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
+          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain", record_id: randomUUID(),
+        });
+      }
+      throw error;
+    }
   } catch (error) {
-    const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
-    for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
-      await journal.record({
-        host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
-        ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain", record_id: randomUUID(),
-      });
+    if (owner) {
+      owners.delete(c.decision_id);
+      await journal.surrender(c);
     }
     throw error;
+  } finally {
+    if (owner) owners.delete(c.decision_id);
   }
 }
 
 /** Cancel an unanswered assessment without contacting the host. The outcome
- * delivery path retires the registration, or receives a no-op acknowledgment. */
+ * delivery path retires a registration or records a retired key on a miss. */
 export function cancelTool(journal: ToolAdmissions, request: Candidate) {
   return journal.cancelAssessment(request);
 }

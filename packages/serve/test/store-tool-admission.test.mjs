@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { readUsageCut, readUsageHead } from "../dist/store/usage-snapshots.js";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { sqliteOnly } from "./store-target.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
 
 async function ready(journal, name = "equality") {
@@ -222,4 +222,103 @@ test("recovery finds the accepted provider handle after the host has acknowledge
   assert.equal(recovered[0].provider_request_id, "provider-01");
   assert.deepEqual(await next.pending(call), []);
   await assert.rejects(next.history({ ...call, host_scope: { ...call.host_scope, id: "other" } }), /scope/);
+});
+
+for (const state of ["ready", "dispatching", "uncertain", "accepted"]) {
+  test("a copied epoch cannot reopen " + state, async t => {
+    const { journal, reclaim } = await scenario(t);
+    const c = await ready(journal);
+    if (state !== "ready") await journal.claim(c, read, current);
+    const afterSend = state === "accepted" || state === "uncertain";
+    if (afterSend) await journal.record(evidence(state, c));
+    const claim_epoch = afterSend ? c.claim_epoch : await reclaim();
+    await assert.rejects(journal.record({ ...evidence("stale_unsent", c), sequence: undefined }), afterSend ? /proof/ : /fenced/i);
+    assert.equal((await journal.begin({ ...call, claim_epoch }, read)).state, state);
+    await assert.rejects(journal.begin({ ...call, claim_epoch }, read, c.decision_id), /proof/);
+  });
+}
+
+test("scope is checked before feature availability", async t => {
+  const { journal } = await scenario(t, false);
+  await assert.rejects(journal.begin({ ...call, host_scope: { ...call.host_scope, id: "other" } }, read), /scope/);
+});
+
+test("stops at begin or claim and each changed limit prevent dispatch", async t => {
+  const { journal } = await scenario(t);
+  const changed = patch => async () => ({ ...await read(), ...patch });
+  await assert.rejects(journal.begin(call, changed({ stopped: true })), /inactive turn/);
+  for (const [field, value] of Object.entries({ stopped: true, complete: false, capRemainingMicros: 1,
+    guardRemainingMicros: 2, room: 3 })) {
+    const { candidate } = await journal.begin({ ...call, call_id: field }, read);
+    await journal.decide(candidate, { ...response("equality"), call_id: field, decision_id: candidate.decision_id });
+    const result = await journal.claim(candidate, changed({ [field]: value }), field === "room" ? () => value : current);
+    assert.equal(result.won, false, field);
+    assert.equal(result.proofs[0].call_id, field);
+  }
+});
+
+test("decisions preserve the candidate shape and JSON-safe amounts", async t => {
+  const { journal } = await scenario(t);
+  const { candidate } = await journal.begin(call, read);
+  for (const patch of [{ call_id: "other" }, { items: [] }, { valid_until: "invalid" }, { rated_cost_micros: NaN },
+    { provider_ceiling_micros: Infinity }, { reserved_provider_micros: -0 }]) {
+    await assert.rejects(journal.decide(candidate, { ...response("equality"), decision_id: candidate.decision_id, ...patch }), /call_conflict/);
+  }
+});
+
+test("receipts bind each identifier and retain only protocol fields", async t => {
+  const { journal } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  const receipt = evidence("accepted", c);
+  for (const patch of [{ claim_epoch: 1 }, { batch_id: "other" }, { input_digest: "c".repeat(64) }, { outcome: "other" }]) {
+    await assert.rejects(journal.record({ ...receipt, ...patch }), /call_conflict/);
+  }
+  assert.deepEqual(await journal.record({ ...receipt, arguments: {}, raw: "extra" }), receipt);
+  assert.deepEqual(await journal.history(call), [receipt]);
+});
+
+test("purge retains only reconciliation bindings and removal erases them", async t => {
+  const { store, journal, file } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  const accepted = await journal.record(evidence("accepted", c));
+  await store.runs.update({ runId: c.run_id, runner: "runner", epoch: 3 }, { state: "ended" });
+  await store.runs.purge(c.run_id, { meters: null, spend: { usd: 0 } });
+  await assert.rejects(journal.history({ ...call, host_scope: { ...call.host_scope, id: "other" } }), /scope/);
+  await assert.rejects(journal.begin(call, read));
+  await assert.doesNotReject(journal.ack(accepted));
+  assert.equal((await journal.record(evidence("metered", c))).sequence, 2);
+  const db = await raw(file, { readOnly: true });
+  try {
+    const [row] = await db.all("SELECT candidate, decision FROM tool_decisions WHERE run_id = ?", c.run_id);
+    assert.equal(row.decision, null);
+    assert.equal(JSON.parse(row.candidate).operation, undefined);
+    await store.runs.remove(c.run_id);
+    for (const table of ["tool_intents", "tool_decisions", "tool_outcomes"]) {
+      assert.deepEqual(await db.all(`SELECT * FROM ${table} WHERE run_id = ?`, c.run_id), []);
+    }
+    await assert.rejects(journal.history(call));
+    await assert.rejects(journal.record(evidence("credit", c)));
+  } finally {
+    await db.close();
+  }
+});
+
+test("removing a run directly erases even its open intents", async t => {
+  const { store, journal, file } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  const receipt = await journal.record(evidence("accepted", c));
+  await store.runs.update({ runId: c.run_id, runner: "runner", epoch: 3 }, { state: "ended" });
+  await store.runs.remove(c.run_id);
+  await assert.rejects(journal.ack(receipt));
+  const db = await raw(file, { readOnly: true });
+  try {
+    for (const table of ["tool_intents", "tool_decisions", "tool_outcomes"]) {
+      assert.deepEqual(await db.all(`SELECT * FROM ${table} WHERE run_id = ?`, c.run_id), []);
+    }
+  } finally {
+    await db.close();
+  }
 });

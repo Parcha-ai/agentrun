@@ -214,14 +214,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
-  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]): Promise<void> => inTurn(async () => {
+  const close = (id: string, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2], ratedMicros?: number): Promise<void> => inTurn(async () => {
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    // An unchanged provider amount keeps the host's exact increment, including
-    // per-call floors and coverage. Only a different actual needs a new figure.
+    // Provider actuals cannot reconstruct floors or sponsorship. Keep the
+    // registered rating until the host supplies an exact correction.
     const charge = options?.givenBack ? 0
-      : usd === step.admittedUsd || usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
+      : step.admittedUsd !== undefined ? ratedMicros ?? step.usd
+      : usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
       : micro(step.rate === undefined ? usd : usd * step.rate);
     const { [id]: _closed, ...open } = at.open;
     // A receipt beside an unknown figure, or beside a known charge it names as its ceiling (lowered once at most).
@@ -348,7 +349,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         },
         async settle(id, usd, options) {
           // The run's ledger hears the settle at once; the runner's tally closes the step beside it.
-          const closing = close(id, usd, options);
+          const closing = close(id, usd, options, rated?.get(id));
           try {
             return child ? await child.settle(id, usd, options) : usd;
           } finally {
