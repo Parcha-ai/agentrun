@@ -344,6 +344,52 @@ test("AGENTRUN_DAYTONA_SNAPSHOT is the image of a Daytona computer and of no oth
   assert.equal(computerSpecOf({ AGENTRUN_FIXTURE_IMAGE: "fixture-template" })(declared, "sandbox", {}).image, "fixture-template");
 });
 
+// AGENTRUN_DOCKER_IMAGES lists the images an agent's own setting may name for a Docker sandbox (Docker's descriptor
+// takes a caller's image by name, kinds.ts imageChoice). Unset or blank, none is taken, and a setting that names none
+// keeps the server's image. A listed one is the spec's image; one off the list is refused in words that name the list.
+test("AGENTRUN_DOCKER_IMAGES: an agent's own Docker image is taken when listed and refused otherwise", () => {
+  const docker = entryOf("docker");
+  assert.deepEqual(docker.images, { names: docker.images.names, builds: false }, "Docker takes a caller's image by name, builds none");
+  for (const env of [{}, { AGENTRUN_DOCKER_IMAGES: "" }, { AGENTRUN_DOCKER_IMAGES: " , " }]) {
+    const spec = computerSpecOf(env);
+    assert.equal(spec(docker, "sandbox", {}).image, DEFAULT_DOCKER_IMAGE, `no image named keeps the recipe: ${JSON.stringify(env)}`);
+    assert.throws(() => spec(docker, "sandbox", {}, "ghcr.io/acme/box:1"), (error) => error.code === "computer_unavailable" && /AGENTRUN_DOCKER_IMAGES, and lists none/.test(error.message), JSON.stringify(env));
+  }
+  const spec = computerSpecOf({ AGENTRUN_DOCKER_IMAGES: " ghcr.io/acme/box:1 ,local-tag:dev", AGENTRUN_DOCKER_IMAGE: "server-image:1" });
+  assert.equal(spec(docker, "sandbox", {}, "ghcr.io/acme/box:1").image, "ghcr.io/acme/box:1", "a listed image, trimmed");
+  assert.equal(spec(docker, "sandbox", {}, "local-tag:dev").image, "local-tag:dev");
+  assert.equal(spec(docker, "sandbox", {}).image, "server-image:1", "a setting that names none keeps AGENTRUN_DOCKER_IMAGE");
+  assert.throws(() => spec(docker, "sandbox", {}, "evil:latest"), (error) => error.code === "computer_unavailable" && error.message.includes("ghcr.io/acme/box:1, local-tag:dev") && error.message.includes("not evil:latest"));
+  // A vendor's configured image is never held to Docker's list.
+  assert.equal(computerSpecOf({})(entryOf("orgo"), "desktop", {}, "windows").image, "windows");
+});
+
+// An AGENTRUN_DOCKER_IMAGES entry may carry its image's size, `ref cpus=8 memory=24g pids=8192`, which a sandbox an
+// agent starts from that image takes over AGENTRUN_BOX_CPUS, _MEMORY and _PIDS field by field. A size the Docker provider
+// would refuse, or a word it doesn't know, throws at the server's start, naming the entry.
+test("AGENTRUN_DOCKER_IMAGES: a listed image's own size sizes the sandbox started from it, over the server's", async () => {
+  const { listedImagesOf } = await import("../dist/workspace/computer-deps.js");
+  const docker = entryOf("docker");
+  const env = { AGENTRUN_DOCKER_IMAGES: "reg/at-factory:latest cpus=8 memory=24g pids=8192, reg/small:1 memory=1g, plain:2", AGENTRUN_BOX_CPUS: "2", AGENTRUN_BOX_MEMORY: "4g" };
+  assert.deepEqual(listedImagesOf(env), [
+    { image: "reg/at-factory:latest", limits: { cpus: 8, memoryMb: 24576, pids: 8192 } },
+    { image: "reg/small:1", limits: { memoryMb: 1024 } },
+    { image: "plain:2", limits: {} },
+  ]);
+  const spec = computerSpecOf(env);
+  const big = spec(docker, "sandbox", {}, "reg/at-factory:latest");
+  assert.equal(big.image, "reg/at-factory:latest");
+  assert.deepEqual([big.cpus, big.memoryMb, big.pids], [8, 24576, 8192], "the image's size");
+  const small = spec(docker, "sandbox", {}, "reg/small:1");
+  assert.deepEqual([small.cpus, small.memoryMb], [2, 1024], "field by field over the server's");
+  const plain = spec(docker, "sandbox", {}, "plain:2");
+  assert.deepEqual([plain.cpus, plain.memoryMb], [2, 4096], "no size of its own: the server's");
+  const server = spec(docker, "sandbox", {});
+  assert.deepEqual([server.cpus, server.memoryMb], [2, 4096], "no image named: the server's");
+  assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 gpus=2" }), /"gpus=2" in "a:1 gpus=2" is not a size/);
+  assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 memory=lots" }), /memory=lots for a:1 is refused by the Docker provider/);
+});
+
 // AGENTRUN_E2B_TEMPLATE names the template every E2B computer starts from in place of the box one, by E2B's imageEnv,
 // as AGENTRUN_DAYTONA_SNAPSHOT names Daytona's; unset or blank, none, and its prepareImage() answers the box template.
 test("AGENTRUN_E2B_TEMPLATE is the image of an E2B sandbox and desktop and of no other provider's; unset or blank, none", async () => {
@@ -820,6 +866,12 @@ test("a server whose AGENTRUN_BOX_CPUS, AGENTRUN_BOX_MEMORY or AGENTRUN_BOX_PIDS
       await assert.rejects(startServe({ data, port: 0, faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname }), { message: `${name} ${JSON.stringify(value)} is refused by the Docker provider: ${words} (${name} is ${form})` });
     });
   }
+});
+
+test("a server whose AGENTRUN_DOCKER_IMAGES has an entry the Docker provider refuses doesn't start, naming the entry", async (t) => {
+  withEnv(t, { AGENTRUN_DOCKER_IMAGES: "ghcr.io/acme/box:1 memory=4m" }, ["AGENTRUN_DOCKER_IMAGES", ...Object.keys(LIMITS)]);
+  const data = join(scratch(), "agents");
+  await assert.rejects(startServe({ data, port: 0, faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname }), /AGENTRUN_DOCKER_IMAGES's memory=4m for ghcr\.io\/acme\/box:1 is refused by the Docker provider/);
 });
 
 // The forms each setting takes, read once at the start: a number of CPUs, a size with its unit (MiB, the fraction dropped,

@@ -26,7 +26,7 @@ import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
-import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV } from "../start-switches.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV } from "../start-switches.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
@@ -85,17 +85,32 @@ let checker: DockerProvider | undefined;
  *  none, so the provider's defaults hold. A value the Docker provider would refuse at every create throws, in its own
  *  words, naming the setting and what it takes: the server's start reads them (startServe), so no run meets one. */
 export function dockerLimitsOf(env: KeyEnv): DockerLimits {
-  const limits: Record<string, number> = {};
+  const values: Partial<Record<LimitField, string>> = {};
   for (const { name, field } of LIMIT_SETTINGS) {
     const value = envValue(env, name)?.trim();
-    if (value !== undefined) limits[field] = LIMIT_VALUE[field](value);
+    if (value !== undefined) values[field] = value;
   }
+  const setting = (field: LimitField): string => LIMIT_SETTINGS.find((one) => one.field === field)!.name;
+  return limitsFrom(values, (field, value) => [`${setting(field)} ${JSON.stringify(value)}`, setting(field)]);
+}
+
+type LimitField = (typeof LIMIT_SETTINGS)[number]["field"];
+
+/** `values` (each a setting's text, by spec field) as a Docker computer's size, each refused as the Docker provider
+ *  would refuse it at every create, in its words: `named` gives where the value came from, and the name its form is
+ *  told under. */
+function limitsFrom(values: Partial<Record<LimitField, string>>, named: (field: LimitField, value: string) => [string, string]): DockerLimits {
+  const limits: Record<string, number> = {};
+  for (const [field, value] of Object.entries(values) as [LimitField, string][]) limits[field] = LIMIT_VALUE[field](value);
   if (Object.keys(limits).length === 0) return {};
   checker ??= new DockerProvider({ daemonPath: "computerd" });
   const refusals = checker.check({ image: DEFAULT_DOCKER_IMAGE, lifetimeMs: COMPUTER_LIFETIME_MS, network: "none", ...limits });
-  for (const { name, field, form } of LIMIT_SETTINGS) {
+  for (const { field, form } of LIMIT_SETTINGS) {
     const refusal = refusals.find((one) => one.field === field);
-    if (refusal) throw new Error(`${name} ${JSON.stringify(envValue(env, name)!.trim())} is refused by the Docker provider: ${refusal.message} (${name} is ${form})`);
+    if (refusal && values[field] !== undefined) {
+      const [where, name] = named(field, values[field]!);
+      throw new Error(`${where} is refused by the Docker provider: ${refusal.message} (${name} is ${form})`);
+    }
   }
   return limits as DockerLimits;
 }
@@ -194,6 +209,35 @@ export interface ComputerDepsOptions {
   readonly faux?: FauxComputers;
 }
 
+/** One entry of AGENTRUN_DOCKER_IMAGES: an image an agent's own setting may name, and the size a computer started from
+ *  it takes over this server's (AGENTRUN_BOX_CPUS, _MEMORY, _PIDS), field by field. */
+export type ListedImage = { readonly image: string; readonly limits: DockerLimits };
+
+/** A size word of an entry, as the entry writes it, and its spec field. */
+const SIZE_WORDS: Readonly<Record<string, LimitField>> = { cpus: "cpus", memory: "memoryMb", pids: "pids" };
+
+/** The operator's AGENTRUN_DOCKER_IMAGES: comma-separated entries, each an image (a registry ref or a local tag), then
+ *  optionally its size as space-separated words, `cpus=8 memory=24g pids=8192` (each as AGENTRUN_BOX_CPUS, _MEMORY and
+ *  _PIDS take it), so an agent that names the image is sized for it. None when unset or blank. An entry the Docker
+ *  provider would refuse, or a word it doesn't know, throws, naming it: the server's start reads the setting. */
+export function listedImagesOf(env: KeyEnv): readonly ListedImage[] {
+  return (envValue(env, DOCKER_IMAGES_ENV) ?? "").split(",").map((one) => one.trim()).filter((one) => one !== "").map((entry) => {
+    const [image, ...words] = entry.split(/\s+/);
+    const values: Partial<Record<LimitField, string>> = {};
+    for (const word of words) {
+      const [key, value, ...rest] = word.split("=");
+      const field = SIZE_WORDS[key!.toLowerCase()];
+      if (field === undefined || value === undefined || value === "" || rest.length > 0) throw new Error(`${DOCKER_IMAGES_ENV}: ${JSON.stringify(word)} in ${JSON.stringify(entry)} is not a size: an image's size is words such as cpus=8 memory=24g pids=8192`);
+      values[field] = value;
+    }
+    const word = (field: LimitField): string => Object.keys(SIZE_WORDS).find((k) => SIZE_WORDS[k] === field)!;
+    return { image: image!, limits: limitsFrom(values, (field, value) => [`${DOCKER_IMAGES_ENV}'s ${word(field)}=${value} for ${image}`, word(field)]) };
+  });
+}
+
+/** The images an agent's own setting may name for a computer on this machine's container engine (listedImagesOf). */
+export const dockerImagesOf = (env: KeyEnv): readonly string[] => listedImagesOf(env).map((one) => one.image);
+
 /** The spec a computer of `kind` on `entry` is made with, besides its labels and its mount: its image (a computer on
  *  this machine's container engine, its descriptor's `local`, Docker's: the owner's AGENTRUN_DOCKER_IMAGE when set, else
  *  for a sandbox the package's recipe, which its prepareImage() builds, and a desktop refused in words, needing an image
@@ -229,7 +273,16 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     throw refused(`${entry.label} has no image for a ${kind} computer here: pick another provider for this agent's computer in Settings → Computers.`);
   };
   const limits = dockerLimitsOf(env);
+  const entries = listedImagesOf(env);
+  const listed = entries.map((one) => one.image);
   return (entry, kind, run, configured) => {
+    // A computer on this machine's container engine names no image in its configurations: one given is an agent's own
+    // (kinds.ts imageChoice), started only when the operator lists it (AGENTRUN_DOCKER_IMAGES).
+    if (entry.local && configured !== undefined && !listed.includes(configured)) {
+      throw refused(listed.length === 0
+        ? `${aLabel(entry.label, true)} sandbox starts from this server's image alone: its operator lists the images an agent may name in ${DOCKER_IMAGES_ENV}, and lists none.`
+        : `${aLabel(entry.label, true)} sandbox may start from ${listed.join(", ")} (${DOCKER_IMAGES_ENV}), not ${configured}.`);
+    }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
     return {
@@ -237,8 +290,9 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
       lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
       network: networkOf(entry, kind, run, current, currentSet),
-      // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf); a vendor's sizes itself.
-      ...(entry.local ? limits : {}),
+      // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
+      // listed image's size over it (listedImagesOf); a vendor's sizes itself.
+      ...(entry.local ? { ...limits, ...(entries.find((one) => one.image === configured)?.limits ?? {}) } : {}),
     };
   };
 }

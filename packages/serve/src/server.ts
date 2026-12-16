@@ -113,7 +113,7 @@ import { startMedia } from "./routes/media-start.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { dockerLimitsOf } from "./workspace/computer-deps.js";
+import { dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
@@ -1251,6 +1251,9 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // A Docker computer's size an operator sets (workspace/computer-deps.ts): a value the Docker provider refuses stops the
   // start, in its words.
   dockerLimitsOf(process.env);
+  // The images an agent may name for a Docker sandbox, each with its size (workspace/computer-deps.ts): an entry the
+  // Docker provider refuses, or a word it doesn't know, stops the start, naming it.
+  listedImagesOf(process.env);
   // The Docker host's addresses an operator names (workspace/computer-deps.ts): a bad entry stops the start, in words.
   dockerHostAddressesOf(process.env);
   // The cap on a Docker computer's egress proxy connections (workspace/computer-deps.ts): a bad value stops the start.

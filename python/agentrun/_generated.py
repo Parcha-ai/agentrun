@@ -849,6 +849,7 @@ __all__ = [
     "ListComputersResponseKindsItemProvidersItemGpu",
     "ListComputersResponseKindsItemProvidersItemGpuPerGpu",
     "ListComputersResponseKindsItemProvidersItemLastStart",
+    "ListComputersResponseKindsItemProvidersItemOwnImages",
     "ListComputersResponseKindsItemProvidersItemPersistent",
     "ListComputersResponseKindsItemProvidersItemSecretsItem",
     "ListComputersResponseKindsItemRecord1",
@@ -1368,6 +1369,7 @@ __all__ = [
     "SaveComputerKeysResponseGpu",
     "SaveComputerKeysResponseGpuPerGpu",
     "SaveComputerKeysResponseLastStart",
+    "SaveComputerKeysResponseOwnImages",
     "SaveComputerKeysResponsePersistent",
     "SaveComputerKeysResponseSecretsItem",
     "SaveEmailAccountBody",
@@ -7170,6 +7172,7 @@ class ListComputersResponseKindsItemProvidersItem(_ListComputersResponseKindsIte
     gpu: ListComputersResponseKindsItemProvidersItemGpu
     network: str
     images: list[str]
+    own_images: ListComputersResponseKindsItemProvidersItemOwnImages
     persistent: ListComputersResponseKindsItemProvidersItemPersistent
 
 
@@ -7207,6 +7210,11 @@ class ListComputersResponseKindsItemProvidersItemGpuPerGpu(TypedDict):
     cpus: int
     memoryMb: int
     diskMb: int
+
+
+class ListComputersResponseKindsItemProvidersItemOwnImages(TypedDict):
+    names: str
+    builds: bool
 
 
 class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=False):
@@ -8466,6 +8474,7 @@ class SaveComputerKeysResponse(_SaveComputerKeysResponseRequired, total=False):
     gpu: SaveComputerKeysResponseGpu
     network: str
     images: list[str]
+    own_images: SaveComputerKeysResponseOwnImages
     persistent: SaveComputerKeysResponsePersistent
 
 
@@ -8503,6 +8512,11 @@ class SaveComputerKeysResponseGpuPerGpu(TypedDict):
     cpus: int
     memoryMb: int
     diskMb: int
+
+
+class SaveComputerKeysResponseOwnImages(TypedDict):
+    names: str
+    builds: bool
 
 
 class SaveComputerKeysResponsePersistent(TypedDict, total=False):

@@ -1073,6 +1073,7 @@ AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`
 | `AGENTRUN_PRIVATE_HOSTS` | Bounds the private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): `none` allows none (and only an empty list can be saved), or a comma list of address ranges (`10.20.0.0/16,fd12:3456::/32`) every listed host's address must also fall in. Loopback, link-local (cloud metadata) and this machine's addresses stay refused whatever it says. A value that is neither reads as `none` | unset: the owner's list holds | On a server or runner many customers share, an owner's list would reach the operator's own private network: set `none` there, on the server and on each runner (each process holds to its own) |
 | `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries and GitHub | A run's network is the operator's policy, not a caller's |
 | `AGENTRUN_BOX_CPUS`, `AGENTRUN_BOX_MEMORY`, `AGENTRUN_BOX_PIDS` | A Docker computer's size ([Computers](#computers)) | 2 CPUs, 4 GiB, 1,024 processes | The machine's capacity is the operator's |
+| `AGENTRUN_DOCKER_IMAGES` | The images an agent's own computer setting may name for a Docker sandbox, each with an optional size: a comma list of `<image> [cpus=N] [memory=N] [pids=N]` ([A run in a Docker box](#a-run-in-a-docker-box)) | none: every Docker sandbox starts from `AGENTRUN_DOCKER_IMAGE` or the recipe | What runs on the machine, and how big, is the operator's |
 | `AGENTRUN_BOX_MAX_TUNNELS` | How many connections a Docker computer's egress proxy holds open at once, from 1 to 256; past that a new one is answered 429 ([Computers](#computers)) | 64 | The machine's capacity is the operator's |
 
 On a server the installer runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env
@@ -1467,6 +1468,22 @@ starts from that provider's own.
 ```sh
 AGENTRUN_DOCKER_IMAGE=python:3.12-bookworm AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
 ```
+
+**An agent's own image.** `AGENTRUN_DOCKER_IMAGE` is every Docker box's image. To let one agent start from another,
+list it in `AGENTRUN_DOCKER_IMAGES`, and name it in that agent's computer setting (`computer.image`, or the Image field
+under Settings → Computers in the agent's editor). An image not on the list is refused when the run's computer starts,
+in words that name the list. Each entry may carry its own size, which replaces `AGENTRUN_BOX_CPUS`, `_MEMORY` and `_PIDS`
+for that image, field by field, so one agent can have a large box while every other keeps the default:
+
+```sh
+AGENTRUN_DOCKER_IMAGES="ghcr.io/acme/build-box:1 cpus=8 memory=24g pids=8192,python:3.12-bookworm" \
+  AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
+```
+
+A size is checked as the Docker provider checks it, and the server's start refuses an entry it would refuse, or a word
+other than `cpus`, `memory` and `pids`. The provider pulls a listed image on the first run that needs it, as it pulls
+`AGENTRUN_DOCKER_IMAGE`; an image that needs a registry login needs it where the server's Docker runs. Unset or blank,
+no agent may name an image, as before.
 
 `python:3.12-bookworm` adds compilers and the build tools of Debian's `buildpack-deps`. To bring your own, build one
 `FROM` the base you want, tag it, and name the tag. An image based on Debian has what a box needs to run commands:

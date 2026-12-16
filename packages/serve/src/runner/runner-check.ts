@@ -27,7 +27,7 @@ import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
 import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-table.js";
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
 import { HARNESS_MODEL_ENV } from "../harness.js";
-import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, relayKeyWords, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
@@ -83,6 +83,7 @@ const FIXED: ReadonlySet<string> = new Set([
   HARNESS_RECIPES_SETTING,
   // A Docker computer's image, size and egress proxy cap are read where the run's computer starts, on the runner.
   DOCKER_IMAGE_ENV,
+  DOCKER_IMAGES_ENV,
   BOX_CPUS_ENV,
   BOX_MEMORY_ENV,
   BOX_PIDS_ENV,

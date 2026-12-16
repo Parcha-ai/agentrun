@@ -31,6 +31,10 @@ export const MCP_ALLOW_LOOPBACK_ENV = "AGENTRUN_MCP_ALLOW_LOOPBACK";
 export const WEBHOOK_PRIVATE_TARGETS_ENV = "AGENTRUN_WEBHOOK_PRIVATE_TARGETS";
 /** The operator's Docker image override. Unset, Docker builds the package's recipe on first use. */
 export const DOCKER_IMAGE_ENV = "AGENTRUN_DOCKER_IMAGE";
+/** The images an agent's own computer setting may name for a Docker sandbox, comma-separated, each optionally followed by
+ *  its size (`ref cpus=8 memory=24g pids=8192`; computer-deps.ts listedImagesOf). Unset or blank: none, and every Docker
+ *  sandbox starts from AGENTRUN_DOCKER_IMAGE or the recipe. */
+export const DOCKER_IMAGES_ENV = "AGENTRUN_DOCKER_IMAGES";
 /** A Docker computer's size (workspace/computer-deps.ts dockerLimitsOf, which reads them by these names). */
 export const BOX_CPUS_ENV = "AGENTRUN_BOX_CPUS";
 export const BOX_MEMORY_ENV = "AGENTRUN_BOX_MEMORY";

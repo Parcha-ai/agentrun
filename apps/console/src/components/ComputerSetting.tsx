@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
-import { BY_THE_MINUTE, type Carried, type CarriedField, carry, type Dropped, METERED, pickable, pickKind, recorded, refusal, whyNot } from "@/lib/computers";
+import { Field, Input } from "@/components/ui/field";
+import { BY_THE_MINUTE, type Carried, type CarriedField, carry, type Dropped, METERED, pickable, pickKind, recorded, refusal, takesOwnImage, whyNot, withImage } from "@/lib/computers";
 import { cn } from "@/lib/utils";
 import type { Computer, ComputerKindView } from "@/lib/v2";
 
@@ -12,7 +13,9 @@ const kindName = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1);
  *  why; a metered one says so, and, but for a browser, that its minutes aren't counted in a run's spending cap), the
  *  Recording switch, from the kind's served `record` (off, with its why, where a run of it can't record here), and the
  *  tools that kind brings its loop, as served. A switch of kind or provider keeps each setting the new pick can take; the
- *  card names any it drops. A pick is the computer `onChange` gets. `value` null: nothing chosen yet (a new agent on a
+ *  card names any it drops. A sandbox whose provider takes an image of the agent's own (its served `own_images`) has an
+ *  Image field: a name, or empty for the provider's default; an image built from a spec is the agent JSON's alone, shown
+ *  here and not edited. A pick is the computer `onChange` gets. `value` null: nothing chosen yet (a new agent on a
  *  server with no default place), so no kind is picked and each kind, None included, is a pick. */
 export function ComputerSetting({ kinds, value, onChange, error, warning }: {
   kinds: ComputerKindView[]; value: Computer | null; onChange: (computer: Computer) => void; error?: string; warning?: string;
@@ -27,6 +30,9 @@ export function ComputerSetting({ kinds, value, onChange, error, warning }: {
     onChange(made.computer);
   };
   const pick = (k: ComputerKindView) => choose(k, pickKind(k, value ?? undefined));
+  const provider = picked?.providers.find((p) => p.id === value?.provider);
+  const own = picked && provider && value && takesOwnImage(picked, provider, "image") ? provider.own_images : null;
+  const image = (value as { image?: unknown } | null)?.image;
   const words = Object.entries(lost).flatMap(([f, v]) => refusal(f as CarriedField, v, picked, picked?.providers.find((p) => p.id === value?.provider)) ?? []);
   return (
     <div>
@@ -76,6 +82,15 @@ export function ComputerSetting({ kinds, value, onChange, error, warning }: {
             ))}
           </ul>
         </>
+      )}
+      {own && value && (
+        <Field className="mt-5" label="Image" id="computer-image" optional
+          note={`Start this agent's sandbox from an image of its own: ${own.names}. Empty: ${provider?.name ?? "the provider"}'s default image.`}>
+          {image === undefined || typeof image === "string"
+            ? <Input id="computer-image" value={image ?? ""} spellCheck={false} autoComplete="off" placeholder="e.g., ghcr.io/acme/agent-box:1"
+                onChange={(e) => onChange(withImage(value, e.target.value))} onBlur={(e) => onChange(withImage(value, e.target.value.trim()))} />
+            : <p className="border px-3 py-2 text-small text-muted-foreground">Built from a spec in the agent's JSON. Edit it there.</p>}
+        </Field>
       )}
       {picked && picked.kind !== "none" && (
         <>
