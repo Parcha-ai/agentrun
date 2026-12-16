@@ -70,14 +70,24 @@ async function record(dialect) {
   return calls;
 }
 
-// Captured before extracting the writes. Include SQL whitespace, locks,
-// parameters in bind order, fence expectations and transaction options.
+// Include SQL whitespace, locks, parameters in bind order, fence expectations
+// and transaction options, including the pending cleanup check on release.
 for (const [dialect, expected] of [
-  [SQLITE, "9c70974e7b5604bea93375a608369782a10c80cf3eaba3b716f672ae0504299e"],
-  [postgresDialect("ownership"), "5f1453398c4d2a430928d0235cf61ca0021e0b8c7a24ed393782304ae20dcf86"],
+  [SQLITE, "8245ab2952de1a3fdb19f17665ac21d68e93edaf8c57289fceb7d2df1659acb4"],
+  [postgresDialect("ownership"), "61c876276ef0afbe7159e38c6273188f783652a2aa02e545373b90cf6a5d59d7"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
+    const checks = calls.filter(([op, sql]) => op === "all" && sql.startsWith("SELECT id, body FROM commands"));
+    assert.deepEqual(checks.map(([, , id]) => id), [runId, "run-2"]);
+    for (const [, sql] of checks) assert.match(sql, /taken_at IS NULL.*refused IS NULL.*'balance_pause','resource_release'/s);
+    // A single claim and a batch consume only the ready quotes of the runs claimed.
+    const cleared = calls.filter(([op, sql]) => op === "run" && sql.startsWith("DELETE FROM settings"));
+    assert.deepEqual(cleared.map(([, , ...keys]) => keys), [
+      ["gpu-deadline.run-1"],
+      ["gpu-deadline.run-2", "gpu-deadline.run-1"],
+    ]);
+    for (const [, sql] of cleared) assert.match(sql, /= 'ready'$/);
     assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
   });
 }

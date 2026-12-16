@@ -1418,9 +1418,9 @@ export interface Runs {
   recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
-   *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
-   *  learning child, or has no launch row, is absent. */
-  learningDeadlines(runIds: readonly string[]): Promise<Map<string, number>>;
+   *  the deadline and collecting the IDs that opted into live time samples in the same batch. A run that is no
+   *  learning child, or has no launch row, is absent from the returned map. */
+  learningDeadlines(runIds: readonly string[], liveUsage?: Set<string>): Promise<Map<string, number>>;
   /** EXPERIMENTAL (GET /v2/rollouts): the pane runs (a launch whose body names a `pane`), newest first, each with its pane's
    *  CLI. Neither purged nor archived (its own or its agent's), of `workspace` (a run's own, else its agent's) and
    *  `agentId` when given. `since` (ms): only runs started at or after it, or still going (queued, running or parked),
