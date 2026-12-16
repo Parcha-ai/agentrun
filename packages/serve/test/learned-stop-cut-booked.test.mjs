@@ -68,10 +68,17 @@ test("a priced MCP write a stop cuts mid-call is booked once, as it was sent", {
   await follow(api, runId, ["input_required", "completed", "failed", "cancelled"], { deadlineMs: 60_000 });
   assert.equal(calls(fake, "slow_write").length, 1, "sent once");
   assert.ok(!fake.log.some((entry) => entry.method === "finished"), "the work never finished");
+  // The timeline reads the stopped turn (input_required, idle) before the run's end is written: until then its usage
+  // lines are null (`running`) and `cost.tools_usd` is null with them, so the booking is read once the run has ended.
+  let usage = (await api("GET", `/runs/${runId}/usage`)).body;
+  for (let i = 0; usage.lines === null; i++) {
+    assert.ok(i < 300, `the run's end is written: ${usage.reason}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    usage = (await api("GET", `/runs/${runId}/usage`)).body;
+  }
   const cost = (await api("GET", `/runs/${runId}`)).body.cost;
   assert.equal(cost?.tools_usd, 0.05, `the cut call's price is the run's tool cost: ${JSON.stringify(cost)}`);
   assert.equal(cost?.billable_usd, 0.05, JSON.stringify(cost));
-  const usage = (await api("GET", `/runs/${runId}/usage`)).body;
   const tools = usage.lines.filter((line) => line.meter === "tools");
   assert.equal(tools.length, 1, JSON.stringify(usage.lines));
   assert.deepEqual([tools[0].usd, tools[0].billable], [0.05, true], JSON.stringify(tools[0]));
