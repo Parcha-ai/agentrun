@@ -480,6 +480,7 @@
         "Agent.template",
         "Agent.run_blockers",
         "Agent.warnings",
+        "Capabilities.result_guard",
         "Capabilities.page_guard",
         "Capabilities.hosted",
         "Capabilities.deployments",
@@ -60456,7 +60457,8 @@
           "switches",
           "harnesses",
           "budgets",
-          "page_guard"
+          "page_guard",
+          "result_guard"
         ],
         "properties": {
           "backend": {
@@ -60587,6 +60589,32 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "result_guard": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode",
+              "injection"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "off",
+                  "shadow",
+                  "gate"
+                ]
+              },
+              "injection": {
+                "enum": [
+                  "off",
+                  "direct",
+                  "unavailable"
+                ]
+              }
+            },
+            "description": "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
+            "x-agentrun-serve": "resultguard/1"
           },
           "page_guard": {
             "type": "object",
