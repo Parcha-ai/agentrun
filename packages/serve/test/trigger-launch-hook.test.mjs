@@ -1416,3 +1416,24 @@ test("the hook's URL is https off this machine: plain http only to 127.0.0.0/8, 
     assert.throws(() => launchHookFrom({ url, secret }), (error) => /https/.test(error.message) && /127\.0\.0\.0\/8, ::1 or localhost/.test(error.message) && !error.message.includes(secret.slice(6)), url);
   }
 });
+
+test("a firing keeps the original host scope when its host retries", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" });
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const hook = await hookServer(t, async (res) => answerJson(res, 202, {}));
+  const { api, store } = await serve(t, { triggerClock: clock, runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, "scoped");
+  const trigger = await api("POST", "/triggers", schedule("scoped", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }));
+  assert.equal(trigger.status, 201);
+  clock.to("2026-06-01T00:10:00Z");
+  const [firing] = await firings(api, trigger.body.id, 1);
+  const scope = { source: "example", kind: "session", id: "scope-17", version: "1" };
+  const start = (host_scope) => api("POST", "/agents/scoped/runs", {
+    input: { content: "Summarize." }, trigger_firing: { trigger_id: trigger.body.id, firing_id: firing.key }, host_scope,
+  });
+  const first = await start(scope);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  assert.equal((await start(scope)).body.run_id, first.body.run_id);
+  assert.equal((await start({ ...scope, id: "other" })).status, 409);
+  assert.deepEqual((await store.runs.launch(first.body.run_id)).body.host_scope, scope);
+});

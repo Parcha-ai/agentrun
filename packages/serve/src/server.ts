@@ -247,7 +247,7 @@ import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./compos
 import { COMPOSIO_MAX_TOOLS, type ComposioControl } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
 import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
-import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
+import { MCP_ALLOW_LOOPBACK_ENV, runFeatures, runFeatureSwitches, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import { mcpCatalog } from "./mcp-catalog.js";
 import { mcpReadRoutes } from "./routes/mcp-reads.js";
 import { getMcpServer } from "./mcp-store.js";
@@ -1312,6 +1312,9 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+  const runSwitches = runFeatureSwitches(process.env);
+  // No store and runner path is ready yet. Switches alone never announce support.
+  const readyRunFeatures = runFeatures(runSwitches, {});
   const maxHeldSeconds = heldMaxSeconds(process.env.AGENTRUN_HELD_MAX_SECONDS);
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
@@ -2413,6 +2416,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (policy.mode === "unknown") return undefined;
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
+    runFeatures: readyRunFeatures,
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
@@ -3734,9 +3738,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
+  // Check the original caller before a media start dispatches its own inline request.
+  async function runStartBody(req: IncomingMessage): Promise<Json> {
+    const body = await bodyOf(req);
+    if (body.host_scope !== undefined) {
+      if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
+      if (!Object.values(runSwitches).some(Boolean)) {
+        throw invalid([{ field: "host_scope", reason: "not_allowed", message: "Host scopes are disabled on this server." }]);
+      }
+    }
+    return body;
+  }
+
   const { startCreatedRun, startInlineRun } = runCreateRoutes({
     byServerToken,
-    store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
+    store, agents, harnesses, log, bodyOf: runStartBody, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,
     toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
@@ -4070,7 +4086,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4315,7 +4331,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createMediaRun": {
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        const answer = await startMedia(req, call, bodyOf);
+        const answer = await startMedia(req, call, runStartBody);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {

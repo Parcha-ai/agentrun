@@ -5425,6 +5425,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    host_scope: {
+      ...closed({
+        source: { type: "string", pattern: EXTERNAL_NAME.source },
+        kind: { type: "string", pattern: EXTERNAL_NAME.source },
+        id: { type: "string", minLength: 1, maxLength: 255 },
+        version: { type: "string", minLength: 1, maxLength: 128 },
+      }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
+      "x-agentrun-serve": "hostscope/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -6182,6 +6191,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     priced: { type: ["boolean", "null"], description: "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.", "x-agentrun-serve": "pricing/1" },
   },
   Features: {
+    tool_admission_v1: { type: "boolean", enum: [true], description: "The server supports pre-dispatch tool admission.", "x-agentrun-serve": "tooladmission/1" },
+    live_usage_v1: { type: "boolean", enum: [true], description: "The server supports live run usage.", "x-agentrun-serve": "liveusage/1" },
+    turn_budget_v1: { type: "boolean", enum: [true], description: "The server supports per-turn budgets.", "x-agentrun-serve": "turnbudget/1" },
     archive: {
       type: "object", additionalProperties: false, required: ["agents", "runs", "list_param", "routes"],
       properties: { agents: { type: "boolean" }, runs: { type: "boolean" }, list_param: { type: "string" }, routes: { type: "array", items: { type: "string" } } },
