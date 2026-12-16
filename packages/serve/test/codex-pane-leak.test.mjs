@@ -235,6 +235,21 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(!ran("written.txt") && !ran("spawned") && !existsSync(join(runner, "c.toml")));
   });
 
+  await t.test("a Luna override does not change a missing 5.4 Mini catalog entry or its classic tools", async () => {
+    const model = "gpt-5.4-mini";
+    const other = "gpt-6-luna";
+    const list = await ask("model/list", { includeHidden: true });
+    assert.deepEqual(list.result.data.map((row) => row.model), [model]);
+    const started = await ask("thread/start", { model: other, config: { model: other } });
+    assert.equal(started.result.model, model);
+    const done = await turn(started.result.thread.id, [{ type: "text", text: "hello", text_elements: [] }], { model: other, collaborationMode: { mode: "default", settings: { model: other, reasoning_effort: "low" } } });
+    assert.equal(done.params.turn.status, "completed");
+    const sent = JSON.parse(requests.at(-1));
+    assert.equal(sent.model, model);
+    assert.ok(sent.tools?.some((tool) => tool.name === "exec_command"));
+    assert.ok(!sent.input.some((item) => item.type === "additional_tools"));
+  });
+
   let threadId;
   await t.test("a new conversation and a turn, as the TUI sends them, with a runner folder and config that would run things there screened out", async () => {
     for (const [method, params] of [["account/read", { refreshToken: false }], ["model/list", { includeHidden: true }], ["collaborationMode/list", {}], ["configRequirements/read", {}], ["skills/list", { cwds: [runner], forceReload: true }], ["hooks/list", { cwds: [runner] }], ["plugin/installed", { cwds: [runner] }], ["thread/loaded/list", {}]]) {
@@ -643,6 +658,10 @@ test("the Terra pane's first code-mode script runs its nested command only in th
     };
     await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } });
     ws.send(JSON.stringify({ method: "initialized" }));
+    const list = await ask("model/list", { includeHidden: true });
+    assert.deepEqual(list.data.map((row) => row.model), [model]);
+    assert.ok(list.data[0].supportedReasoningEfforts.length > 1, "Terra keeps its catalog efforts");
+    assert.deepEqual([list.data[0].isDefault, list.data[0].upgrade, list.nextCursor], [true, null, null]);
     const started = await ask("thread/start", { model, modelProvider: "agentrun", cwd: "/workspace", approvalPolicy: "never", sandbox: "danger-full-access" });
     assert.equal(started.model, model);
     await ask("turn/start", { threadId: started.thread.id, input: [{ type: "text", text: "Run the command.", text_elements: [] }] });

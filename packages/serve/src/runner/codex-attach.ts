@@ -789,6 +789,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       token,
       bind,
       model: bareModel(opts.model.model),
+      effort: opts.effort,
       cwd: BOX_CWD,
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.

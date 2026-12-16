@@ -21,6 +21,8 @@ export type Refusal = { readonly code: number; readonly message: string };
 export type Screened = { readonly params: unknown; readonly dropped?: readonly string[] } | { readonly refuse: Refusal };
 
 export type ScreenContext = {
+  /** The bare model id Codex must use to select the run's tools. */
+  readonly model?: string;
   /** The box's folder: the one folder a thread or a turn may name (the session's `/workspace`). */
   readonly root: string;
   /** Codex's home on the runner: a skill under its `skills/` (Codex's own) may be named, and a thread's rollout under its `sessions/`. */
@@ -99,9 +101,12 @@ function thread(method: string): (params: Record<string, unknown>, ctx: ScreenCo
   return (params, ctx) => {
     const dropped: string[] = [];
     const out = keep(params, THREAD_FIELDS.filter((f) => method !== "thread/start" || f !== "path"), dropped);
+    // A resume or fork can otherwise inherit the saved thread's model even when the TUI omits it.
+    if (ctx.model) out.model = ctx.model;
     out.cwd = folder(params.cwd, ctx, dropped);
     if ("config" in out) {
       const config = threadConfig(out.config, dropped);
+      if (ctx.model && config && "model" in config) config.model = ctx.model;
       if (config === undefined) delete out.config;
       else out.config = config;
     }
@@ -177,6 +182,16 @@ function turn(fields: readonly string[]): (params: Record<string, unknown>, ctx:
     if (refused) return { refuse: refused };
     const dropped: string[] = [];
     const out = keep(params, fields, dropped);
+    if (ctx.model && fields.includes("model")) {
+      out.model = ctx.model;
+      const mode = out.collaborationMode as { settings?: Record<string, unknown> } | null | undefined;
+      if (mode != null) {
+        if (!mode.settings || typeof mode.settings !== "object" || Array.isArray(mode.settings)) {
+          return { refuse: { code: INVALID_PARAMS, message: "agentrun: collaborationMode needs a settings object" } };
+        }
+        out.collaborationMode = { ...mode, settings: { ...mode.settings, model: ctx.model } };
+      }
+    }
     // A turn's folder, when it names one, as a thread's; a sandbox policy's roots, only the box's.
     if (out.cwd !== undefined && out.cwd !== null) out.cwd = folder(out.cwd, ctx, dropped);
     if (out.sandboxPolicy && typeof out.sandboxPolicy === "object") out.sandboxPolicy = boxRoots(out.sandboxPolicy, ctx, dropped);
@@ -195,12 +210,15 @@ const folders = (field: string, fields: readonly string[]) => (params: Record<st
 };
 
 /** A config write of the TUI's own settings (/model, its effort, a notice it showed), to the session's own config file. */
-function configWrite(edits: { keyPath?: unknown; value?: unknown }[], filePath: unknown): Refusal | undefined {
+function configWrite(edits: { keyPath?: unknown; value?: unknown }[], filePath: unknown, model?: string): Refusal | undefined {
   if (filePath !== undefined && filePath !== null) return { code: INVALID_PARAMS, message: "agentrun: a pane's config is written to the session's own file: no filePath" };
   for (const edit of edits) {
     if (typeof edit?.keyPath !== "string" || !edit.keyPath) return { code: INVALID_PARAMS, message: "agentrun: a config write names its key" };
     const all: [string, unknown][] = [];
     leaves(edit.keyPath, edit.value, all);
+    if (model && all.some(([key, value]) => key === "model" && value !== model)) {
+      return { code: INVALID_PARAMS, message: "agentrun: the pane uses the model configured for this run" };
+    }
     const bad = all.find(([key, value]) => !configKeyAllowed(key, value));
     if (bad) return { code: INVALID_PARAMS, message: `agentrun: a pane's config key ${quoted(bad[0], 120)} is the session's own; a TUI may set the model's settings, turn a feature off, and set its own view` };
   }
@@ -240,12 +258,12 @@ export const PANE_METHODS: Readonly<Record<string, Rule>> = {
   "hooks/list": folders("cwds", ["cwds", "threadId"]),
   "plugin/installed": folders("cwds", ["cwds"]),
   "skills/list": folders("cwds", ["cwds", "forceReload"]),
-  "config/batchWrite": (params) => {
-    const refused = configWrite(Array.isArray(params.edits) ? params.edits : [{}], params.filePath);
+  "config/batchWrite": (params, ctx) => {
+    const refused = configWrite(Array.isArray(params.edits) ? params.edits : [{}], params.filePath, ctx.model);
     return refused ? { refuse: refused } : { params: { edits: params.edits, filePath: null, expectedVersion: params.expectedVersion ?? null, reloadUserConfig: params.reloadUserConfig === true } };
   },
-  "config/value/write": (params) => {
-    const refused = configWrite([{ keyPath: params.keyPath, value: params.value }], params.filePath);
+  "config/value/write": (params, ctx) => {
+    const refused = configWrite([{ keyPath: params.keyPath, value: params.value }], params.filePath, ctx.model);
     return refused ? { refuse: refused } : { params: { keyPath: params.keyPath, value: params.value, mergeStrategy: params.mergeStrategy, filePath: null, expectedVersion: params.expectedVersion ?? null } };
   },
   "thread/start": thread("thread/start"),

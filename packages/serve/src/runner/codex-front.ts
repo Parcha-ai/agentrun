@@ -61,6 +61,8 @@ export type CodexFrontOptions = {
   readonly run: FrontRun;
   /** The session's model, by its id in Codex's list: the one model/list answers with. Absent: the list as it is. */
   readonly model?: string;
+  /** The run's effort for a model absent from this version's catalog. */
+  readonly effort?: string;
   /** The box's folder: a thread's folder when app-server never said it, and the one folder a TUI may name. */
   readonly cwd: string;
   /** Codex's home on the runner (CODEX_HOME): a TUI may name Codex's own skills and this session's threads in it. */
@@ -238,10 +240,21 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       if (answer && starts.delete(message.id) && typeof thread?.id === "string" && upstream.open) {
         upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId: thread.id, items: [{ type: "other" }] } });
       }
-      if (answer && lists.delete(message.id)) {
+      if (answer && lists.delete(message.id) && opts.model && !message.error) {
         const result = message.result as { data?: unknown } | undefined;
-        const ours = Array.isArray(result?.data) ? (result.data as Record<string, unknown>[]).filter((entry) => entry.model === opts.model || entry.id === opts.model) : [];
-        if (ours.length) return void toClient({ ...message, result: { ...result, data: ours.map((entry) => ({ ...entry, isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null })), nextCursor: null } });
+        if (Array.isArray(result?.data)) {
+          const model = opts.model;
+          const entry = result.data.find((row) => row?.model === model || row?.id === model);
+          // A gateway may name a model outside Codex's catalog. Give the picker its required fields
+          // without borrowing another model's capabilities or offering a replacement.
+          const effort = opts.effort || "medium";
+          const details = entry ?? {
+            displayName: model, description: "The model configured for this run.",
+            defaultReasoningEffort: effort, supportedReasoningEfforts: [{ reasoningEffort: effort, description: "Run default" }],
+          };
+          const row = { ...details, id: model, model, hidden: false, isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null };
+          return void toClient({ ...message, result: { ...result, data: [row], nextCursor: null } });
+        }
       }
       toClient(message);
     }
@@ -268,7 +281,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       // exception left uncaught ends the process and every run it holds.
       let screened: ReturnType<typeof screen>;
       try {
-        screened = screen(method, message.params, { root: opts.cwd, ...(opts.home ? { home: opts.home } : {}) });
+        screened = screen(method, message.params, { root: opts.cwd, home: opts.home, model: opts.model });
       } catch (error) {
         log?.(`codex-front: the TUI's ${method.slice(0, 80)} could not be screened, refused: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
         return void toClient({ id, error: { code: -32602, message: `agentrun: ${method.slice(0, 80)}'s params could not be read` } });
