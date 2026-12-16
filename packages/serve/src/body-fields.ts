@@ -40,6 +40,8 @@ export const BODY_FIELDS = {
   // A host's message for a firing (trigger_firing), as createRun's run for one.
   sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   raiseRunCap: ["max_cost_usd", "limits", "ceiling_usd"],
+  pauseRun: ["expected_turn_id", "stop_id"],
+  resumeRun: ["expected_turn_id", "pause_id"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],
   gradeRun: ["correct", "expected", "source", "label"],

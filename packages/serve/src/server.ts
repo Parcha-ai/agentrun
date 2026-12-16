@@ -4545,7 +4545,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (Object.keys(body).length) {
             if (!byHost(req)) throw new ApiError("forbidden", "Balance controls require the server credential.");
             const pause = found.name === "pauseRun";
-            const extra = unknownFields(body, ["expected_turn_id", pause ? "stop_id" : "pause_id"]);
+            const extra = unknownFields(body, BODY_FIELDS[found.name]);
             if (extra.length) throw invalid(extra);
             const turnId = requiredId(body.expected_turn_id, "expected_turn_id");
             const host = options.balanceHost;
