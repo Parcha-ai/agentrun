@@ -216,17 +216,23 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
   return { n: given as number, from: `${each.field} ${given}` };
 }
 
+// https://fal.ai/models/kling/v4.5-preview/image-to-video (2026-12-16). The page lists the
+// 1080p price per second and a separate Draft rate. Its OpenAPI defaults to 1080p and 10 s.
+// Passing null asks the model to choose the duration from the prompt.
+const KLING_PREVIEW = "kling/v4.5-preview/image-to-video";
+const KLING_PREVIEW_BASE = 0.197;
+
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
  *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
  *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
  *  these are read by hand: on another endpoint a length its input names may be a field fal ignores, or none it has, while
  *  fal bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. Another
  *  endpoint billed per second is read only where fal's OpenAPI for it leaves one reading of its length
- *  (fal-length-rule.ts, derivesLength). A listed endpoint whose input names no length is not priced at the model's
- *  default either. */
+ *  (fal-length-rule.ts, derivesLength). Only Kling 4.5 Preview here has an explicit duration default rule. */
 // Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
 // like any other audio model and a per-second price for it is refused, never held at seconds_total.
 const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
+  [KLING_PREVIEW, "duration"],
   ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
 ]);
@@ -835,6 +841,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ...["", "/image-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31] as const),
   ["fal-ai/veo3.1/fast", VEO31_FAST],
   ["fal-ai/veo3/fast", veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15) })],
+  [KLING_PREVIEW, byOne("seconds", "resolution", KLING_PREVIEW_BASE, new Map([["480p", 0.049], ["1080p", KLING_PREVIEW_BASE]]), "1080p")],
   ["fal-ai/kling-video/v3/pro/image-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/pro/text-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/standard/image-to-video", KLING_STANDARD],
@@ -855,7 +862,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
  *  them, stay unpriced. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
-const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
+const TIERED_FAMILIES: readonly string[] = [KLING_PREVIEW, "fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  motion-control pro
  *  ($0.168) and standard ($0.126); Ideogram v3 layerize-text ($0.09 an image, the rate get_pricing states too, read
@@ -1204,6 +1211,7 @@ const VIDU_TEMPLATE: Bound = {
 const FLUX_PRO_LEGACY_MEGAPIXEL_USD = 0.05;
 export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map<string, { unit: string; unitPrice: number }>([
   ...["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
+  [KLING_PREVIEW, { unit: "seconds", unitPrice: KLING_PREVIEW_BASE }] as const,
   ["fal-ai/flux-pro", { unit: "megapixels", unitPrice: FLUX_PRO_LEGACY_MEGAPIXEL_USD }] as const,
 ]);
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
@@ -2648,6 +2656,15 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
       const media = mediaOf(input);
       return media.length ? { media } : { unknown: `${bills} of the media it is given, and this job's input has no audio_url or video_url` };
     }
+    if (endpoint === KLING_PREVIEW) {
+      const { duration } = input;
+      if (duration === undefined) return { units: 10, from: "duration, the model's default" };
+      if (duration === null) return { unknown: `${bills}, and a null duration leaves the length to the prompt` };
+      if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 3 || duration > 45) {
+        return { unknown: `${bills}, and duration must be a whole number of seconds from 3 to 45` };
+      }
+      return { units: duration, from: "duration" };
+    }
     const field = NAMED_LENGTH.get(endpoint);
     if (!field && derived && "rule" in derived) {
       const named = derivedSeconds(input, derived.rule);
@@ -2769,6 +2786,12 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
+/** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
+ *  figure or output-sized booking), what a report of the units fal billed it is matched against; else none. */
+const pinnedUnits = (quote: Priced | Unpriced): number | undefined =>
+  "holdUsd" in quote && !quote.admissionOnly && !quote.bounded && !quote.book && positive(quote.holdUsd) && positive(quote.units) &&
+    !(quote.job.endpoint !== undefined && TOKEN_BILLED.has(quote.job.endpoint)) ? quote.units : undefined;
+
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
  *  type validation_error or with field_errors. */
@@ -2801,6 +2824,15 @@ export function reportedFalCost(result: unknown, units: unknown, unitUsd?: numbe
     const usd = micro(units * unitUsd);
     if (Number.isFinite(usd)) return usd;
   }
+}
+
+/** What a job charged `ceilingUsd` at its quote costs at the units fal billed it (`units`: a whole number, 1 or more, as
+ *  fal's answer states them) at the rate it was charged at (`unitUsd`, its charge over the units its quote pinned), to the
+ *  micro-dollar, never above that charge. None for any other units (none, 0, a fraction, a sign) or rate: it stays. */
+export function deliveredFalCost(units: unknown, unitUsd: number | undefined, ceilingUsd: number): number | undefined {
+  if (typeof units !== "number" || !Number.isSafeInteger(units) || units < 1 || !positive(unitUsd) || !positive(ceilingUsd)) return;
+  const usd = micro(units * unitUsd);
+  return Number.isFinite(usd) ? Math.min(usd, ceilingUsd) : undefined;
 }
 
 export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
@@ -3588,6 +3620,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           if (isObject(item) && typeof item.request_id === "string" && item.request_id && item.submission_replayed !== true) return item.request_id;
         },
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
+        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
         ...(estimates ? { estimates } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
