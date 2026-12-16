@@ -88,6 +88,8 @@ export type JudgeConfig = {
   find?: { chunks: number };
   pageGuard?: GuardSetting;
   resultGuard?: "off" | "shadow" | "gate";
+  /** The host records the gated outcome when its check is aborted by the last reader leaving. */
+  checkResultLogsAbort?: boolean;
   checkResult?: (read: { tool: string; url: string; text: string; signal: AbortSignal }) => Promise<PageGuard["refusal"]>;
 } & Ranking;
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
@@ -154,7 +156,7 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 /** The page left unjudged as a stopped guard check leaves it (code "aborted"), by `signal`'s reason. */
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
-type StartGate = (ms: number, expired: () => GuardCheck) => void;
+type StartGate = (ms: number, expired: (lastWaiter: boolean) => GuardCheck) => void;
 type GuardAsk = (signal: AbortSignal, startGate: StartGate) => Promise<GuardCheck>;
 /** Callers share one check. Each gets a full deadline from the start of result moderation or when it joins,
  *  whichever is later. Only the last waiter leaving can stop the check. */
@@ -188,7 +190,7 @@ function sharedGuard(ask: GuardAsk): SharedGuard {
         };
         const onStop = () => stop(stoppedGuard(signal!));
         const start: StartGate = (ms, expired) => {
-          timer = setTimeout(() => stop(expired()), ms);
+          timer = setTimeout(() => stop(expired(waiters.size === 1)), ms);
         };
         // A synchronous check can stop the caller before the first waiter registers.
         if (signal?.aborted) return onStop();
@@ -362,8 +364,9 @@ export function createWeb(config: WebConfig): Web {
       });
       return verdict;
     }
-    const unavailable = (): GuardCheck => {
-      void record("unjudged");
+    const unavailable = (lastWaiter = false): GuardCheck => {
+      // Earlier timeouts leave the host check running, so each needs its own record.
+      if (!lastWaiter || !judge?.checkResultLogsAbort) void record("unjudged");
       return { ...verdict, withheld: true, refusal: { withheld: withheldLine(tool, true), retryable: true } };
     };
     startGate(config.bounds?.decideMs ?? DECIDE_MS, unavailable);
