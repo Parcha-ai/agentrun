@@ -17,6 +17,10 @@
 // lets through what the runner refuses, nor shrinks what the runner holds of a step sent at its price. An honest run's cap counts
 // everything the runner counts and more (its model requests, what was spent beside it), so it refuses first and what
 // it books is unchanged.
+// A report the run's ledger acknowledges on another receipt than the one the runner priced it for (amend) is refused:
+// the runner commits nothing, and the run's ledger books nothing on that receipt, so both keep the step at its hold.
+// Usage reads the step at the runner's amount (run-usage.ts reportedTools), so where that amount is above the hold the
+// run is billed for more than either ledger counted: the run's cap can be passed by at most that amount less the hold.
 import { createHash } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import type { PaidBooking } from "../paid-calls.js";
@@ -256,6 +260,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           let live = true;
           let matched: string | undefined;
           let misdirected = false;
+          // A report the child names another receipt for that no priced step of this runner holds (unknown to it):
+          // `amount` the runner's own figure for the source, undefined when it has none.
+          let redirect: { amount: number | undefined } | undefined;
           let usd: number | undefined;
           let writing: Promise<void> | undefined;
           try {
@@ -264,11 +271,21 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               matched = typeof receipt === "string" ? receipt : key;
               // Another receipt this runner holds beside a known charge (priced, its ceiling that charge) takes no other
               // receipt's report. Nothing is committed, and the refusal is thrown so the child's ledger writes nothing on
-              // it either: the run's cap and this ledger both keep it at its charge and the source at its hold. An unknown
-              // receipt named instead is the mismatch below.
+              // it either: the run's cap and this ledger both keep it at its charge and the source at its hold.
               if (matched !== key && (row ?? at).awaiting?.[matched]?.ceilingUsd !== undefined) {
                 misdirected = true;
                 throw new Error("a priced receipt takes no other receipt's report");
+              }
+              // Any other receipt (one this runner does not hold, or holds at its hold) takes no report of this one either.
+              // The runner prices the source for the record usage reads (reportedTools: the source's line at this amount,
+              // the other receipt's as it stands), commits nothing, and throws, so the child's ledger writes nothing on the
+              // other receipt: the run's cap and this ledger both keep the source at its hold, its receipt still awaiting.
+              if (matched !== key) {
+                const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed === digest(matched!));
+                const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd);
+                const usable = live && amount !== undefined && Number.isFinite(amount) && amount >= 0 && (held.ceilingUsd === undefined || amount < held.ceilingUsd);
+                redirect = { amount: usable ? amount : undefined };
+                throw new Error("another receipt takes no report of this one");
               }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
@@ -283,18 +300,37 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               await writing;
               if (live) return (usd = amount);
             })).catch((error: unknown) => {
-              if (!misdirected) throw error;
+              if (!misdirected && !redirect) throw error;
               return undefined;
             });
             if (misdirected) {
+              // Written under the claim's fence though nothing changed: a claim that lost the run gets its loss, as a
+              // commit would, and logs nothing.
+              const now = row ?? at;
+              await persist(now);
+              row = now;
               log(`level=error event=charge_misdirected step=${held.step} receipt=${digest(key)} child_receipt=${digest(matched!)}`);
+              return undefined;
+            }
+            if (redirect) {
+              // The record usage reads, once per source and receipt; written under the claim's fence even when it is
+              // already there, so a claim that lost the run gets its loss and logs nothing. One line per refused redirect.
+              const now = row ?? at;
+              const intended = digest(key);
+              const observed = digest(matched!);
+              const amount = redirect.amount;
+              const recorded = amount !== undefined && !now.mismatches?.some((m) => m.intended === intended && m.observed === observed);
+              const next = recorded ? { ...now, mismatches: [...(now.mismatches ?? []), { intended, observed, usd: amount }] } : now;
+              await persist(next);
+              row = next;
+              if (recorded) log(`level=error event=charge_mismatch step=${held.step} receipt=${intended} child_receipt=${observed} runner_usd=${amount} child_usd=refused`);
+              else log(`level=error event=charge_redirected step=${held.step} receipt=${intended} child_receipt=${observed} runner_usd=${amount ?? "unknown"}`);
               return undefined;
             }
             if (usd === undefined || accepted === undefined || !row?.awaiting) return;
             const observed = digest(matched ?? key);
-            const mismatch = usd !== accepted || matched !== key
-              ? { intended: digest(key), observed, usd,
-                ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
+            const mismatch = usd !== accepted
+              ? { intended: digest(key), observed, usd }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
             const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
