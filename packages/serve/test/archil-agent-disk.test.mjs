@@ -87,7 +87,7 @@ test("without placement the workspace, agent and run use unconditional id-only w
   ]);
 });
 
-test("without placement a launch skips managed disk lookups and a saved scope does not change the response", async t => {
+test("without placement a launch skips managed disk lookups, and a saved scope naming another agent is refused", async t => {
   const { store: db, control } = await setup(t);
   const reads = [];
   const settings = { ...db.settings, get: async key => { reads.push(key); return db.settings.get(key); } };
@@ -95,8 +95,10 @@ test("without placement a launch skips managed disk lookups and a saved scope do
   await routes.checkLaunchDisk(CUSTOMER, { owner: "notes" });
   await routes.checkLaunchDisk(CUSTOMER, { launch: { workspace: undefined } });
   assert.deepEqual(reads.filter(key => key === "archil.agent.notes" || key === "archil.workspace-disk"), []);
+  await settings.put("archil.agent.notes", { diskId: CUSTOMER, scope: { kind: "agent", id: "notes" } });
+  assert.deepEqual(await routes.agentView("notes"), { on: true, archil_disk: { disk_id: CUSTOMER } }, "its own scope serves");
   await settings.put("archil.agent.notes", { diskId: CUSTOMER, scope: { kind: "agent", id: "other" } });
-  assert.deepEqual(await routes.agentView("notes"), { on: true, archil_disk: { disk_id: CUSTOMER } });
+  await assert.rejects(routes.agentView("notes"), (error) => error.code === "unavailable" && /archil\.agent\.notes/.test(error.message), "another agent's scope is refused");
 });
 
 test("a disk saved under the wrong agent refuses reads, starts and deletion with the settings row to fix", async (t) => {
