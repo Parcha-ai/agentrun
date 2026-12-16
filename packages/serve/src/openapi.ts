@@ -1787,7 +1787,17 @@ const HELD_SIZES = {
   description: "The sizes a sandbox or a desktop may ask of it (`needs.size` by name, or `needs.cpus` and `needs.memory_gb` at least). Null for another kind: a phone and a browser take no size.",
 };
 /** A pick of the router's, as GET /computers/providers answers it (computers-held.ts pickOf). */
+const HELD_NETWORK = {
+  oneOf: [
+    closed({ mode: { const: "allow" }, managed_by: { const: "server" }, hosts: { type: "array", items: { type: "string" } } }),
+    closed({ mode: { const: "none" }, managed_by: { const: "server" } }),
+    closed({ mode: { const: "open" }, managed_by: { enum: ["server", "vendor"] } }),
+    closed({ mode: { const: "unknown" } }),
+  ],
+  description: "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot.",
+};
 const HELD_PICK = closed({
+  network: HELD_NETWORK,
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
   unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: its benchmark numbers are null, but a flat list price may be known." },
   in_region: { type: "boolean", description: "Whether it was measured in the region asked." },
@@ -1816,8 +1826,9 @@ const HELD_TRIED = {
   description: "Each provider the start tried, in turn: `outcome` `up` for the one that came up; for one that did not, why (its run's error, or not up in time), its error's `code` and `reason` where its run failed with one, and what was left of it (`left`: `nothing`, else what was seen).",
   items: closedWith({ provider: { type: "string" }, run_id: ref("schemas/Id"), outcome: { type: "string" } }, { code: { type: "string" }, reason: { type: "string" }, left: { type: "string" } }),
 };
-const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, image: { ...NULLABLE(closed({ ref: { type: "string" }, id: { type: ["string", "null"] } })), description: "The image asked, as the computer's answer will say it, on the provider trying now: a spec's `id` is null until that try's start has its image (a first build takes minutes). Null where none was asked." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
+const HELD_STARTING = closed({ network: HELD_NETWORK, id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, image: { ...NULLABLE(closed({ ref: { type: "string" }, id: { type: ["string", "null"] } })), description: "The image asked, as the computer's answer will say it, on the provider trying now: a spec's `id` is null until that try's start has its image (a first build takes minutes). Null where none was asked." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
 const HELD_GOT = {
+  network: HELD_NETWORK,
   until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first, or its `limits.max_seconds` pass, if that is sooner. Null once it was let go." },
   image:{ ...NULLABLE(closed({ ref: { type: "string", description: "The image name, including a provider default or a snapshot selected by size, or a spec's `from`." }, id: { type: ["string", "null"], description: "The name used at start or, for a spec, the image this computer started from (Modal's `im-` id, the Daytona snapshot's or E2B template's name), null until its start has it. Its own, kept with it: a later build of the same spec for another account, or a rebuild of one the vendor lost, never changes it." } })), description: "The image this computer started from, including an image selected by its provider or size. Null if unknown." },
   gpu:{ ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
@@ -1837,7 +1848,7 @@ const HELD_READ = closedWith({
   ...HELD_JOB,
   run_status: ref("schemas/RunStatus"),
 }, { tried: HELD_TRIED, processes: { ...HELD_RELEASED_PROCESSES, description: "Once it ended: what became of each command started on it whose end was kept, by its release, at its cap or by its idle hold (`ended_by`), each readable a day with GET /computers/held/{id}/exec/{process_id}." } });
-const HELD_LISTED = closed({ id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", enum: ["starting", "waiting", "ended"], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why)." }, ended_by: HELD_COMPUTER_ENDED_BY, until: HELD_GOT.until, image: HELD_GOT.image, size: HELD_SIZE, ...HELD_JOB });
+const HELD_LISTED = closed({ network: HELD_NETWORK, id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", enum: ["starting", "waiting", "ended"], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why)." }, ended_by: HELD_COMPUTER_ENDED_BY, until: HELD_GOT.until, image: HELD_GOT.image, size: HELD_SIZE, ...HELD_JOB });
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
 const WORKSPACE_DISK_VIEW = closed({
@@ -5414,6 +5425,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    host_scope: {
+      ...closed({
+        source: { type: "string", pattern: EXTERNAL_NAME.source },
+        kind: { type: "string", pattern: EXTERNAL_NAME.source },
+        id: { type: "string", minLength: 1, maxLength: 255 },
+        version: { type: "string", minLength: 1, maxLength: 128 },
+      }, "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised."),
+      "x-agentrun-serve": "hostscope/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -6171,6 +6191,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     priced: { type: ["boolean", "null"], description: "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.", "x-agentrun-serve": "pricing/1" },
   },
   Features: {
+    tool_admission_v1: { type: "boolean", enum: [true], description: "The server supports pre-dispatch tool admission.", "x-agentrun-serve": "tooladmission/1" },
+    live_usage_v1: { type: "boolean", enum: [true], description: "The server supports live run usage.", "x-agentrun-serve": "liveusage/1" },
+    turn_budget_v1: { type: "boolean", enum: [true], description: "The server supports per-turn budgets.", "x-agentrun-serve": "turnbudget/1" },
     archive: {
       type: "object", additionalProperties: false, required: ["agents", "runs", "list_param", "routes"],
       properties: { agents: { type: "boolean" }, runs: { type: "boolean" }, list_param: { type: "string" }, routes: { type: "array", items: { type: "string" } } },
@@ -6523,6 +6546,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
   // one and its reference in the system that owns it.
   const runCreate = schemas.RunCreate as Json & { properties: Record<string, Json> };
+  (schemas.Run as { properties: Json }).properties.host_scope = {
+    ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
+  };
+  fields.push("Run.host_scope");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };

@@ -9,6 +9,7 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // The input's origin keeps its fail-safe on read (#1856): a run started by a trigger keeps an origin only when it names
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
+import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
 import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
@@ -19,6 +20,7 @@ import type { ToolQuota } from "./tool-quotas.js";
 import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { hostScopeOf, type HostScope } from "./host-scope.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
@@ -43,7 +45,20 @@ export function mediaLaunch(value: unknown): MediaLaunch | undefined {
   return { version: 1, language: value.language, code: value.code };
 }
 
+export { hostScopeOf, type HostScope } from "./host-scope.js";
+
+export type RunFeatures = Readonly<Partial<Record<"tool_admission_v1" | "live_usage_v1" | "turn_budget_v1", true>>>;
+
+function storedFeatures(value: unknown): value is RunFeatures {
+  return isObject(value) && Object.keys(value).length > 0 && Object.entries(value).every(([name, bit]) =>
+    (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
+}
+
 export interface RunLaunch {
+  /** Pinned for this run. A later startup may have different capabilities. */
+  readonly features?: RunFeatures;
+  readonly hostScope?: HostScope;
+  readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
@@ -95,6 +110,8 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** The effective network of this held attempt at launch. Older launches have no snapshot. */
+  readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
    *  runner copies them into the run's work/inputs/ at its claim, as the old start copied them before the process ran. */
   readonly files?: readonly string[];
@@ -294,6 +311,9 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
+    ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
     ...(launch.cli_learning ? {cli_learning:launch.cli_learning as unknown as Json}:{}),
@@ -317,6 +337,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
+    ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
@@ -374,6 +395,10 @@ export const personStarted = (launch: Pick<RunLaunch, "trigger" | "audit" | "rep
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
+  const hostScope = hostScopeOf(stored.host_scope);
+  if (stored.host_scope !== undefined && !hostScope) return undefined;
+  const features = stored.features;
+  if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -385,6 +410,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
   const model = readModel(stored.model);
   const boxAllow = readBoxAllow(stored.box_allow);
+  const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
   const limits = runLimitsOf(stored.limits);
@@ -397,6 +423,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
+    ...(hostScope ? { hostScope } : {}),
+    ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
+    ...(features ? { features } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
     ...(nativeOf(stored) ? {native:nativeOf(stored)}:{}),
@@ -418,6 +447,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
+    ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),

@@ -149,3 +149,16 @@ test('a proven unwritten project refusal keeps ownership until preceding upload 
   } } }), entry, { ...body, file_ids: ['input-1'] }), actual => actual === failure);
   assert.deepEqual(order, ['undo-upload', 'settled']);
 });
+
+test("a scoped project recovers its pinned turn after a lost commit reply", async t => {
+  const store = await fixture(t);
+  const uncertain = wrapped(store, { create: async (...args) => {
+    await store.runs.create(...args);
+    throw new Error("lost reply");
+  } });
+  const project = { place: async ({ launch }) => ({ launch: { ...launch, sourceProject: receipt }, undo: async () => assert.fail() }) };
+  const host_scope = { source: "example", kind: "session", id: "project", version: "01" };
+  const run = await startRun(uncertain, deps({ project }), entry, { ...body, host_scope });
+  const pinned = (await store.runs.launch(run.id)).body;
+  assert.equal(pinned.turn_id, (await store.usageSnapshots.head(run.id)).turnId);
+});

@@ -40,6 +40,7 @@ test("mixed: an absorbed call beside another unknown or a bound reports no known
     "a model request cut at its hold (upper bound)": [...cut, e(7, "runner.request", { turn: 2, model: "claude-sonnet-5-5", heldUsd: 0.05 }), e(7, "runner.turn", { turn: 2, usd: null, cut: true, bookedUsd: 0.05, rule: "cut", atMost: true })],
     "a model request still out": [...cut, e(7, "runner.request", { turn: 2, model: "claude-sonnet-5-5" })],
     "a charge on the run's model key with no figure": [...cut, e(9, "runner.request", { turn: 4, model: "paid:fal", paid: true, charged_by: "fal", on_model_key: true, heldUsd: 0.04 }), e(9, "runner.turn", { turn: 4, usd: null })],
+    "a browser's absorbed time with no figure": [...cut, e(9, "runner.request", { turn: 5, model: "paid:browser", paid: true, charged_by: "steel", tool: "browser", tag: "unheld:s1", owed: true, heldUsd: 0.01 }), e(9, "runner.turn", { turn: 5, usd: null })],
   };
   for (const [name, entries] of Object.entries(mixed)) assert.equal(await known(entries), undefined, name);
 });

@@ -551,6 +551,9 @@ const handoffs = new Map<string, { flying: Map<number, Promise<void>>; refused: 
 /** How long a bookCut waits for an earlier booking's request still in flight in this process (its claim lost, its loop
  *  stopping, which ends its requests): past it, the request is booked cut as one a dead process left. */
 const HANDOFF_WAIT_MS = 10_000;
+/** A paid request's runner.turn refused by anything but its session's fence (a commit that timed out, say: the claim
+ *  still holds the session) is written again after each of these waits, before its refusal stops the booking. */
+const TURN_WRITE_RETRY_MS = [100, 500] as const;
 /** The most scopes kept: past it, the oldest with nothing in flight is dropped (a run resumed in another process, or not
  *  at all, never takes what it left here; its next booking anywhere books those requests cut, as before). */
 const HANDOFF_SCOPES_MAX = 1024;
@@ -894,7 +897,19 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         // A runner.turn with the ids holds what a carried response record of this turn would: that one is dropped. A
         // stopped one keeps the figure it counts at (`heldUsd`), so a later process counts it the same.
         const covers = (r: SessionRecord) => usage.providerIds !== undefined && (r.data as { turn?: number }).turn === turn;
-        await write([{ kind: RUNNER_RECORDS.turn, data }], covers);
+        // Refused while the claim still holds the session (no SessionFenced): written again, the same record, so it books
+        // as an unrefused write would, never cut by a later process. A refused append can have landed: a second record of
+        // the turn is the first's but for `at`, and every reader books a turn once (rebooked). A fenced write is never
+        // retried, and one refused every time goes on below.
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await write([{ kind: RUNNER_RECORDS.turn, data }], covers);
+            break;
+          } catch (error) {
+            if (error instanceof SessionFenced || attempt >= TURN_WRITE_RETRY_MS.length) throw error;
+            await new Promise<void>((resolve) => setTimeout(resolve, TURN_WRITE_RETRY_MS[attempt]));
+          }
+        }
         settle?.();
         // Written on an ask again: no booking is left to hand on.
         if (again) {
