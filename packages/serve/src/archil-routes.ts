@@ -290,8 +290,9 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  removed in between. `unseen`: the caller may not name it (another workspace's agent's own disk). `launch`: the disk
    *  is no agent's, so it is a launch disk, bound to a workspace (launchDiskHolder): a disk Archil has is bound here to
    *  the scoped request's `workspace` unless another workspace has it or its earlier runs were another's, and a request
-   *  with no workspace binds none and names only one no workspace has; any other is unseen too. One runs of two
-   *  workspaces used is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. This is before the run is
+   *  with no workspace binds none. A pane can name its own workspace disk through its agent, but other bound
+   *  disks are unseen to a request with no workspace. A disk used by runs in two
+   *  workspaces gives 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. This is before the run is
    *  made, so before any mount credential is minted on it. */
   async function checkLaunchDisk(diskId: string, scope: LaunchDiskScope & { readonly signal?: AbortSignal } = {}): Promise<string | undefined> {
     const { signal, unseen = false, launch } = scope;

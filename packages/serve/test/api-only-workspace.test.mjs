@@ -36,7 +36,7 @@ const { deleteTemplate, importTemplate, templateNames } = await import("../dist/
 const { TemplateRegistry } = await import("../dist/templates.js");
 const { inWorkspace, outsideWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 const { Triggers } = await import("../dist/triggers.js");
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { saveArchilSettings, storeAgentDisk, workspaceDiskKey } = await import("../dist/archil-settings.js");
 const { agentHomeFolder, runKey } = await import("../dist/workspace/index.js");
 const { scopedPairedWords } = await import("../dist/workspace/attached-computers.js");
 const { makeRevision } = await import("../dist/agents-store.js");
@@ -472,6 +472,41 @@ test("a scoped request reads the marketplace's list with the package here only w
   assert.deepEqual(await hereIn(inW1), [["deployed", "deployed"], ["notes", template], ["elsewhere", null]]);
   assert.deepEqual(await hereIn(inW2), [["deployed", "deployed"], ["notes", null], ["elsewhere", null]], "W1's import is not here for W2");
   assert.equal((await unscoped(server, "GET", "/v2/marketplace/templates")).status, 404, "unscoped, an API-only server serves it no more than before");
+});
+
+for (const placed of [true, false]) test(`an unscoped pane naming its agent's workspace disk uses the claim's account with ${placed ? "placement" : "regional keys alone"}`, async t => {
+  const homeKey = "fake-default-key", eastKey = "fake-workspace-key", region = "aws-us-east-1";
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: homeKey,
+    ...(placed ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}), ARCHIL_API_KEY_AWS_US_EAST_1: eastKey }, ["AGENTRUN_ARCHIL_PLACEMENT"]);
+  const saved = "dsk-0000000000000def", other = "dsk-0000000000000abc";
+  const home = archilControlFetch({ region: "gcp-us-central1", strict: true, disks: [{ id: other }] });
+  const east = archilControlFetch({ region, strict: true, disks: placed ? [] : [{ id: saved }] });
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init);
+  const server = await scopedServer(t, { archilControl: { fetch, makeDisk: () => new FakeArchilDisk() } });
+  if (!placed) await server.store.settings.put(workspaceDiskKey(W1), { diskId: saved, region, scope: { kind: "workspace", id: W1 } });
+  const setup = await inW1(server, "POST", "/v2/workspace/disk");
+  assert.equal(setup.status, 200, setup.text);
+  const disk_id = setup.body.workspace_disk.disk_id;
+  const made = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "Notes",
+    instructions: "Answer.", skills: [], tools: [], computer: { kind: "sandbox", provider: "archil" } } } });
+  assert.equal(made.status, 201, made.text);
+  const path = `/v2/agents/${made.body.agent_id}/runs`;
+  const body = { input: { content: "Hi" }, pane: "codex", archil_disk: { disk_id } };
+  assert.equal((await inW2(server, "POST", path, { body })).status, 404, "a different workspace still cannot run this agent");
+  const start = await unscoped(server, "POST", path, { body });
+  assert.equal(start.status, 202, start.text);
+  const runId = start.body.run_id;
+  assert.equal(await server.store.runs.workspace(runId), W1);
+  assert.deepEqual((await server.store.runs.launch(runId)).body.archil_disk, { disk_id, kind: "workspace", region });
+  assert.deepEqual(home.requests, []);
+  assert.equal(east.requests.at(-1).authorization, `Bearer ${eastKey}`);
+  // The fallback applies only to the pane's own disk. A bound external disk is still
+  // indistinguishable from a missing one to an unscoped request, even on this agent.
+  await server.store.settings.put(`archil.launch.${other}`, { workspace: W1 });
+  const refused = await unscoped(server, "POST", path, { body: { ...body, archil_disk: { disk_id: other } } });
+  assert.equal(refused.status, 422, refused.text);
+  assert.equal(refused.body.error.fields[0].field, "archil_disk.disk_id");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${other}`), { workspace: W1 });
 });
 
 test("a scoped API-only request uses its workspace disk's saved account and another workspace gets no disk", async (t) => {

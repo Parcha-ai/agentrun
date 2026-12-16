@@ -317,7 +317,7 @@ import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
-import { workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import { agentDiskKey, agentDiskRow, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
@@ -2172,9 +2172,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Whether the agent or run `id` is in another workspace than the scoped request's, or in none: read as missing. */
   const agentOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.agents.workspace(id));
   const runOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.runs.workspace(id));
-  const launchDiskScope = async (diskId: string) => {
+  const launchDiskScope = async (diskId: string, paneDisk?: WorkspaceDisk) => {
     const owners = await agentsOnDisk(store, diskId);
-    if (owners.length === 0) return { launch: { workspace: workspaceNow() } };
+    if (owners.length === 0) {
+      // A pane already resolved its own workspace through the agent when the request
+      // had none. Only that exact disk can use the fallback, never an external disk.
+      const workspace = workspaceNow() ?? (paneDisk?.diskId === diskId ? paneDisk.scope.id ?? undefined : undefined);
+      return { launch: { workspace } };
+    }
     const unseen = (await Promise.all(owners.map(agentOutOfScope))).some(Boolean);
     return { unseen, owner: owners[0]! };
   };
@@ -2470,8 +2475,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // scope.ts) names no disk that is an agent's own outside its workspace: it reads as a disk Archil does not have. A disk
     // no agent owns belongs to the first workspace whose run names it, its runs from before the binding row counted
     // (archil-settings.ts launchDiskHolder), and reads the same way to every other caller, an unscoped request too: its
-    // mount credential is minted disk-wide. An unscoped request has no workspace to bind, so it names a disk no workspace
-    // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
+    // mount credential is minted disk-wide. An unscoped request binds no disk. It can name an agent's own disk
+    // or the workspace disk already selected for its pane. Each claim checks the disk again (run-disk.ts).
     // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
     // agent's, as the run's row reads it after (Runs.workspace).
     archilRegions: archilRegionsEnabled(process.env),
@@ -2483,9 +2488,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
-    launchDiskOf: async (agentId, named) => {
+    launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
-        const region = await archil.checkLaunchDisk(named, await launchDiskScope(named));
+        const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
         return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
       }
       const settings = await loadArchilSettings(store, process.env);

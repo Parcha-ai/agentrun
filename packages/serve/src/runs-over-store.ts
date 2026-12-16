@@ -657,7 +657,7 @@ export interface StartDeps {
   /** The Archil disk the run's launch record keeps (server.ts launchDiskOf): the one its body's `archil_disk` names, else
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
-  launchDiskOf?(agentId: string, named: string | undefined): Promise<LaunchDisk | undefined>;
+  launchDiskOf?(agentId: string, named: string | undefined, paneDisk?: WorkspaceDisk): Promise<LaunchDisk | undefined>;
   /** Match the pane loop's account selection while placement or any regional key is set. */
   readonly archilRegions?: boolean;
   /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
@@ -1353,7 +1353,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A computer held with no agent keeps no run's folder, so it is on no disk.
   // Pin a pane's workspace disk before placing any files. A disk named explicitly still goes
   // through the caller's scope and availability checks and must match the workspace's disk.
-  const chosen = !agentless && (named !== undefined || !workspaceDisk) ? await deps.launchDiskOf?.(entry.agent.id, named) : undefined;
+  const chosen = !agentless && (named !== undefined || !workspaceDisk) ? await deps.launchDiskOf?.(entry.agent.id, named, workspaceDisk) : undefined;
   if (pane !== undefined && chosen?.kind === "launch") {
     // With a single account, only a named disk needs the workspace check. Keep the launch as named.
     const required = pinWorkspace ? workspaceDisk : await deps.paneDiskOf?.(entry.agent.id);

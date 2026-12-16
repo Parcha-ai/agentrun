@@ -5573,7 +5573,9 @@ run of another workspace or a request with no header, reads it as a disk Archil 
 credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
 other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
 it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
-none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+none. With placement or a regional key configured, a pane started without a header can also name the ready
+workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
+A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
 same words; an agent's own disk binds nothing.
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
