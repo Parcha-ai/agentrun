@@ -1027,7 +1027,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
   // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
   // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  // An inline media program uses its run key for fal only. No text model is pinned or called.
+  const noModel = heldRefusal ?? (launch.mediaProgram && !launch.model ? "A media program cannot call a text model." : undefined);
+  const route = noModel !== undefined ? heldRefusedRoute(heldModelOf(body.model), noModel) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
   await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
   mark("child.route", at);
   at = stepNow();

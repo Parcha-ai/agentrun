@@ -57,7 +57,7 @@ import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js"
 import { carriedLedger, paidLedger, paidStep, trackOverage, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
 import { forModel } from "./result.js";
-import { MEDIA_DIR, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
+import { bare, MEDIA_DIR, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
 import type { Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
@@ -109,7 +109,7 @@ const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
 export const FAL_FILES_MAX = 16;
 /** The extensions an output is saved under: images, audio, video and binary glTF 3D models alone, whose bytes web_save
  *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
-const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
+const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "flac", "aac", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 const temporaryRead = (status: number): boolean => status === 408 || status === 429 || status >= 500;
@@ -454,13 +454,17 @@ async function keptOutput(work: Workspace, named: string, extension: string): Pr
   return at < 0 ? undefined : { path: others[at]!, before: stats[at]! };
 }
 
-/** The extension an output is saved under: its declared type's, else its URL's or its file name's. */
+/** The extension an output is saved under: its declared type's (under any name web_save knows it by, audio/x-flac as
+ *  audio/flac), else its URL's or its file name's; one no output is saved under, of a type that has a usual extension,
+ *  as that extension (.opus as .ogg). */
 function extensionFor(file: { url: string; content_type?: string; file_name?: string }): string {
-  const declared = file.content_type ? extensionOf(file.content_type.split(";")[0]!.trim().toLowerCase()) : undefined;
-  if (declared) return declared.replace(/^\./, "");
+  const declared = file.content_type ? extensionOf(bare(file.content_type)) : undefined;
+  if (declared) return declared;
   // A URL that does not parse names no extension: web_save then refuses it in its own words, and the rest still save.
   const named = [URL.canParse(file.url) ? new URL(file.url).pathname : "", file.file_name ?? ""].map((name) => extname(name).slice(1).toLowerCase()).find((ext) => /^[a-z0-9]{1,5}$/.test(ext));
-  return named ?? "bin";
+  if (named === undefined) return "bin";
+  const type = SAVED_EXTENSIONS.has(named) ? undefined : typeOf(`x.${named}`);
+  return (type === undefined ? undefined : extensionOf(type)) ?? named;
 }
 
 /** fal's result as an answer shows it: each string at most STRING_MAX_CHARS, the whole at most RESULT_MAX_CHARS (past
