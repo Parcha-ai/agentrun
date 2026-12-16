@@ -716,11 +716,11 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   return { ...rate, holdUsd: quote.holdUsd, estimateOnly: !!quote.estimates, ...(quote.units === undefined || quote.estimates ? {} : { quotedUnits: quote.units }), basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
 }
 
-/** The units fal's quote of `input` pins a job of `model` at (liveQuote's), read for them alone: within
- *  FAL_UNITS_QUOTE_MS, and none past it or on any failure. An input naming no image_size that can't be priced without
- *  one is quoted at the size fal makes the model at by default (its OpenAPI, sizedByDefault), on a copy: the job is sent
- *  as it was given. */
-async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<number | undefined> {
+/** fal's exact quote of `input` for a job of `model` (liveQuote's price and the units it pins), read within
+ *  FAL_UNITS_QUOTE_MS, and none past it, on any failure or for an estimate. An input naming no image_size that can't be
+ *  priced without one is quoted at the size fal makes the model at by default (its OpenAPI, sizedByDefault), on a copy:
+ *  the job is sent as it was given. */
+async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<{ holdUsd: number; quotedUnits?: number } | undefined> {
   const bound = AbortSignal.timeout(FAL_UNITS_QUOTE_MS);
   const signal = deps.signal ? AbortSignal.any([deps.signal, bound]) : bound;
   const done = new AbortController();
@@ -734,10 +734,62 @@ async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: 
       return byDefault ? liveQuote(bounded, key, model, byDefault.input) : quoted;
     };
     const quoted = await Promise.race([read().catch(() => undefined), late]);
-    return quoted && !("why" in quoted) && !quoted.estimateOnly ? quoted.quotedUnits : undefined;
+    if (!quoted || "why" in quoted || quoted.estimateOnly) return undefined;
+    return { holdUsd: quoted.holdUsd, ...(quoted.quotedUnits === undefined ? {} : { quotedUnits: quoted.quotedUnits }) };
   } finally {
     done.abort();
   }
+}
+
+/** A new job's admission, fitted once before any paid call: the hold the run's cap is asked for, the basis it states,
+ *  the figure a taken submit with no stated charge settles at (`settleUsd`), and the units fal's exact quote pins its
+ *  input at. The hold is cap-room accounting alone: it is booked as the paid step's hold and never sent upstream.
+ *  - The operator's flat entry (AGENT_FAL_PRICES), on the gateway: the larger of that price and fal's exact quote of the
+ *    input (unitsQuoted, within FAL_UNITS_QUOTE_MS), so a job whose input costs more than one flat job (more images, a
+ *    larger size) is held at what it costs. No quote (a failure, its bound passed, an estimate): the operator's price, as
+ *    before, never refused as unpriced. A submit with no stated charge settles at the operator's price, never at the
+ *    larger hold.
+ *  - Else fal's list price for the input (liveQuote), at fal's default size where the input names none and can't be
+ *    priced without one, at its worst case where estimates are on, else unpriced (held at 0, counted by its job). */
+async function admissionOf(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, operator: number | undefined): Promise<{ hold: number; basis: string; settleUsd: number; sent: Record<string, unknown>; sized?: string; unpriced: boolean; unitUsd?: number; quotedUnits?: number }> {
+  if (typeof operator === "number") {
+    const quoted = await unitsQuoted(deps, key, model, input);
+    const flat = `the operator's price for one ${model} job (${FAL_PRICES_ENV}), the model gateway's price for its route`;
+    const hold = quoted && quoted.holdUsd > operator ? quoted.holdUsd : operator;
+    const basis = !quoted ? `${flat} (fal's quote of this input was not read)`
+      : hold > operator ? `fal's quote of this input (${money(quoted.holdUsd)}), above ${flat}`
+      : `${flat}, at or above fal's quote of this input (${money(quoted.holdUsd)})`;
+    return { hold, basis, settleUsd: operator, sent: input, unpriced: false, ...(quoted?.quotedUnits === undefined ? {} : { quotedUnits: quoted.quotedUnits }) };
+  }
+  let sent = input;
+  let sized: string | undefined;
+  let quoted = await liveQuote(deps, key, model, sent);
+  // An unpriced job that names no image_size is quoted once more at the size fal renders it at by default, read from the
+  // model's OpenAPI, and sent with that size named: the size priced is the size made. A model billed per megapixel
+  // can't be priced without one, and a model's default is never assumed (they differ by model).
+  if ("why" in quoted && sent.image_size === undefined) {
+    const byDefault = await sizedByDefault(deps, model, sent);
+    if (byDefault) {
+      const again = await liveQuote(deps, key, model, byDefault.input);
+      if (!("why" in again)) {
+        sent = byDefault.input;
+        sized = byDefault.words;
+        quoted = { ...again, basis: `${again.basis}; ${byDefault.words}` };
+      }
+    }
+  }
+  // Only a job neither its own input nor fal's default size prices is held at its worst case (the most the model's
+  // OpenAPI lets one job make), where the operator left estimates on: a price its input sets is never replaced by a
+  // bound.
+  if ("why" in quoted && deps.estimate === true) quoted = await liveQuote(deps, key, model, sent, true);
+  const rate = quoted.unitUsd === undefined ? {} : { unitUsd: quoted.unitUsd };
+  const size = sized === undefined ? {} : { sized };
+  // Without a quote, the hold limits admission only. The gateway may still state a charge.
+  if ("why" in quoted) return { hold: 0, settleUsd: 0, basis: `fal's price for this ${model} job could not be worked out here (${clip(quoted.why, 300)})`, sent, ...size, unpriced: true, ...rate };
+  // The units the job's input is quoted at (an exact quote alone): a job charged at a known figure has it lowered once to
+  // the units fal bills (collect), at the rate it was charged at.
+  const exact = !quoted.estimateOnly && quoted.quotedUnits !== undefined ? { quotedUnits: quoted.quotedUnits } : {};
+  return { hold: quoted.holdUsd, settleUsd: quoted.holdUsd, basis: quoted.basis, sent, ...size, unpriced: quoted.estimateOnly, ...rate, ...exact };
 }
 
 /** A receipt is scoped to this run's ledger and model. Durable programs also bind
@@ -814,50 +866,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
-  // The operator's price for one job where its list names the model; else fal's list price for this input (liveQuote).
-  let hold: number;
-  let basis: string;
-  let sized: string | undefined;
-  // Without a quote, the hold limits admission only. The gateway may still state a charge.
-  let unpriced = false;
-  let unitUsd: number | undefined;
-  // The units the job's input is quoted at (an exact quote alone): a job charged at a known figure has it lowered once to
-  // the units fal bills (collect), at the rate it was charged at. An operator's flat entry reads them in collect.
-  let quotedUnits: number | undefined;
-  if (typeof operator === "number") {
-    hold = operator;
-    basis = `the operator's price for one ${model} job (${FAL_PRICES_ENV}), the model gateway's price for its route`;
-  } else {
-    let quoted = await liveQuote(deps, key, model, sent);
-    // An unpriced job that names no image_size is quoted once more at the size fal renders it at by default, read from the
-    // model's OpenAPI, and sent with that size named: the size priced is the size made. A model billed per megapixel
-    // can't be priced without one, and a model's default is never assumed (they differ by model).
-    if ("why" in quoted && sent.image_size === undefined) {
-      const byDefault = await sizedByDefault(deps, model, sent);
-      if (byDefault) {
-        const again = await liveQuote(deps, key, model, byDefault.input);
-        if (!("why" in again)) {
-          sent = byDefault.input;
-          sized = byDefault.words;
-          quoted = { ...again, basis: `${again.basis}; ${byDefault.words}` };
-        }
-      }
-    }
-    // Only a job neither its own input nor fal's default size prices is held at its worst case (the most the model's
-    // OpenAPI lets one job make), where the operator left estimates on: a price its input sets is never replaced by a
-    // bound.
-    if ("why" in quoted && deps.estimate === true) quoted = await liveQuote(deps, key, model, sent, true);
-    unitUsd = quoted.unitUsd;
-    if ("why" in quoted) {
-      unpriced = true;
-      hold = 0;
-      basis = `fal's price for this ${model} job could not be worked out here (${clip(quoted.why, 300)})`;
-    } else {
-      ({ holdUsd: hold, basis } = quoted);
-      unpriced = quoted.estimateOnly;
-      if (!unpriced) quotedUnits = quoted.quotedUnits;
-    }
-  }
+  // The job's admission, fitted once before any paid call (admissionOf): its hold, the figure a taken submit with no
+  // stated charge settles at, and the units its input is quoted at.
+  const fitted = await admissionOf(deps, key, model, sent, operator);
+  sent = fitted.sent;
+  const { hold, basis, sized, unpriced, unitUsd, quotedUnits, settleUsd } = fitted;
   // The submit's body, written once here, before the hold, and sent as this exact text (so none spared): written again
   // inside the paid step, a few frames deeper, an input just shallow enough to be written here could run out of stack
   // after the hold, and be booked at its hold with nothing sent.
@@ -866,7 +879,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // A missing charge remains unknown in usage. Only the cap counts the hold.
   const takenAt = (result: { cost?: number }): number | null => {
     const stated = deps.route === "direct" ? undefined : result.cost;
-    return unpriced ? stated || null : stated ?? hold;
+    return unpriced ? stated || null : stated ?? settleUsd;
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {
@@ -883,7 +896,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
           if (charge === null) return { key: falChargeKey(model, id, step), ...(unitUsd === undefined ? {} : { unitUsd }) };
           // Charged at a known figure for the units its input was quoted at: its receipt may lower it once, to the units
           // fal bills at the rate it was charged at, never above it (ceilingUsd). One priced by the operator's flat entry
-          // has its units read when its result is collected here (collect's `unitsOf`), so its receipt names no rate.
+          // whose input fal's quote did not pin in time has its units read when its result is collected here (collect's
+          // `unitsOf`), so its receipt names no rate.
           if (unpriced || !(charge > 0)) return;
           if (quotedUnits !== undefined && quotedUnits > 0) return { key: falChargeKey(model, id, step), ceilingUsd: charge, unitUsd: charge / quotedUnits };
           return typeof operator === "number" ? { key: falChargeKey(model, id, step), ceilingUsd: charge } : undefined;
@@ -940,9 +954,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const id = requestOf(submitted.text);
   if (id === undefined) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
   if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: charge, status: "SUBMITTED", words: "Collect this job by request_id." };
-  // Priced by the operator's flat entry: fal's quote of the input is read for its units alone, and only once its result
-  // states the units fal billed (collect).
-  const unitsOf = typeof operator === "number" && !unpriced ? () => unitsQuoted(deps, key, model, sent) : undefined;
+  // Priced by the operator's flat entry with no units from fal's quote before admission (it failed or ran past its
+  // bound): the quote is read again for its units alone, and only once its result states the units fal billed (collect).
+  // One quoted before admission has its rate on its receipt, and no second read.
+  const unitsOf = typeof operator === "number" && !unpriced && quotedUnits === undefined ? async () => (await unitsQuoted(deps, key, model, sent))?.quotedUnits : undefined;
   const done = await collect(deps, key, model, id, charge ?? undefined, submitted.routes, unitsOf);
   return sized && done.ok ? { ...done, sized } : done;
 }
