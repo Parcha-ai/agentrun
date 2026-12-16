@@ -3,9 +3,14 @@
 // gateway's call id for the request when its answer names one. Before, a priced model the gateway does not route came
 // back as a bare "the gateway answered 404: Not Found".
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { FAL_PRICING, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";

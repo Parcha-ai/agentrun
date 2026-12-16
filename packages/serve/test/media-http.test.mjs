@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
@@ -10,6 +10,10 @@ import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices } = {}) {
   const launcher = join(await scratch(t), "launch");

@@ -1,10 +1,15 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import assert from "node:assert/strict";
 import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const model = "fal-ai/flux/schnell";
 const request_id = "request-12345";

@@ -47,16 +47,17 @@ const units = (said) => (said === undefined ? {} : { "x-fal-billable-units": sai
  *  how fal's price read answers (a list of answers is taken in turn). `ledger`: "real" (a run's cap of `capUsd`) or
  *  "seen" (one that records each admission and settle). `onSubmit`: runs as the gateway takes the submit, given a read
  *  of the run's records. */
-async function falRun({ operator = 0.003, input = ONE, cost, billed, submit, price = priceList(), ledger = "real", capUsd = 10, now, onSubmit } = {}) {
+async function falRun({ model = MODEL, operator = 0.003, input = ONE, cost, billed, submit, price = priceList(), ledger = "real", capUsd = 10, now, onSubmit } = {}) {
   const base = baseOf();
-  const results = `${base}/fal-requests/${APP}/requests/${REQ}`;
-  const pricing = `${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(MODEL)}`;
+  const app = model === MODEL ? APP : model.split("/").slice(0, 2).join("/");
+  const results = `${base}/fal-requests/${app}/requests/${REQ}`;
+  const pricing = `${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(model)}`;
   const prices = Array.isArray(price) ? [...price] : undefined;
   const store = memorySessionStore();
   const records = async () => store.read(TOOL_SESSION);
   const routes = {
     [`GET ${pricing}`]: (init) => (prices ? (prices.length > 1 ? prices.shift() : prices[0]) : price)(init),
-    [`POST ${base}/fal-submit/${MODEL}`]: (init) => {
+    [`POST ${base}/fal-submit/${model}`]: (init) => {
       onSubmit?.(records);
       return (submit ?? json({ request_id: REQ }, 200, cost === undefined ? {} : { [FAL_COST_HEADER]: cost }))(init);
     },
@@ -74,8 +75,8 @@ async function falRun({ operator = 0.003, input = ONE, cost, billed, submit, pri
   const paid = ledger === "real"
     ? await runCap({ sessions: store, capUsd: () => capUsd, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION))
     : { admit: async (request) => (admits.push(request), {}), settle: async (_id, usd) => void settles.push(usd) };
-  const deps = { base, key: () => KEY, wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-operator-quote-"))), models: [MODEL], lengths, estimate: false, prices: { prices: new Map([[MODEL, operator]]) }, ...(now ? { now } : {}) };
-  const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input }, deps));
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-operator-quote-"))), models: [model], lengths, estimate: false, prices: { prices: new Map([[model, operator]]) }, ...(now ? { now } : {}) };
+  const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model, input }, deps));
   const reads = () => calls.filter((c) => c.url === pricing).length;
   const submits = () => calls.filter((c) => c.method === "POST").length;
   return { answer, paid, admits, settles, records, calls, reads, submits, pricing };
@@ -236,4 +237,19 @@ test("a fractional unit report on a receipt quoted before admission keeps the ch
   near(run.answer.usd, 0.1, "the charge kept");
   near(run.paid.spentUsd(), 0.1, "the run's spend");
   assert.equal(run.reads(), 1);
+});
+
+/** A model fal prices by its model page's most for one job (a bound: its length is the model's to pick, unread before
+ *  the send): Seedance 2.0 fast, 15 s at 720p, at $0.0112 per 1000 tokens, is held at $4.7628 on fal's list price. */
+const BOUNDED = "bytedance/seedance-2.0/fast/text-to-video";
+const boundedPrice = () => json({ prices: [{ endpoint_id: BOUNDED, unit_price: 0.0112, unit: "1000 tokens", currency: "USD" }], next_cursor: null, has_more: false });
+
+test("a model page's bound is no quote of the input: an operator's flat $0.35 job is held at $0.35, never at the $4.7628 bound, and a $1 cap admits it", async () => {
+  const seen = await falRun({ model: BOUNDED, operator: 0.35, input: { prompt: PROMPT, duration: "15" }, price: boundedPrice(), ledger: "seen", cost: "0.35" });
+  assert.equal(seen.reads(), 1, "fal's price read before admission");
+  near(seen.admits[0].holdUsd, 0.35, "held at the operator's price");
+  assert.match(seen.admits[0].basis, /fal's quote of this input was not read/);
+  const capped = await falRun({ model: BOUNDED, operator: 0.35, input: { prompt: PROMPT, duration: "15" }, price: boundedPrice(), capUsd: 1, cost: "0.35" });
+  assert.equal(capped.submits(), 1, "sent");
+  near(capped.paid.spentUsd(), 0.35, "settled at the operator's price");
 });

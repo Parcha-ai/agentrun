@@ -7,10 +7,15 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_QUEUE_PATH, FAL_REQUESTS_PATH, FAL_SUBMIT_MS, FAL_SUBMIT_PATH, falJob } from "../dist/fal-gateway.js";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const BASE = "https://gw-routes.example";
 const KEY = "sk-run-key-routes";
