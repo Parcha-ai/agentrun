@@ -2764,6 +2764,12 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
+/** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
+ *  figure or output-sized booking), what a report of the units fal billed it is matched against; else none. */
+const pinnedUnits = (quote: Priced | Unpriced): number | undefined =>
+  "holdUsd" in quote && !quote.admissionOnly && !quote.bounded && !quote.book && positive(quote.holdUsd) && positive(quote.units) &&
+    !(quote.job.endpoint !== undefined && TOKEN_BILLED.has(quote.job.endpoint)) ? quote.units : undefined;
+
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
  *  type validation_error or with field_errors. */
@@ -2796,6 +2802,15 @@ export function reportedFalCost(result: unknown, units: unknown, unitUsd?: numbe
     const usd = micro(units * unitUsd);
     if (Number.isFinite(usd)) return usd;
   }
+}
+
+/** What a job charged `ceilingUsd` at its quote costs at the units fal billed it (`units`: a whole number, 1 or more, as
+ *  fal's answer states them) at the rate it was charged at (`unitUsd`, its charge over the units its quote pinned), to the
+ *  micro-dollar, never above that charge. None for any other units (none, 0, a fraction, a sign) or rate: it stays. */
+export function deliveredFalCost(units: unknown, unitUsd: number | undefined, ceilingUsd: number): number | undefined {
+  if (typeof units !== "number" || !Number.isSafeInteger(units) || units < 1 || !positive(unitUsd) || !positive(ceilingUsd)) return;
+  const usd = micro(units * unitUsd);
+  return Number.isFinite(usd) ? Math.min(usd, ceilingUsd) : undefined;
 }
 
 export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
@@ -3581,6 +3596,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           if (isObject(item) && typeof item.request_id === "string" && item.request_id && item.submission_replayed !== true) return item.request_id;
         },
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
+        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
         ...(estimates ? { estimates } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),

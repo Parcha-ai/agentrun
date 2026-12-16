@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -867,7 +867,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
       if (usage.trackOverage && paidTurns.has(turn) && usage.usd !== null) Object.assign(data, overHold(usage.usd, hold));
-      if (usage.awaitingCharge && paidTurns.has(turn) && usage.usd === null && !booking) data.awaitingCharge = usage.awaitingCharge;
+      // A receipt stays beside an unknown figure, or beside a known charge it may only lower (its ceiling, that charge).
+      if (usage.awaitingCharge && paidTurns.has(turn) && !booking && (usage.usd === null ? usage.awaitingCharge.ceilingUsd === undefined : pricedReceipt(usage.awaitingCharge, usage.usd))) data.awaitingCharge = usage.awaitingCharge;
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
       if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
@@ -1122,16 +1123,25 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const data = record.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | null;
         if (!key || data?.awaitingCharge?.key !== key || typeof data.turn !== "number") continue;
         const turn = data.turn;
-        if (!paidTurns.has(turn) || data.usd !== null) return;
+        // A known charge with a priced receipt is lowered once, never raised: reportedTurns folds its first report below
+        // the charge, so one already lowered reads below its ceiling here and takes no other.
+        const ceiling = data.awaitingCharge.ceilingUsd;
+        const priced = ceiling !== undefined && pricedReceipt(data.awaitingCharge, data.usd);
+        if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;
         const previous = held.get(turn);
         // The rate calculation may be a callback across the runner channel.
-        const amount = await price(data.awaitingCharge.unitUsd);
+        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined);
+        if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
         const { usd } = report;
         const update = { kind: "runner.charge", data: { turn, key, ...report } };
         await append([update]);
-        if (previous === undefined) {
+        if (priced) {
+          // Counted at its charge until now: the spend moves by what the report took off it.
+          if (spentUsd !== null) spentUsd += usd - ceiling;
+          if (capSpentUsd !== null) capSpentUsd += (usd - ceiling) * rateFor(turn);
+        } else if (previous === undefined) {
           // An uncapped step may have no hold. Re-read its previously unknown total.
           const settled = [...records, update];
           spentUsd = sessionSpendOf(settled).chargedUsd;

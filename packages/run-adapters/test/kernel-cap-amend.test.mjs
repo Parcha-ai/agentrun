@@ -174,3 +174,89 @@ test("a receipt on an uncapped run can turn an unknown total into a known cost",
   await paid.amend("one", () => 0.125);
   assert.equal(paid.spentUsd(), 0.125);
 });
+
+// A step settled at a known charge whose receipt names that charge as its ceiling (a fal job charged at its quote): a
+// report of the units delivered lowers it once, never raises it, and the spend moves by what it took off the charge.
+const PIN = { charge: 2.292, rate: 2.292 / 764 };
+const priced = (key, extra = {}) => ({ awaitingCharge: { key, unitUsd: PIN.rate, ceilingUsd: PIN.charge, ...extra } });
+const delivered = (units) => (unitUsd, _receipt, ceilingUsd) => ceilingUsd === undefined ? undefined : Math.min(ceilingUsd, Math.round(units * unitUsd * 1e6) / 1e6);
+async function pricedRun({ capUsd = 10, hold = PIN.charge, sessions = memorySessionStore(), rateOf } = {}) {
+  const open = async () => runCap({ sessions, capUsd: () => capUsd, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}) }).tools(await sessions.open(TOOL_SESSION));
+  const paid = await open();
+  await paid.admit({ id: "job", name: "fal fal-ai/flux/schnell", holdUsd: hold, basis: "quote", chargedBy: "fal" });
+  await paid.settle("job", PIN.charge, priced("receipt"));
+  return { paid, open, sessions, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
+}
+
+test("a priced receipt is lowered once to the units delivered, never raised, and a replay or restart takes no second report", async () => {
+  const { paid, open, sessions, charges } = await pricedRun();
+  assert.equal(paid.spentUsd(), PIN.charge);
+  assert.equal(await paid.amend("receipt", delivered(764)), undefined, "units = charge: nothing written");
+  assert.equal(await paid.amend("receipt", delivered(900)), undefined, "units above the charge: never raised");
+  assert.equal(await paid.amend("receipt", () => 3), undefined, "a price above the ceiling is refused");
+  assert.equal((await charges()).length, 0);
+  assert.equal(await paid.amend("receipt", delivered(16)), 0.048);
+  assert.ok(Math.abs(paid.spentUsd() - 0.048) < 1e-9, String(paid.spentUsd()));
+  assert.equal(await paid.amend("receipt", delivered(8)), undefined, "a second report does not move it");
+  assert.equal(await paid.amend("receipt", () => undefined), undefined, "a later read with no units does not undo it");
+  const again = await open();
+  assert.ok(Math.abs(again.spentUsd() - 0.048) < 1e-9, "a reclaim reads the lowered charge");
+  assert.equal(await again.amend("receipt", delivered(4)), undefined, "a reclaimed claim takes no second report");
+  const rows = await sessions.read(TOOL_SESSION);
+  assert.equal((await charges()).length, 1);
+  assert.deepEqual(reportedTurns(rows).filter((r) => r.kind === "runner.turn").map((r) => r.data.usd), [0.048]);
+  assert.ok(Math.abs(sessionSpendOf(rows).chargedUsd - 0.048) < 1e-9);
+});
+
+test("the ceiling is the charge, not the hold: an operator's flat hold below the charge is lowered from the charge", async () => {
+  const { paid, charges } = await pricedRun({ hold: 0.003 });
+  assert.equal(await paid.amend("receipt", delivered(16)), 0.048);
+  const [charge] = await charges();
+  assert.equal(charge.data.usd, 0.048);
+  assert.ok(Math.abs(charge.data.overHoldUsd - 0.045) < 1e-9, "what it cost past its hold is said against the hold");
+  assert.ok(Math.abs(paid.spentUsd() - 0.048) < 1e-9);
+});
+
+test("room a lowered charge frees is seen by the next admission once", async () => {
+  const { paid } = await pricedRun({ capUsd: PIN.charge });
+  await assert.rejects(paid.admit({ id: "full", name: "next", holdUsd: 0.01, basis: "estimate" }), { code: "spend_cap_reached" });
+  assert.equal(await paid.amend("receipt", delivered(16)), 0.048);
+  assert.equal(await paid.amend("receipt", delivered(16)), undefined);
+  await paid.admit({ id: "freed", name: "next", holdUsd: 2.244, basis: "estimate" });
+  await paid.settle("freed", 2.244);
+  await assert.rejects(paid.admit({ id: "twice", name: "next", holdUsd: 0.01, basis: "estimate" }), { code: "spend_cap_reached" });
+});
+
+test("a rated cap moves by the lowered amount at its provider's rate", async () => {
+  const { paid, open } = await pricedRun({ rateOf: (who) => who === "fal" ? 2 : 1 });
+  assert.ok(Math.abs(paid.capSpentUsd() - 2 * PIN.charge) < 1e-9);
+  assert.equal(await paid.amend("receipt", delivered(16)), 0.048);
+  assert.ok(Math.abs(paid.capSpentUsd() - 0.096) < 1e-9, String(paid.capSpentUsd()));
+  assert.ok(Math.abs((await open()).capSpentUsd() - 0.096) < 1e-9);
+});
+
+test("a receipt beside a known charge it does not name as its ceiling is not kept, and a ceiling beside an unknown figure is not either", async () => {
+  for (const [usd, receipt] of [[PIN.charge, { key: "r", unitUsd: PIN.rate }], [PIN.charge, { key: "r", unitUsd: PIN.rate, ceilingUsd: 3 }], [null, { key: "r", ceilingUsd: PIN.charge }], [0, { key: "r", ceilingUsd: 0 }]]) {
+    const sessions = memorySessionStore();
+    const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    await paid.admit({ id: "job", name: "render", holdUsd: 2.5, basis: "quote" });
+    await paid.settle("job", usd, { awaitingCharge: receipt });
+    const turn = (await sessions.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn");
+    assert.equal(turn.data.awaitingCharge, undefined, JSON.stringify(receipt));
+    assert.equal(await paid.amend("r", () => 0.01), undefined);
+  }
+});
+
+test("reportedTurns folds only the first report below a priced charge, and drops the over-hold the charge had", () => {
+  const turn = { kind: "runner.turn", data: { turn: 1, usd: PIN.charge, overHoldUsd: 2.289, awaitingCharge: { key: "r", unitUsd: PIN.rate, ceilingUsd: PIN.charge } } };
+  const charge = (usd, extra = {}) => ({ kind: "runner.charge", data: { turn: 1, key: "r", usd, ...extra } });
+  const fold = (...rows) => reportedTurns([turn, ...rows])[0].data;
+  assert.equal(fold(charge(3)).usd, PIN.charge, "above: never");
+  assert.equal(fold(charge(PIN.charge)).usd, PIN.charge, "at the charge: nothing");
+  const lowered = fold(charge(0.048, { overHoldUsd: 0.045 }), charge(0.012));
+  assert.equal(lowered.usd, 0.048, "the first below the charge, once");
+  assert.equal(lowered.overHoldUsd, 0.045);
+  assert.equal(fold(charge(0.003)).overHoldUsd, undefined, "a charge lowered to its hold is over it no more");
+  const unpriced = { kind: "runner.turn", data: { turn: 1, usd: PIN.charge, awaitingCharge: { key: "r" } } };
+  assert.equal(reportedTurns([unpriced, charge(0.048)])[0].data.usd, PIN.charge, "a receipt without a ceiling never lowers a known charge");
+});

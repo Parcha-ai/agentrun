@@ -31,7 +31,9 @@ export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId
  *  hold, as the run's own cap counts a step a crash cut. On a run with rates, its figures are the host's dollars (each
  *  step's at its provider's `rate`, kept on it while it is open), as its cap is. */
 const digest = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
-type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; reported?: number };
+/** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
+ *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
+type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
 type Open = { readonly usd: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
 type Row = { readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
@@ -200,9 +202,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     if (!at || !step) return;
     const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(step.rate === undefined ? usd : usd * step.rate) : step.usd;
     const { [id]: _closed, ...open } = at.open;
-    const receipt = usd === null && !options?.givenBack ? options?.awaitingCharge : undefined;
+    // A receipt beside an unknown figure, or beside a known charge it names as its ceiling (lowered once at most).
+    const given = options?.givenBack ? undefined : options?.awaitingCharge;
+    const ceiling = given?.ceilingUsd;
+    const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: step.usd, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -244,8 +249,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
               if (held.reported !== undefined) return (usd = held.reported);
-              const amount = await price(held.unitUsd);
+              const amount = await price(held.unitUsd, undefined, held.ceilingUsd);
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
+              // A known charge is only lowered: a report at or above it changes nothing.
+              if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
               const next = { ...at, awaiting, settled: at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
               writing = persist(next).then(() => { row = next; });
