@@ -365,9 +365,17 @@ test("mixed known and unknown prices still travel together", async t => {
       rated_cost_micros: null, rated_cash_micros: null, covered_provider_micros: 0 });
     return answer;
   };
+  // A person's approval cannot authorize an unknown portion at zero.
+  let spent = 0;
+  const spend = async () => { spent++; };
+  const refused = await invoke(batch, { callId: "manual", sending: spend });
+  assert.equal(refused.isError, true);
+  assert.equal(spent, 0);
+  assert.deepEqual([sent.length, receipts.map(r => r.outcome)], [0, ["unsent", "unsent"]]);
+  // An automatic call still follows the host's explicit coverage decision.
   assert.equal((await invoke()).isError, undefined);
   assert.deepEqual(sent[0]._meta["agentrun.dev/admission"].items.map(i => i.reserved_provider_micros), [10000, null]);
-  assert.deepEqual([sent.length, receipts.length], [1, 2]);
+  assert.deepEqual([sent.length, receipts.length], [1, 4]);
 });
 
 test("a local ledger failure after receipt does not downgrade or erase any metered item", async t => {
@@ -517,3 +525,10 @@ for (const change of ["duplicate", "foreign", "record", "handle"]) {
     assert.equal(sent.length, 1);
   });
 }
+
+test("an in-process approval cannot authorize an unpriced operation", async t => {
+  const { bridge, open, sent, receipts } = await setup(t, "unknown");
+  const invoke = open(bridge, 1, { approved: async () => true });
+  assert.equal((await invoke({ a: 1, b: 2 })).isError, true);
+  assert.deepEqual([sent.length, receipts.map(r => r.outcome)], [0, ["unsent"]]);
+});
