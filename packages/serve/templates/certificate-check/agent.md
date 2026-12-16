@@ -10,7 +10,7 @@ category: compliance
 tags: [kyb, documents, jev, decision-workflow]
 workflow: certificate.workflow.json
 secrets: [TYPESAFE_API_KEY]
-budget: { per_run_usd: 0.50 }
+budget: { per_run_usd: 1.00 }
 samples:
   - name: clean
     title: A clean Delaware certificate of incorporation
