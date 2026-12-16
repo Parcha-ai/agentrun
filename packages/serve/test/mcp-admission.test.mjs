@@ -13,7 +13,7 @@ const signal = new AbortController().signal;
 const batch = { requests: [{ prompt: "one" }, { prompt: "one" }] };
 
 async function setup(t, name = "batch") {
-  const { journal, clock, store, restart } = await scenario(t);
+  const { journal, clock, store, restart, reclaim } = await scenario(t);
   const fake = await startFakeMcp({ token: "fixture" });
   t.after(() => fake.close());
   fake.tools.submit_jobs = { description: "Batch", input: { type: "object" },
@@ -63,7 +63,7 @@ async function setup(t, name = "batch") {
     return (args = batch, options = {}) => gateway.call("fake", args.requests ? "submit_jobs" : "add", args,
       { signal, callId: "model-call", ...options });
   }
-  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart };
+  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake };
 }
 
 test("one assessment and one RPC bind the entire ordered group, including identical members", async t => {
@@ -197,4 +197,85 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
     assert.throws(() => requiredCarriers(pinned, { tools: [name] }), /unsupported/i);
   }
   assert.throws(() => requiredCarriers({ ...pinned, native: {} }, { tools: [] }), /unsupported/i);
+});
+
+test("a lost assessment needs an acknowledged retirement of every member before replacement", async t => {
+  const { bridge, open, invoke, sent, assessed, receipts, resolved, store, restart, reclaim } = await setup(t);
+  const assess = bridge.host.assessTool;
+  const resolve = bridge.resolve;
+  const accept = bridge.host.toolOutcome;
+  bridge.host.assessTool = async c => { await assess(c); throw new Error("reply lost"); };
+  assert.equal((await invoke()).isError, true);
+  assert.equal(sent.length, 0);
+  const epoch = await reclaim();
+  const valid_until = "2026-01-01T00:05:00Z";
+  const recovered = { ...bridge, key: { ...key, claim_epoch: epoch }, journal: await restart(),
+    runner: runnerLedger(store, { runId: key.run_id, epoch, runner: "runner" }, undefined, undefined, () => 2),
+    read: async () => ({ ...await read(), validUntil: valid_until }),
+    resolve: async input => (await resolve(input)).map(item => ({ ...item, quote_id: item.quote_id + "-new", valid_until })),
+  };
+  bridge.host.assessTool = async c => ({ ...await assess(c), valid_until });
+  bridge.host.toolOutcome = async r => {
+    if (receipts.length === 1) throw new Error("ack lost");
+    return accept(r);
+  };
+  const retry = open(recovered);
+  assert.equal((await retry()).isError, true);
+  assert.deepEqual([receipts.length, resolved.length, assessed.length, sent.length], [1, 1, 1, 0]);
+  bridge.host.toolOutcome = accept;
+  assert.equal((await retry()).isError, undefined);
+  assert.deepEqual(receipts.map(r => r.outcome), ["unsent", "unsent", "metered", "metered"]);
+  assert.deepEqual([assessed.length, sent.length], [2, 1]);
+  assert.equal(assessed[0].batch_id, assessed[1].batch_id);
+  assert.notEqual(assessed[0].decision_id, assessed[1].decision_id);
+});
+
+test("a confirmed zero charge releases that member from both ledgers", async t => {
+  const { bridge, invoke, receipts } = await setup(t);
+  bridge.observe = async c => c.items.map(({ call_id }, i) => ({ call_id, record_id: "zero-" + i, outcome: "not_charged" }));
+  await invoke();
+  assert.equal(receipts.length, 2);
+  assert.equal(bridge.paid.spentUsd(), 0);
+  assert.equal(await bridge.runner.spentUsd(), 0);
+});
+
+test("the claim and held runner use one final gateway even with the switch drained", async t => {
+  const { randomBytes } = await import("node:crypto");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { claimMetering, claimMcpOfHeld, heldMcpOf, mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { bridge, store, fake, assessed, receipts } = await setup(t, "unknown");
+  const sealKey = randomBytes(32);
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: "Bearer fixture" } }, fake.url);
+  await store.mcp.put({ name: "fake", url: fake.url, auth: "bearer", sealed,
+    tools: [{ name: "add", description: "Add", input_schema: { type: "object" } }] });
+  await store.agents.pinOnce("revision", { fake: { url: fake.url, tools: [{ name: "add", inputSchema: { type: "object" } }] } });
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const claim = { runId: key.run_id, epoch: 3, runner: "runner" };
+  const mcp = await mcpForClaim({ claim, store, sealKey, loopback: true, grants: ["mcp:fake/add"],
+    harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected"),
+    ...claimMetering({ env: {}, mcpTools: async () => bridge }, undefined, launch) });
+  assert.ok(mcp);
+  t.after(() => mcp.release());
+  const child = claimMcpOfHeld(heldMcpOf(mcp, keepText));
+  assert.equal(child.admissionVersion, 1);
+  const args = { a: 1, b: 2 };
+  const context = { signal, callId: "held" };
+  assert.equal((await child.tools[0].call(args, context)).text, "3");
+  assert.equal((await mcp.tools[0].call(args, context)).isError, true);
+  assert.deepEqual([assessed.length, receipts.length, fake.log.filter(e => e.method === "tools/call").length], [1, 1, 1]);
+});
+
+test("a protected child closes an older runner bridge before it can call", async () => {
+  const { held, setHeld } = await import("../dist/runner/held.js");
+  const { mcpWhereHeld } = await import("../dist/runner/mcp-run.js");
+  const previous = held();
+  let released = 0;
+  setHeld({ mcp: async () => ({ release: async () => { released++; } }) });
+  try {
+    await assert.rejects(mcpWhereHeld({ protectedMcp: async () => null }), /cannot admit/);
+    assert.equal(released, 1);
+  } finally {
+    setHeld(previous);
+  }
 });
