@@ -225,3 +225,18 @@ test("four-byte text at every alignment is cut on a character, never showing a r
     assert.ok(Buffer.concat(parts).equals(content), `lead ${lead}`);
   }
 });
+
+test("a read that begins with a byte order mark and crosses the cap keeps it, and its nextOffset counts its bytes", async () => {
+  const content = Buffer.from(`﻿${"a".repeat(100_000)}`, "utf8");
+  const first = JSON.parse(textOf(await read(files(content), 0, undefined))).value;
+  assert.equal(first.encoding, "utf8");
+  assert.ok(first.data.startsWith("﻿"));
+  assert.equal(first.nextOffset, Buffer.byteLength(first.data));
+  assert.ok(first.nextOffset < content.length);
+  assert.ok(Buffer.from(first.data, "utf8").equals(content.subarray(0, first.nextOffset)));
+  const value = JSON.parse(textOf(await processRead(stream(content), 0))).value;
+  assert.ok(value.data.startsWith("﻿"));
+  assert.equal(value.exited, false);
+  assert.equal(value.nextOffset, Buffer.byteLength(value.data));
+  assert.ok(Buffer.from(value.data, "utf8").equals(content.subarray(0, value.nextOffset)));
+});
