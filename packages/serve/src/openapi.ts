@@ -7042,13 +7042,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
     doc.paths[path] = ops;
   }
-  // shed/1: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused 503
-  // `unavailable`, retryable, with Retry-After, while the server is behind: nothing of it was read.
+  // shed/2: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused,
+  // retryable, with Retry-After, nothing of it read: 503 `unavailable` while the server is behind or full, 429
+  // `rate_limited` while its caller has as many reads in flight as its lane takes.
   for (const [path, item] of Object.entries(doc.paths)) {
     const get = item.get as (Json & { responses?: Record<string, Json> }) | undefined;
-    if (!get?.responses || NEVER_SHED.has(get.operationId as string) || get.responses["503"] !== undefined) continue;
+    if (!get?.responses || NEVER_SHED.has(get.operationId as string)) continue;
+    const added = { ...(get.responses["429"] === undefined ? { "429": ref("responses/RateLimited") } : {}), ...(get.responses["503"] === undefined ? { "503": ref("responses/Unavailable") } : {}) };
+    if (!Object.keys(added).length) continue;
     const marks = (get["x-agentrun-serve-changed"] ?? {}) as Json;
-    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, "503": ref("responses/Unavailable") }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/1" } } : {}) } };
+    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, ...added }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/2" } } : {}) } };
     if (get["x-agentrun-serve"] === undefined && !changed.includes(`GET ${path}`)) changed.push(`GET ${path}`);
   }
   // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
