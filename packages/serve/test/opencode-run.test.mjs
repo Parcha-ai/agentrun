@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { agent, follow, scratch, scratchDir, serve } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
+import { runOffer } from "./harness-offer-support.mjs";
 
 /** The gateway's key in these tests: no real one. */
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
@@ -114,7 +115,7 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   const gw = await gateway(t);
   const { api, standIn, data } = await opencodeServe(t, gw);
   // How many fit at once is this host's memory (admission.test.mjs).
-  const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "opencode");
+  const offer = runOffer((await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "opencode"));
   assert.deepEqual(offer, { id: "opencode", available: true, steer: false, default_model: "agent-model/gpt-test", run_memory_mib: 704 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));

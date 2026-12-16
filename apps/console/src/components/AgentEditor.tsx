@@ -23,7 +23,7 @@ import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
 import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, offByOwnPick, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
-import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
+import { type FreeModel, freeRequestsNote, harnessDefault, nativeEffortChoices } from "@/lib/models";
 import { ModelField, useModelField } from "@/components/ModelField";
 import { SettingsSection } from "@/components/Settings";
 import { SpendCapMinimum } from "@/lib/spendCap";
@@ -50,7 +50,7 @@ export type Revision = { revision: string; version: number; current: boolean; no
  *  the server runs for it when a definition names none (null: none). */
 /** `computers`: the server's computers list (capabilities.computers.kinds), the Computer step's kinds; null on a server
  *  that lists none, where the step shows where runs go (places). */
-export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
+export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; effort_levels?: string[]; model_effort_levels?: Record<string, string[]>; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
 
 export type EditorProps = {
   /** The agent being edited, or null for a new one. */
@@ -251,7 +251,12 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // Keep a saved runtime visible even when this server no longer advertises it. Opening Settings never changes it.
   if (f.harness && !choices.some((h) => h.id === f.harness)) choices.push({ id: f.harness, label: f.harness, available: false, reason: "This server does not report this runtime. Your saved choice is kept until you choose another." });
   const unavailable = choices.filter((h) => !h.available);
-  const thinkingChoices = [...new Set([...caps.thinking, ...(f.thinking ? [f.thinking] : [])])];
+  // A saved level on a server without model-specific capabilities survives a runtime change.
+  const legacyThinking = [...new Set([...caps.thinking, ...(f.thinking ? [f.thinking] : [])])];
+  const thinkingChoices = nativeEffortChoices(caps.harnesses, f.harness, f.model, legacyThinking);
+  const unavailableThinking = f.thinking && !thinkingChoices.includes(f.thinking) ? f.thinking : undefined;
+  const thinkingChange = (harness: string | undefined, model: string | undefined) =>
+    f.thinking && !nativeEffortChoices(caps.harnesses, harness, model, legacyThinking).includes(f.thinking) ? { thinking: undefined } : {};
   // Picking a harness: a new agent whose tools are untouched takes that harness's tools. Otherwise the tools it doesn't
   // run here come off at once, before any save, and are held: a switch back ticks them again.
   const toolOpts = { mcpHarnesses: caps.mcpHarnesses, workflow };
@@ -265,14 +270,15 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   };
   const pickHarness = (harness: string) => {
     if (harness === f.harness) return;
-    if (creating && !toolsTouched) { set({ harness, tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
+    const runtime = { harness, ...thinkingChange(harness, f.model) };
+    if (creating && !toolsTouched) { set({ ...runtime, tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
     const next = toolsOnSwitch(harness, f.tools ?? [], held, caps.tools, toolOpts);
     if (agent?.source_sync) {
       // Keep required imported tools selected. The normal capability/save checks explain an incompatible harness.
-      set({ harness });
+      set(runtime);
       return;
     }
-    set({ harness, tools: next.tools });
+    set({ ...runtime, tools: next.tools });
     setHeld(next.held);
   };
   // `revisions` counts them; the current one is the agent's `revision`, which can be an earlier one after "Make current".
@@ -598,12 +604,14 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                       </Field>
                     )}
                     <div className="min-w-0 space-y-6">
-                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
+                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model, ...thinkingChange(f.harness, model) })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
                         error={{ ...problemOf, text: fieldError("model") }} warning={{ harness: d?.harness ?? "pi", model: d?.model, text: fieldWarning("model") }} />
                       {!workflow && (
                         <Field label="Thinking" id="agent-thinking" note="How much reasoning the model uses before answering." error={fieldError("thinking")} warning={fieldWarning("thinking")}>
                           <Picker id="agent-thinking" name="thinking" label="Thinking" className="w-full" value={f.thinking ?? ""} onChange={(thinking) => set({ thinking: thinking || undefined })}
-                            options={[{ value: "", label: "Model default" }, ...thinkingChoices.map((t) => ({ value: t, label: t === "xhigh" ? "Extra high" : t.charAt(0).toUpperCase() + t.slice(1) }))]} />
+                            options={[{ value: "", label: "Model default" },
+                              ...thinkingChoices.map((t) => ({ value: t, label: t === "xhigh" ? "Extra high" : t.charAt(0).toUpperCase() + t.slice(1) })),
+                              ...(unavailableThinking ? [{ value: unavailableThinking, label: `${unavailableThinking} · Not available`, disabled: true, description: "This model does not offer the saved level. Select Model default to clear it." }] : [])]} />
                         </Field>
                       )}
                     </div>

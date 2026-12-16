@@ -4024,10 +4024,12 @@ export const COMMANDS = [
         "enum": [
           "low",
           "medium",
-          "high"
+          "high",
+          "xhigh",
+          "max"
         ],
         "required": false,
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. An unsupported explicit choice returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions."
       },
       {
         "name": "max_cost_usd",
@@ -4861,10 +4863,12 @@ export const COMMANDS = [
         "enum": [
           "low",
           "medium",
-          "high"
+          "high",
+          "xhigh",
+          "max"
         ],
         "required": false,
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. An unsupported explicit choice returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions."
       },
       {
         "name": "max_cost_usd",

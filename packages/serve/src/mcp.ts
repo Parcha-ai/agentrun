@@ -12,6 +12,7 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, invalid } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
+import { EFFORTS } from "./model.js";
 import { inProcess, type Route } from "./in-process.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
@@ -176,7 +177,7 @@ export const TOOLS: Tool[] = [
       properties: {
         agent_id: AGENT_ID,
         input: { type: "object", description: "{content: string} for an agentic agent, or what its definition's input_schema takes; the workflow's input for a workflow agent." },
-        effort: { type: "string", enum: ["low", "medium", "high"], description: "Optional: how hard the model works on this run. Absent, the revision's own." },
+        effort: { type: "string", enum: [...EFFORTS], description: "Native reasoning level supported by the selected model and harness. Omit to inherit the revision or host default." },
         revision: { type: "string", description: "Optional: a revision id of this agent to run in place of the current one." },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: this run's spend cap in dollars, above 0. Absent, the agent's default (its definition's max_cost_usd), or none. A run that reaches it pauses at input_required, pending kind budget, until a person raises it." },
         idempotency_key: keyInput(START_AGAIN),

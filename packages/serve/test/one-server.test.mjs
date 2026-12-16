@@ -10,6 +10,7 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, follow, scratch, serve } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
+import { runOffer } from "./harness-offer-support.mjs";
 
 const CLAUDE_MODEL = "claude-haiku-5-5";
 
@@ -55,7 +56,15 @@ test("one server offers pi, claude-agent and codex, each on its own settings: a 
   });
   const { api } = await serve(t, { faux: undefined });
   // Each entry's memory and count (harness/2) are this host's: admission.test.mjs reads them.
-  assert.deepEqual((await api("GET", "/capabilities")).body.harnesses.map(({ run_memory_mib, max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer }) => offer), [{ id: "pi", available: true, steer: true, default_model: "agent-model/gpt-test" }, { id: "claude-agent", available: true, steer: true, default_model: "anthropic/claude-sonnet-5-5" }, { id: "codex", available: true, steer: false, default_model: "agent-model/gpt-test" }, { id: "opencode", available: true, steer: false, default_model: "agent-model/gpt-test" }]);
+  const harnesses = (await api("GET", "/capabilities")).body.harnesses;
+  assert.deepEqual(harnesses.map(runOffer).map(({ run_memory_mib, ...offer }) => offer), [
+    { id: "pi", available: true, steer: true, default_model: "agent-model/gpt-test" },
+    { id: "claude-agent", available: true, steer: true, default_model: "anthropic/claude-sonnet-5-5" },
+    { id: "codex", available: true, steer: false, default_model: "agent-model/gpt-test" },
+    { id: "opencode", available: true, steer: false, default_model: "agent-model/gpt-test" },
+  ]);
+  assert.deepEqual(harnesses.find((h) => h.id === "pi").model_effort_levels["agent-model/gpt-test"], [],
+    "Pi advertises no override when the gateway model has no catalog metadata");
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
   const claude = await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${CLAUDE_MODEL}` }));
   assert.equal(claude.status, 201);

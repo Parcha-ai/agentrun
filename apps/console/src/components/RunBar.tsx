@@ -34,7 +34,7 @@ type Sent = { status: number; runId?: string; problem?: Problem };
  *  server's limit on those requests, which no dollar cap reaches (lib/models.ts freeRequestsNote).
  *  An agentic agent with an input_schema takes its typed fields under the message (lib/inputForm.ts), and a refusal's
  *  issue at one is said at that field. */
-export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, playgroundHref, className, upload = sendUpload }: { agent: Agent; efforts: string[]; v2: Client; go: (hash: string) => void; blocked?: string; limits?: UploadLimits; freeNote?: string | null; playgroundHref?: string; className?: string; upload?: Upload }) {
+export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, playgroundHref, className, upload = sendUpload }: { agent: Agent; efforts: readonly string[]; v2: Client; go: (hash: string) => void; blocked?: string; limits?: UploadLimits; freeNote?: string | null; playgroundHref?: string; className?: string; upload?: Upload }) {
   const workflow = agent.kind === "workflow";
   // An agentic agent's input_schema: its fields under the message box (the message optional unless the schema lists
   // it), or, for one the fields can't show, the whole input as JSON in the box, as a workflow's is.
@@ -44,7 +44,8 @@ export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, play
   const example = useMemo(() => (workflow ? exampleInput(agent.definition.workflow) : shape?.kind === "json" ? shape.example : null), [workflow, agent.definition.workflow, shape]);
   const [text, setText] = useState(example?.text ?? "");
   const [values, setValues] = useState<ParameterText>(() => (form ? runStartText(form) : {}));
-  const [effort, setEffort] = useState("");
+  const [pickedEffort, setEffort] = useState("");
+  const effort = efforts.includes(pickedEffort) ? pickedEffort : "";
   const [cap, setCap] = useState("");
   const [problem, setProblem] = useState<Problem | null>(null);
   const keys = useMemo(() => keeper(), []);

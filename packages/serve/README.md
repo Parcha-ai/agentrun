@@ -2288,14 +2288,15 @@ it starts:
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
 fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
-workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
-`high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
-levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
-such as a local one, to stop reasoning: it thinks at its lowest level, its reasoning kept out of the answer), and a model node that names its own thinking level
-keeps it. The level is fixed in the run's launch when it starts, and its metrics name the level its harness ran at: one
-above the harness's highest runs at that highest (Codex and OpenCode stop at `xhigh`). The level is all an effort sets:
-it adds nothing to the agent's prompt, so how an agent works (plan first, cite sources, review the result) is its
-instructions' to say.
+workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`.
+
+An agentic run accepts a native reasoning `effort` (`low`, `medium`, `high`, `xhigh` or `max`) when its model and
+harness support it. Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
+`model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. An unsupported
+explicit choice returns `422` on the `effort` field. If you omit it, the run uses its revision's `thinking`, then
+the host's `AGENT_THINKING` if the revision has no setting. An absent or incompatible saved level leaves the
+harness default in effect. The launch and metrics record the supported override. Effort adds no instructions
+to the prompt. A workflow model node that names its own thinking level keeps it.
 
 ### Per-run model keys (LiteLLM virtual keys)
 

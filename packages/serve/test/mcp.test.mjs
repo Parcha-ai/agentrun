@@ -87,6 +87,8 @@ test("demo: an MCP client sets up and drives an agent: initialize, all tools, ag
 
   const me = (await mcp.tool("whoami", {})).structuredContent;
   assert.deepEqual([me.authenticated, me.credential, me.base_url, me.console_url], [true, "token", server.baseUrl, `${server.url}/`]);
+  assert.deepEqual(me.efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(tools.find((tool) => tool.name === "runs_start").inputSchema.properties.effort.enum, me.efforts);
   assert.ok(me.harnesses.includes("pi") && me.efforts.includes("high") && me.tools.includes("write"), JSON.stringify(me));
 
   const made = await mcp.tool("agents_create", { id: "writer", name: "Writer", instructions: "Write what you are asked to.", tools: ["write"] });

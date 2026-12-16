@@ -1,5 +1,5 @@
 // A run's `effort` is the model's thinking level, and it reaches the model's request on every harness: for each of
-// low, medium and high, one run on the real adapter against the loopback test gateway (fixtures/faux-gateway.mjs), and
+// the supported levels, one run on the real adapter against the loopback test gateway (fixtures/faux-gateway.mjs), and
 // the level read back from the request body the gateway recorded. pi through serve's gateway (Responses:
 // `reasoning.effort`), codex on its pinned binary through its proxy (Responses: `reasoning.effort`), claude-agent on its
 // pinned CLI (Messages: `output_config.effort`, with `thinking.type` "adaptive"), opencode on its pinned binary through
@@ -12,13 +12,13 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const KEY = (name) => `not-a-secret-${name}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "AGENT_THINKING", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
-const LEVELS = ["low", "medium", "high"];
+const LEVELS = ["low", "medium", "high", "xhigh"];
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** Each level's run of agent `id` to its end, and the bodies of the model requests the gateway saw during it. */
-async function byLevel(api, gw, id, deadlineMs) {
+async function byLevel(api, gw, id, deadlineMs, levels = LEVELS) {
   const out = {};
-  for (const effort of LEVELS) {
+  for (const effort of levels) {
     const before = gw.requests.length;
     const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Say hi." }, effort });
     assert.equal(started.status, 202, `the ${effort} run starts: ${JSON.stringify(started.body)}`);
@@ -30,23 +30,24 @@ async function byLevel(api, gw, id, deadlineMs) {
 }
 
 /** For each level, the value `read` finds in each request of its run: every request carries its run's level. */
-function assertLevels(runs, read, what) {
-  const seen = Object.fromEntries(LEVELS.map((level) => [level, [...new Set(runs[level].bodies.map(read))]]));
-  for (const level of LEVELS) assert.ok(runs[level].bodies.length >= 1, `the ${level} run asked the gateway`);
-  assert.deepEqual(seen, Object.fromEntries(LEVELS.map((level) => [level, [level]])), `${what}, by the run's effort: ${JSON.stringify(seen)}`);
-  for (const level of LEVELS) assert.equal(runs[level].run.status, "completed", `${level}: ${JSON.stringify(runs[level].run.error)}`);
+function assertLevels(runs, read, what, levels = LEVELS) {
+  const seen = Object.fromEntries(levels.map((level) => [level, [...new Set(runs[level].bodies.map(read))]]));
+  for (const level of levels) assert.ok(runs[level].bodies.length >= 1, `the ${level} run asked the gateway`);
+  assert.deepEqual(seen, Object.fromEntries(levels.map((level) => [level, [level]])), `${what}, by the run's effort: ${JSON.stringify(seen)}`);
+  for (const level of levels) assert.equal(runs[level].run.status, "completed", `${level}: ${JSON.stringify(runs[level].run.error)}`);
 }
 
-test("pi: a run's effort low, medium or high reaches its Responses request as reasoning.effort, each level its own", { timeout: 120_000 }, async (t) => {
+test("pi: a run's native effort reaches its Responses request as reasoning.effort, each level its own", { timeout: 120_000 }, async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
   assert.equal((await api("POST", "/agents", agent("pi-effort"))).status, 201);
-  assertLevels(await byLevel(api, gw, "pi-effort", 60_000), (body) => body?.reasoning?.effort ?? null, "reasoning.effort");
+  const levels = [...LEVELS, "max"];
+  assertLevels(await byLevel(api, gw, "pi-effort", 60_000, levels), (body) => body?.reasoning?.effort ?? null, "reasoning.effort", levels);
 });
 
-test("codex, on its pinned binary: a run's effort low, medium or high reaches its Responses request as reasoning.effort, each level its own", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+test("codex, on its pinned binary: a run's native effort reaches its Responses request as reasoning.effort, each level its own", { timeout: 300_000, skip: noSetpriv }, async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
@@ -55,18 +56,19 @@ test("codex, on its pinned binary: a run's effort low, medium or high reaches it
   assertLevels(await byLevel(api, gw, "codex-effort", 90_000), (body) => body?.reasoning?.effort ?? null, "reasoning.effort");
 });
 
-test("claude-agent, on its pinned CLI: a run's effort low, medium or high reaches its Messages request as output_config.effort, with adaptive thinking, each level its own", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+test("claude-agent, on its pinned CLI: a run's native effort reaches its Messages request as output_config.effort, with adaptive thinking, each level its own", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   withEnv(t, { ANTHROPIC_BASE_URL: gw.url, ANTHROPIC_API_KEY: KEY("anthropic"), AGENT_MODEL: "anthropic/claude-sonnet-5.5" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
   assert.equal((await api("POST", "/agents", agent("claude-effort", { harness: "claude-agent" }))).status, 201);
-  const runs = await byLevel(api, gw, "claude-effort", 120_000);
-  assertLevels(runs, (body) => body?.output_config?.effort ?? null, "output_config.effort");
-  for (const level of LEVELS) assert.deepEqual([...new Set(runs[level].bodies.map((body) => body?.thinking?.type ?? null))], ["adaptive"], `${level}: thinking.type`);
+  const levels = [...LEVELS, "max"];
+  const runs = await byLevel(api, gw, "claude-effort", 120_000, levels);
+  assertLevels(runs, (body) => body?.output_config?.effort ?? null, "output_config.effort", levels);
+  for (const level of levels) assert.deepEqual([...new Set(runs[level].bodies.map((body) => body?.thinking?.type ?? null))], ["adaptive"], `${level}: thinking.type`);
 });
 
-test("opencode, on its pinned binary: a run's effort low, medium or high reaches its Responses request as reasoning.effort, each level its own", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+test("opencode, on its pinned binary: a run's native effort reaches its Responses request as reasoning.effort, each level its own", { timeout: 300_000, skip: noSetpriv }, async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
