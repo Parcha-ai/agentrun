@@ -1400,7 +1400,8 @@ for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a r
     { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
   ]) {
     poll = asText(body);
-    assert.equal(textOf(await run.call("get_submission", { request_id: id })), textOf(poll));
+    const { status_url, response_url, cancel_url, ...safe } = body;
+    assert.equal(textOf(await run.call("get_submission", { request_id: id })), mode === "gate" ? JSON.stringify(safe) : textOf(poll));
   }
   assert.deepEqual(questions, []);
   poll = done;
@@ -1722,24 +1723,64 @@ for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecor
   assert.deepEqual(JSON.parse(questions.pop()), { ...safe, ...urls, jobs: [] });
 });
 
+async function assertFiledJob(run, job) {
+  const path = `evidence/fal/${job.request_id}.json`;
+  assert.deepEqual((await readdir(run.work, { recursive: true })).sort(), ["evidence", "evidence/fal", path]);
+  assert.deepEqual(JSON.parse(readFileSync(join(run.work, path), "utf8")), job.result);
+}
+
+for (const mode of ["gate", "shadow"]) {
+  for (const shape of ["path", "encoded query"]) test(`fal queue URLs follow the ${mode} receipt rules for ${shape}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const url = shape === "path" ? "https://queue.fal.run/owner/model/label-a" : "https://queue.fal.run/job?note=" + "%41".repeat(82);
+    const safe = { status: "submitted", request_id, endpoint_id: NANO, has_result: false };
+    let receipt = { ...safe, status_url: url, response_url: url, cancel_url: url };
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => asText(receipt), ends: () => asText(receipt) });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = asText(mode === "gate" ? safe : receipt);
+    assert.deepEqual([submit, poll], [expected, expected]);
+    for (const field of ["status_url", "response_url", "cancel_url"]) {
+      receipt = { ...safe, [field]: url };
+      assert.deepEqual(await run.call("get_submission", { request_id }), asText(mode === "gate" ? safe : receipt));
+    }
+    assert.deepEqual(questions, []);
+  });
+}
+
+test("fal queue URLs are removed from the batch envelope and each pending job, including on refusal", async t => {
+  const questions = [], request_id = receiptId(1);
+  const urls = { status_url: "https://queue.fal.run/jobs/status", cancel_url: "https://queue.fal.run/jobs/cancel", response_url: "https://queue.fal.run/jobs" };
+  const pending = runningEntry(request_id), done = completedEntry(receiptId(2), 1, 1);
+  const row = { ...pending, ...urls };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results: [row], ...urls }), ends: () => waitedReply(row, done) });
+  const submit = await run.call("submit_jobs", { requests: [NANO_JOB] });
+  assert.deepEqual(submit, asText({ results: [pending] }));
+  const answer = await run.call("wait_for_jobs", { request_ids: [request_id, done.request_id] });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ jobs: [pending] }));
+  assert.deepEqual(questions.map(text => JSON.parse(text).jobs), [[done]]);
+  assert.deepEqual(await readdir(run.work), []);
+});
+
 for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a stripped row beside checked output on " + verdict, async t => {
   const questions = [], done = completedEntry(receiptId(1), 1), row = runningEntry(receiptId(2), 1);
   const { endpoint_id, ...safe } = row;
   const run = await setup(t, { resultGuard: receiptGuard(questions, verdict), ends: () => waitedReply(done, row) });
   const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, row.request_id] });
   assert.deepEqual(JSON.parse(questions[0]).jobs, [done]);
-  assert.deepEqual(await readdir(run.work), []);
+  if (verdict === "allow") await assertFiledJob(run, done);
+  else assert.deepEqual(await readdir(run.work), []);
   assert.equal(textOf(reply), verdict === "allow" ? textOf(waitedReply(done, safe)) : "LINE-A\n" + JSON.stringify({ jobs: [safe] }));
 });
 
-test("fal ID recovery leaves an allowed structured result unfiled when its pending row needs stripping", async t => {
+test("fal ID recovery files an allowed structured result even when the text only contains a receipt", async t => {
   const questions = [], done = completedEntry(receiptId(1), 1), pending = runningEntry(receiptId(2), 1);
   const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
   const structuredContent = { jobs: [done, pending] };
   const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => ({ ...text, structuredContent }) });
   assert.deepEqual(await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] }), text);
   assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
-  assert.deepEqual(await readdir(run.work), []);
+  await assertFiledJob(run, done);
 });
 
 test("fal key recovery checks a different structured ID", async t => {
@@ -1798,6 +1839,7 @@ test("fal mixed polls keep the pending receipt when a large result is cut", asyn
   const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => waitedReply(done, pending) });
   const answer = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
   assert.equal(questions[0].length, 64_000);
+  assert.deepEqual(await readdir(run.work), []);
   const { endpoint_id, ...safe } = pending;
   assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [safe] }));
 });
