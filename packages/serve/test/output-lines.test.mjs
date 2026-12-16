@@ -48,18 +48,19 @@ test("while its writer has no room the stream is not read, and it is once there 
   await read;
 });
 
-test("a run that ends while its reading waits for room lets its stream go, the rest unread; one read as it comes goes on to its end", { timeout: 10_000 }, async () => {
+test("a run that ends while its reading waits for room lets its stream go, the rest unread and the line it was in the middle of dropped; one read as it comes goes on to its end", { timeout: 10_000 }, async () => {
   const waiting = new PassThrough();
   const ended = new AbortController();
   const lines = [];
   const read = eachOutputLine(waiting, (head) => void lines.push(head), () => new Promise(() => {}), ended.signal);
-  waiting.write("a\n");
+  // The chunk read before the wait ends in the middle of a line (a held value's head, its end unread).
+  waiting.write("a\nsk-held-value-01234");
   await tick();
   waiting.write("b\n");
   ended.abort();
   await read;
   assert.equal(waiting.destroyed, true, "let go once its run has ended");
-  assert.deepEqual(lines, ["a"]);
+  assert.deepEqual(lines, ["a"], "the line it was in the middle of is dropped, never written as a whole one");
   const reading = new PassThrough();
   const done = new AbortController();
   const more = [];
