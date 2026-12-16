@@ -19,7 +19,8 @@ const CHANNEL = pathToFileURL(join(import.meta.dirname, "../dist/runner/run-chan
 
 /** A run's process that, at its loop's start, posts `posts` to its runner's log (each a string; {big: n}, a line of n
  *  characters of words; {object: file}, an object whose toString would write `file`; {array: true}, an array), or writes
- *  them to its own stderr or stdout ({stderr: text}, {stdout: text}), then ends once its runner has read them. */
+ *  them to its own stderr or stdout ({stderr: text, times: n, then: text}, `text` n times and `then` after it;
+ *  {stdout: text}), then ends once its runner has read them. */
 const CHILD = `
 const net = require("node:net");
 (async () => {
@@ -30,7 +31,7 @@ const net = require("node:net");
   channel.expose("loop", async (method) => {
     if (method !== "start") return undefined;
     for (const post of posts) {
-      if (post && post.stderr !== undefined) { process.stderr.write(post.stderr); continue; }
+      if (post && post.stderr !== undefined) { process.stderr.write(post.stderr.repeat(post.times ?? 1) + (post.then ?? "")); continue; }
       if (post && post.stdout !== undefined) { process.stdout.write(post.stdout); continue; }
       const line = typeof post === "string" ? post : post.big !== undefined ? "a long line ".repeat(Math.ceil(post.big / 12)).slice(0, post.big) : post.array ? [1, 2] : { toString: () => (require("node:fs").writeFileSync(post.object, "read"), "read") };
       channel.post("runner", "log", [line]);
@@ -81,8 +82,10 @@ test("a run's long log line is written as its shown head and a note of its size,
   const { lines } = await logged(t, [{ big: 1024 * 1024 }], heldRedactorOf(["a-held-value-0123456789"], []));
   const [line] = holding(lines, "a long line a long line");
   assert.ok(line, "the line is written");
-  assert.ok(line.endsWith("[1048576 bytes in all; the rest is not shown]"), line.slice(-80));
-  assert.equal(line.length, SHOWN_HEAD_CHARS + "[1048576 bytes in all; the rest is not shown]".length);
+  // Its size in all is the line as written, the run's mark with it.
+  const note = `[${Buffer.byteLength(POSTED) + 1024 * 1024} bytes in all; the rest is not shown]`;
+  assert.ok(line.endsWith(note), line.slice(-80));
+  assert.equal(line.length, SHOWN_HEAD_CHARS + note.length);
   assert.ok(!/[\r\n]/.test(line));
 });
 
@@ -184,7 +187,7 @@ test("what a run's process writes to its stderr and stdout is written on the run
 });
 
 test("a run's long line on its stderr is written as its shown head and a note of the whole line's size", { timeout: 60_000 }, async (t) => {
-  const { lines } = await logged(t, [{ stderr: `${"a long line ".repeat(20_000)}\nafter\n` }], heldRedactorOf(["a-held-value-0123456789"], []));
+  const { lines } = await logged(t, [{ stderr: "a long line ", times: 20_000, then: "\nafter\n" }], heldRedactorOf(["a-held-value-0123456789"], []));
   const [long] = await awaitLines(lines, ERR + "a long line");
   const note = `[${Buffer.byteLength(ERR) + 240_000} bytes in all; the rest is not shown]`;
   assert.ok(long.endsWith(note), long.slice(-80));

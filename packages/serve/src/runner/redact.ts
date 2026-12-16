@@ -850,7 +850,9 @@ export const SHAPE_REACH = 8_192;
  *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
- *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. `bytes`: the
+ *  whole line's size when `text` is only its head (a line read in part, output-lines.ts): its note says that size, and
+ *  it always has one. */
 export function headCut(cut: Redact, text: string, keep: number, bytes?: number): string {
   const values = cut.heldValues?.();
   if (values === undefined) return text.length <= keep && bytes === undefined ? cut(text) : leftOutNote(bytes ?? bytesOf(text));
@@ -863,15 +865,6 @@ export function headCut(cut: Redact, text: string, keep: number, bytes?: number)
   // Never half of a character written as a surrogate pair.
   if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
   return `${out.slice(0, shown)}${leftOutNote(bytes ?? bytesOf(text))}`;
-}
-
-/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
- *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
- *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
- *  before: a cut finds a held value as the run wrote it, and a value holding a character JSON leaves raw (U+2028, DEL,
- *  C1) is not found once escaped, so the whole line would be redacted. */
-export function oneLine(text: string): string {
-  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
 }
 
 /** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab

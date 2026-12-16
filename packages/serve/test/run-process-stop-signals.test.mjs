@@ -104,7 +104,8 @@ async function heldTurn(t, { drain, holdMs, linger = false }) {
   };
 }
 
-const SAID_TERM = /^agentrun-serve run: the run's process \(pid \d+\) was sent SIGTERM: it runs on, and its runner ends it$/gm;
+// The run's process says it on its stderr, which its runner writes on its own log as the run's (run-child-host.ts).
+const SAID_TERM = /^agentrun-serve runner: run \S+ wrote on stderr: agentrun-serve run: the run's process \(pid \d+\) was sent SIGTERM: it runs on, and its runner ends it$/gm;
 
 /** Whether every process of `tree` is gone within `ms`. */
 async function goneWithin(tree, ms) {
