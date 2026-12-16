@@ -2017,8 +2017,39 @@ region's control plane and S3 endpoint and the server's pinned exec image. Addit
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
+**Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
+region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
+`user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
+
+Placement is off by default. With neither a rule nor a regional key, new disk rows and run pins keep their
+original format, the janitor skips unused disk cleanup, and deleting a run that names a disk also removes
+its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
+removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
+
+Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
+disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
+
+With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
+Existing disks stay in place. Older records without a region use the default region, with no migration.
+If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
+This includes a disk found by name on retry after an interrupted creation.
+If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
+confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
+in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
+is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
+(even a purged run) cancels both immediate cleanup and janitor retries.
+If the owner row is missing, the janitor warns once per record and leaves the disk in place. When the
+cleanup record is seven days old and the owner row is missing, the janitor logs that it dropped the record.
+If the owner row names the disk when deletion finishes, Serve logs `archil_published_disk_deleted` at
+error level with the disk ID and region. If Serve cannot read the row after deletion it logs
+`archil_disk_delete_check_failed` with the same fields.
+Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
+use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
-it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
+it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
 SHA-256, so no agent's disk name is another's); making it is
 idempotent by that name, and `GET /v2/agents/{agent_id}/archil` says which disk it is. A run's mount credential is minted
@@ -6459,6 +6490,12 @@ stays in every total.
   `DELETE` then waits for that, up to 30 seconds, and purges it.
 - A message, a trigger's message or a grade sent to the run while its `DELETE` runs waits for it, then is `410 purged`:
   nothing opens the run again or keeps a grade of it under its purge.
+- With Archil placement or a regional key enabled, Serve checks every agent that owns a disk named by
+  the launch. If any owner belongs to another workspace, deleting the run or its agent stops with
+  `403 forbidden`. Serve keeps the launch record and leaves the remote folder untouched. Ask the server
+  operator to verify disk ownership and correct the workspace assignment before resuming the deletion.
+  An older launch that named a disk by ID alone uses a current owner's region in preference to a removed
+  owner's record. A removed owner's record still identifies the account when no current owner remains.
 - `503 unavailable` while its folder on an Archil disk is not deleted there yet: the run is not purged, and the next
   `DELETE` finishes it, as it finishes a purge that stopped part way (its purge time is set last).
 - On disk. On both stores the purge deletes or blanks the rows above; what the database files keep differs.
@@ -6538,6 +6575,10 @@ with a disk still stored on the agent: turn Archil on again first), or a run's f
 (Archil failed, a computer still holds the folder, or Archil is off), or a trigger that reached the agent after the
 delete removed its triggers (the next `DELETE` removes it, its registration upstream first). A delete stopped
 part way (a crash) is finished the same way: every step is safe to do again.
+
+With Archil placement or a regional key enabled, a launch disk owned by an agent in another workspace
+stops step 3 with `403 forbidden`. The agent stays closed to new runs and its launch record stays available
+for cleanup. Have the operator verify disk ownership and correct the workspace assignment before retrying.
 
 ## The console
 
