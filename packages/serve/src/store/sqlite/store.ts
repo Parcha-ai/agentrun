@@ -1139,7 +1139,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly computerLedger: ComputerLedger;
   readonly importAgentLeases: ReturnType<typeof agentImporter>;
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
-  readonly toolAdmissions: ReturnType<typeof toolAdmissions>;
+  readonly toolAdmissions: Store["toolAdmissions"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
