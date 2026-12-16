@@ -33,7 +33,7 @@ import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, reportedJobCost, falAdmission, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -812,7 +812,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
     const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
-    step.settling = step.paid.settle(step.id, total, total === null && step.receipt ? { awaitingCharge: step.receipt } : undefined).then(() => true, () => false).then((landed) => {
+    // A job held at an estimate (its receipt names its limits) settled at that hold, however its claim ended: its receipt
+    // goes with that hold as its ceiling, so a later answer lowers it once, never raises it. One an answer already
+    // lowered keeps none.
+    const only = step.jobs.length === 1 ? step.jobs[0] : undefined;
+    const atEstimate = total !== null && total > 0 && step.receipt?.limitUsd !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
+    const receipt = total === null && step.receipt ? step.receipt : atEstimate ? { ...step.receipt!, ceilingUsd: total } : undefined;
+    step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
@@ -832,7 +838,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
-        if (entry.status === "completed" && entry.submission_replayed !== true) {
+        // A job refused on its input is read too: an estimated job's receipt lowers to $0 by it (estimatedEntryCost).
+        if ((entry.status === "completed" || refusedOnInput(entry)) && entry.submission_replayed !== true) {
           // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
           // and the gap is counted.
           const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
@@ -843,7 +850,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           }
           // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, _ceiling, _evidence, limits) =>
-            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why)) : reportedJobCost(entry, unit));
+            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why)) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined);
         }
         continue;
       }

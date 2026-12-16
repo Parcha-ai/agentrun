@@ -157,12 +157,15 @@ export const receiptRates = (limits: EstimatedLimits | undefined, unitUsd: numbe
   } : unitUsd === undefined ? {} : { unitUsd };
 
 /** What a later answer's entry for an estimated job charges, read by its receipt alone (any collection, on any claim): a
- *  completed job's reported cost ($0 included) at most the estimate it was reserved at (`limitUsd`); else the length its
+ *  job fal refused on its input (refusedOnInput), $0; a completed job's reported cost ($0 included) at most the estimate
+ *  it was reserved at (`limitUsd`); else the length its
  *  output states at the rate it was held at (lengthBooked, its receipt's LengthBook), up to that estimate; else its billed
  *  units priced within the receipt's limits (estimatedUnitsUsd, at its rate `unitUsd`); else undefined (it stays at its
  *  estimate), told to `kept`. */
 export function estimatedEntryCost(entry: Record<string, unknown>, unitUsd: number | undefined, limits: { limitUsd?: number; unitLimit?: number } & Partial<LengthBook>, kept?: (why: EstimateKept) => void): number | undefined {
-  if (entry.status !== "completed" || entry.submission_replayed === true) return;
+  if (entry.submission_replayed === true) return;
+  if (refusedOnInput(entry)) return 0;
+  if (entry.status !== "completed") return;
   const cost = reportedFalCost(entry.result, undefined);
   if (cost !== undefined && limits.limitUsd !== undefined && cost > limits.limitUsd) {
     kept?.("over_estimate");
@@ -2910,6 +2913,8 @@ const ENDED = new Set(["completed", "failed", "rejected", "cancelled", "canceled
 const ended = (item: Record<string, unknown>): boolean => item.terminal === true || (item.terminal === undefined && typeof item.status === "string" && ENDED.has(item.status));
 /** A job fal ended unfinished: failed or rejected. */
 const failed = (item: Record<string, unknown>): boolean => ended(item) && (item.status === "failed" || item.status === "rejected");
+/** A job fal ended refusing its input (refusedInput), never on its content policy: it costs nothing, on any answer. */
+export const refusedOnInput = (item: Record<string, unknown>): boolean => failed(item) && !contentPolicy(item) && refusedInput(item);
 /** A job fal accepted and has not ended: it names its request_id and carries no result yet (submitted, queued, in
  *  progress). Its charge waits for a later answer that names it (falEnded). */
 const running = (item: Record<string, unknown>): boolean => typeof item.request_id === "string" && item.request_id !== "" && !ended(item) && !Object.hasOwn(item, "result") && item.submission_replayed !== true && !refusedInput(item) && !contentPolicy(item);

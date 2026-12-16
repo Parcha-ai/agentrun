@@ -21,6 +21,8 @@ import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { usageLinesOf } from "../dist/run-usage.js";
+import { bookedSpend, costWordsOf } from "../dist/runner/metrics.js";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { serve } from "./support.mjs";
 
 const { falMeter, FAL_VERIFIED_UNITS } = await import("../dist/fal-price.js");
@@ -184,23 +186,44 @@ async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", co
   const turns = async () => (await store.read(TOOL_SESSION)).filter((r) => r.kind === "runner.turn");
   const reports = async () => (await store.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge");
   /** Collects the job again by its id, its result now stating `again` units and `seconds`, on `on` (a later claim's
-   *  ledger, or another run's). */
-  const collect = async (again, on = counted, seconds = length) => {
+   *  ledger, or another run's), and the cost it states (`stated`, none when undefined). */
+  const collect = async (again, on = counted, seconds = length, stated) => {
     routes[`GET ${results}/status`] = json({ status: "COMPLETED" });
-    routes[`GET ${results}`] = json({ video: videoOf(seconds) }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
+    routes[`GET ${results}`] = json({ video: videoOf(seconds), ...(stated === undefined ? {} : { usage: { cost: stated } }) }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model: endpoint, request_id: REQ }, deps));
   };
   return { answer, paid, open, admits, turns, reports, collect, store };
 }
 
-/** The run's usage lines over `store`'s paid steps, as an ended run's read gives them. */
-async function linesOf(store) {
+/** `store`'s paid steps as the run's journal reads them back (journal-reader.ts, which folds each charge into its turn). */
+async function journalOf(store) {
   const rows = (await store.read(TOOL_SESSION)).map((r, at) => ({ id: String(at + 10), conversationId: 9, kind: r.kind, data: r.data }));
   const key = { id: "1", conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 9 } };
-  const all = await journalEntries({
+  return journalEntries({
     scanConversations: async () => ({ items: [{ id: 1 }, { id: 9 }] }),
     scanEntries: async ({ conversationId }) => ({ items: conversationId === 1 ? [key] : rows }),
   });
+}
+
+/** Every reader of a run's spend: the ledger and the cap, the run's usage line (its final debit, as the host bills it),
+ *  the run read's tools_usd (bookedSpend), the session's cost and spend as a reader of its records sums them, and the
+ *  ledger a restart reads back from them. */
+async function readersAgree(run, usd, what, { restart = true } = {}) {
+  near(run.paid.spentUsd(), usd, `${what}: the ledger`);
+  near(run.paid.capSpentUsd(), usd, `${what}: the cap`);
+  const [line] = await linesOf(run.store);
+  near(line.usd, usd, `${what}: the usage line, the final debit`);
+  near(costWordsOf([bookedSpend(await journalOf(run.store), "paid")]).usd, usd, `${what}: the run read's tools_usd`);
+  const read = sessionSpendOf(await run.store.read(TOOL_SESSION));
+  near(read.cost.usd, usd, `${what}: the session's cost`);
+  near(read.spentUsd, usd, `${what}: the session's spend`);
+  // A restart's ledger is a newer writer: the run's own ledger writes nothing after it.
+  if (restart) near((await run.open()).spentUsd(), usd, `${what}: a restart's ledger`);
+}
+
+/** The run's usage lines over `store`'s paid steps, as an ended run's read gives them. */
+async function linesOf(store) {
+  const all = await journalOf(store);
   return usageLinesOf(all, { model: { provider: "agent-model", modelId: "gpt-5-mini" } }, new Map(), { rows: [], at: 0 }, [], all, { ended: true }).lines.filter((line) => line.meter === "tools");
 }
 
@@ -299,6 +322,25 @@ test("built-in fal tool on fal's own queue, LTX 2.5 fast left to the model: the 
   near(seedance.paid.spentUsd(), held, "fal bills its tokens: a stated length is never read as them");
   assert.equal((await seedance.reports()).length, 0);
 });
+
+// After each way the built-in tool lowers an estimate on fal's own queue (its first read done, or a later collection by its
+// id after a first read that ended pending or on a 503), every reader bills the lowered figure, a restart's ledger too.
+for (const first of ["done", "pending", "503"]) {
+  for (const [said, stated, seconds, usd] of [["a stated $0", 0, null, 0], ["a stated $0.4", 0.4, null, 0.4], ["a stated 5 s", undefined, 5, 0.65]]) {
+    test(`built-in fal tool on fal's own queue, LTX 2.5 fast left to the model, first read ${first}, lowered by ${said}: every reader bills $${usd}`, async () => {
+      const run = await builtIn(LTX, { prompt: "a fox" }, "units", 0.01, { route: "direct", length: first === "done" ? seconds : null, ...(first === "done" ? (stated === undefined ? {} : { resultCost: stated }) : { first }) });
+      assert.equal(run.answer.ok, first === "done");
+      if (first !== "done") {
+        await readersAgree(run, 2.6, "its first read ended without a result: its estimate", { restart: false });
+        await run.collect(undefined, undefined, seconds, stated);
+      }
+      await readersAgree(run, usd, "lowered");
+      await run.collect(undefined, await run.open(), seconds, stated);
+      assert.deepEqual((await run.reports()).map((r) => r.data.usd), [usd], "once, after a restart too");
+      await readersAgree(run, usd, "collected again after a restart");
+    });
+  }
+}
 
 // A job whose length arrives on a later collection by its id alone (its first read named none, ended pending past the
 // deadline, or failed with a 503): its receipt's length price lowers it the same, once, on this ledger or a fresh one
