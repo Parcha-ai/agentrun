@@ -7,6 +7,10 @@ import { openRecovery, openJournal, withRecovery, memoryStore } from '@parcha/ag
 import { createHarnessRunner, HarnessRunError, modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { fauxAdapter as scriptedAdapter, memorySessionStore, FAUX_RECORDS } from '@parcha/agentrun-kernel/testing';
 
+/** A refused runner.turn write is written again twice (runner.ts TURN_WRITE_RETRY_MS): a cost that can't be recorded is
+ *  one refused every time. */
+const WRITE_TRIES = 3;
+
 /** Every test fails in 30 s at most: a node a regression leaves waiting fails the run instead of hanging it. */
 const test = (name, fn) => nodeTest(name, { timeout: 30_000 }, fn);
 /** Wait for `ready()`, failing after 5 s: a loop that outlived its test would keep the file running. */
@@ -665,8 +669,8 @@ test("the host sees the requests in flight, so a budget holds each one's worst c
 
 test("modelPortFor with no stop of its own: a paid request whose cost can't be recorded stops the booking, and no later request is admitted", async () => {
   const inner = await memorySessionStore().open('chat:costfail');
-  let failTurn = true;
-  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn = false; throw new Error('disk full'); } await inner.append(records); } };
+  let failTurn = WRITE_TRIES;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn -= 1; throw new Error('disk full'); } await inner.append(records); } };
   const booking = await modelPortFor(writer, { key: 'chat:costfail' });
   const ticket = await booking.models.beforeRequest({ model: 'm' });
   await assert.rejects(booking.models.afterRequest({ input: 1, output: 1, cacheRead: 0, usd: 0.1 }, ticket), /disk full/);
@@ -676,8 +680,8 @@ test("modelPortFor with no stop of its own: a paid request whose cost can't be r
 
 test("a host's own request whose cost can't be recorded stops the booking while the harness's own are held (a parked turn whose call was allowed): no later request is admitted, the host's own included", async () => {
   const inner = await memorySessionStore().open('chat:hostcostfail');
-  let failTurn = true;
-  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn = false; throw new Error('disk full'); } await inner.append(records); } };
+  let failTurn = WRITE_TRIES;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn -= 1; throw new Error('disk full'); } await inner.append(records); } };
   // The host's stop as a parked turn's allow leaves it (serve's harness-app): the harness's own requests held, the
   // host's own (a request with a host label: the approved call's node) admitted.
   const parked = new Error("the turn ended: a tool call waits for a person's approval");
@@ -692,8 +696,8 @@ test("a turn parked on a call's approval is no stop of the booking: a request of
   const kernel = await import('@parcha/agentrun-kernel');
   const TurnParked = kernel.TurnParked ?? class extends Error {};
   const inner = await memorySessionStore().open('chat:parkedfail');
-  let failTurn = true;
-  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn = false; throw new Error('disk full'); } await inner.append(records); } };
+  let failTurn = WRITE_TRIES;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn -= 1; throw new Error('disk full'); } await inner.append(records); } };
   // The host's stops: a park while a call waits on a person (it ends the turn, not the booking), and the stop it is asked for.
   let parked;
   const stops = [];
@@ -765,8 +769,8 @@ test('a bookCut whose write fails can be called again: the next call books the c
 // A paid step's settle (the run cap's) asks afterRequest again on the same ticket when its first write failed: the second
 // books the request once, as it was admitted, its spend counted once.
 const turnFailsOnce = (inner) => {
-  let failTurn = true;
-  return { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn = false; throw new Error('disk full'); } await inner.append(records); } };
+  let failTurn = WRITE_TRIES;
+  return { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (failTurn && records.some((r) => r.kind === RUNNER_RECORDS.turn)) { failTurn -= 1; throw new Error('disk full'); } await inner.append(records); } };
 };
 
 test("an afterRequest whose write failed, asked again on the same ticket, books the request once and counts its spend once", async () => {
