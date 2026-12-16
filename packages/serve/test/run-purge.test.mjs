@@ -615,7 +615,7 @@ for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
   });
 }
 
-test("a default-account 404 cannot purge a run whose id-only pin names a regional agent disk", async t => {
+for (const named of [false, true]) test(`a default-account 404 cannot purge a run whose id-only ${named ? "launch" : "pin"} names a regional agent disk`, async t => {
   const diskId = "dsk-a9e0d15c00000002", region = "aws-us-east-1";
   const homeKey = "fake-home-account", eastKey = "fake-east-account";
   withEnv(t, { ARCHIL_API_KEY: homeKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey },
@@ -630,20 +630,36 @@ test("a default-account 404 cannot purge a run whose id-only pin names a regiona
     fetch: (url, init) => (new URL(url).host.includes("us-east-1") ? east : home).fetch(url, init),
     makeDisk: options => { accounts.push(options.region); return disk; },
   } });
-  const { run_id: run } = await startRun(api, "notes", "Hi");
+  // The run predates placement. Its launch can name the disk explicitly, or its claim can pin it.
+  if (named) await saveArchilSettings(store, { region, s3Url: "https://s3.east.example" });
+  assert.equal((await api("POST", "/agents", agent("notes"))).status, 201);
+  const start = await api("POST", "/agents/notes/runs", { input: { content: "Hi" }, ...(named ? { archil_disk: { disk_id: diskId } } : {}) });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const run = start.body.run_id;
   await store.runs.update(await store.claim(run, "test", { leaseMs: 60_000 }), { state: "ended" });
+  if (named) assert.deepEqual((await store.runs.launch(run)).body.archil_disk, { disk_id: diskId, kind: "launch" });
+  else await keepRunDisk(store, run, diskId);
+  const before = east.requests.length;
   await saveArchilSettings(store, { region: "gcp-us-central1", s3Url: "https://s3.default.example" });
-  await storeAgentDisk(store, "notes", { diskId, region }, true);
-  await keepRunDisk(store, run, diskId);
+  if (named) {
+    // The launch named a second agent's disk. Backfilling its workspace first must not
+    // let this run remove files there before the run's own agent joins that workspace.
+    assert.equal((await api("POST", "/agents", agent("archive"))).status, 201);
+    await storeAgentDisk(store, "archive", { diskId, region }, true);
+    await store.agents.adoptWorkspace("archive", "east");
+    assert.equal((await api("DELETE", `/runs/${run}`)).status, 503);
+    assert.deepEqual(accounts, []);
+    await store.agents.adoptWorkspace("notes", "east");
+  } else await storeAgentDisk(store, "notes", { diskId, region }, true);
   const refused = await api("DELETE", `/runs/${run}`);
   assert.equal(refused.status, 503, JSON.stringify(refused.body));
-  assert.deepEqual(await store.settings.get(runDiskKey(run)), { diskId });
+  if (!named) assert.deepEqual(await store.settings.get(runDiskKey(run)), { diskId });
   assert.equal((await store.runs.get(run)).purgedAt, null);
   east.disks.delete(diskId);
   assert.equal((await api("DELETE", `/runs/${run}`)).status, 204, "the disk's own account now confirms it is gone");
   assert.deepEqual(accounts, [region, region]);
   assert.deepEqual(home.requests, []);
-  assert.deepEqual(east.requests.map(r => [r.method, r.authorization]), Array(2).fill(["GET", `Bearer ${eastKey}`]));
+  assert.deepEqual(east.requests.slice(before).map(r => [r.method, r.authorization]), Array(2).fill(["GET", `Bearer ${eastKey}`]));
 });
 
 test("a run on its agent's own Archil disk: its folder there is deleted, the disk, the agent's folder and its sibling's folder kept; while Archil refuses, 503 with the run not purged, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {

@@ -30,7 +30,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { type AgentDisk, agentDiskOf, agentDiskRow, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilPlacementEnabled, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
+import { type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilPlacementEnabled, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
@@ -106,8 +106,8 @@ export async function liveRunsOnDisk(runs: Pick<Store["runs"], "list" | "launch"
 }
 
 export interface ArchilRoutesOptions {
-  /** The server's one store: its settings and sealed keys, and its runs (the runs that named a launch disk). */
-  readonly store: Pick<Store, "settings" | "sealedKeys" | "runs">;
+  /** The server's settings and sealed keys, and the runs and agents that used a disk. */
+  readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
   /** Another control plane than the region's, and its fetch, and another maker of a disk's file API than archilDisk:
@@ -321,18 +321,24 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
     const regional = archilRegionsEnabled(env);
     const dir = agentDirName(agentId);
+    // A legacy launch can name an agent disk explicitly, too. A 404 in the default
+    // account says nothing about a disk whose owner row names another region.
+    async function folderRegion(defaultRegion: string): Promise<string> {
+      if (region || !regional) return region ?? defaultRegion;
+      const owner = whose === "agent" ? agentId : whose === "launch" ? (await agentsOnDisk(store, diskId))[0] : undefined;
+      if (owner !== undefined && owner !== agentId && await store.agents.workspace(owner) !== await store.runs.workspace(runId)) {
+        throw new ApiError("unavailable", `The Archil disk ${diskId} belongs to an agent outside this run's workspace.`);
+      }
+      const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
+        : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, defaultRegion, true);
+      return managed?.diskId === diskId ? managed.region : defaultRegion;
+    }
     // With a single account, purge the run and legacy learning in their original order, each with its
     // own account lookup and failure message. A refused cleanup can be retried on the next DELETE.
     async function remove(what: string, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
       const settings = await loadArchilSettings(store, env);
       if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
-      // An older launch or claim may have kept only the id. A 404 in the default account
-      // says nothing about a disk whose owner row names another region.
-      const owner = regional && !region ? (whose === "agent"
-        ? await agentDiskOf(store, agentId, settings.region, true)
-        : await workspaceDiskOf(store, (await store.runs.workspace(runId)) ?? null, settings.region, true)) : undefined;
-      const target = region ?? (owner?.diskId === diskId ? owner.region : settings.region);
-      const account = await accountFor(settings, target, `${what} can't be deleted`);
+      const account = await accountFor(settings, await folderRegion(settings.region), `${what} can't be deleted`);
       const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
       // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
       const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
