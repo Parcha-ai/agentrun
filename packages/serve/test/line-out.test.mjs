@@ -3,6 +3,7 @@
 // queued written as the process exits, a fatal exit's last line included.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -195,14 +196,37 @@ test("stderr has no room while a pipe holds LINE_QUEUE_BYTES of its lines unwrit
   }
 });
 
+/** A collector on loopback that keeps the body of each log record it is sent over OTLP. */
+async function collector(t) {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const sent = JSON.parse(Buffer.concat(chunks).toString());
+      for (const resourceLog of sent.resourceLogs ?? []) for (const scope of resourceLog.scopeLogs) for (const record of scope.logRecords) bodies.push({ body: record.body?.stringValue, severity: record.severityText });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { bodies, endpoint: `http://127.0.0.1:${server.address().port}` };
+}
+
 /** A process whose stderr is a pipe its reader does not read: a finished run's output, 22,000 lines (more than the
  *  kernel's pipe buffer holds), handed to stderr as a runner hands a run's lines on; then SIGTERM, and the runner's close
- *  as runner/main.ts makes it: flushLines within `boundMs`, then process.exit. The reader starts reading once the child
- *  says it is stopping when `resume`, else only once it exited. Returns what the child said and every line read. */
-async function stoppedWithAPipeUnread({ boundMs, resume }) {
+ *  as runner/main.ts makes it: flushLines within `boundMs`, then process.exit. Its log records go to `endpoint` over
+ *  OTLP (one shipped at its start, as a runner's first line is). The reader starts reading once the child says it is
+ *  stopping when `resume`, else only once it exited. Returns what the child said and every line read. */
+async function stoppedWithAPipeUnread({ boundMs, resume, endpoint }) {
   const lineOut = pathToFileURL(join(import.meta.dirname, "../dist/line-out.js")).href;
   const script = `
-    const { errLine, flushLines } = await import(${JSON.stringify(lineOut)});
+    const { errLine, flushLines, shipLine } = await import(${JSON.stringify(lineOut)});
+    shipLine("started", "info");
     for (let n = 0; n < 22000; n++) errLine("line " + String(n).padStart(5, "0") + " " + "x".repeat(84), null);
     process.on("SIGTERM", async () => {
       process.send({ stopping: process.stderr.writableLength });
@@ -212,8 +236,9 @@ async function stoppedWithAPipeUnread({ boundMs, resume }) {
     process.send({ queued: process.stderr.writableLength });
     setInterval(() => {}, 1 << 30);
   `;
-  const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
+  // The child's log records go to `endpoint` alone: none of this shell's OpenTelemetry or Sentry settings.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_") && name !== "AGENTRUN_OTLP_LOGS_ENDPOINT" && name !== "NODE_TEST_CONTEXT"));
+  env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${endpoint}/v1/logs`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe", "ipc"], env });
   child.stderr.pause();
   const closed = new Promise((resolve) => child.stderr.on("close", resolve));
@@ -229,25 +254,37 @@ async function stoppedWithAPipeUnread({ boundMs, resume }) {
   const exit = await new Promise((resolve) => child.on("exit", resolve));
   if (!resume) read();
   await closed;
-  return { exit, said, lines: Buffer.concat(chunks).toString().split("\n").filter(Boolean) };
+  // The run's lines, without the notice serve writes as its logs go on ("[otel] logs are on: ...").
+  return { exit, said, lines: Buffer.concat(chunks).toString().split("\n").filter((line) => line.startsWith("line ")) };
 }
 
-test("a runner stopped with its stderr a pipe its reader paused writes every line it took before it exits, once the reader reads within the close's bound", { timeout: 60_000 }, async () => {
-  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: LINES_FLUSH_MS, resume: true });
+const letGo = (bodies) => bodies.filter(({ body }) => body?.includes("let go"));
+
+test("a runner stopped with its stderr a pipe its reader paused writes every line it took before it exits, once the reader reads within the close's bound", { timeout: 60_000 }, async (t) => {
+  const logs = await collector(t);
+  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: LINES_FLUSH_MS, resume: true, endpoint: logs.endpoint });
   assert.equal(exit, 0);
   // More than the kernel's pipe buffer was held in the stream when it was stopped: what a process.exit would drop.
   assert.ok(said.queued > 64 * 1024 && said.stopping > 64 * 1024, JSON.stringify(said));
   assert.equal(said.flushed, true);
   assert.equal(lines.length, 22000);
   assert.deepEqual([lines[0].slice(0, 10), lines.at(-1).slice(0, 10)], ["line 00000", "line 21999"]);
+  // Nothing was let go, so nothing says so.
+  assert.deepEqual(letGo(logs.bodies), []);
 });
 
-test("a runner stopped with its stderr a pipe no one reads still exits once the close's bound is over, saying its lines were not all written", { timeout: 60_000 }, async () => {
-  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: 300, resume: false });
+test("a runner stopped with its stderr a pipe no one reads still exits once the close's bound is over, and says what it let go in a log record", { timeout: 60_000 }, async (t) => {
+  const logs = await collector(t);
+  const { exit, said, lines } = await stoppedWithAPipeUnread({ boundMs: LINES_FLUSH_MS, resume: false, endpoint: logs.endpoint });
   assert.equal(exit, 0);
   assert.equal(said.flushed, false);
-  // Nothing read it, so what the pipe could not take went with the process.
+  // Nothing read it, so what the pipe could not take went with the process...
   assert.ok(lines.length < 22000, String(lines.length));
+  // ...and the record that says so was sent, though the pipe never had room for a word.
+  const notes = letGo(logs.bodies);
+  assert.equal(notes.length, 1, JSON.stringify(logs.bodies));
+  assert.match(notes[0].body, /^agentrun-serve runner: let go \d+ bytes of stderr unwritten at the close/);
+  assert.equal(notes[0].severity, "WARN");
 });
 
 test("a stream's buffer is waited for until it is empty though it never says drain, until it closes, or false at the bound", async () => {
