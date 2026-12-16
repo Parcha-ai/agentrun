@@ -46,9 +46,15 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       # Docker Hub images through mirror.gcr.io, not docker.io, whose anonymous token fetch fails from the runners'
-      # shared addresses at times (scripts/ci-docker-hub-mirror.sh).
+      # shared addresses at times; as scripts/ci-docker-hub-mirror.sh does, written out here because the checkout above is
+      # the release's commit, which may predate that script.
       - name: Docker Hub images through a mirror
-        run: sh scripts/ci-docker-hub-mirror.sh
+        run: |
+          { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } |
+            jq '.["registry-mirrors"] = (["https://mirror.gcr.io"] + ((.["registry-mirrors"] // []) - ["https://mirror.gcr.io"]))' >"$RUNNER_TEMP/daemon.json"
+          sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info -f '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io' || { echo "the daemon does not list mirror.gcr.io" >&2; exit 1; }
       - name: Build and save it
         run: |
           docker build -q -f packages/serve/docker/Dockerfile -t agentrun-walk:daily .
