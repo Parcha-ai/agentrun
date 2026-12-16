@@ -80,8 +80,8 @@ test("one assessment and one RPC bind the entire ordered group, including identi
   assert.equal(meta.decision_id, c.decision_id);
   assert.equal(meta.batch_id, c.batch_id);
   assert.deepEqual(meta.items.map(i => i.call_id), c.items.map(i => i.call_id));
-  assert.deepEqual(receipts.map(r => [r.call_id, r.sequence, r.batch_id]),
-    c.items.map(i => [i.call_id, 1, c.batch_id]));
+  assert.deepEqual(new Map(receipts.map(r => [r.call_id, [r.sequence, r.batch_id]])),
+    new Map(c.items.map(i => [i.call_id, [1, c.batch_id]])));
   assert.equal(bridge.paid.spentUsd(), 0.02);
   const replay = open({ ...bridge, journal: await restart() });
   assert.equal((await replay()).isError, true);
@@ -130,12 +130,13 @@ test("a wait past expiry retires both portions before the actual SDK call", asyn
 });
 
 test("a missing member remains uncertain and a replay never resends the group", async t => {
-  const { bridge, invoke, sent, receipts } = await setup(t);
+  const { bridge, invoke, sent, receipts, assessed } = await setup(t);
   const observe = bridge.observe;
   bridge.observe = async c => (await observe(c)).slice(0, 1);
   await invoke();
   await invoke();
-  assert.deepEqual(receipts.map(e => e.outcome), ["metered", "uncertain"]);
+  assert.deepEqual(assessed[0].items.map(item => receipts.find(e => e.call_id === item.call_id)?.outcome),
+    ["metered", "uncertain"]);
   assert.equal(sent.length, 1);
 });
 
@@ -146,4 +147,54 @@ test("missing call identity or bridge refuses pinned work, unpinned runs keep le
   assert.equal(sent.length, 0);
   await open(undefined)();
   assert.equal(sent.length, 1);
+});
+
+test("a failed approval releases both holds and the host exposure", async t => {
+  const { invoke, sent, receipts, assessed, bridge } = await setup(t);
+  await invoke(batch, { sending: async () => "denied" });
+  assert.equal(assessed.length, 1);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(receipts.map(r => r.outcome), ["unsent", "unsent"]);
+  assert.equal(await bridge.runner.spentUsd(), 0);
+});
+
+test("the pinned launch owns routing across drain and checks the factory's claim", async t => {
+  const { claimMetering } = await import("../dist/runner/mcp-run.js");
+  const { bridge } = await setup(t);
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const deps = { env: { AGENTRUN_TOOL_ADMISSION_V1: "0" }, mcpTools: async () => bridge };
+  const claim = { runId: key.run_id, epoch: key.claim_epoch };
+  const resolve = claimMetering(deps, undefined, launch).protectedMcp;
+  assert.equal(await resolve(claim), bridge);
+  assert.equal(await resolve({ ...claim, epoch: 4 }), null);
+  assert.equal(await resolve({ ...claim, runId: "other" }), null);
+  assert.equal(await claimMetering({ env: {} }, undefined, launch).protectedMcp(claim), null);
+  assert.equal(await claimMetering(deps, undefined, { ...launch, hostScope: {} }).protectedMcp(claim), null);
+  assert.equal(claimMetering(deps, undefined, {}).protectedMcp, undefined);
+});
+
+test("a mixed or incomplete runner pool cannot advertise a protected plan", async () => {
+  const { toolAdmissionReady, requiredCarriers } = await import("../dist/runner/tool-routes.js");
+  const { runFeatures, runFeatureSwitches } = await import("../dist/start-switches.js");
+  const current = { version: "current", incarnation: "one", refused: null };
+  const capabilities = new Map([["one", new Set(["mcp"])]]);
+  const pinned = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const plan = requiredCarriers(pinned, { tools: ["mcp:fake/*", "mcp:fake/add"] });
+  assert.deepEqual(plan, ["mcp"]);
+  const ready = (...rows) => toolAdmissionReady({ live: async () => rows }, plan, capabilities, "current");
+  assert.equal(await ready(), false);
+  assert.equal(await ready(current), true);
+  assert.equal(await ready(current, { ...current, version: "older", refused: "draining" }), false);
+  assert.equal(await ready(current, { ...current, incarnation: "restarted" }), false);
+  assert.equal(await ready({ ...current, refused: "draining" }), false);
+  const enabled = runFeatureSwitches({ AGENTRUN_TOOL_ADMISSION_V1: "1" });
+  assert.equal(runFeatures(enabled, { tool_admission_v1: await ready(current) }).tool_admission_v1, true);
+  assert.deepEqual(runFeatures(runFeatureSwitches({}), { tool_admission_v1: await ready(current) }), {});
+  assert.deepEqual(requiredCarriers({ ...pinned, mediaProgram: {} }, { tools: ["fal"] }), ["fal"]);
+  assert.deepEqual(requiredCarriers(pinned, { tools: ["web_search", "monid:search/*", "mcp:fake/add"] }), ["web", "monid", "mcp"]);
+  assert.deepEqual(requiredCarriers(pinned, { workflow: true, tools: ["web_fetch"] }), ["web"]);
+  for (const name of ["fal", "browser", "unregistered", "mcp:invalid"]) {
+    assert.throws(() => requiredCarriers(pinned, { tools: [name] }), /unsupported/i);
+  }
+  assert.throws(() => requiredCarriers({ ...pinned, native: {} }, { tools: [] }), /unsupported/i);
 });
