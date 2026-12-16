@@ -486,12 +486,14 @@ __all__ = [
     "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
+    "GetHeldComputerResponseObject2Gpu",
     "GetHeldComputerResponseObject2Image",
     "GetHeldComputerResponseObject2Limits",
     "GetHeldComputerResponseObject2Network1",
     "GetHeldComputerResponseObject2Network2",
     "GetHeldComputerResponseObject2Network3",
     "GetHeldComputerResponseObject2Network4",
+    "GetHeldComputerResponseObject2Size",
     "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
@@ -884,6 +886,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemGpu",
     "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemNetwork1",
@@ -1513,12 +1516,14 @@ __all__ = [
     "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
     "StartHeldComputerResponseObject1WhySizesTypesItem",
     "StartHeldComputerResponseObject2",
+    "StartHeldComputerResponseObject2Gpu",
     "StartHeldComputerResponseObject2Image",
     "StartHeldComputerResponseObject2Limits",
     "StartHeldComputerResponseObject2Network1",
     "StartHeldComputerResponseObject2Network2",
     "StartHeldComputerResponseObject2Network3",
     "StartHeldComputerResponseObject2Network4",
+    "StartHeldComputerResponseObject2Size",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
     "StartLearnedWorkflowReplayResponse",
@@ -4809,6 +4814,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     image: GetHeldComputerResponseObject1Image | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
+    size_text: str | None
     size_file: str | None
     name: str | None
     limits: GetHeldComputerResponseObject1Limits | None
@@ -4891,6 +4897,9 @@ class GetHeldComputerResponseObject1ProcessesItem(TypedDict):
 
 class GetHeldComputerResponseObject2(TypedDict):
     network: GetHeldComputerResponseObject2Network1 | GetHeldComputerResponseObject2Network2 | GetHeldComputerResponseObject2Network3 | GetHeldComputerResponseObject2Network4
+    gpu: GetHeldComputerResponseObject2Gpu | None
+    size: GetHeldComputerResponseObject2Size | None
+    size_text: str | None
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -4922,6 +4931,22 @@ class GetHeldComputerResponseObject2Network3(TypedDict):
 
 class GetHeldComputerResponseObject2Network4(TypedDict):
     mode: Literal["unknown"]
+
+
+class GetHeldComputerResponseObject2Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _GetHeldComputerResponseObject2SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class GetHeldComputerResponseObject2Size(_GetHeldComputerResponseObject2SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class GetHeldComputerResponseObject2Image(TypedDict):
@@ -4983,7 +5008,9 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     ended_by: Literal["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout"] | None
     until: str | None
     image: ListHeldComputersResponseComputersItemImage | None
+    gpu: ListHeldComputersResponseComputersItemGpu | None
     size: ListHeldComputersResponseComputersItemSize | None
+    size_text: str | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
     expires_at: str | None
@@ -5014,6 +5041,11 @@ class ListHeldComputersResponseComputersItemNetwork4(TypedDict):
 class ListHeldComputersResponseComputersItemImage(TypedDict):
     ref: str
     id: str | None
+
+
+class ListHeldComputersResponseComputersItemGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
@@ -5402,6 +5434,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     image: StartHeldComputerResponseObject1Image | None
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
+    size_text: str | None
     size_file: str | None
     name: str | None
     limits: StartHeldComputerResponseObject1Limits | None
@@ -5591,6 +5624,9 @@ class StartHeldComputerResponseObject1TriedItem(_StartHeldComputerResponseObject
 
 class StartHeldComputerResponseObject2(TypedDict):
     network: StartHeldComputerResponseObject2Network1 | StartHeldComputerResponseObject2Network2 | StartHeldComputerResponseObject2Network3 | StartHeldComputerResponseObject2Network4
+    gpu: StartHeldComputerResponseObject2Gpu | None
+    size: StartHeldComputerResponseObject2Size | None
+    size_text: str | None
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -5622,6 +5658,22 @@ class StartHeldComputerResponseObject2Network3(TypedDict):
 
 class StartHeldComputerResponseObject2Network4(TypedDict):
     mode: Literal["unknown"]
+
+
+class StartHeldComputerResponseObject2Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _StartHeldComputerResponseObject2SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject2Size(_StartHeldComputerResponseObject2SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class StartHeldComputerResponseObject2Image(TypedDict):

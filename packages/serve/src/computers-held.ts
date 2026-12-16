@@ -452,6 +452,17 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
   return { via: fit.via, ...(fit.name === undefined ? {} : { name: fit.name }), ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memory_gb: fit.memoryGb }), ...(fit.diskGb === undefined ? {} : { disk_gb: fit.diskGb }) };
 }
 
+/** The hardware of this attempt. Keep structured fields for clients, with one display string
+ *  for starts, reads and lists. A GPU fallback can change the model or count on the same provider. */
+function hardware(gpu: GpuSpec | undefined, size: Json | null) {
+  const cpu = typeof size?.cpus === "number" ? `${size.cpus} CPU` : undefined;
+  const memory = typeof size?.memory_gb === "number" ? `${size.memory_gb} GB` : undefined;
+  const dimensions = [cpu, memory].filter(Boolean).join(" / ");
+  const accelerator = gpu ? `${gpu.count}x ${gpu.type}` : undefined;
+  const text = [accelerator, dimensions].filter(Boolean).join(", ");
+  return { gpu: gpu ?? null, size, size_text: text || (typeof size?.name === "string" ? size.name : null) };
+}
+
 /** Where a held computer's programs read the size it got: its size as the start answered it (sizeJson's, as JSON),
  *  written there once, by the first read that finds it up (sizeFileOnce). Inside a computer its own reads can say less (a Modal
  *  sandbox's nproc counts physical cores, its free a smaller request than its limit; a Daytona sandbox's nproc the
@@ -1134,7 +1145,7 @@ async function walkOf(call: Dispatch, first: string): Promise<Walk> {
 /** Where a walk is after one step: still starting on `provider`; up, its computer the run `run`; or over, with its
  *  refusal. `tried` says what came of each attempt so far. */
 /** `runId`: a starting step's attempt, where it has one to read (its image's id, askedImage). */
-type Step = { state: "starting"; provider: string; tried: Json[]; runId?: string } |{ state: "up"; run: RunRead; provider: string; tried: Json[] } | { state: "over"; refusal: Error };
+type Step = { state: "starting"; provider: string; tried: Json[]; runId: string; hardware: ReturnType<typeof hardware> } | { state: "up"; run: RunRead; provider: string; tried: Json[] } | { state: "over"; refusal: Error };
 
 /** A walk's record (deps.walks, under walkKey): `at`, the attempt that is on, each one before it done for (let go, or
  *  being let go); `stopped`, let go by DELETE, so nothing more is made. A walk has none until it first moves on to a
@@ -1315,7 +1326,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   }
   const age = Date.now() - Date.parse(run.created_at ?? "");
   // Still coming up; or released and its end on its way, read again next step.
-  if (!over && (run.computer?.held?.state === "released" || !(age >= window(provider)))) return { state: "starting", provider, tried, runId: run.run_id };
+  if (!over && (run.computer?.held?.state === "released" || !(age >= window(provider)))) return { state: "starting", provider, tried, runId: run.run_id, hardware: hardware(run.computer?.gpu, sizedOf(run)) };
   if (k + 1 >= walk.plan.length) {
     if (over) return moveOn(call, deps, walk, k + 1, replay, record);
     // Commit the reason before cancelling. As with exhausted fallbacks, a concurrent ready
@@ -1330,7 +1341,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   if (now?.stopped) return endStep(call, deps, walk, replay, "stopped");
   if (now?.ended) return overWords(walk, replay).unavailable(now.ended);
   if (now?.closing) return stepOf(call, deps, first, replay);
-  if (now === undefined || now.at <= k) return { state: "starting", provider, tried, runId: run.run_id };
+  if (now === undefined || now.at <= k) return { state: "starting", provider, tried, runId: run.run_id, hardware: hardware(run.computer?.gpu, sizedOf(run)) };
   return moveOn(call, deps, walk, now.at, replay, now);
 }
 
@@ -1392,7 +1403,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     if (after?.ended) return endStep(call, deps, await walkOf(call, first), replay, "exhausted", after);
     if (after?.closing) return stepOf(call, deps, first, replay);
     if (late(deps, walk)) return endStep(call, deps, await walkOf(call, first), replay, "late", after);
-    return { state: "starting", provider: next, tried: all, runId: attemptId(first, n) };
+    return { state: "starting", provider: next, tried: all, runId: attemptId(first, n), hardware: hardware(attempt.setting.gpu, sizeJson(attempt.got)) };
   }
   // Reserve the exhaustion check against the same record a ready reader removes. If that reader
   // already won, re-read its computer. Otherwise a fresh step decides between up and ended.
@@ -1478,13 +1489,13 @@ const endedOf = async (deps: ComputersDeps, run: RunRead): Promise<Json> => ({ s
  *  null for none), its name, limits, age and GPU-seconds (jobOf), why it was picked, and what was tried. */
 const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, network: await launchNetwork(deps, at.run.run_id), until: untilOf(at.run), image: await imageOf(deps, at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, network: await launchNetwork(deps, at.run.run_id), until: untilOf(at.run), image: await imageOf(deps, at.run), ...hardware(had?.gpu, sizedOf(at.run)), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}), the
  *  image it asked as imageOf says it (askedImage: a spec's id null until the try's claim has it; null for none), and its
  *  name, limits, age and GPU-seconds (jobOf, its first attempt's run's: a computer being made may be paid for), its age
  *  from the start to now, though that attempt failed and ended. */
-const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, network: await launchNetwork(deps, at.runId), image: await askedImage(deps, needs.image, at.runId), ...(await jobOf(deps, first, true)), tried: at.tried });
+const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, network: await launchNetwork(deps, at.runId), image: await askedImage(deps, needs.image, at.runId), ...at.hardware, ...(await jobOf(deps, first, true)), tried: at.tried });
 
 /** An image asked as imageOf answers it: a name, itself; a spec, its FROM ref and the image run `runId`'s claim started
  *  from (image-builds.ts startedImage), never the shared pin, which another account's build or a heal moves: null until
@@ -1631,7 +1642,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const whyOf = (provider: string, gpu?: GpuSpec | null): Json | string => candidates.find((one) => one.provider === provider && (!ask.order || sameGpu(one.needs.gpu, gpu)))?.why ?? "named";
   if (!ask.wait) {
     const made: RunRead = { run_id: first, status: "queued", created_at: new Date(uuidv7Ms(first)).toISOString(), labels, ...(initial.gpu ? { computer: { gpu: initial.gpu } } : {}) };
-    return { status: 202, body: await startingAnswer(deps, made, ask.kind, ask.needs, { state: "starting", provider: plan[0]!, tried: [], runId: first }), headers: { location: `/v2/computers/held/${first}` } };
+    return { status: 202, body: await startingAnswer(deps, made, ask.kind, ask.needs, { state: "starting", provider: plan[0]!, tried: [], runId: first, hardware: hardware(setting.gpu, sizeJson(attempt?.got)) }), headers: { location: `/v2/computers/held/${first}` } };
   }
   return untilDone(call, deps, first, ask.kind, whyOf, false);
 }
@@ -1641,7 +1652,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
  *  GPU-seconds (jobOf); and once it was let go, state "ended", why and its commands' ends (endedOf). */
 const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promise<Json> => ({
   id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null, ended_by: null,
-  until: untilOf(run), image: await imageOf(deps, run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), size_file: await sizeFileOnce(call, deps, run, isUp(run)), ...(await jobOf(deps, run)), run_status: run.status,
+  until: untilOf(run), image: await imageOf(deps, run), ...hardware(run.computer?.gpu, sizedOf(run)), size_file: await sizeFileOnce(call, deps, run, isUp(run)), ...(await jobOf(deps, run)), run_status: run.status,
   ...(isEnded(run) ? await endedOf(deps, run) : {}),
 });
 
@@ -1720,7 +1731,7 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
       if (!run || !heldStart(run) || state === undefined) continue;
       held.push({
-        id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), size: sizedOf(run), ...(await jobOf(deps, run)),
+        id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), ...hardware(run.computer?.gpu, sizedOf(run)), ...(await jobOf(deps, run)),
         ...(isEnded(run) ? { state: "ended", ended_by: await listedEnd(deps, run) } : {}),
       });
     }

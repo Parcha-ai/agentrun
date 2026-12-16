@@ -3178,6 +3178,7 @@ export type GetHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3217,6 +3218,18 @@ export type GetHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
@@ -3298,6 +3311,10 @@ export type ListHeldComputersResponse = {
       ref: string;
       id: string | null;
     } | null;
+    gpu: {
+      type: string;
+      count: number;
+    } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
       name?: string;
@@ -3305,6 +3322,7 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    size_text: string | null;
     name: string | null;
     limits: {
       max_seconds: number;
@@ -3617,6 +3635,7 @@ export type StartHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3726,6 +3745,18 @@ export type StartHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";

@@ -3644,6 +3644,7 @@ export interface operations {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      size_text: string | null;
       size_file: string | null;
       name: string | null;
       limits: {
@@ -3683,6 +3684,18 @@ export interface operations {
       } | {
         mode: "unknown";
       };
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_text: string | null;
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
@@ -6184,6 +6197,10 @@ export interface operations {
           ref: string;
           id: string | null;
         } | null;
+        gpu: {
+          type: string;
+          count: number;
+        } | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
           name?: string;
@@ -6191,6 +6208,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        size_text: string | null;
         name: string | null;
         limits: {
           max_seconds: number;
@@ -8967,6 +8985,7 @@ export interface operations {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      size_text: string | null;
       size_file: string | null;
       name: string | null;
       limits: {
@@ -9076,6 +9095,18 @@ export interface operations {
       } | {
         mode: "unknown";
       };
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_text: string | null;
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";

@@ -1825,6 +1825,29 @@ test("network visibility never reads another workspace's launch even if a lookup
   assert.deepEqual(operator.body.network, policy);
 });
 
+test("a GPU and its size are visible in a read and both lists while starting, held and ended", async () => {
+  const { computerTools } = await import("../dist/mcp-computers.js");
+  const gpu = { type: "T4", count: 1 };
+  const script = { modal: [STARTING] };
+  const routes = fakeRoutes({ kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], script });
+  const body = { kind: "sandbox", provider: "modal", needs: { gpu, cpus: 2, memory_gb: 4 }, wait: false };
+  const { id } = (await routes.route("startHeldComputer", { body })).body;
+  const read = async () => (await routes.route("getHeldComputer", { id })).body;
+  const verify = async (state) => {
+    const { computers } = (await routes.route("listHeldComputers")).body;
+    const tool = computerTools().find((one) => one.name === "computers_list");
+    const list = await tool.run({}, { call: (request) => request.path === "/computers/held" ? answer(200, { computers }) : routes.call(request) });
+    for (const row of [computers[0], list.structuredContent.computers[0], await read()]) {
+      assert.deepEqual([row.id, row.state, row.gpu, row.size_text], [id, state, gpu, "1x T4, 2 CPU / 4 GB"]);
+    }
+  };
+  await verify("starting");
+  script.modal = [UP];
+  await verify("waiting");
+  script.modal = [{ status: "cancelled", computer: { held: { state: "released", why: "release" } } }];
+  await verify("ended");
+});
+
 test("ordered GPU choices survive a retry on the same provider, and order belongs to the key", async () => {
   const order = [{ type: "H100", count: 8 }, { type: "H100", count: 1 }];
   const script = { modal: [FAILED] };
@@ -1836,6 +1859,9 @@ test("ordered GPU choices survive a retry on the same provider, and order belong
   await assert.rejects(routes.route("startHeldComputer", { key, body: { ...body, needs: { gpu: order.toReversed() } } }), { code: "idempotency_mismatch" });
   const next = await routes.route("startHeldComputer", { key, body });
   assert.equal(next.status, 202);
+  assert.deepEqual([first.body.gpu, next.body.gpu], order);
+  assert.match(first.body.size_text, /^8x H100/);
+  assert.match(next.body.size_text, /^1x H100/);
   assert.deepEqual(routes.bodies.map((b) => b.definition.computer.gpu), order);
   script.modal = [UP];
   const done = await routes.route("startHeldComputer", { key, body });

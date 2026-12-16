@@ -319,7 +319,7 @@ const ago = (ms) => new Date(Date.now() - ms).toISOString();
 /** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
 /** A start on its way as computers_list says it: its job's fields too (no limits asked, no GPU-seconds yet), and its age
  *  from its first attempt's create, `ago` ms back (to the second, give or take the test's own time). */
-const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu_seconds: 0 });
+const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu: null, size: null, size_text: null, gpu_seconds: 0 });
 /** `computers` with each age_s within a second of what `want` says, read as it. */
 const aged = (computers, want) => computers.map((one, i) => (typeof one.age_s === "number" && typeof want[i]?.age_s === "number" && one.age_s >= want[i].age_s && one.age_s <= want[i].age_s + 1 ? { ...one, age_s: want[i].age_s } : one));
 const listOver = (runs) => scripted((request) => {
