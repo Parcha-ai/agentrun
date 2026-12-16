@@ -7,6 +7,7 @@ import { genAiTracing, type GenAiTracing, type RunTrace } from "../../otel/trace
 import { type StepMarks, stepMarks, stepNow } from "../../step-marks.js";
 import type { PreIntentCall } from "../adapters/pi.js";
 import type { Claim, LoopEnd } from "../loop-contract.js";
+import { traceFailure } from "../loop-trace.js";
 
 interface TraceSpec {
   readonly adapter: AgentAdapter;
@@ -114,7 +115,7 @@ export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefi
   async function traced(claim: Claim): Promise<LoopEnd> {
     try {
       const end = await live.run(claim);
-      await trace?.end(end.state === "failed" ? end.error.code : undefined);
+      await trace?.end(traceFailure(end));
       return end;
     } catch (error) {
       await trace?.end("run-error");

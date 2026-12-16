@@ -5,6 +5,7 @@
 // end), never how a span reads it. Off (no OTLP endpoint), the tracing is none and nothing here makes a span or loads a
 // module of OpenTelemetry.
 import type { Ended, ModelPort, ModelRequest, ModelTicket, ModelUsage } from "@parcha/agentrun-kernel";
+import { contentFiltered, MODERATED } from "../content-filter.js";
 import { requestModel, type RequestNaming } from "../otel/genai.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
 import type { LoopEnd } from "./loop-contract.js";
@@ -22,6 +23,14 @@ export async function claimTrace(options: LoopTracing, startedAt: number): Promi
   return tracing?.open({ startedAt });
 }
 
+/** The code a claim's trace ends with for its end: none unless it failed, `moderated` (the run's served error code,
+ *  run-failure.ts) where the provider's content filter stopped its answer, which is the user's content and not a fault of
+ *  the run, else the failure's own code. An alert on failing runs tells the two apart by the span's error.type. */
+export function traceFailure(end: LoopEnd): string | undefined {
+  if (end.state !== "failed") return undefined;
+  return contentFiltered(end.error.message) ? MODERATED : end.error.code;
+}
+
 /** The claim's end (`ending`), its trace (`trace()`, read once the claim settles) ended with it as the adapter loop's
  *  is: a failed end with its code, a throw as `run-error`, any other end with no error. Every span still open ends there
  *  (an unfinished request or call, interrupted), and the trace's end never throws. */
@@ -33,7 +42,7 @@ export async function endingTrace(trace: () => RunTrace | undefined, ending: Pro
     await trace()?.end("run-error");
     throw error;
   }
-  await trace()?.end(end.state === "failed" ? end.error.code : undefined);
+  await trace()?.end(traceFailure(end));
   return end;
 }
 
