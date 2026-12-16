@@ -13,7 +13,11 @@ import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { pageGuardFrom, webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
-import { paidRequest } from "./paid-calls.js";
+import { paidRequest, webSlot } from "./paid-calls.js";
+import { PaidRefused, type Pay } from "@parcha/agentrun-web";
+import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
+import { held } from "./runner/held.js";
+import { digest, dispatchTool, observation, type Direct } from "./direct-tools.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
@@ -226,6 +230,49 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
+const directWeb = new WeakMap<NodeJS.ProcessEnv, Exclude<Direct, undefined>>();
+export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
+  if (tools !== undefined) directWeb.set(env, tools);
+}
+
+function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
+  return async (fee, send, request) => {
+    const tools = directWeb.get(env);
+    if (tools === undefined) return paidRequest(fee, send);
+    if (!tools || !request || (proxy && fee.by === "firecrawl") ||
+        (fee.by === "jev" && handedKeyOf(env, JEV_KEY_ENV) === undefined)) {
+      throw new PaidRefused("Web admission unavailable for this route.");
+    }
+    const { call, ordinal, paid } = webSlot();
+    const call_id = "web-" + digest([call, ordinal]);
+    const signal = request.signal ?? new AbortController().signal;
+    const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
+      input_digest: digest([request.path, request.body]) };
+    const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
+    try {
+      return await dispatchTool(tools, paid, signal, action,
+        async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
+        async (c, booking) => {
+          if (signal.aborted || c.provider_micros !== provider_micros || c.input_digest !== digest([request.path, request.body])) {
+            await booking.release();
+            await tools.journal.record({ ...observation(c, "unsent"), reason: "request_changed", billable: false });
+            return { kind: "unsent" as const, why: "Web request changed before dispatch." };
+          }
+          const sent = await send(fee.usd);
+          const billed = "billed" in sent && sent.billed;
+          const actual = Math.round(settledUsd(sent, fee.usd) * 1e6);
+          if (billed) await booking.settle(call_id, actual);
+          else await booking.release();
+          await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),
+            actual_provider_micros: actual, billable: billed });
+          return settledCharge(sent, fee.usd);
+        }, async () => { throw new PaidRefused("Web call already dispatched."); });
+    } catch (error) {
+      if (error instanceof PaidRefused) throw error;
+      throw new PaidRefused("Web call could not be confirmed. Do not retry this request.");
+    }
+  };
+}
 /** One Robots for each run's environment, as its Web: web_fetch and web_save count a host's first pages together and
  *  share its robots.txt. */
 const robotsKept = new WeakMap<NodeJS.ProcessEnv, Robots>();
@@ -280,7 +327,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
-    pay: paidRequest,
+    pay: webPay(env, firecrawlProxy !== undefined),
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
@@ -295,6 +342,14 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     admit: async (host, url) => (await robots.check(url, await fetchOptions(env, FAUX_ENV))) ?? budget(host),
     ...webHoldOptions(env, serverLog),
   });
+  // A separate run process cannot mint a quote. Its runner rebuilds the
+  // provider request from the launch and the web tool's arguments.
+  const seam = directWeb.get(env) === false && held();
+  if (seam) {
+    web.search = (input, options) => seam.webSearch(input, { n: options?.n, signal: options?.signal });
+    web.fetch = (url, options) => seam.webFetch(url, { ...(options?.find !== undefined
+      ? { find: options.find, fallback: options.fallback } : { part: options?.part }), signal: options?.signal });
+  }
   webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));
   return web;

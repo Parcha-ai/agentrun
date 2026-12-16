@@ -283,7 +283,10 @@ export const settledCharge = (sent: Sent, heldUsd: number): Charge =>
  *  the cap did with it (Charge); or a throw of PaidRefused when the cap does not admit it, and then nothing is sent.
  *  `send` is told what the cap held: `fee.usd`, or, for a fee with a `least`, less (what the cap had left); it sends no
  *  more than that buys, and its charge is never above it. A send that throws throws, its hold standing. */
-export type Pay = (fee: Fee, send: (heldUsd: number) => Promise<Sent>) => Promise<Charge>;
+/** Optional request identity for hosts that bind payment to the exact provider input.
+ * Do not persist the body in a fee or receipt. */
+export type Pay = (fee: Fee, send: (heldUsd: number) => Promise<Sent>,
+  request?: { path: string; body: unknown; signal?: AbortSignal }) => Promise<Charge>;
 /** No cap: the request is sent as it is, held at its price; one with no price here (Fee.unpriced) too, at $0, and
  *  charged as its send says (unpricedCost). */
 export const unmetered: Pay = async (fee, send) => settledCharge(await send(fee.usd), fee.usd);

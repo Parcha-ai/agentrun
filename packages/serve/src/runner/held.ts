@@ -5,6 +5,7 @@
 //
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
+import type { Web } from "@parcha/agentrun-web";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
@@ -126,6 +127,9 @@ export interface Held {
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
+  webSearch: Web["search"];
+  webFetch: Web["fetch"];
+  monidReceipts(): Promise<void>;
   /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
    *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
    *  run's one ledger, which the call carries. Only an endpoint of the pin the runner reads from the claim's revision is

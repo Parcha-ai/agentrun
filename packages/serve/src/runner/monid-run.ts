@@ -23,11 +23,13 @@
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
+import type { Direct } from "../direct-tools.js";
+import { directMonid, receipts } from "./monid-direct.js";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidReceipt, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
-import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
+import { bookedIn, GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
@@ -35,6 +37,30 @@ import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
 import { permissionKeys } from "../tool-gate.js";
+
+async function claimedClient(env: NodeJS.ProcessEnv, fake?: MonidFake) {
+  if (fake === "unavailable") return monidClient({ key: "", fetch: UNREACHABLE });
+  const faux = await fauxFetch(env, FAUX_MONID_ENV);
+  return monidClient({ key: env[MONID_KEY_ENV] ?? "", ...(faux ? { fetch: faux } : {}) });
+}
+
+/** A protected claim may inherit an accepted call even though that tool never replays.
+ * Only the runner reads saved IDs. The child supplies its original booking ledger. */
+export async function readMonidReceipts(env: NodeJS.ProcessEnv, sealKey: Buffer | undefined, direct: Direct,
+  paid = paidLedger(), fake?: MonidFake) {
+  if (direct === undefined || !paid) return;
+  const seam = !sealKey && held();
+  if (seam) return bookedIn({ call: "monid-reconciliation", paid }, () => seam.monidReceipts());
+  if (!direct) return;
+  const pending = await direct.journal.accepted(direct.key);
+  if (!pending.length) return;
+  const signal = AbortSignal.timeout(5000);
+  const { replay } = receipts(direct, paid, await claimedClient(env, fake), signal);
+  for (const c of pending) {
+    if (signal.aborted) break;
+    if ("call_id" in c && c.carrier === "monid" && c.provider === "monid" && c.route === "direct") await replay(c);
+  }
+}
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
@@ -85,8 +111,8 @@ export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly 
  *  `capped`, whether the run has a spend cap now (its launch's, read at each call). `fake`: a template eval case's monid
  *  fake (AdapterSpecDeps.evalFakes), `unavailable`: each call goes as it does with monid unreachable, its price read
  *  first and failing, so it is never sent, and nothing is held or booked. */
-export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): ClaimMonid | undefined {
-  const call = monidCaller(pin, env, runId, capped, fake);
+export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, direct?: Direct): ClaimMonid | undefined {
+  const call = monidCaller(pin, env, runId, capped, fake, direct);
   return call && monidTools(pin, work, call);
 }
 
@@ -102,9 +128,9 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 /** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
  *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
  *  monidForClaim files it. With a seal key (a runner, a test's in-process runner) or no runner seam, monidForClaim. */
-export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
+export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake; readonly direct?: Direct }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
-  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
+  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake, options.direct);
   return monidTools(pin, work, async (name, input, context) => {
     const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
     if ("json" in given) return JSON.parse(given.json) as MonidAnswer;
@@ -179,13 +205,9 @@ export function monidSchemaOf(pin: MonidPinBody | undefined, name: string): unkn
 
 /** The calls of `pin`'s endpoints on the claim's environment `env` (its key, and the tests' fake under faux), each a paid
  *  step on the run's one ledger (above); undefined when the pin holds none. A name `pin` does not hold is refused unsent. */
-export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): MonidCall | undefined {
+export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, direct?: Direct): MonidCall | undefined {
   if (!pin || !Object.keys(pin).length) return undefined;
-  const clientOf = async () => {
-    if (fake === "unavailable") return monidClient({ key: "", fetch: UNREACHABLE });
-    const faux = await fauxFetch(env, FAUX_MONID_ENV);
-    return monidClient({ key: env[MONID_KEY_ENV] ?? "", ...(faux ? { fetch: faux } : {}) });
-  };
+  const clientOf = () => claimedClient(env, fake);
   /** Logs a charge monid made for `name`'s call above the `heldUsd` it was held at: maxCost checks only monid's estimate,
    *  so such a charge is booked as charged (by its paid step), and the run's cap decides whether the run goes on
    *  (adapter-loop.ts paidUnder: it stops once its charges pass the cap). */
@@ -284,6 +306,12 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     if (fake === "unavailable") {
       const now = await priceNow(name, at, signal);
       return "answer" in now ? now.answer : uncharged({ error: `${name} was not sent: monid can't be reached in this eval.` });
+    }
+    if (direct !== undefined) {
+      if (!direct || !callId) return uncharged({ error: "Monid admission unavailable." });
+      return directMonid(direct, ledger, signal, name, callId,
+        { provider: at.provider, endpoint: "/" + at.endpoint, input }, await clientOf(), pinned.usd,
+        () => priceNow(name, at, signal), going, context.unsent);
     }
     // A fixed price is held at its pin, the cap asked before monid is: the pin bounds what the call may be sent at. Its
     // price is read again once the cap lets it go (fixedSend) and the call sent at monid's price now, never above the

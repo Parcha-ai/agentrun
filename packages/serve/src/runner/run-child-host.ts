@@ -26,7 +26,8 @@ import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
-import { monidCaller, type MonidCall } from "./monid-run.js";
+import { directFor } from "../direct-tools.js";
+import { readMonidReceipts, monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
@@ -53,7 +54,7 @@ import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./r
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { type PaidBooking, withinCarried } from "../paid-calls.js";
+import { type PaidBooking, withinCarried, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
@@ -116,7 +117,9 @@ import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
-import { runnerAdmit } from "../fetch-budget.js";
+import { bindDirectWeb, FAUX_WEB_ENV, fetchOptions, webOf } from "../web-run.js";
+import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
@@ -1095,6 +1098,23 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let monidPin: Promise<MonidPinBody | undefined> | undefined;
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
+  let paidWeb: NodeJS.ProcessEnv | undefined;
+  const webFor = async (tool: "web_search" | "web_fetch", args: unknown) => {
+    if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
+        !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
+    const checked = await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({
+      catalog: tool, args,
+    });
+    if ("refused" in checked || await checked.spend?.()) throw refusedSpend();
+    if (!paidWeb) {
+      const tools = directFor(deps, launch, claim, ledger);
+      if (!tools) throw refusedSpend();
+      paidWeb = withFetchRun(copyEnv(claimed), claim.runId);
+      paidWeb[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
+      bindDirectWeb(paidWeb, tools);
+    }
+    return webOf(paidWeb);
+  };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
     browserWait: async () => waitEndedWriter(store.settings, claim),
@@ -1224,13 +1244,29 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
+    webSearch: async (input, options) => {
+      const ask = dataOnly(input) as typeof input;
+      const web = await webFor("web_search", ask);
+      return cutDeep(await web.search(ask, { ...(typeof options?.n === "number" ? { n: options.n } : {}), ...(options?.signal instanceof AbortSignal ? { signal: options.signal } : {}) }), cut);
+    },
+    webFetch: async (input, options) => {
+      const url = typeof input === "string" ? input : "";
+      const ask = options && typeof options.find === "string"
+        ? { find: options.find, fallback: dataOnly(options.fallback) as typeof options.fallback }
+        : { part: dataOnly(options?.part) as NonNullable<typeof options>["part"] };
+      const web = await webFor("web_fetch", { url, ...ask });
+      return cutDeep(await web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
+        ...(options?.signal instanceof AbortSignal ? { signal: options.signal } : {}) }), cut);
+    },
+    monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, directFor(deps, launch, claim, ledger),
+      undefined, deps.evalFakes?.(run.agentId)?.monid),
     monidCall: async (name, input, context) => {
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid, directFor(deps, launch, claim, ledger)))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an

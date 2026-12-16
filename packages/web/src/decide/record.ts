@@ -82,10 +82,10 @@ const chargedLine = (fee: Fee, cost: Cost | undefined): Fee => {
  *  its answer reports (`costOf`; chargedLine), capped at its hold, or at the hold when it reports none; one refused
  *  unbilled is never billed, its line $0 saying why. The line says what the cap booked once its settle is written; a
  *  settle that failed leaves it at the hold, saying the charge it would have had. */
-export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
+export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost, request?: Parameters<Pay>[2]): Promise<T> => {
   let done: { value: T } | undefined;
   let failed: { error: unknown } | undefined;
-  await fees.pay(pay, fee, async () => {
+  await fees.pay((price, go) => pay(price, go, request), fee, async () => {
     try {
       done = { value: await send() };
     } catch (error) {
@@ -126,7 +126,7 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
   const ms = options.ms ?? DECIDE_MS;
   let requests = 0;
   const pay = options.pay;
-  const counted: DecisionPay = (fee, send, costOf) => (pay ?? ((_, go) => go()))(fee, () => (requests++, send()), costOf);
+  const counted: DecisionPay = (fee, send, costOf, request) => (pay ?? ((_, go) => go()))(fee, () => (requests++, send()), costOf, request);
   const deadline = AbortSignal.timeout(ms);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   let stop!: (reason: unknown) => void;

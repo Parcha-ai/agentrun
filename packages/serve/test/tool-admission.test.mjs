@@ -584,12 +584,16 @@ test("a rejected proof surfaces a terminal error while preserving the outbox", a
   const { options } = await setup(t);
   const { candidate } = await options.journal.begin(call, read);
   await cancelTool(options.journal, candidate);
-  for (const status of [400, 401, 403, 409, 422]) {
+  for (const status of [400, 401, 409, 422, 403]) {
     const host = toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
       async () => new Response(null, { status }));
     await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
+    assert.equal((await options.journal.pending(call)).length, status === 403 ? 0 : 1);
   }
-  assert.equal((await options.journal.pending(call)).length, 1);
+  const history = await options.journal.history(call);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].outcome, "unsent");
+  await assert.rejects(options.journal.ack(history[0]), /denied/);
 });
 
 test("a resolver denial closes the step even after restart", async t => {
@@ -601,4 +605,26 @@ test("a resolver denial closes the step even after restart", async t => {
   await assert.rejects(admitTool(options, call, send), denied);
   await assert.rejects(admitTool({ ...options, journal: await restart() }, call, send), denied);
   assert.deepEqual([requests, sent.length], [1, 0]);
+});
+
+test("a denied provisional retirement never becomes evidence of non-execution", async t => {
+  const { options, file, restart } = await setup(t);
+  const { candidate } = await options.journal.begin(call, read);
+  await cancelTool(options.journal, candidate);
+  const [event] = await options.journal.pending(call);
+  const { raw } = await import("./store-target.mjs");
+  const db = await raw(file);
+  try {
+    // Seed the outbox as a provisional retirement awaiting host confirmation.
+    assert.equal((await db.run("UPDATE tool_outcomes SET acknowledged = -1 WHERE record_id = ?", event.record_id)).changes, 1);
+  } finally {
+    await db.close();
+  }
+  const denied = { status: 403, hook: "toolOutcome" };
+  const host = { toolOutcome: async () => { throw Object.assign(new Error("denied"), denied); } };
+  await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), denied);
+  const journal = await restart();
+  assert.deepEqual(await journal.pending(call), []);
+  assert.deepEqual(await journal.history(call), []);
+  await assert.rejects(journal.ack(event), /denied/);
 });

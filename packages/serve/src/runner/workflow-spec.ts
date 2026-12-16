@@ -10,6 +10,8 @@
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
+import { bindDirectWeb } from "../web-run.js";
+import { directFor, type DirectDeps } from "../direct-tools.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -169,7 +171,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 }
 
 /** What the claim-time builder reads and wires. */
-export interface WorkflowSpecDeps {
+export interface WorkflowSpecDeps extends DirectDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
@@ -470,6 +472,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // The run's own keys with its plane, as an agentic run's tool host gets them: the call nodes' effects and the model
     // nodes' tools run on these.
     const callEnv = callEnvOf(claimedEnv, claimed);
+    const direct = directFor(deps, read.launch, claim);
+    bindDirectWeb(callEnv, direct);
     const installed: Extension[] = [];
     const nodeHost: ToolHost = {
       where: { root: claimed.workRoot, work: claimed.workRoot, ref: { id: claim.runId } },
@@ -549,7 +553,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
             paid: () => paidTools,
-            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
+            holdOf: (tool, input) => direct !== undefined && (tool === "web_search" || tool === "web_fetch")
+              ? NO_HOLD(tool) : callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
             flush: () => deps.store.flush(),
             ...(claimed.raises ? { raises: claimed.raises } : {}),

@@ -22,11 +22,13 @@ export interface ToolHost {
   toolOutcome(event: Receipt, signal: AbortSignal): Promise<{ call_id: string; sequence: number }>;
 }
 
-interface Admission {
+export interface Admission {
   journal: ToolAdmissions;
   read: ReadTurnLimits;
   runner: RunnerLedger;
   paid: PaidBooking;
+  /** Trusted final inspection outside the transaction, before the one-use claim rechecks the cut. */
+  beforeClaim?: (candidate: Candidate) => Promise<void>;
   host: ToolHost;
   /** The trusted sender fences host room at the claim. No remote reads under the store lock. */
   roomRevision: () => number;
@@ -109,7 +111,7 @@ function retry(reason: string, proof: Receipt) {
   return { decision: "retry", reason, dispatch_state: "unsent", record_id: proof.record_id } as const;
 }
 
-type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>) => Promise<T>;
+type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>, decision: ToolDecision) => Promise<T>;
 
 // Only a live original can still consume an allow. This hint prevents a
 // concurrent duplicate from retiring it. The database alone grants dispatch.
@@ -152,7 +154,10 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (!owner) return await recover(decision);
 
     const booking = await bookToolDecision(options.runner, options.paid, c, decision);
-    const claim = await journal.claim(c, read, () => options.roomRevision()).catch(async (error) => {
+    const claim = await (async () => {
+      await options.beforeClaim?.(structuredClone(c));
+      return journal.claim(c, read, () => options.roomRevision());
+    })().catch(async (error) => {
       await booking.release();
       throw error;
     });
@@ -164,7 +169,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
       return { decision: { ...decision, dispatch_state: claim.state, replayed: true } };
     }
     try {
-      return { decision, result: await send(c, booking) };
+      return { decision, result: await send(c, booking, decision) };
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
       for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
@@ -193,10 +198,13 @@ export function cancelTool(journal: ToolAdmissions, request: Candidate) {
   return journal.cancelAssessment(request);
 }
 
-// A failed delivery stays pending. The host deduplicates the call and its original sequence.
+// A 403 ends delivery for the call. Other failures retain their original sequence for host deduplication.
 export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal) {
   for (const event of await journal.pending(key)) {
-    const ack = await host.toolOutcome(event, signal);
+    const ack = await host.toolOutcome(event, signal).catch(async error => {
+      if (error?.status === 403 && error.hook === "toolOutcome") await journal.denyOutcome(event);
+      throw error;
+    });
     if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
     await journal.ack(event);
   }

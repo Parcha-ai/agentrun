@@ -40,7 +40,9 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
       // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
       let answer: Response | undefined;
       let tooLittle: string | undefined;
-      await paidSend(pay, fee, signal, async (heldUsd): Promise<Sent> => {
+      const snapshot = JSON.stringify(body);
+      const bound: Pay = (price, go) => pay(price, go, { path, body: snapshot, ...(signal ? { signal } : {}) });
+      await paidSend(bound, fee, signal, async (heldUsd): Promise<Sent> => {
         // What was sent and its fee: the body as asked, or, when the cap held less than its fee (Fee.least), the body
         // fitted to that hold (fitOf), whose fee is never above it.
         let sent: { body: unknown; fee: Fee } = { body, fee };
@@ -56,7 +58,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         const response = await send(`${root}${path}`, {
           method: "POST",
           headers: { ...headers, "content-type": "application/json" },
-          body: JSON.stringify(sent.body),
+          body: sent.body === body ? snapshot : JSON.stringify(sent.body),
           // It carries the key: a redirect is an error, never followed to an address the key was not meant for.
           redirect: "error",
           signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),

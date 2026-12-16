@@ -1,0 +1,78 @@
+// Trusted singleton providers. The durable action ID identifies the logical
+// operation across claims. Only the terms change between quote generations.
+import { createHash } from "node:crypto";
+import { canonical } from "./store/agent-body.js";
+import type { RunLaunch } from "./run-launch.js";
+import type { Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
+import type { Claim } from "./store/store.js";
+import type { PaidBooking, bookToolDecision } from "./paid-calls.js";
+import { type Admission, admitTool, deliverToolOutcomes } from "./tool-admission.js";
+
+export type DirectTools = Omit<Admission, "signal" | "paid"> & {
+  key: ToolKey & { claim_epoch: number };
+  quoteUntil(): string;
+  stop(decision: ToolDecision): Promise<void>;
+};
+type Owner = Pick<Claim, "runId" | "epoch" | "runner">;
+export type DirectDeps = { directTools?: (claim: Owner, runner?: Admission["runner"]) => DirectTools };
+export type Direct = DirectTools | false | undefined;
+
+export function directFor(deps: DirectDeps, launch: RunLaunch | undefined, claim: Partial<Owner> & { runId: string }, runner?: Admission["runner"]): Direct {
+  if (!launch?.features?.tool_admission_v1) return undefined;
+  if (!claim.runner || claim.epoch === undefined) return false;
+  const tools = deps.directTools?.({ runId: claim.runId, runner: claim.runner, epoch: claim.epoch }, runner);
+  if (!tools || (runner && tools.runner !== runner) || tools.key.run_id !== claim.runId ||
+      tools.key.claim_epoch !== claim.epoch || !launch.hostScope ||
+      canonical(tools.key.host_scope) !== canonical(launch.hostScope)) return false;
+  return tools;
+}
+
+export const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+export type Booking = Awaited<ReturnType<typeof bookToolDecision>>;
+export type Singleton = Candidate & ToolItem;
+export function observation(c: Singleton, outcome: Observation["outcome"], provider_request_id?: string): Observation {
+  const { host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id } = c;
+  return { host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
+    record_id: digest([decision_id, outcome, provider_request_id ?? null]), outcome,
+    ...(provider_request_id ? { provider_request_id } : {}) };
+}
+
+type Terms = Pick<ToolItem, "provider_micros" | "estimated" | "quote_basis">;
+type Action = Pick<ToolItem, "operation" | "provider" | "carrier" | "call_id" | "input_digest">;
+
+export async function dispatchTool<T>(tools: DirectTools, paid: PaidBooking, signal: AbortSignal, action: Action,
+  quote: () => Promise<Terms>, send: (candidate: Singleton, booking: Booking) => Promise<T>,
+  replay: (candidate: Singleton) => Promise<T>, replace?: string): Promise<T> {
+  const { key, journal, host } = tools;
+  const deliver = () => deliverToolOutcomes(journal, host, key, signal);
+  await deliver();
+  const prior = await journal.lookup({ ...key, call_id: action.call_id });
+  const saved = prior?.candidate;
+  if (saved && (!("call_id" in saved) || saved.input_digest !== action.input_digest || saved.operation !== action.operation ||
+      saved.carrier !== action.carrier || saved.provider !== action.provider || saved.route !== "direct")) throw new Error("call_conflict");
+  if (replace && saved?.decision_id !== replace) throw new DirectRefusal("superseded");
+  if (saved && prior && prior.state !== "ready" && prior.state !== "unsent") return replay(saved);
+  // Only request fresh terms after positive evidence. An unanswered assessment
+  // must instead reuse its entire saved request, including the quote expiry.
+  if (!replace && prior?.state === "unsent" && (prior.decision || prior.retired)) replace = saved!.decision_id;
+  const request = saved && !replace ? { ...saved, claim_epoch: key.claim_epoch } : await (async () => {
+    const terms = { ...action, ...await quote(), route: "direct", valid_until: tools.quoteUntil() };
+    return { ...key, ...terms, quote_id: digest([key, terms, replace ?? null]) };
+  })();
+  const answer = await admitTool({ ...tools, paid, signal }, request, async (c, booking, decision) => {
+    if (!("call_id" in c) || c.quote_id !== request.quote_id || c.input_digest !== action.input_digest ||
+        c.route !== "direct" || decision.decision_id !== c.decision_id) {
+      await booking.release();
+      throw new Error("tool binding changed");
+    }
+    return send(c, booking);
+  }, replace);
+  await deliver();
+  if ("result" in answer) return answer.result!;
+  const d = answer.decision;
+  if (d.decision === "pause_balance" || d.decision === "pause_budget") await tools.stop(d);
+  if (d.decision === "allow" && saved) return replay(saved);
+  throw new DirectRefusal(d.decision === "allow" ? "already claimed" : d.decision);
+}
+
+export class DirectRefusal extends Error {}

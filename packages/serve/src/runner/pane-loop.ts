@@ -71,6 +71,8 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import { bindDirectWeb } from "../web-run.js";
+import { directFor } from "../direct-tools.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -610,6 +612,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // server's git and GitHub on the agent's behalf. modelEnv's own properties are copied whole (a key read later is
             // a getter), and modelEnv itself stays the model's alone.
             const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
+            bindDirectWeb(webEnv, directFor(host, launch, claim));
             Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
             // Each web call and each call of an agent's server asked of the run's one gate first, as a headless run's is
             // (adapter-run-spec.ts adapterRunGate): the tool settings read at each call (a deny saved since stops it; an MCP

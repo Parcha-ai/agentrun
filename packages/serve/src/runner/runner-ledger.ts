@@ -38,7 +38,7 @@ export const reportDigest = (observed: string, usd: number) => digest(JSON.strin
 type Mismatch = { intended: string; observed: string; usd: number; report?: string };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD) and, once committed, the report's amount (`reported`). */
-type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
+type Pending = { admittedUsd?: number; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; reported?: number };
 type Open = { readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number } };
 type Row = { readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
@@ -230,7 +230,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const ceiling = given?.ceilingUsd;
     const receipt = usd === null ? (ceiling === undefined ? given : undefined) : typeof usd === "number" && Number.isFinite(usd) && usd > 0 && ceiling === usd ? given : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { usd: charge, step: digest(id), ...(step.admittedUsd !== undefined ? { admittedUsd: step.admittedUsd } : {}), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -286,7 +286,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const next = { ...at, awaiting, settled: at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
+              const next = { ...at, awaiting, settled: held.admittedUsd !== undefined ? at.settled : at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
               writing = persist(next).then(() => { row = next; });
               await writing;
               if (live) return (usd = amount);
