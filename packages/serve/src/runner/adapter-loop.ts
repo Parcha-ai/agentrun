@@ -76,7 +76,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
 import { createReleaseWindow } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
@@ -455,6 +455,10 @@ export type AdapterRun = PiRun & {
   /** LoopDeps.claimLost: the spec's holds leave the run's computer for this runner's next claim of the run when it says
    *  the claim was lost (spec-holds.ts). Absent where no loop gave one: a lost claim's computer goes as before. */
   readonly claimLost?: () => boolean;
+  /** LoopDeps.journal for this claim, behind the runner's fence: a journal write of the spec's own outside pi's session
+   *  (an Archil call's count) that the store fences loses the claim, as a commit of pi's does. Absent where no loop gave
+   *  one (a spec built alone): the spec's own deps.journal. */
+  readonly journal?: () => Journal;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -1561,7 +1565,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), journal: () => deps.journal(claim), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.

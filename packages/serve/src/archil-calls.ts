@@ -68,8 +68,9 @@ export function archilCallMeter({ record, runId, log }: { record: ArchilCallWrit
     try {
       await record(entry);
     } catch (error) {
+      // Said once per count: retrying at drain, then unbooked only if that write fails too.
       if (!retry) missed.push(entry);
-      say("archil_call_unbooked", entry.data.op, error);
+      say(retry ? "archil_call_unbooked" : "archil_call_retrying", entry.data.op, error);
     }
   };
   const sending = new Set<Promise<void>>();

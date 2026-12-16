@@ -159,7 +159,8 @@ test("draining retries a lost journal acknowledgement without counting or sendin
   await run.counted(1);
   assert.equal(run.entries.length, 2);
   assert.equal(execsSent(run.disk), 1);
-  assert.ok(run.logged.some((l) => l.includes("archil_call_unbooked")));
+  assert.equal(run.logged.filter((l) => l.includes("archil_call_retrying")).length, 1);
+  assert.equal(run.logged.filter((l) => l.includes("archil_call_unbooked")).length, 0, "the retry saved it");
 });
 
 test("opening and sweeping the workspace add no calls", async () => {
@@ -268,6 +269,7 @@ test("a failed Archil count write costs only that count and retries once at drai
   assert.equal(refs.length, 3);
   assert.notEqual(refs[0], refs[1]);
   assert.equal(refs[2], refs[0]);
-  assert.ok(logged.some((line) => line.includes("archil_call_unbooked")));
+  assert.equal(logged.filter((line) => line.includes("archil_call_retrying")).length, 1);
+  assert.equal(logged.filter((line) => line.includes("archil_call_unbooked")).length, 1, "a count lost for good is said once");
   assert.deepEqual(calls.map((line) => line.quantity), [1]);
 });
