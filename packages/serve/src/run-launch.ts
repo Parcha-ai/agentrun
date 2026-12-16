@@ -19,7 +19,8 @@ import type { ToolQuota } from "./tool-quotas.js";
 import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
-import { EXTERNAL_NAME, ID, isObject, type Json } from "./validate.js";
+import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
@@ -43,24 +44,7 @@ export function mediaLaunch(value: unknown): MediaLaunch | undefined {
   return { version: 1, language: value.language, code: value.code };
 }
 
-/** A trusted host's immutable reference for this run, independent of its agent or revision. */
-export type HostScope = {
-  readonly source: string;
-  readonly kind: string;
-  readonly id: string;
-  readonly version: string;
-};
-
-/** Lengths count Unicode characters, as the OpenAPI maxLength does, not UTF-16 code units. */
-export function hostScopeOf(value: unknown): HostScope | undefined {
-  if (!isObject(value) || Object.keys(value).length !== 4) return undefined;
-  const { source, kind, id, version } = value;
-  if (typeof source !== "string" || !EXTERNAL_NAME.test(source) ||
-      typeof kind !== "string" || !EXTERNAL_NAME.test(kind) ||
-      typeof id !== "string" || !id.length || [...id].length > 255 ||
-      typeof version !== "string" || !version.length || [...version].length > 128) return undefined;
-  return { source, kind, id, version };
-}
+export { hostScopeOf, type HostScope } from "./host-scope.js";
 
 export type RunFeatures = Readonly<Partial<Record<"tool_admission_v1" | "live_usage_v1" | "turn_budget_v1", true>>>;
 
@@ -73,6 +57,7 @@ export interface RunLaunch {
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly hostScope?: HostScope;
+  readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
@@ -324,6 +309,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
@@ -433,6 +419,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   return {
     input: stored.input,
     ...(hostScope ? { hostScope } : {}),
+    ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
