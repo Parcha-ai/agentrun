@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { bookedIn } from "../dist/paid-calls.js";
-import { toolLedger } from "./support.mjs";
+import { toolLedger, withEnv } from "./support.mjs";
 import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
-import { paneFetch } from "../dist/runner/pane-web.js";
+import { paneFetch, paneSearch } from "../dist/runner/pane-web.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { TOOL_VALUE } from "../dist/result.js";
 import { TOOLS } from "../dist/tools.js";
@@ -71,7 +71,7 @@ test("web result moderation defaults to shadow, validates its own setting and re
   }
 });
 
-async function search(mode, check, rank = false, redact) {
+async function searchEnv(mode, check, rank = false, redact) {
   const env = await claimed("off", check, "0.99", mode, redact);
   Object.assign(env, {
     [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }),
@@ -79,6 +79,11 @@ async function search(mode, check, rank = false, redact) {
     PARALLEL_API_KEY: PARALLEL_KEY,
     AGENTRUN_WEB_JEV_OFF: rank ? "0" : "1",
   });
+  return env;
+}
+
+async function search(mode, check, rank = false, redact) {
+  const env = await searchEnv(mode, check, rank, redact);
   return bookedIn({ call: "search", paid: await toolLedger() }, () =>
     webSearchTool(env).execute({ objective: "Notes", queries: ["Sample"], n: 3 }, {}, {}));
 }
@@ -137,6 +142,40 @@ test("web_search cuts run-held values before sending the selected text to the ho
   assert.doesNotMatch(calls[0].result_text, /Sample/);
   assert.match(calls[0].result_text, /\[redacted\]/);
 });
+
+test("web_search refuses the whole set on a later window and logs one verdict for the fitted answer", async t => {
+  withEnv(t, { AGENTRUN_TEST_FAUX_PARALLEL_SEARCH: "long" });
+  const logs = recording(t);
+  const parts = [];
+  const env = await searchEnv("gate", async q => {
+    parts.push(q.result_text);
+    return parts.length === 5 ? refuse : allow;
+  });
+  const args = { objective: "Notes", n: 25 };
+  const reply = await bookedIn({ call: "long", paid: await toolLedger() }, () => webSearchTool(env).execute(args, {}, {}));
+  assert.ok(parts.length >= 5);
+  assert.ok(parts.every(part => part.length <= 16000));
+  assert.equal(reply.output[0].text, refusal);
+  assert.doesNotMatch(JSON.stringify(reply), /long.example/);
+  assert.equal(logs().length, 1);
+  const { attributes } = logRecordOf(logs()[0], "info");
+  assert.equal(Number(attributes["agentrun.judged_chars"]), parts.join("").length);
+  assert.equal(attributes["agentrun.action"], "withhold");
+});
+
+for (const via of ["pane", "workflow"]) {
+  test(`web_search via ${via} keeps the refusal and drops every selected hit`, async () => {
+    const env = await searchEnv("gate", async () => refuse);
+    const signal = new AbortController().signal;
+    const args = { objective: "Notes", n: 3 };
+    const ledger = { call: "search", paid: await toolLedger() };
+    const reply = via === "pane"
+      ? await bookedIn(ledger, () => paneSearch(env, args, signal))
+      : await TOOLS.web_search.effect(args, { signal, env, ledger, work: process.cwd() });
+    assert.equal(reply.text ?? reply.error, refusal);
+    assert.doesNotMatch(JSON.stringify(reply), /registry.example|Excerpt/);
+  });
+}
 
 test("web_search gate holds a failed check for retry", async () => {
   const answer = await search("gate", async () => { throw Error("CHECK-A"); });
