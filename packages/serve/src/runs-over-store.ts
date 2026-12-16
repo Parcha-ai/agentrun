@@ -1400,7 +1400,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
-    ...(hostScope ? { hostScope } : {}),
+    ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
     ...(hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,

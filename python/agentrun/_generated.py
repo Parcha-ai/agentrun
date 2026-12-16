@@ -1274,6 +1274,7 @@ __all__ = [
     "RunFactoryObservation",
     "RunFile",
     "RunFileList",
+    "RunHostScope",
     "RunImportedFrom",
     "RunLearning",
     "RunLearningReceipt",
@@ -7556,6 +7557,7 @@ class Run(_RunRequired, total=False):
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
+    host_scope: RunHostScope
 
 
 class _RunResultRequired(TypedDict):
@@ -8103,6 +8105,13 @@ class _RunWorkflowCallsItemRequired(TypedDict):
 
 class RunWorkflowCallsItem(_RunWorkflowCallsItemRequired, total=False):
     draft: Literal[True]
+
+
+class RunHostScope(TypedDict):
+    source: str
+    kind: str
+    id: str
+    version: str
 
 
 class ListSuggestionsResponse(TypedDict):

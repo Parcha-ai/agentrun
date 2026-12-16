@@ -254,6 +254,18 @@ function waitStore(rows, wrote) {
   };
 }
 
+test("a child workspace read is restricted to the claimed run", async () => {
+  const seen = [];
+  const store = { runs: { workspace: async id => (seen.push(id), "workspace-1") } };
+  const bound = { claim: { runId: "own", epoch: 1 }, agentId: "agent", revisionId: "revision" };
+  const read = id => storeCall(store, "runs.workspace", [id], bound, () => {});
+  assert.equal(await read("own"), "workspace-1");
+  for (const id of ["other", shadowRunId("own"), undefined]) {
+    await assert.rejects(read(id), { name: "ClaimRefused" });
+  }
+  assert.deepEqual(seen, ["own"]);
+});
+
 test("the child store refuses foreign data and generic wait writes, and its own wait is readable from the binding", async () => {
   const called = [];
   const saved = new Map();
@@ -683,7 +695,7 @@ const KEY_TWO = `not-a-secret-${"isolated-key-two"}-d84c09`;
 
 /** A front for gateway `gw` on loopback that records the bearer of each POST and holds the first until `release()`. Its
  *  connections are closed before it is (a box's port watcher holds one open). */
-async function heldFront(t, gw) {
+async function heldFront(t, gw, handle) {
   let release;
   const held = new Promise((resolve) => (release = resolve));
   let first = true;
@@ -691,6 +703,7 @@ async function heldFront(t, gw) {
   const front = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    if (handle?.(req, res)) return;
     if (req.method === "POST") seen.push(req.headers.authorization);
     if (req.method === "POST" && first) {
       first = false;
@@ -743,4 +756,48 @@ test("a run's own model key reaches its gateway from the run's own process: the 
   assert.ok(front.seen.length >= 2, `a request after the message: ${front.seen.length}`);
   assert.deepEqual([...new Set(front.seen.slice(1))], [`Bearer ${KEY_TWO}`], "every request after the message carried its key");
   for (const key of [KEY_ONE, KEY_TWO]) assert.equal(said().includes(key), false, "no key in the server's or the runner's lines");
+});
+
+test("an isolated fal tool can read its workspace and collect a result through the run gateway", { timeout: 180_000 }, async t => {
+  const model = "fal-ai/flux/schnell";
+  const request_id = "00000000-0000-4000-8000-0000000000a1";
+  const result = "/fal-requests/fal-ai/flux/requests/" + request_id;
+  let asked = false;
+  const gw = await startFauxGateway({
+    call(request) {
+      if (!asked && request.path.endsWith("/v1/messages")) {
+        asked = true;
+        return { name: "fal", input: { model, request_id } };
+      }
+    },
+    text: "Done.",
+  });
+  t.after(() => gw.close());
+  const reads = [];
+  const front = await heldFront(t, gw, (req, res) => {
+    if (!req.url.startsWith(result)) return false;
+    reads.push([req.method, req.url.split("?")[0]]);
+    const body = req.url.includes("/status") ? { status: "COMPLETED" } : { seed: 7 };
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+    return true;
+  });
+  front.release();
+  const { api, said } = await launched(t, { faux: false, keys: false, extra: { AGENT_MODEL_BASE_URL: front.url, AGENT_MODEL: "claude-sonnet-5-5" } });
+  assert.equal((await api("GET", "/capabilities")).body.run_isolation, "process");
+  const definition = agent("picture", { tools: ["fal"], tool_settings: { fal: { models: [model], only_listed: true } } });
+  const saved = await api("POST", "/agents", definition);
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const started = await api("POST", "/agents/picture/runs", { input: { content: "Collect." }, model_key: KEY_ONE });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const end = Date.now() + 90_000;
+  let view;
+  do {
+    await sleep(100);
+    view = (await api("GET", `/runs/${started.body.run_id}`)).body;
+    assert.ok(Date.now() < end, view.status);
+  } while (!["completed", "failed", "cancelled"].includes(view.status));
+  assert.equal(view.status, "completed", JSON.stringify(view));
+  assert.ok(asked);
+  assert.equal(said().includes("asked the store for runs.workspace"), false, "runner refused runs.workspace");
+  assert.deepEqual(reads, [["GET", result + "/status"], ["GET", result]]);
 });
