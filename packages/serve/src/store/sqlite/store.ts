@@ -1974,15 +1974,17 @@ class SqliteStore implements Store, LeaseStore {
       livePane: async (agentId) => (await db.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL_SQL}) AND NOT ${PANE_STOPPING}`, agentId))?.run_id,
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
-      learningDeadlines: async (runIds) => {
+      learningDeadlines: async (runIds, liveUsage) => {
         const out = new Map<string, number>();
         if (runIds.length === 0) return out;
         const body = readableJson(d, "body");
-        const rows = await db.all<{ run_id: string; replay: string | null; audit: string | null }>(
-          `SELECT run_id, ${d.jsonText(body, ["replay", "deadline_at"])} AS replay, ${d.jsonText(body, ["audit", "deadline_at"])} AS audit FROM run_launch WHERE run_id IN (${runIds.map(() => "?").join(", ")})`,
+        const rows = await db.all<{ run_id: string; replay: string | null; audit: string | null; live: number | string | null }>(
+          `SELECT run_id, ${d.jsonText(body, ["replay", "deadline_at"])} AS replay, ${d.jsonText(body, ["audit", "deadline_at"])} AS audit,
+             ${d.jsonText(body, ["features", "live_usage_v1"])} AS live FROM run_launch WHERE run_id IN (${runIds.map(() => "?").join(", ")})`,
           ...runIds,
         );
         for (const row of rows) {
+          if (row.live === 1 || row.live === "true") liveUsage?.add(row.run_id);
           const at = Date.parse(row.replay ?? row.audit ?? "");
           if (Number.isFinite(at)) out.set(row.run_id, at);
         }

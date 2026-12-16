@@ -93,7 +93,7 @@ export async function sampleReleased(store: Reader, runId: string, now: () => nu
 }
 
 export async function startTimeSampler(store: RunnerStore, claim: { runId: string; epoch: number }, clock: Clock,
-  env: NodeJS.ProcessEnv, failed: (error: unknown) => void) {
+  env: NodeJS.ProcessEnv = process.env, failed: (error: unknown) => void) {
   const reader = timeReader(store);
   if (!reader) return;
   const { runId, epoch } = claim;
@@ -127,7 +127,7 @@ function timeReader(store: RunnerStore): Reader | undefined {
 
 /** Poll only runs that still have an open interval or a browser without
  * release evidence. An intervening claim invalidates the captured epoch. */
-export function watchReleasedTime(store: RunnerStore, clock: Clock, env: NodeJS.ProcessEnv, failed: (error: unknown) => void) {
+export function watchReleasedTime(store: RunnerStore, clock: Clock, env: NodeJS.ProcessEnv = process.env, failed: (error: unknown) => void) {
   const reader = timeReader(store);
   const list = store.runs.timeSources?.bind(store.runs);
   if (!reader || !list) return () => {};
