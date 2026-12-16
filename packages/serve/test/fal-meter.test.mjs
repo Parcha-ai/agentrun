@@ -1449,6 +1449,17 @@ test("submit_jobs settles each job once, on its own answer or release of the cla
   assert.equal((await run.turns()).length, 3, "nothing more");
 });
 
+test("declining a pending submit before send releases its hold exactly once", async t => {
+  const run = await setup(t);
+  const answer = await run.call("submit_job", NANO_JOB, async () => "declined");
+  assert.equal(answer.isError, true);
+  await run.settleOpen();
+  assert.equal(run.received("submit_job"), 0);
+  assert.equal(run.admits.length, 1);
+  assert.equal(run.settles.length, 1);
+  assert.equal(run.spent(), 0);
+});
+
 test("an open submit's hold counts against the cap: a submit that does not fit beside it is refused unsent, never left waiting", async (t) => {
   let n = 0;
   const run = await setup(t, { capUsd: 0.5, run: () => submittedReply(`req-${(n += 1)}`), ends: () => waitedReply(completedEntry("req-1", 1)) });
@@ -1753,7 +1764,7 @@ for (const mode of ["gate", "shadow"]) test("a failed price read stays private a
       assert.doesNotMatch(textOf(result), /req-1/);
     } else assert.match(textOf(result), /req-1/);
   }
-  for (const question of questions) assert.doesNotMatch(question.result_text, /ERROR-A/);
+  assert.doesNotMatch(JSON.stringify(questions), /ERROR-A/);
   assert.deepEqual(questions.map(q => q.tool), ["mcp:fal/run_model", "mcp:fal/wait_for_jobs", "mcp:fal/wait_for_jobs"]);
   assert.equal(run.settles.length, 1);
   assert.equal((await run.records()).filter(r => r.kind === "runner.charge").length, 1);
