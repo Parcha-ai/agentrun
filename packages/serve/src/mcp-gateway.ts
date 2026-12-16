@@ -691,7 +691,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!moderation || moderation.mode === "off") return;
       let suffix = "";
       if (fal && !isError) {
-        const matchesEndpoint = receiptEndpoints(server, tool.name, args, project?.indices);
+        const matchesEndpoint = receiptEndpoints(server, tool.name, args, project?.indices, back);
         const primary = falResultParts(tool.name, text, matchesEndpoint, project?.localRejections);
         const secondary = extra ? falResultParts(tool.name, extra, matchesEndpoint, project?.localRejections) : undefined;
         const pending = [...new Set([primary.pending, secondary?.pending].filter(Boolean))].join("\n");
