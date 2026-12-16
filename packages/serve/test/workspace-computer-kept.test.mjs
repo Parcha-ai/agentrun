@@ -3207,6 +3207,39 @@ test("a sandbox whose claim this runner lost, claimed next by another runner or 
   }
 });
 
+test("a later claim in a different disk region leaves the computer for its timer to revoke the original mount", async (t) => {
+  const { takeLeft } = await import("../dist/workspace/computer-left.js");
+  const east = "aws-us-east-1", west = "aws-us-west-2";
+  const left = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [from, to] of [[east, west], [east, undefined], [undefined, east]]) {
+    const archil = archilControlFetch({ region: east, strict: true, disks: [{ id: DISK }] });
+    const one = await server({ mode: 2, archil });
+    if (from) await one.store.settings.put(agentDiskKey("agent-1"), { diskId: DISK, region: from, scope: { kind: "agent", id: "agent-1" } });
+    const mount = await archilStepOf(one, archil, 3, from ? {
+      settings: { region: west, s3Url: "https://s3.default.example" },
+      env: { ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY },
+    } : { env: { ARCHIL_API_KEY: DEFAULT_KEY } });
+    await mount.token();
+    const first = await one.claim(3, { ...archilMount(mount), revokeMount: () => mount.revoke() }, { holder: RUNNER_A });
+    assert.equal(await first.leave(), true);
+    mount.release();
+
+    const claim = { runId: "run-1", ...one.whose, epoch: 4 };
+    const taken = takeLeft(claim, RUNNER_A, { ...E2B_DESKTOP, folder: "archil", region: to });
+    assert.deepEqual(nicknames(archil), ["agentrun:run-1:3"]);
+    left.push({ one, archil, from, taken });
+  }
+  assert.deepEqual(left.map(({ taken }) => taken), [undefined, undefined, undefined]);
+  t.mock.timers.tick(LEFT_MS);
+  for (const { one, archil, from } of left) {
+    await settled(() => archil.users.size === 0, "the original mount revoked");
+    assert.deepEqual(deletes(one.account), ["c1"]);
+    const removals = archil.requests.filter(request => request.method === "DELETE");
+    assert.deepEqual(removals.map(request => request.authorization), [`Bearer ${from ? EAST_KEY : DEFAULT_KEY}`]);
+  }
+});
+
 test("a sandbox whose claim this runner lost, never claimed again by this runner: deleted after LEFT_MS, its interval ended and its mount credential revoked", async (t) => {
   const one = await server(SANDBOX);
   t.mock.timers.enable({ apis: ["setTimeout"] });
