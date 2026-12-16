@@ -963,7 +963,8 @@ async function followUp(t, f) {
   await f.reopen();
 }
 
-for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
+for (const status of ["pending", "empty", "fit", "balance_during_budget", "wrong_turn", "follow_up"]) {
+  const balanceDuringBudget = status === "balance_during_budget";
   const scenario = status === "fit" ? "pause_budget until room returns" : status;
   test("protected media loop keeps the original input through " + scenario, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
@@ -994,7 +995,7 @@ for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
           async assessTool(c) {
             decisions.push(c);
             const ok = status === "fit" ? budgetAvailable : decisions.length > 1 || status === "follow_up";
-            return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok ? "fit" : status,
+            return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: ok || balanceDuringBudget ? "fit" : status,
               rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
               provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
           },
@@ -1013,8 +1014,17 @@ for (const status of ["pending", "empty", "fit", "wrong_turn", "follow_up"]) {
     assert.equal(sends.length, 0);
     if (status === "wrong_turn") return assert.equal(inputs.length, 0);
     assert.equal(end.state, "parked");
-    if (status === "empty") {
-      assert.equal(end.wakeAt, undefined);
+    if (status === "empty" || balanceDuringBudget) {
+      let funding = end;
+      if (balanceDuringBudget) {
+        assert.equal(end.wakeAt, f.clock.now + 5000);
+        await f.release(end);
+        await f.store.command("run-1", { kind: "balance_pause", body: { pause_id: "pause", turn_id: "first" } });
+        funding = await f.start();
+        assert.equal(funding.state, "parked");
+        assert.deepEqual([decisions.length, sends.length], [1, 0]);
+      }
+      assert.equal(funding.wakeAt, undefined);
       const waits = (await f.entries()).filter(e => e.kind === "agentrun.media.wait");
       assert.equal(waits.at(-1).data.reason, "pause_balance");
       return;
