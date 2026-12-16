@@ -16,9 +16,12 @@
 // acknowledged with an amount or receipt other than the provider amount this server's runner recorded for it (a charge
 // mismatch, logged `charge_mismatch`), that call's `tools` line carries the runner's amount and `total` follows it
 // (reportedTools). `cost.usd`, `cost.tools_usd` and `cost.billable_usd` keep the journal's booking, the acknowledged
-// amount. The runner's own check against the cap does not: its ledger counts the runner's amount at the run's rate
-// (runner-ledger.ts amend), so after a mismatch the room it leaves can differ from what those fields show. Only
-// acknowledgements written after this server records mismatches are corrected. Unknown is never $0: a line whose
+// amount. An acknowledgement on another receipt is refused (runner-ledger.ts amend): the run's process books nothing on
+// that receipt, and the run's cap and the runner's ledger both keep the call at its hold while its `tools` line carries
+// the runner's amount, so a runner's amount above the hold is billed and counted at the hold: the run can pass its cap
+// by at most that difference. An acknowledgement on the call's own receipt at another amount is booked at that amount
+// on the run's cap, and the runner's ledger counts the runner's amount at the run's rate. Only acknowledgements written
+// after this server records mismatches are corrected. Unknown is never $0: a line whose
 // charge is unknown says so (`usd` null, what is known beside it), and a run the server cannot split says why
 // (`reason`) with no lines.
 //
