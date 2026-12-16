@@ -178,7 +178,7 @@ func startPaneChild(jail string, program, env []string, files []uintptr, net pan
 	if net.networkOnly() {
 		mode[0] = "--network-only"
 	}
-	if net == netListening {
+	if net.listening() {
 		mode = append(mode, "--listening")
 	}
 	child, err = syscall.ForkExec(jail, append(append(append([]string{jail, "pane-child"}, mode...), "--"), program...), &syscall.ProcAttr{
@@ -359,7 +359,7 @@ func errnoOf(err error) syscall.Errno {
 
 // childHandover parses pane-child's `--sockets FD --` prefix (held: the descriptor it hands its listener over on), its
 // `--network-only FD --` (the same, for a network-only pane, whose Landlock handles no file), that with `--listening`
-// before the `--` (a network-only pane whose bind() the jail answers with its listeners, pane_listen.go), or its
+// before the `--` (a pane whose bind() the jail answers with its listeners, pane_listen.go), or its
 // `--port-rule --` (no listener: -1).
 func childHandover(args []string) (int, paneNet, []string, bool) {
 	if len(args) >= 2 && args[0] == "--port-rule" && args[1] == "--" {
@@ -375,9 +375,14 @@ func childHandover(args []string) (int, paneNet, []string, bool) {
 	net, rest := netHeld, args[2:]
 	if args[0] == "--network-only" {
 		net = netOnly
-		if rest[0] == "--listening" {
-			net, rest = netListening, rest[1:]
+	}
+	if rest[0] == "--listening" {
+		if net == netOnly {
+			net = netListening
+		} else {
+			net = netHeldListening
 		}
+		rest = rest[1:]
 	}
 	if len(rest) == 0 || rest[0] != "--" {
 		return -1, 0, nil, false
