@@ -4803,7 +4803,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"] | None
-    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout"] | None
     network: GetHeldComputerResponseObject1Network1 | GetHeldComputerResponseObject1Network2 | GetHeldComputerResponseObject1Network3 | GetHeldComputerResponseObject1Network4
     until: str | None
     image: GetHeldComputerResponseObject1Image | None
@@ -4980,7 +4980,7 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"]
-    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout"] | None
     until: str | None
     image: ListHeldComputersResponseComputersItemImage | None
     size: ListHeldComputersResponseComputersItemSize | None

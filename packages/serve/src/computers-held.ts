@@ -1066,20 +1066,20 @@ function differs(run: RunRead, ask: StartAsk): string | undefined {
 
 // Preserve the phase before cancellation clears the claim or the runner reports cleanup. The first
 // reader wins for this attempt, including when a later request continues the walk after a restart.
-const START_TIMEOUT_PREFIX = "computers.start-timeout.";
+const START_END_PREFIX = "computers.start-end.";
 const timedOut = (ms: number) => `its computer was not up within ${ms / 1000} s; let go`;
 
 async function timeoutOf(deps: ComputersDeps, run: RunRead, ms: number): Promise<string> {
   const phase = run.claim === null ? "waiting for a runner claim"
     : (await deps.startPhase?.(run.run_id).catch(() => undefined))?.trim().slice(0, 240) || "waiting for the runner to report the computer up";
   const outcome = `${timedOut(ms)} (${phase})`;
-  const saved = await deps.walks.putIfAbsent(START_TIMEOUT_PREFIX + run.run_id, { outcome });
-  return (saved as { outcome: string }).outcome;
+  const saved = await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { outcome, ended_by: "start_timeout" });
+  return (saved as { outcome?: string }).outcome ?? outcome;
 }
 
 async function triedOf(deps: ComputersDeps, run: RunRead, provider: string, ms: number): Promise<Json> {
-  const saved = await deps.walks.get(START_TIMEOUT_PREFIX + run.run_id) as { outcome: string } | undefined;
-  if (saved) return { provider, run_id: run.run_id, outcome: saved.outcome, left: "nothing" };
+  const saved = await deps.walks.get(START_END_PREFIX + run.run_id) as { outcome?: string } | undefined;
+  if (saved?.outcome) return { provider, run_id: run.run_id, outcome: saved.outcome, left: "nothing" };
   return letGoOf(run, provider, timedOut(ms), "nothing");
 }
 
@@ -1207,7 +1207,7 @@ async function sweepWalks(deps: ComputersDeps, providers: readonly ProviderEntry
   // computer reads ended, a day after its end (ENDED_LISTED_MS). The run's end time is not read here, so the first sweep
   // that finds the run over marks the row `over`, and the row goes a day after that mark.
   // Keep the timeout reason for the same lifetime as the listed image.
-  for (const prefix of [STARTED_IMAGE_PREFIX, START_TIMEOUT_PREFIX]) {
+  for (const prefix of [STARTED_IMAGE_PREFIX, START_END_PREFIX]) {
     const started = await deps.walks.all({ prefix });
     await Promise.all(
       started.filter((row) => now - row.updatedAt > keep).map(async (row) => {
@@ -1411,6 +1411,10 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   const all: Json[] = [];
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
+    if (!isTerminalStatus(run.status) && why !== "exhausted" && !isUp(run)) {
+      const ended_by = why === "stopped" ? "release" : seconds !== undefined ? "expired" : "start_timeout";
+      await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { ended_by });
+    }
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
     const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
     all.push(i < walk.attempts.length - 1 && left === "nothing" ? await triedOf(deps, run, provider, window(provider)) : letGoOf(run, provider, outcome, left));
@@ -1677,11 +1681,20 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
   return { status: 200, body: { ...(await readOf(call, deps, at.run)), tried: at.tried } };
 }
 
+/** A computer that came up names its own reason. An attempt let go while starting has no hold
+ *  entry, and the run alone calls a timeout, cap and explicit release the same cancellation. */
+async function listedEnd(deps: ComputersDeps, run: RunRead): Promise<string> {
+  const why = ENDED_BY[run.computer?.held?.why ?? ""];
+  if (why) return why;
+  const end = await deps.walks.get(START_END_PREFIX + run.run_id);
+  if (isObject(end) && typeof end.ended_by === "string") return end.ended_by;
+  return run.status === "cancelled" ? "cancel" : "start_failed";
+}
+
 /** GET /computers/held: the computers these routes started that are still held, and those let go in the last day (GET
  *  /runs by their label, or by their name's with `name`, then GET /runs/{id} for each): each one's id, provider, kind,
  *  state (waiting while it is up for calls; ended once let go, with ended_by), until, size, name, limits, age_s and
- *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds. An attempt that never came up
- *  is no computer here (cameUpAndWent). */
+ *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds, including attempts that never came up. */
 async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
   const name = query.get("name") ?? undefined;
   const bad = nameIssue("name", name);
@@ -1705,10 +1718,10 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
-      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
+      if (!run || !heldStart(run) || state === undefined) continue;
       held.push({
         id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), size: sizedOf(run), ...(await jobOf(deps, run)),
-        ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
+        ...(isEnded(run) ? { state: "ended", ended_by: await listedEnd(deps, run) } : {}),
       });
     }
     cursor = page.next_cursor ?? undefined;
@@ -1765,6 +1778,7 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
   const walk = await walkOf(call, first);
   for (const run of walk.attempts) {
     if (isTerminalStatus(run.status)) continue;
+    if (!isUp(run)) await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { ended_by: "release" });
     const left = await letGo(call, run.run_id, pollMs, releaseMs);
     if (left !== "nothing") throw new ApiError("computer_not_released", `run ${run.run_id}, an attempt of the start ${first}, was let go and not seen to end within ${releaseMs / 1000} s: ${left}`, { details: { id: run.run_id } });
   }

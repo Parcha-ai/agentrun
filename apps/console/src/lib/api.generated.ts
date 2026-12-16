@@ -3614,7 +3614,7 @@ export interface operations {
       provider: string | null;
       kind: string | null;
       state: "starting" | "waiting" | "ended" | null;
-      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
       network: {
         mode: "allow";
         managed_by: "server";
@@ -6178,7 +6178,7 @@ export interface operations {
         provider: string | null;
         kind: string | null;
         state: "starting" | "waiting" | "ended";
-        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
         until: string | null;
         image: {
           ref: string;

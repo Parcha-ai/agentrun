@@ -134,7 +134,7 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   assert.equal(unknown.status, 422, "a method the protocol does not have");
 
   const listed = await server.api("GET", "/computers/held");
-  assert.deepEqual(listed.body.computers.map((one) => [one.id, one.provider, one.kind, one.state]), [[got.id, "faux-desktop", "desktop", "waiting"]], JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.computers.map((one) => [one.id, one.provider, one.kind, one.state]), [[got.id, "faux-desktop", "desktop", "waiting"], [first, "faux-dial", "desktop", "ended"]], JSON.stringify(listed.body));
   const read = await server.api("GET", `/computers/held/${got.id}`);
   assert.deepEqual([read.status, read.body.id, read.body.provider, read.body.state, read.body.run_status], [200, got.id, "faux-desktop", "waiting", "queued"], JSON.stringify(read.body));
   const walk = await server.api("GET", `/computers/held/${first}`);
@@ -144,7 +144,7 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   assert.deepEqual([released.status, released.body], [200, { id: got.id, released: true, run_status: "cancelled", processes: [] }], JSON.stringify(released.body));
   // A released computer is listed for a day, ended, so a client that lost its id finds what ran.
   const after = (await server.api("GET", "/computers/held")).body.computers;
-  assert.deepEqual(after.map((one) => [one.id, one.state, one.ended_by, one.until, one.gpu_seconds]), [[got.id, "ended", "release", null, 0]], JSON.stringify(after));
+  assert.deepEqual(after.map((one) => [one.id, one.state, one.ended_by, one.until, one.gpu_seconds]), [[got.id, "ended", "release", null, 0], [first, "ended", "start_failed", null, 0]], JSON.stringify(after));
   const readAfter = (await server.api("GET", `/computers/held/${got.id}`)).body;
   assert.deepEqual([readAfter.state, readAfter.ended_by, readAfter.processes, readAfter.until], ["ended", "release", [], null], JSON.stringify(readAfter));
   assert.deepEqual((await server.api("DELETE", `/computers/held/${got.id}`)).body, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
@@ -362,7 +362,7 @@ function fakeRoutes({ launchNetwork, startPhase, script = {}, kind = "desktop", 
       return answer(202, { run_id: body.run_id });
     }
     // GET /runs?scope=active: every run made, by its status now (a read carries its computer).
-    if (method === "GET" && path === "/runs") return answer(200, { runs: [...runs].map(([runId, run]) => ({ run_id: runId, status: readOf(runId, run, false).status })), next_cursor: null });
+    if (method === "GET" && path === "/runs") return answer(200, { runs: [...runs].map(([runId, run]) => ({ run_id: runId, status: readOf(runId, run, false).status, created_at: new Date(run.created).toISOString() })), next_cursor: null });
     const [, runId, rest] = path.match(/^\/runs\/([^/]+)(.*)$/);
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
@@ -420,6 +420,11 @@ test("each pick gets its own start window, even past the usual walk deadline, an
   await assert.rejects(read(), timedOut);
   await assert.rejects(routes.route("startHeldComputer", request, {}), timedOut);
   assert.deepEqual([...routes.runs.values()].map((run) => run.cancelled), [true, true]);
+  const list = () => routes.route("listHeldComputers");
+  assert.deepEqual((await list()).body.computers.map((one) => [one.id, one.state, one.ended_by]),
+    [...routes.runs.keys()].map((id) => [id, "ended", "start_timeout"]));
+  t.mock.timers.tick(86_400_001);
+  assert.deepEqual((await list()).body.computers, []);
 });
 
 test("a slow fallback has its own window but cannot outlive the caller's cap", async (t) => {
@@ -464,6 +469,7 @@ test("the walk: a start whose limits.max_seconds pass before its computer is up 
   });
   assert.ok(Date.now() - started < 10_000, "over at the cap, not at the walk's deadline");
   assert.equal(routes.bodies.length, 1, "no next provider made past the cap");
+  assert.equal((await routes.route("listHeldComputers")).body.computers[0]?.ended_by, "expired");
   assert.ok(routes.calls.includes(`POST /runs/${routes.bodies[0].run_id}/cancel`), "the attempt on its way let go");
 });
 
@@ -1081,6 +1087,7 @@ test("DELETE of a start still coming up lets its attempt go and ends the start: 
   const released = await routes.route("releaseHeldComputer", { id: first }, timing);
   assert.deepEqual([released.status, released.body.id, released.body.released, released.body.run_status], [200, first, true, "cancelled"], JSON.stringify(released.body));
   assert.ok(routes.runs.get(first).cancelled);
+  assert.equal((await routes.route("listHeldComputers")).body.computers[0]?.ended_by, "release");
   await sleepMs(60);
   await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
   assert.equal(routes.bodies.length, 1, "no other provider tried");

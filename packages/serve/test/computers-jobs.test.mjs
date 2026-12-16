@@ -191,7 +191,7 @@ test("a run's hold says why it went when its run ended while the hold was up and
   assert.deepEqual([notUp.state, notUp.why], ["released", undefined], JSON.stringify(notUp));
 });
 
-test("a computer that was live stays listed once ended, its hold saying why (lost: its run failed while it held it); an attempt whose hold never came up is not listed, though its provider made it a computer (an interval) it never connected to", async () => {
+test("a live computer lost to a failed run and a failed start are listed with different reasons", async () => {
   const now = Date.parse("2026-12-08T12:00:00Z");
   const runOf = (runId) => ({ run_id: runId, status: "failed", created_at: new Date(now - 60_000).toISOString(), ended_at: new Date(now - 10_000).toISOString(), labels: { "agentrun.mcp": "computer" }, computer: { kind: "sandbox", provider: "modal", held: { state: "released", minutes: 10, agent: false, ...(runId === "was-up" ? { why: "lost" } : {}) } } });
   const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
@@ -202,7 +202,10 @@ test("a computer that was live stays listed once ended, its hold saying why (los
   const intervals = async () => [{ startedAt: now - 50_000, endedAt: now - 10_000, gpuCount: null }];
   const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(now), walks: memoryWalks(), runnerEnds: async () => ({}), intervals };
   const listed = (await heldComputersRoute("listHeldComputers", call, deps, { query: new URLSearchParams() })).body.computers;
-  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [["was-up", "ended", "lost"]], JSON.stringify(listed));
+  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [["was-up", "ended", "lost"], ["never-up", "ended", "start_failed"]], JSON.stringify(listed));
+  const tool = computerTools().find((one) => one.name === "computers_list");
+  const answer = await tool.run({}, { call: (request) => request.path === "/computers/held" ? reply({ computers: listed }) : call(request) });
+  assert.deepEqual(answer.structuredContent.computers, listed);
 });
 
 test("served: an exec racing its computer's cap is refused and its process killed, never answered and then lost; one started before the cap has its end kept as the cap's", { timeout: 120_000 }, async (t) => {
