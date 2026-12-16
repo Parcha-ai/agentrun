@@ -13,6 +13,7 @@ type Result = Pick<Observation, "call_id" | "record_id" | "actual_provider_micro
 
 export interface McpTools extends Omit<Admission, "signal" | "beforeClaim"> {
   version: 1;
+  log?(line: string): void;
   key: ToolKey & { claim_epoch: number };
   /** Read-only. Validate the pinned destination, resolve aliases and sign each
    * ordered input. Unsupported operations must fail here, before authorization. */
@@ -74,6 +75,7 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
     const refusal = await approve?.();
     if (refusal !== undefined) throw new Error("MCP call was not approved.");
   };
+  let sent = false, received: Row | undefined;
   try {
     const answer = await admitTool({ ...tools, signal, beforeClaim }, request, async (c, booking, d) => {
       const portions = "items" in d ? d.items : [d];
@@ -81,7 +83,8 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
         call_id, input_digest, quote_id, provider_ceiling_micros: portions[i]!.provider_ceiling_micros,
         reserved_provider_micros: portions[i]!.reserved_provider_micros,
       }));
-      const reply = await invoke({ "agentrun.dev/admission": {
+      sent = true;
+      const reply = received = await invoke({ "agentrun.dev/admission": {
         decision_id: c.decision_id, ...(batch_id ? { batch_id } : {}), items: terms, valid_until: d.valid_until,
       } });
       const results = await tools.observe(structuredClone(c), reply, signal);
@@ -99,19 +102,32 @@ export async function dispatchMcp(tools: McpTools, server: string, tool: string,
         await journal.record({ ...event, ...key, decision_id: c.decision_id, call_id, input_digest, quote_id,
           ...(batch_id ? { batch_id } : {}) });
       }
+      let unsettled = false;
       for (const { call_id, route } of itemsOf(c)) {
         const event = seen.get(call_id);
         if (!event) continue;
-        if (event.outcome === "not_charged") await booking.settle(call_id, 0, 0);
-        if (event.outcome === "metered") await booking.settle(call_id, route === "gateway" ? 0 : event.actual_provider_micros!);
+        try {
+          if (event.outcome === "not_charged") await booking.settle(call_id, 0, 0);
+          if (event.outcome === "metered") await booking.settle(call_id, route === "gateway" ? 0 : event.actual_provider_micros!);
+        } catch { unsettled = true; }
       }
+      if (unsettled) throw unknown();
       return reply;
     }, replace);
     if ("result" in answer && answer.result) return answer.result;
     const { decision } = answer;
     if (decision.decision === "allow") throw unknown();
     throw new Error(decision.decision);
+  } catch (error) {
+    if (!sent) throw error;
+    if (!received) throw unknown();
+    const content = Array.isArray(received.content) ? received.content : [];
+    return { ...received, content: [...content, { type: "text", text: "MCP call sent. Outcome uncertain. Do not repeat the call." }] };
   } finally {
-    await deliver();
+    // Delivery is independent of the RPC. Never replace a reply or mask the
+    // original refusal. The same receipts are retried on the next call.
+    try { await deliver(); } catch {
+      try { (tools.log ?? console.warn)("MCP outcome delivery failed. Receipts remain pending."); } catch {}
+    }
   }
 }

@@ -24,7 +24,9 @@ async function setup(t, name = "batch") {
     .tools(await sessions.open(TOOL_SESSION));
   const sent = [], assessed = [], receipts = [], resolved = [];
   const reply = response(name);
+  const warnings = [];
   const bridge = {
+    log: line => warnings.push(line),
     version: 1, key, journal, read, paid, now: () => clock.now, roomRevision: () => reply.room_revision,
     runner: runnerLedger(store, { runId: key.run_id, epoch: 3, runner: "runner" }, undefined, undefined, () => 2),
     host: {
@@ -64,7 +66,7 @@ async function setup(t, name = "batch") {
     return (args = batch, options = {}) => gateway.call("fake", args.requests ? "submit_jobs" : "add", args,
       { signal, callId: "model-call", ...options });
   }
-  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file };
+  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
 }
 
 test("one assessment and one RPC bind the entire ordered group, including identical members", async t => {
@@ -299,10 +301,10 @@ test("a concurrent second runner cannot consume the batch during the approval wa
   assert.deepEqual([assessed.length, sent.length], [1, 1]);
 });
 
-test("a lost response after transport keeps every member uncertain across replay", async t => {
+test("a lost observation after transport keeps the reply and every member uncertain across replay", async t => {
   const { bridge, invoke, receipts, sent } = await setup(t);
   bridge.observe = async () => { throw new Error("no receipt"); };
-  assert.equal((await invoke()).isError, true);
+  assertSent(await invoke());
   assert.equal((await invoke()).isError, true);
   assert.deepEqual(receipts.map(r => r.outcome), ["uncertain", "uncertain"]);
   assert.equal(sent.length, 1);
@@ -316,7 +318,7 @@ test("a contradictory receipt cannot release a reserved member", async t => {
     rows[1].outcome = "not_charged";
     return rows;
   };
-  assert.equal((await invoke()).isError, true);
+  assertSent(await invoke());
   assert.deepEqual(receipts.map(r => r.outcome), ["uncertain", "uncertain"]);
   assert.equal(sent.length, 1);
   assert.equal(await bridge.runner.spentUsd(), 0.04);
@@ -344,7 +346,7 @@ test("mixed known and unknown prices still travel together", async t => {
 test("a local ledger failure after receipt does not downgrade or erase any metered item", async t => {
   const { bridge, invoke, receipts, sent } = await setup(t);
   bridge.paid = { ...bridge.paid, settle: async () => { throw new Error("local settlement unavailable"); } };
-  assert.equal((await invoke()).isError, true);
+  assertSent(await invoke());
   assert.equal((await invoke()).isError, true);
   assert.deepEqual(receipts.map(r => r.outcome), ["metered", "metered"]);
   assert.equal(sent.length, 1);
@@ -388,4 +390,40 @@ test("the parent checks direct grants before handing a protected run to an isola
   assert.equal(typeof checkProtectedRoutes, "function");
   await assert.rejects(checkProtectedRoutes(parent, launch, revision), /direct tool route/);
   await checkProtectedRoutes({ ...parent, directTools: () => assert.fail("no send while checking grants") }, launch, revision);
+});
+
+function assertSent(result) {
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0].text, /^received/);
+  assert.match(result.content.at(-1).text, /uncertain.*do not repeat/i);
+}
+
+test("a 503 after metering preserves the reply and the next call drains both original receipts", async t => {
+  const { bridge, invoke, sent, receipts, warnings } = await setup(t);
+  const ack = bridge.host.toolOutcome;
+  bridge.host.toolOutcome = async () => { throw Object.assign(new Error("temporary"), { status: 503 }); };
+  const result = await invoke();
+  assert.equal(result.isError, undefined);
+  assert.equal(result.content[0].text, "received");
+  const pending = await bridge.journal.pending(key);
+  assert.deepEqual(pending.map(e => e.outcome), ["metered", "metered"]);
+  assert.equal(warnings.length, 1);
+  bridge.host.toolOutcome = ack;
+  const resolve = bridge.resolve;
+  bridge.resolve = async input => {
+    assert.deepEqual(receipts, pending);
+    return resolve(input);
+  };
+  assert.equal((await invoke(batch, { callId: "next-call" })).isError, undefined);
+  assert.equal(receipts.length, 4);
+  assert.equal(sent.length, 2);
+});
+
+test("a final delivery failure cannot mask a refusal before send", async t => {
+  const { bridge, invoke, sent } = await setup(t);
+  let attempts = 0;
+  bridge.host.toolOutcome = async () => { attempts++; throw new Error("offline"); };
+  const answer = await invoke(batch, { sending: async () => "declined" });
+  assert.match(answer.content[0].text, /not approved/);
+  assert.deepEqual([attempts, sent.length], [1, 0]);
 });
