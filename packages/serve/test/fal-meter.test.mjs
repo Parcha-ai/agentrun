@@ -1795,7 +1795,7 @@ test("MCP, the same claim: each turbo-v2.5 job of a batch is booked at its own f
   near(run.spent(), 0.0017 + 0.075, "0.034 × $0.05 + 1.5 × $0.05");
 });
 
-for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${batch ? "batch item" : "job"} fal billed 0.034 keeps its $0.05 hold, is not priced again, and counts one line however often it is answered`, async (t) => {
+for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${batch ? "batch item" : "job"} fal billed 0.034 is lowered from its $0.05 hold to $0.0017 by its receipt, once, with no price read`, async (t) => {
   const lines = turboKept(t);
   const submitted = batch
     ? () => asText({ status: "submitted", jobs: [{ index: 0, endpoint_id: TURBO, request_id: "tts-1", status: "submitted" }, { index: 1, endpoint_id: TURBO, request_id: "tts-2", status: "submitted" }] })
@@ -1807,8 +1807,88 @@ for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${bat
   near(next.spent(), held, "booked at its hold on the later claim");
   await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
   await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
-  near(next.spent(), held, "still its hold: no quote here to judge the fraction by");
-  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
+  near(next.spent(), held - 0.05 + 0.0017, "tts-1 at 0.034 × $0.05; any other job of the batch still at its hold");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 1, "one report, however often it is answered");
   assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
-  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
+  assert.deepEqual(lines, []);
+});
+
+/** A priced job submitted on one claim and answered on the next (reclaim): `end` "crash" leaves its step open, "release" ends the
+ *  first claim cleanly (settleOpen books it at its hold). */
+const acrossClaims = async (t, { end = "crash", job = NANO_JOB, submitted = () => submittedReply("job-1"), pricing, answer }) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, run: submitted, ...(pricing ? { pricing } : {}) });
+  await first.call("submit_job", job);
+  if (end === "release") await first.settleOpen();
+  return reclaim(t, first, () => waitedReply(answer));
+};
+const recoveredKept = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (/fal_mcp_receipt_kept|fal_fractional_units_kept/.test(String(line))) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
+
+for (const end of ["crash", "release"]) test(`MCP, a claim change after a ${end === "crash" ? "crash" : "clean claim end"}: a priced job quoted at 2 images and billed 1 is lowered from $0.30 to $0.15 once, on the run's spend and the payer's tools line`, async (t) => {
+  const lines = recoveredKept(t);
+  const next = await acrossClaims(t, { end, answer: { ...completedEntry("job-1", 1), billable_units: 1 } });
+  near(next.spent(), 0.3, "at its hold until it is answered");
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.15, "the run's spend");
+  near((await batchUsage(next)).usd, 0.15, "the payer's tools line");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 1, "one report");
+  assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
+  assert.deepEqual(lines, []);
+});
+
+for (const [why, answer, line] of [
+  ["its answer names another endpoint", { ...completedEntry("job-1", 1), endpoint_id: "fal-ai/nano-banana-2", billable_units: 1 }, "reason=endpoint"],
+  ["it billed more units than it was quoted", { ...completedEntry("job-1", 3), billable_units: 3 }, "reason=units"],
+  ["it billed 0 units", { ...completedEntry("job-1", 0), billable_units: 0 }, "reason=units"],
+  ["it states no units", completedEntry("job-1", 1), "reason=units"],
+  ["it billed exactly what it was quoted", { ...completedEntry("job-1", 2), billable_units: 2 }, undefined],
+  ["it failed", { ...completedEntry("job-1", 0), status: "failed", job_outcome: "failed", billable_units: 1 }, undefined],
+  ["it was cancelled", { ...completedEntry("job-1", 0), status: "cancelled", job_outcome: "cancelled", billable_units: 1 }, undefined],
+]) test(`MCP, a claim change: a priced job stays at its $0.30 hold when ${why}`, async (t) => {
+  const lines = recoveredKept(t);
+  const next = await acrossClaims(t, { answer });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.3, "its hold");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
+  assert.deepEqual(lines, line ? [`event=fal_mcp_receipt_kept run=jobs ${line}`] : []);
+});
+
+test("MCP, a claim change: a turbo-v2.5 job billed 1.2 of its 1 quoted unit stays at its hold and counts one turbo line", async (t) => {
+  const lines = recoveredKept(t);
+  const next = await acrossClaims(t, { job: turboJob(), submitted: () => submittedReply("tts-1", TURBO), pricing: turboPricing, answer: turboDone("tts-1", 1.2) });
+  await next.call("wait_for_jobs", { request_ids: ["tts-1"] });
+  near(next.spent(), 0.05, "its hold");
+  assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=units"]);
+});
+
+test("MCP: a job settled by its own answer at exactly its hold keeps no receipt, so a later claim's other answer changes nothing", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, run: () => submittedReply("job-1"), ends: () => waitedReply({ ...completedEntry("job-1", 2), billable_units: 2 }) });
+  await first.call("submit_job", NANO_JOB);
+  await first.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(first.spent(), 0.3, "settled at its 2 images");
+  assert.equal((await first.records()).filter((row) => row.kind === "runner.turn").every((row) => row.data.awaitingCharge?.ceilingUsd === undefined), true, "no ceiling kept");
+  const next = await reclaim(t, first, () => waitedReply({ ...completedEntry("job-1", 1), billable_units: 1 }));
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.3, "still its charge");
+  assert.equal((await next.records()).filter((row) => row.kind === "runner.charge").length, 0, "no report");
+});
+
+test("MCP, a claim change: a lowered job frees its cap at once, admitting a job its hold would have refused", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 0.5, run: () => submittedReply("job-1") });
+  await first.call("submit_job", NANO_JOB);
+  const store = memorySessionStore();
+  await (await store.open(cap.TOOL_SESSION)).append(await first.records());
+  let n = 0;
+  const next = await setup(t, { store, runId: "jobs", capUsd: 0.5, run: () => submittedReply(`job-${++n + 1}`), ends: () => waitedReply({ ...completedEntry("job-1", 1), billable_units: 1 }) });
+  near(next.spent(), 0.3, "its hold");
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  near(next.spent(), 0.15, "lowered");
+  const result = await next.call("submit_job", NANO_JOB);
+  assert.doesNotMatch(textOf(result), /spend_cap_reached/, "a $0.30 job fits beside $0.15 under a $0.50 cap");
+  near(next.spent(), 0.15, "the new job is still open");
 });
