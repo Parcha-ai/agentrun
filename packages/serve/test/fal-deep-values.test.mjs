@@ -3,17 +3,46 @@
 // 500): a quote of it is answered 200 {unpriceable} in bounded words, a listed option never matches it, and a job whose
 // input can't be written as JSON at all is refused as the caller's before anything is held or sent.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { serve } from "./support.mjs";
+import { FAL_OPENAPI } from "../dist/fal-length-rule.js";
 import { falQuote } from "../dist/fal-price.js";
 import { FAL_INPUT_TOO_DEEP, FAL_SHOWN_MAX_CHARS, jsonKey, shownJson } from "../dist/fal-shown.js";
 import { falJob, refusedForInput } from "../dist/fal-gateway.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+
+/** No test here reaches a host off this machine. POST /v2/fal/quote prices by the server's shared length rules, which
+ *  read fal's OpenAPI on the global fetch as it is at the read; so for the whole file that fetch answers a read of fal's
+ *  OpenAPI here, from fal's own documents as recorded (fixtures/fal-openapi-worst.json) or 404 for an endpoint none is
+ *  recorded for, and refuses every other host but loopback, recording it for the last test. node --test runs each test
+ *  file in a process of its own, so the swap is this file's alone; it is put back once the file is done. */
+const RECORDED = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi-worst.json", import.meta.url), "utf8"));
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const falReads = [];
+const leftTheMachine = [];
+const globalFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (url.href.startsWith(`${FAL_OPENAPI}?`)) {
+    const endpoint = url.searchParams.get("endpoint_id");
+    falReads.push(endpoint);
+    if (!Object.hasOwn(RECORDED, endpoint)) return new Response("no document is recorded for this endpoint", { status: 404 });
+    return new Response(JSON.stringify(RECORDED[endpoint]), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  if (!LOOPBACK.has(url.hostname)) {
+    leftTheMachine.push(url.href);
+    throw new TypeError(`a fetch to ${url.host} was refused: no test here leaves this machine`);
+  }
+  return globalFetch(input, init);
+};
+after(() => {
+  globalThis.fetch = globalFetch;
+});
 
 const TTS = { endpoint: "fal-ai/elevenlabs/tts/eleven-v3", price: { unit: "1000 characters", unitPrice: 0.1 } };
 const KLING = { endpoint: "fal-ai/kling-video/v3/pro/text-to-video", price: { unit: "seconds", unitPrice: 0.14 } };
@@ -106,7 +135,9 @@ test("POST /v2/fal/quote answers a deeply nested tts text or Kling duration 200,
     assert.equal(typeof words, "string", text.slice(0, 300));
     assert.ok(words.length <= WORDS_MOST, `words bounded: ${words.length} characters`);
     if (field === "text") assert.match(body.unpriceable, /names text (an object|a list) nested too deeply to show, which is not text/);
+    else assert.match(body.words ?? "", /^estimated: /, `Kling's recorded OpenAPI bounds its length: ${text.slice(0, 300)}`);
   }
+  assert.ok(falReads.includes(KLING.endpoint), "the route read Kling's OpenAPI, and this test answered it");
 });
 
 test("a job whose input can't be written as JSON (a field the pricer never reads, nested 5,000 levels) is refused as the caller's: nothing held, sent or charged", async () => {
@@ -180,4 +211,8 @@ test("the deepest input a job's check lets through is sent as the text written b
   assert.deepEqual(deeper.answer, { ok: false, model, refused: FAL_INPUT_TOO_DEEP });
   assert.equal(refusedForInput(deeper.answer), true, "the caller's input");
   assert.deepEqual([deeper.dials, deeper.admits, deeper.settles], [[], [], []], "one level deeper: nothing sent, held or booked");
+});
+
+test("no test here leaves this machine: fal's OpenAPI is answered here, and no other host off it is asked", () => {
+  assert.deepEqual(leftTheMachine, [], "every fal read here is the test's own");
 });
