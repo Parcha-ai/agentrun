@@ -63,7 +63,7 @@ test("direct page refusal logs a public location without page text, URL extras o
       }
     });
     assert.equal(events.length, 2);
-    assert.match(events[0], /url_host=public\.example url_path=\/notes(?: |$)/);
+    assert.match(events[0], /url_host=public\.example url_path=\/notes(?:\s|$)/);
     assert.doesNotMatch(events[1], /url_host|url_path/);
     assert.doesNotMatch(events.join(" "), /EXTRA|FRAGMENT|PAGE-A|user:label/);
   }
