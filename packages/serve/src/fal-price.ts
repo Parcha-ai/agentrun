@@ -2898,6 +2898,41 @@ export const FAL_RESULTS_DIR = "evidence/fal";
 /** fal's request ids: UUIDs. Only one names a file: anything else (a path, a dot name, a name past a filename's
  *  limit, a plain name fal never gives) is never filed. */
 export const FAL_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Queue receipts let the caller collect a paid job. A completed answer can carry the same handles,
+ *  so only known receipt fields, with no output, can stand outside result moderation. */
+const RECEIPT_FIELDS = new Set([
+  "index", "status", "queue_status", "terminal", "job_outcome", "endpoint_id", "request_id", "status_url", "response_url",
+  "cancel_url", "queue_position", "position", "submission_key", "submission_replayed", "submission_journal_status",
+  "has_result", "next_action", "poll_after_ms", "retry_after", "retry_after_ms", "all_terminal",
+]);
+const receiptField = (key: string, value: unknown): boolean =>
+  (RECEIPT_FIELDS.has(key) && (value === null || typeof value !== "object")) ||
+  (key === "result" && value === null) || ((key === "media" || key === "logs") && (value === null || (Array.isArray(value) && !value.length)));
+const receipt = (row: unknown): boolean => isObject(row) && row.has_result !== true && !ended(row) &&
+  (!!row.request_id || !!row.status_url || (typeof row.status === "string" && /^(submitted|in_queue|in_progress|queued|pending)$/i.test(row.status))) &&
+  Object.entries(row).every(([key, value]) => receiptField(key, value));
+
+/** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
+export function falResultParts(tool: string, text: string): { text: string; pending?: string } {
+  if (!falBills(tool) && !ENDS_JOBS.has(tool)) return { text };
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { return { text }; }
+  if (!isObject(body)) return { text };
+  if (receipt(body)) return { text: "", pending: text };
+  const key = Array.isArray(body.jobs) ? "jobs" : "results";
+  const rows = body[key];
+  if (!Array.isArray(rows)) return { text };
+  const pending: unknown[] = [], check: unknown[] = [];
+  for (const row of rows) (receipt(row) ? pending : check).push(row);
+  if (!pending.length) return { text };
+  // A compacted submission can also include local budget rejections for jobs that never left.
+  const onlyReceipts = check.every(row => tool === "submit_jobs" && isObject(row) && row.status === "rejected" &&
+    isObject(row.error) && row.error.type === "budget_exceeded" && Object.keys(row).every(k => k === "index" || k === "status" || k === "error")) &&
+    Object.entries(body).every(([name, value]) => name === key || receiptField(name, value));
+  return onlyReceipts ? { text: "", pending: text }
+    : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }) };
+}
+
 /** fal's tools whose answers say how a job its submit left running ended: wait_for_jobs' entries, and get_submission's
  *  answer. */
 const ENDS_JOBS = new Set(["wait_for_jobs", "get_submission"]);

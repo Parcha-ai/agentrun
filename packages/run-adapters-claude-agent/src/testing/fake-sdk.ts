@@ -48,6 +48,9 @@ import type { ClaudeAgentSdk } from '../harness.js';
  *   call and exits at once (the CLI dying mid-call).
  * - `mirror-error` yields the SDK's `system/mirror_error` (a dropped mirror
  *   batch), then answers as usual.
+ * - `refuse-local <text>` is the CLI refusing the turn's input itself, before
+ *   any request: its own answer saying `text` (model `<synthetic>`), then an
+ *   error result in the same words.
  * - `whole <json>` (`{ thinking?, text }`) is an answer that came whole, as
  *   Claude Code's non-streaming retry of a stalled stream hands it: its
  *   `assistant` messages with no stream deltas.
@@ -504,6 +507,19 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
             yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            await mirror([{ type: 'last-prompt' }]);
+            continue;
+          }
+          // `refuse-local <text>`: the CLI refusing the turn's input itself, before any request ("Prompt is too long"): its
+          // own answer saying `text` (model `<synthetic>`, no stream), then an error result in the same words.
+          const refuse = /^refuse-local (.*)$/s.exec(command);
+          if (refuse) {
+            const id = `msg_${uuid().slice(0, 8)}`;
+            const block = { type: 'text', text: refuse[1]! };
+            const b = entry('assistant', { message: { id, model: '<synthetic>', role: 'assistant', content: [block], stop_reason: 'stop_sequence' } });
+            await mirror([b]);
+            yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: { id, model: '<synthetic>', role: 'assistant', content: [block] } };
+            yield { type: 'result', subtype: 'success', is_error: true, result: refuse[1]!, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
