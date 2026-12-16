@@ -423,6 +423,24 @@ test("well formed: a TUI's request, its answer to app-server's request, and a no
   assert.equal(sent(a, "turn/note")[0].params.text, "\\� and \\\\ud83d", "a backslash before a half is kept; text spelling an escape is text");
 });
 
+test("well formed: a cancel, rewritten to name its request as app-server knows it, reaches app-server with no half character, an open request's or none's", { timeout: 10_000 }, async (t) => {
+  const a = await ready(t);
+  const one = tui(a.upstream);
+  one.send({ id: 7, method: "thread/search", params: { query: "x" } });
+  await settle();
+  const [mine] = sent(a, "thread/search").map((m) => m.id);
+  one.send({ id: 8, method: "thread/search/cancel", params: { requestId: 7, reason: CUT } });
+  one.send({ id: 9, method: "thread/sample/cancel", params: { requestId: 99, reason: CUT } });
+  await settle();
+  for (const line of a.raw) assert.equal(loneEscape.test(line), false, `a half character went to app-server: ${line.slice(0, 200)}`);
+  const [search] = sent(a, "thread/search/cancel");
+  assert.equal(search.params.requestId, mine, "the cancel names the open search, as app-server knows it");
+  assert.equal(search.params.reason, `${"x".repeat(9)}�`, "its half character is U+FFFD");
+  const [none] = sent(a, "thread/sample/cancel");
+  assert.notEqual(none.params.requestId, mine, "a cancel naming no open request cancels nothing");
+  assert.equal(none.params.reason, `${"x".repeat(9)}�`, "and goes well formed too");
+});
+
 test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 60_000, skip: codexSkip }, async (t) => {
   const { spawn } = await import("node:child_process");
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
