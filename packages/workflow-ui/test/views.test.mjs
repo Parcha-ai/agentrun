@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+import { JSDOM } from 'jsdom';
 import test from 'node:test';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import * as views from '../dist/index.js';
 
-// The workspace build installs the editor integration suite's DOM.
-const { JSDOM } = createRequire(new URL('../../../apps/console/package.json', import.meta.url))('jsdom');
 const dom = new JSDOM('<main></main>');
 const { window } = dom;
 const globals = ['window', 'document', 'Element', 'HTMLElement', 'Node'];
@@ -113,4 +111,26 @@ test('live view updates the single status key when working steps pause or finish
   } finally {
     root.unmount();
   }
+});
+
+test('only drawn map cells contribute states, with the same pending fallback as the grid', () => {
+  const map = { path: '/root', kind: 'map' };
+  const body = { path: '/root/body', kind: 'agent' };
+  const items = { '/root': [{ index: 0, status: 'failed' }, { index: 1, status: 'unknown' }], '/root/body': [{ index: 0, status: 'done' }] };
+  const key = nodes => legend({ graph: { nodes }, run: true, marks: { items, status: { '/root': 'working' } } });
+  assert.equal(key([map]), 'Working');
+  assert.match(key([map, body]), /WorkingFailedPending$/);
+  assert.doesNotMatch(key([map, body]), /Done/);
+});
+
+test('translated item totals include failures and reviews', () => {
+  const data = {
+    graph: { nodes: [{ path: '/root', kind: 'map' }, { path: '/root/body', kind: 'agent' }] },
+    run: { status: 'working' }, effects: [], decisions: [], workflow: { root: { node: 'map', body: { node: 'agent' } } },
+    nodes: { '/root': { status: 'working', items: [{ index: 0, status: 'failed' }, { index: 1, status: 'needs_review' }] } },
+    totals: { decisions: 0, effects: 0, elapsed_ms: 0, cost_usd: 0 },
+  };
+  const html = render(views.RunGraphView, { data, labels: { failed: 'Fallo', reviewTitle: 'Revisión' } });
+  assert.match(html, />1 Fallo</);
+  assert.match(html, />1 Revisión</);
 });

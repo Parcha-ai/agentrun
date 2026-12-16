@@ -50,6 +50,7 @@ export function stateWord(words: Labels, state: string): string {
   return STATES.has(state) ? words[state as keyof Labels].toLowerCase() : state;
 }
 
+const itemState = (it: ItemMark) => STATES.has(it.status) ? it.status : "pending";
 const cardState = (words: Labels, state: string) => state === "pending" || state === "not-run" ? "" : stateWord(words, state);
 
 type Node = { path: string; kind: string; label: string; via: string };
@@ -139,7 +140,7 @@ function group(ctx: Ctx, node: Node, shape: string) {
   const mcp = meta?.tool ? mcpCallTool(meta.tool) : null;
   const ran = ctx.marks.ran?.[node.path];
   const shownModel = meta?.decision ? (ran?.model ?? meta.model) : meta?.model;
-  let title = `${node.label} (${kindLabel(ctx.words, node.kind).toLowerCase()}${mcp ? `: ${format(ctx.words.onServer, mcp)}, ${ctx.words.mcpHint.toLowerCase()}` : node.via ? ` ${ctx.words.viaLabel} ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran, ctx.words)}` : ""})`;
+  let title = `${node.label} (${kindLabel(ctx.words, node.kind).toLowerCase()}${mcp ? `: ${format(ctx.words.onServer, mcp)}, ${ctx.words.mcpHint.charAt(0).toLowerCase() + ctx.words.mcpHint.slice(1)}` : node.via ? ` ${ctx.words.viaLabel} ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran, ctx.words)}` : ""})`;
   if (l.state) title += `: ${stateWord(ctx.words, l.state)}`;
   if (l.caption) title += `${l.state ? ", " : ": "}${l.caption.toLowerCase()}`;
   if (meta?.questions?.length) title += `\n${meta.questions.map((q) => `• ${q.text}`).join("\n")}`;
@@ -315,7 +316,7 @@ const shortName = (label: string) => {
 
 /** A named cell: the item's name on top, its outcome (or its state) and the probability behind it under. */
 function richCell(words: Labels, g: SVGElement, node: Node, it: ItemMark, x: number, y: number, picked: boolean) {
-  const state = STATES.has(it.status) ? it.status : "pending";
+  const state = itemState(it);
   const name = it.label ? shortName(it.label) : `#${it.index + 1}`;
   const word = it.outcome ?? stateWord(words, state);
   const p = it.p !== undefined ? `${it.pAnswer ? `${clip(it.pAnswer, 8)} ` : ""}${it.p.toFixed(2)}` : "";
@@ -357,7 +358,7 @@ function itemGrid(ctx: Ctx, node: Node) {
       items.forEach((it, k) => {
         const x = x0 + (k % cols) * (cw + gap);
         const yy = y + Math.floor(k / cols) * (chh + gap);
-        const state = STATES.has(it.status) ? it.status : "pending";
+        const state = itemState(it);
         const picked = sel?.path === node.path && sel.item === it.index;
         if (rich) { richCell(ctx.words, g, node, it, x, yy, picked); return; }
         add(g, el("rect", { x, y: yy, width: CELL, height: CELL, class: `cell ${state}${picked ? " picked" : ""}`, "data-path": node.path, "data-item": it.index },
@@ -433,11 +434,11 @@ function layoutOf(ctx: Ctx, node: Node): Box {
  *  with steps, and a frame's one body only. The count every page prints beside a graph. */
 function drawnNodes(graph: GraphInput | null | undefined) {
   const { byPath, kids } = treeOf(nodesOf(graph));
-  const nodes: Node[] = [];
+  const nodes: { node: Node; grid: boolean }[] = [];
   const visit = (node: Node) => {
     const children = kids[node.path] ?? [];
     const as = drawnAs(node, children);
-    if (as !== "chain") nodes.push(node);
+    if (as !== "chain") nodes.push({ node, grid: as === "frame" && node.kind === "map" });
     if (as === "frame") visit(children[0].node);
     else if (as === "chain" || as === "fan") for (const child of children) visit(child.node);
   };
@@ -449,10 +450,11 @@ export const drawnNodeCount = (graph: GraphInput | null | undefined) => drawnNod
 
 export function legendOf(graph: GraphInput | null | undefined, marks: GraphMarks = {}) {
   const kinds = new Set<string>(), states = new Set<string>();
-  for (const node of drawnNodes(graph)) {
+  for (const { node, grid } of drawnNodes(graph)) {
     kinds.add(whoOf(node, marks));
     const state = stateOf(node.path, marks);
     if (state) states.add(state);
+    if (grid) for (const item of marks.items?.[node.path] ?? []) states.add(itemState(item));
   }
   return { kinds, states };
 }

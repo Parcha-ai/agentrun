@@ -122,7 +122,7 @@ function Totals({ data, readAt, now, actions, stale }: { data: RunGraph; readAt:
     [words.toolCalls, data.totals.effects],
     [words.agents, agentsRun(data), words.agentsHint],
   ];
-  if (c) cells.push([words.items, <><span>{c.done}</span><span className="text-muted-foreground">/{c.total}</span>{c.failed > 0 && <span className="ml-2 text-label text-destructive-text">{c.failed} failed</span>}{c.review > 0 && <span className="ml-2 text-label text-warning-text">{c.review} review</span>}</>]);
+  if (c) cells.push([words.items, <><span>{c.done}</span><span className="text-muted-foreground">/{c.total}</span>{c.failed > 0 && <span className="ml-2 text-label text-destructive-text">{c.failed} {words.failed}</span>}{c.review > 0 && <span className="ml-2 text-label text-warning-text">{c.review} {words.reviewTitle}</span>}</>]);
   return (
     <div className="flex flex-wrap items-stretch border-b">
       {data.run.paused && <div className="flex items-center pl-5 md:pl-8"><Chip tone="warning"><Pause className="size-3" aria-hidden /> {words.paused}</Chip></div>}
