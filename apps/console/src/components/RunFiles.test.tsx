@@ -143,6 +143,7 @@ describe("ArtifactViewer, media", () => {
     ["media/card.png", "image/png", "img"],
     ["media/clip.mp4", "video/mp4", "video"],
     ["media/voice.mp3", "audio/mpeg", "audio"],
+    ["media/clean.flac", "audio/flac", "audio"],
   ] as const)("%s shows as <%s> from its file route, with no toggle and no Copy", (path, type, tag) => {
     const host = open(at(path, type));
     const el = host.querySelector(`dialog ${tag === "video" ? "video" : tag === "audio" ? "audio" : "img"}`) as HTMLMediaElement | HTMLImageElement | null;
