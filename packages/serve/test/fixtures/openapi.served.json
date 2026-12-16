@@ -334,6 +334,7 @@
         "RunCreate.media_program",
         "RunCreate.revision",
         "RunCreate.limits",
+        "RunCreate.github",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
         "RunCreate.raises",
@@ -378,6 +379,7 @@
         "Run.budget_refused_calls",
         "Run.tool_quotas",
         "Run.tool_settings",
+        "Run.github",
         "Run.cap_pricing",
         "Run.raises",
         "Run.paid_calls_refused",
@@ -522,6 +524,7 @@
         "Features.tool_quotas",
         "Features.run_tool_denies",
         "Features.tool_quota_check",
+        "Features.github_operator",
         "Features.operator_system",
         "Features.media_program",
         "Features.inline_media_program",
@@ -62167,6 +62170,11 @@
             "description": "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "toolquotacheck/1"
           },
+          "github_operator": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).",
+            "x-agentrun-serve": "githuboperator/1"
+          },
           "operator_system": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last 30 seconds runs release 0.1.0-beta.735 or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).",
@@ -65407,6 +65415,14 @@
             "description": "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
             "x-agentrun-serve": "budgets/1"
           },
+          "github": {
+            "type": "string",
+            "enum": [
+              "operator"
+            ],
+            "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
+            "x-agentrun-serve": "githuboperator/1"
+          },
           "cap_pricing": {
             "enum": [
               "expected"
@@ -67395,6 +67411,14 @@
             },
             "description": "On the run read alone, never a list's: the run's own denies its start gave (RunCreate.tool_settings), a settings key to `{\"permission\": \"deny\"}` each. Absent for a run started with none.",
             "x-agentrun-serve": "runtooldenies/1"
+          },
+          "github": {
+            "type": "string",
+            "enum": [
+              "operator"
+            ],
+            "description": "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.",
+            "x-agentrun-serve": "githuboperator/1"
           },
           "cap_pricing": {
             "enum": [
@@ -72818,6 +72842,14 @@
             },
             "description": "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
             "x-agentrun-serve": "budgets/1"
+          },
+          "github": {
+            "type": "string",
+            "enum": [
+              "operator"
+            ],
+            "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
+            "x-agentrun-serve": "githuboperator/1"
           },
           "cap_pricing": {
             "enum": [
