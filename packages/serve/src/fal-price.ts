@@ -2934,9 +2934,17 @@ const pendingReceipt = (row: unknown): row is Record<string, unknown> => isObjec
   (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
   Object.entries(row).every(([key, value]) => receiptField(key, value));
 
-function strippedReceipt({ endpoint_id, status_url, response_url, cancel_url, ...safe }: Record<string, unknown>) {
+// Polls use the UUID. A queue path or query is not bound to the submitted endpoint.
+function receiptFields(row: Record<string, unknown>, recover: boolean) {
+  if (!recover && !row.status_url && !row.response_url && !row.cancel_url) return row;
+  const { status_url, response_url, cancel_url, ...safe } = row;
+  if (recover) delete safe.endpoint_id;
   return safe;
 }
+
+type FalResultPart = { text: string; pending?: string; projected?: Record<string, unknown> };
+const projectedReceipt = (projected: Record<string, unknown>): FalResultPart =>
+  ({ text: "", pending: JSON.stringify(projected), projected });
 
 function answerBody(text: string): Record<string, unknown> | undefined {
   try {
@@ -3037,32 +3045,31 @@ export function falReceiptEndpoints() {
     if (gate && byKey && !asked.size && recoverable(body)) {
       const id = identity(body.request_id);
       if (id && !recent.has(id) && (!extra || (recoverable(other) && identity(other.request_id) === id))) {
-        return { recovered: JSON.stringify(strippedReceipt(body)) };
+        return {
+          primary: projectedReceipt(receiptFields(body, true)),
+          secondary: other ? projectedReceipt(receiptFields(other, true)) : undefined,
+        };
       }
     }
     if (jobs && !validSubmit([body, other], sent, localRejections)) return;
     const split = (text: string, body: Record<string, unknown> | undefined) =>
-      falResultParts(tool, text, body, matchesEndpoint, localRejections);
+      falResultParts(tool, text, body, gate, matchesEndpoint, localRejections);
     return { primary: split(text, body), secondary: extra ? split(extra, other) : undefined };
   };
 }
 
 /** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
-function falResultParts(tool: string, text: string, body: Record<string, unknown> | undefined,
+function falResultParts(tool: string, text: string, body: Record<string, unknown> | undefined, gate: boolean,
   matchesEndpoint: (row: Record<string, unknown>, remember?: boolean) => boolean | "recover",
-  localRejections?: ReadonlySet<string>): { text: string; pending?: string; projected?: string } {
+  localRejections?: ReadonlySet<string>): FalResultPart {
   if (!body) return { text };
   const receipt = (row: unknown) => {
     if (!pendingReceipt(row)) return;
     const match = matchesEndpoint(row);
-    if (match) return match === "recover" ? strippedReceipt(row) : row;
+    if (match) return gate ? receiptFields(row, match === "recover") : row;
   };
   const single = receipt(body);
-  if (single) {
-    if (single === body) return { text: "", pending: text };
-    const projected = JSON.stringify(single);
-    return { text: "", pending: projected, projected };
-  }
+  if (single) return single === body ? { text: "", pending: text } : projectedReceipt(single);
   const key = Array.isArray(body.jobs) ? "jobs" : "results";
   const rows = body[key];
   if (!Array.isArray(rows)) return { text };
@@ -3079,12 +3086,14 @@ function falResultParts(tool: string, text: string, body: Record<string, unknown
   });
   if (!pending.length) return { text };
   // A compacted submission can also include local budget rejections for jobs that never left.
-  const onlyReceipts = body.has_result !== true && !ended(body) &&
-    matchesEndpoint(body, false) && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
+  const envelope = body.has_result !== true && !ended(body) && matchesEndpoint(body, false) &&
     Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
-  const projection = changed ? { projected: JSON.stringify({ ...body, [key]: delivered }) } : {};
-  return onlyReceipts ? { text: "", pending: projection.projected ?? text, ...projection }
-    : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }), ...projection };
+  const header = gate && envelope ? receiptFields(body, false) : body;
+  const projected = changed || header !== body ? { ...header, [key]: delivered } : undefined;
+  if (envelope && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row)))) {
+    return projected ? projectedReceipt(projected) : { text: "", pending: text };
+  }
+  return { text: JSON.stringify({ ...header, [key]: check }), pending: JSON.stringify({ [key]: pending }), ...(projected && { projected }) };
 }
 
 /** fal's tools whose answers say how a job its submit left running ended: wait_for_jobs' entries, and get_submission's

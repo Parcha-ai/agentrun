@@ -687,26 +687,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
-    const replacement = async (text: string, isError: boolean, extra?: string, fal = false): Promise<McpCallResult | undefined> => {
+    const replacement = async (text: string, isError: boolean, extra?: string, suffix = ""): Promise<McpCallResult | undefined> => {
       if (!moderation || moderation.mode === "off") return;
-      let suffix = "";
-      let projected: string | undefined;
-      if (fal && !isError) {
-        const parts = receiptEndpoints(server, tool.name, args, {
-          text, extra, gate: moderation.mode === "gate", localRejections: project?.localRejections,
-        }, project?.indices, back);
-        if (parts?.recovered) return said(parts.recovered);
-        const pending = [...new Set([parts?.primary?.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
-        if (pending && parts?.primary) {
-          const { primary, secondary } = parts;
-          // A stripped receipt cannot fall through to delivery or filing of the original reply.
-          projected = primary.projected ?? (secondary?.projected ? text : undefined);
-          text = primary.text;
-          extra = secondary?.text;
-          if (!text && !extra) return projected === undefined ? undefined : said(projected);
-          suffix = "\n" + pending;
-        }
-      }
+      if (suffix && !text && !extra) return;
       const candidate = extra && text ? text + "\n" + extra : extra || text;
       const checked = await guardResult({
         surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
@@ -718,7 +701,6 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const note = checked.text.slice(checked.sentChars);
         return said(text.slice(0, checked.sentChars) + note + suffix, isError);
       }
-      if (projected !== undefined) return said(projected);
     };
     hold(server, queryOf(server));
     // What this call's own request was answered with (answeredBy): read by its error, never another call's.
@@ -735,17 +717,32 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const received = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
         : (await upstream.callTool({ name: sentName, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
-      const result = project ? project.reply(received) : received;
+      let result = project ? project.reply(received) : received;
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
       const answer = answerOf(result, clean);
       if (moderation && moderation.mode !== "off") {
         // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer.
+        const meter = meters.get(server);
         const extra = answer.other ? filedJson(result, clean, own, undefined, true)
-          : meters.get(server)?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
-        const checked = await replacement(answer.text, result.isError === true, extra === answer.text ? undefined : extra, !answer.other && !!meters.get(server));
+          : meter?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
+        const distinct = extra === answer.text ? undefined : extra;
+        const parts = !answer.other && result.isError !== true && meter ? receiptEndpoints(server, tool.name, args, {
+          text: answer.text, extra: distinct, gate: moderation.mode === "gate", localRejections: project?.localRejections,
+        }, project?.indices, back) : undefined;
+        const pending = [...new Set([parts?.primary.pending, parts?.secondary?.pending].filter(Boolean))].join("\n");
+        const checked = await replacement(parts?.primary.text ?? answer.text, result.isError === true,
+          parts ? parts.secondary?.text : distinct, pending ? "\n" + pending : "");
         if (checked) return checked;
+        // Only delivery and filing use the projected bodies. Settlement keeps the upstream answer.
+        const primary = parts?.primary.projected;
+        const structured = extra === answer.text ? primary : parts?.secondary?.projected;
+        if (primary) {
+          answer.text = JSON.stringify(primary);
+          result = { ...result, content: [{ type: "text", text: answer.text }] };
+        }
+        if (structured) result = { ...result, structuredContent: structured };
       }
       // Filed before the answer is given, so a model that reads it next finds it.
       await fileResults(server, tool.name, result, clean);
