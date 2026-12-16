@@ -36,7 +36,7 @@ const units = (said) => (said === undefined ? {} : { "x-fal-billable-units": sai
 /** A job of MODEL on `route` against a faux fal (the gateway, or fal's own queue), on a run's real ledger. `billed`: the
  *  units its result states (none: no header). `cost`: the charge the gateway states for the submit. `operator`: an
  *  operator's flat price for MODEL. `price`: how fal's price read answers. */
-async function falRun({ route = "gateway", billed, cost = route === "gateway" ? String(CHARGE) : undefined, operator, price = priceList(), input = PIN, lengths = NO_DEFAULT, capUsd = 10, store = memorySessionStore() } = {}) {
+async function falRun({ route = "gateway", billed, resultStatus = 200, cost = route === "gateway" ? String(CHARGE) : undefined, operator, price = priceList(), input = PIN, lengths = NO_DEFAULT, capUsd = 10, store = memorySessionStore() } = {}) {
   const base = baseOf();
   const submit = route === "gateway" ? `${base}/fal-submit` : base;
   const results = `${route === "gateway" ? `${base}/fal-requests` : base}/${APP}/requests/${REQ}`;
@@ -45,7 +45,7 @@ async function falRun({ route = "gateway", billed, cost = route === "gateway" ? 
     [`GET ${pricing}`]: price,
     [`POST ${submit}/${MODEL}`]: json({ request_id: REQ }, 200, cost === undefined ? {} : { [FAL_COST_HEADER]: cost }),
     [`GET ${results}/status`]: json({ status: "COMPLETED" }),
-    [`GET ${results}`]: json({ images: [] }, 200, units(billed)),
+    [`GET ${results}`]: json({ images: [] }, resultStatus, units(billed)),
   };
   const calls = [];
   const fetch = async (url, init = {}) => {
@@ -76,6 +76,8 @@ const ROWS = [
   ["a fraction of a unit", "16.5", CHARGE],
   ["a word", "sixteen", CHARGE],
   ["a sign", "-16", CHARGE],
+  ["an exponent (1e1)", "1e1", CHARGE],
+  ["a decimal point (16.0)", "16.0", CHARGE],
 ];
 
 for (const route of ["gateway", "direct"]) {
@@ -108,7 +110,7 @@ for (const route of ["gateway", "direct"]) {
   test(`${route}: a later collect by request_id counts only whole units of 1 or more, then lowers it once`, async () => {
     const { answer, paid, collect, charges } = await falRun({ route });
     near(answer.usd, CHARGE, "no units on the first collect: the charge");
-    for (const again of ["0", "16.5", "sixteen", undefined]) {
+    for (const again of ["0", "16.5", "sixteen", "1e1", "16.0", undefined]) {
       await collect(again);
       near(paid.spentUsd(), CHARGE, `a later collect stating ${again ?? "no"} units`);
     }
@@ -116,6 +118,15 @@ for (const route of ["gateway", "direct"]) {
     near(later.usd, 0.048, "the later collect's answer");
     near(paid.spentUsd(), 0.048, "lowered once by the later collect");
     assert.equal((await charges()).length, 1);
+  });
+
+  test(`${route}: units on a success other than 200 leave the charge`, async () => {
+    for (const status of [201, 203]) {
+      const { answer, paid, charges } = await falRun({ route, billed: "16", resultStatus: status });
+      assert.equal(answer.ok, true, `${status}: ${JSON.stringify(answer)}`);
+      near(paid.spentUsd(), CHARGE, `a ${status} stating 16 units`);
+      assert.equal((await charges()).length, 0, String(status));
+    }
   });
 
   test(`${route}: with no units pinned by a quote, the charge stays as it is`, async () => {

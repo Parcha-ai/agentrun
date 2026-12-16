@@ -499,7 +499,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; wholeUnits?: number; retryAfterS?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -511,6 +511,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   const callId = callIdOf(response);
   const cost = costOf(response);
   const billableUnits = billableUnitsOf(response);
+  const wholeUnits = wholeUnitsOf(response);
   const retryAfterS = response.status === 429 ? retryAfterOf(response.headers.get("retry-after"), (deps.now ?? Date.now)()) : undefined;
   let read: { text: string; over?: true };
   try {
@@ -520,7 +521,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
     throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
 /** `read`'s answer, or none once `signal` stops: the read itself is not stopped. */
@@ -571,6 +572,15 @@ function billableUnitsOf(response: Response): number | null {
   if (!said || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(said)) return null;
   const units = Number(said);
   return Number.isFinite(units) && units >= 0 ? units : null;
+}
+
+/** The units fal says it billed (FAL_BILLABLE_UNITS_HEADER) when it states them as digits alone: no sign, fraction or
+ *  exponent ("16", never "16.0" or "1e1"). Only these lower a charge (collect); anything else is none. */
+function wholeUnitsOf(response: Response): number | undefined {
+  const said = response.headers.get(FAL_BILLABLE_UNITS_HEADER)?.trim();
+  if (!said || !/^\d+$/.test(said)) return undefined;
+  const units = Number(said);
+  return Number.isSafeInteger(units) ? units : undefined;
 }
 
 /** fal's unit prices read through each gateway (liveQuote), by gateway and endpoint, each kept PRICE_TTL_MS: fal's price
@@ -1003,7 +1013,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
     }
   }
-  let answered: { status: number; text: string; over?: true; billableUnits: number | null };
+  let answered: { status: number; text: string; over?: true; billableUnits: number | null; wholeUnits?: number };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
@@ -1035,11 +1045,14 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // at. A result GET's response-cost is the read itself and has no bearing on what the job cost.
   // A job priced by the operator's flat entry (`unitsOf`) has the units its input is quoted at read now, once fal states
   // the whole units it billed: its rate is the charge over them. None read (a failure, FAL_UNITS_QUOTE_MS passed): it stays.
-  const billed = Number.isSafeInteger(billable_units) && billable_units! >= 1;
+  // Units lower a known charge only as a 200 states them, in digits alone (wholeUnitsOf): any other success, or units
+  // with a sign, fraction or exponent, leave it.
+  const whole = answered.status === 200 ? answered.wholeUnits : undefined;
+  const billed = whole !== undefined && whole >= 1;
   const quoted = usd !== undefined && billed && unitsOf ? await unitsOf() : undefined;
   const report = (unitUsd?: number, _receipt?: string, ceilingUsd?: number) =>
     ceilingUsd === undefined ? reportedFalCost(result, billable_units, unitUsd)
-      : deliveredFalCost(billable_units, unitUsd ?? (quoted !== undefined && quoted > 0 ? ceilingUsd / quoted : undefined), ceilingUsd);
+      : deliveredFalCost(whole, unitUsd ?? (quoted !== undefined && quoted > 0 ? ceilingUsd / quoted : undefined), ceilingUsd);
   if (usd === undefined ? billable_units !== null || report() !== undefined : billed) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), report);
     if (usd === undefined || amended !== undefined) usd = amended;
