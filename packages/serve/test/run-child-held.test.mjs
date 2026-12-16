@@ -1046,6 +1046,29 @@ const { archilWhereHeld } = await import("../dist/workspace/archil-claim.js");
 const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
 const bigWrites = await import("../dist/runner/big-writes.js").catch(() => ({}));
 
+test("a held claim uses its regional account settings to clear a carried Archil box region when the disk has no exec", async (t) => {
+  const { store, dir } = await storeOn(t);
+  const ids = { agentId: "agent-own", revisionId: "rev-own" };
+  await agentWithRevision(store, ids.agentId, ids.revisionId);
+  await store.runs.create({ id: "run-own", ...ids });
+  const claim = await store.claim("run-own", "runner-held", { leaseMs: 30_000 });
+  const region = "gcp-us-central1", diskId = "dsk-0000000000000001";
+  await storeAgentDisk(store, ids.agentId, { diskId, region }, true);
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const key = "fake-held-regional-key";
+  const env = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY_GCP_US_CENTRAL1: key };
+  const deps = {
+    store, data: dir, sealKey: KEY, env, makeArchilDisk: () => new FakeArchilDisk(), mountControl: { fetch: control.fetch },
+    computerDeps: { settings: { archilRegion: "aws-us-east-1", other: "kept" } },
+    computerForClaim: async (_launch, _store, { settings, noExec }) => ({ settings, noExec }),
+  };
+  const reads = { claim, run: ids, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const side = host.heldFor(deps, reads, heldRedactor(text => text), () => {});
+  t.after(() => side.release());
+  const got = await side.held.computer({ hadComputer: async () => false });
+  assert.deepEqual(got, { settings: { other: "kept" }, noExec: region });
+});
+
 for (const regional of [false, true]) test(`a Mode 2 run's process writes a file bigger than its channel's frame through its held Workspace: its runner pulls the pieces and writes it once, byte for byte (${regional ? "regional" : "single account"})`, async (t) => {
   const { store } = await storeOn(t);
   const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
