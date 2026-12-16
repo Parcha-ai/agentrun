@@ -142,6 +142,9 @@ export type FalRoute = "gateway" | "direct";
  *  run's own model key on the gateway, the server's fal key direct), the agent's models, the run's folder and web_save's
  *  guard for the outputs, and (tests) the fetch, the wait between polls, the deadline and the clock. */
 export type FalJobDeps = {
+  /** Binding of this claim to the run's workspace. Recheck custody around a deferred download. */
+  workspace?: string | undefined;
+  checkDelivery?: () => Promise<void>;
   runId?: string;
   route?: FalRoute;
   base: string | undefined;
@@ -1036,7 +1039,8 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
         files.push({ path, bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
         continue;
       }
-      const saved = await webSave({ url: file.url, path: `${named}.${extension}` }, deps.work, { ...(deps.guard ?? {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}), bySignature: SAVED_EXTENSIONS });
+      await deps.checkDelivery?.();
+      const saved = await webSave({ url: file.url, path: `${named}.${extension}` }, deps.work, { ...(deps.guard ?? {}), ...(deps.checkDelivery ? { beforeWrite: deps.checkDelivery } : {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}), bySignature: SAVED_EXTENSIONS });
       if (saved.ok && saved.overruled) deps.log?.(`fal output ${n + 1} of request ${id} saved as ${saved.content_type} by its bytes: fal declared ${clip(file.content_type ?? "none", 80)}, the path said ${saved.overruled.path}, its host said ${clip(saved.overruled.host, 80)}`);
       if (saved.ok) files.push({ path: saved.path, bytes: saved.bytes, content_type: clip(saved.content_type, TYPE_SHOWN_MAX), ...(saved.duration_s === undefined ? {} : { duration_s: saved.duration_s }), url: clip(saved.url, URL_SHOWN_MAX) });
       else unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), ...("refused" in saved ? { refused: clip(saved.refused, WORDS_SHOWN_MAX) } : { error: clip(saved.error, WORDS_SHOWN_MAX) }) });
@@ -1131,7 +1135,8 @@ export function falDescription(models: FalJobDeps["models"], route: FalRoute = "
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
-export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"], search?: FalSearch, onlyListed = false, estimate = false): ToolRegistration<TSchema, JsonValue> {
+export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"], search?: FalSearch, onlyListed = false, estimate = false, delivery?: import("./runner/fal-delivery.js").FalDelivery): ToolRegistration<TSchema, JsonValue> {
+  delivery?.bind(deps, falJob);
   return defineTool({
     name: FAL_TOOL,
     description: falDescription(models, route, prices, onlyListed, estimate),
@@ -1154,7 +1159,8 @@ export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<F
         const found = await falSearch(args, search, context?.abortSignal);
         return forModel(JSON.stringify(found), { details: found as unknown as JsonValue });
       }
-      const answer = await falJob(args, { ...(await deps()), ...(context?.abortSignal ? { signal: context.abortSignal } : {}) });
+      const options = { ...(await deps()), ...(context?.abortSignal ? { signal: context.abortSignal } : {}) };
+      const answer = delivery ? await delivery.execute(args, options, falJob, _api.callId) : await falJob(args, options);
       return forModel(falText(answer), { details: answer as unknown as JsonValue });
     },
   });
@@ -1204,7 +1210,7 @@ export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv, t
  *  laid there (claim-secrets.ts layGatewayRunKey), the agent's models (its tool settings' fal.models, ids alone), the
  *  operator's prices on the gateway where it sets them (AGENT_FAL_PRICES in `env`), the run's
  *  Workspace and web_save's guard and slots for the outputs. */
-export function falToolOf(host: { env: NodeJS.ProcessEnv; where?: { ref: { id: string } }; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
+export function falToolOf(host: { falDelivery?: import("./runner/fal-delivery.js").FalDelivery; falWorkspace?: () => Promise<string | undefined>; env: NodeJS.ProcessEnv; where?: { ref: { id: string } }; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
   const settings = (host.toolSettings as { fal?: { models?: unknown; only_listed?: unknown } } | undefined)?.fal;
   const models = falModelsOf(settings?.models);
   // only_listed: the agent's own models alone make jobs, on the gateway too (no catalog lookup of another model), so a
@@ -1224,7 +1230,7 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; where?: { ref: { id: s
   const find = route === "gateway" && !onlyListed ? falFind : undefined;
   // Each job's input is checked against its model's input fields, read from the OpenAPI the pricer reads and kept with it.
   const inputs = (model: string, signal: AbortSignal) => FAL_LENGTH_RULES.inputFor!(model, signal);
-  return falTool(async () => ({ runId: host.where?.ref.id, route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
+  return falTool(async () => ({ workspace: await host.falWorkspace?.(), runId: host.where?.ref.id, route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate, host.falDelivery);
 }
 
 /** Catalog membership is independent of whether a job's price can be estimated. */

@@ -46,7 +46,7 @@ export type Unsaved = { ok: false; url: string; path?: string; refused: string }
  *  named the path itself from a type someone else declared (fal's outputs), never for a path a person chose: bytes of one
  *  of those types save under its extension whatever the path's extension or the host's Content-Type said. Unset (web_save,
  *  and every other caller): the path's and the host's types are checked against the bytes, and a disagreement refused. */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { beforeWrite?: () => Promise<void>; maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
 
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
@@ -195,7 +195,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, beforeWrite, ...guard } = options;
   // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
@@ -262,6 +262,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       // saves of one path at once one saves and the rest are held (saveOnce takes them one at a time). Where the
       // Workspace has writeNew (local, attached, an Archil run disk) a file another writer makes after this check is kept
       // too; where it doesn't, web_save keeps its check then a write.
+      if (beforeWrite) await unlessAborted(signal, beforeWrite);
       const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true });
       if ("held" in saved) return { ...heldWords(saved.held), url: final };
     } catch (error) {

@@ -1,0 +1,294 @@
+// The hosted tool, the adapter loop and the run's own journal. Only the model and the provider are fixtures.
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { openSqliteStore } from "../dist/store/index.js";
+import assert from "node:assert/strict";
+import { appendFileSync, readFileSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { localWorkspace } from "../dist/workspace/index.js";
+import { falTool } from "../dist/fal-gateway.js";
+import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { SAMPLES } from "./fixtures/media-samples.mjs";
+
+after(closeOpenSessions);
+const model = "fal-ai/video/example";
+const request_id = "00000000-0000-4000-8000-000000000001";
+const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+
+async function job(t, ready, mode = "ok", child) {
+  const dir = child?.dir ?? mkdtempSync(join(tmpdir(), "fal-delivery-"));
+  const park = mode === "cancel" || mode === "steer";
+  // A replacement process sees the crashed runner's lease as expired.
+  const db = child
+    ? { runners: [await openSqliteStore({ file: child.file, role: "runner", now: () => Date.now() + (child.resume ? 120_000 : 0) })] }
+    : await stores({ runners: mode === "loss" ? 2 : 1, time: () => park ? 600_000 : Date.now() });
+  if (!child) await queue(db.server, "run-1");
+  const requests = [], calls = [], epochs = [];
+  const live = new Set();
+  const prices = { prices: new Map([[model, 0.35]]) };
+  // Only the tool and its wake clock advance. The store sees those wakes as already due.
+  let now = 0, downloads = 0, explicit;
+  const trace = (line) => { if (child) appendFileSync(join(dir, "trace"), line + "\n"); };
+  const inFlight = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const script = [{ call: "fal" }, { say: "done" }];
+  const spec = piAdapterSpec({ script, tools: { fal: { name: "fal", run() { assert.fail(); } } }, hooks }, { requests });
+  const createLoop = createAdapterLoop(async (claim, run) => {
+    epochs.push(claim.epoch);
+    live.add(claim.epoch);
+    const later = epochs.length > 1 || !!child?.resume;
+    if (later && child?.cut === "park") process.exit(70);
+    if (later) {
+      const wake = mode === "twice" && epochs.length === 2 ? 1847 : ready;
+      now = Math.max(now, wake * 1000);
+      assert.ok(epochs.length < 5, "polling must finish");
+    }
+    const base = await spec(claim, run);
+    const work = localWorkspace(dir);
+    const save = work.writeNew.bind(work);
+    work.writeNew = async (...args) => {
+      const saved = await save(...args);
+      if (saved) trace("save");
+      if (child?.cut === "save") process.exit(72);
+      return saved;
+    };
+    const deps = {
+      runId: claim.runId, base: "https://gateway.invalid", key: () => later && mode === "deleted" ? undefined : later && mode === "changed" ? "different" : "fixture",
+      models: [model], prices, work, workspace: later && mode === "moved" ? "other" : "original", now: () => now,
+      wait: async () => { now = Math.min(ready * 1000, 600_000); },
+      fetch: async (url, { method, signal }) => {
+        signal.throwIfAborted();
+        trace(method);
+        calls.push({ epoch: claim.epoch, method, url });
+        if (method === "POST") return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.35" } });
+        assert.equal(method, "GET");
+        if (later && mode === "loss" && claim.runner === "runner-a") {
+          inFlight.resolve();
+          await resume.promise;
+          signal.throwIfAborted();
+        }
+        if (later && mode === "cancelled") return Response.json({ status: "CANCELLED" });
+        if (later && mode === "race" && !explicit) {
+          explicit = tool.execute({ model, request_id }, { callId: "explicit" }, { abortSignal: signal });
+        }
+        if (later && mode === "missing") return new Response(null, { status: 404 });
+        if (later && mode === "cancel-between" && url.endsWith("/status")) {
+          await db.server.command("run-1", { kind: "cancel" });
+        }
+        if (later && mode === "cancel-poll") {
+          await db.server.command("run-1", { kind: "cancel" });
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+          signal.throwIfAborted();
+        }
+        if (url.endsWith("/status")) return Response.json({ status: now >= ready * 1000 ? "COMPLETED" : "IN_PROGRESS" });
+        if (later && mode === "cancel-result") await db.server.command("run-1", { kind: "cancel" });
+        if (mode === "failed") return Response.json({ detail: "Failed" }, { status: 422 });
+        const kind = mode === "unsupported" ? "image/svg+xml" : "video/mp4";
+        return Response.json({ file: { content_type: kind, url: mode === "unsupported" ? "https://v3.fal.media/files/out.svg" : "https://v3.fal.media/files/out.mp4" } });
+      },
+      guard: {
+        lookup: async () => ["93.184.216.34"],
+        fetchImpl: async () => {
+          if (child?.cut === "get") process.exit(71);
+          downloads++;
+          if (later && mode === "cancel-save") await db.server.command("run-1", { kind: "cancel" });
+          return new Response(SAMPLES.mp4.bytes, { headers: { "content-type": "video/mp4" } });
+        },
+      },
+    };
+    const tool = falTool(() => deps, [model], "gateway", prices, undefined, false, false, run.falDelivery);
+    const call = async (_, context) => {
+      const result = await tool.execute({ model, input: { prompt: "A cloud" } }, { callId: context.callId }, { abortSignal: context.signal });
+      if (mode === "replay") {
+        now = ready * 1000;
+        for (const callId of ["collect", "replay"]) {
+          await tool.execute({ model, request_id }, { callId }, { abortSignal: context.signal });
+        }
+      }
+      return { text: JSON.stringify(result.details) };
+    };
+    return {
+      ...base,
+      modelKey: { fresh: async () => {} },
+      release: async () => { live.delete(claim.epoch); },
+      ...(mode === "held" ? { keptWords: () => "Kept computer" } : {}),
+      session: { ...base.session, tools: [{ ...base.session.tools[0], call }] },
+    };
+  }, { now: () => now });
+  const start = (store, name) => startRunner({ store, createLoop, name, ...STEADY_LEASE, pollMs: 10, commandPollMs: mode === "cancel-between" ? 60_000 : 20 });
+  const runner = start(db.runners[0], "runner-a");
+  let successor;
+  if (child) {
+    await until(async () => {
+      const row = await db.runners[0].runs.get("run-1");
+      assert.notEqual(row.state, "failed", row.summary);
+      return row.state === "ended";
+    }, "child end", 30_000);
+    await runner.close();
+    return;
+  }
+  t.after(async () => {
+    resume.resolve();
+    await runner.close();
+    await successor?.close();
+    await release(db);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  if (mode === "loss") {
+    await until(() => calls.some(c => c.epoch !== epochs[0]), "claim in poll", 15_000);
+    await inFlight.promise;
+    db.clock.skewMs += STEADY_LEASE.leaseMs + 1_000;
+    successor = start(db.runners[1], "runner-b");
+    await until(() => epochs.length >= 3, "successor claimed", 15_000);
+    resume.resolve();
+  }
+  if (park) {
+    const parked = await until(async () => {
+      const row = await db.server.runs.get("run-1");
+      return row.runner === null && row.state !== "queued" && row;
+    }, "unclaimed park", 10_000);
+    assert.equal(parked.state, "parked");
+    assert.equal(live.size, 0, "a parked run has released the session and its open key");
+    assert.match(parked.summary, /collecting/i);
+    assert.equal(parked.wakeAt, 610_000);
+    assert.equal(parked.endedAt, null);
+    await db.server.command("run-1", mode === "cancel" ? { kind: "cancel" } : { kind: "steer", body: { text: "Continue." } });
+  }
+  const end = await until(async () => {
+    const row = await db.server.runs.get("run-1");
+    return (row.state === "ended" || row.state === "failed" || row.state === "stopped") && row.runner === null && row;
+  }, "settled run", 30_000);
+  assert.equal(end.state, ["cancel", "cancel-poll", "cancel-between", "cancel-result", "cancel-save"].includes(mode) ? "stopped" : "ended", end.summary);
+  assert.equal(calls.filter(({ method }) => method === "POST").length, 1);
+  assert.equal(requests.length, mode === "steer" ? 3 : 2, "no extra model turn to collect");
+  if (mode === "race") {
+    assert.ok(explicit);
+    await explicit;
+  }
+  const usage = await runUsageOverStore(db.server, "run-1");
+  const charges = usage.lines.filter(l => l.meter === "tools");
+  assert.equal(charges.length, 1);
+  assert.deepEqual([charges[0].charged_by, charges[0].on_model_key, charges[0].quantity, charges[0].usd], ["fal", true, 1, 0.35]);
+  const timeline = JSON.stringify(await runTimeline(db.server, "run-1", BACKGROUND_CONTEXT));
+  return { calls, epochs, downloads, files: readdirSync(dir, { recursive: true }).filter(f => f.endsWith(".mp4")), usage, timeline };
+}
+
+if (process.env.FAL_TEST_CUT) {
+  await job(null, 601, "ok", JSON.parse(process.env.FAL_TEST_CUT));
+  await closeOpenSessions();
+} else {
+  test("a slow video is collected by a fresh claim with the original charge", async (t) => {
+    const after = await job(t, 601);
+    assert.equal(after.downloads, 1);
+    assert.equal(after.files.length, 1);
+    assert.equal(after.epochs.length, 2);
+    assert.equal(after.calls.filter(c => c.epoch === after.epochs[0] && c.method === "GET").length, 2, "only the initial and 600 s status reads before park");
+    assert.ok(after.calls.some(c => c.method === "GET" && c.epoch !== after.epochs[0]));
+    assert.match(after.timeline, /saved.*\.mp4/i);
+    const before = await job(t, 599);
+    assert.equal(before.epochs.length, 1);
+    assert.equal(before.downloads, 1);
+    assert.equal(after.usage.total.usd, 0.35, JSON.stringify(after.usage));
+    assert.deepEqual(after.usage.lines, before.usage.lines);
+    assert.deepEqual(after.usage.total, before.usage.total);
+  });
+
+  for (const [mode, state] of [["failed", /delivery failed/i], ["unsupported", /not saved/i], ["changed", /payer/i], ["moved", /workspace/i], ["deleted", /payer/i], ["cancelled", /delivery cancelled/i], ["missing", /delivery failed/i]]) {
+    test("a late result with " + mode + " delivery leaves a visible outcome", async (t) => {
+      const result = await job(t, 601, mode);
+      assert.equal(result.downloads, 0);
+      assert.match(result.timeline, state);
+      if (["changed", "moved", "deleted"].includes(mode)) assert.equal(result.calls.filter(c => c.epoch !== result.epochs[0]).length, 0);
+    });
+  }
+
+  test("a claim lost mid-poll leaves collection to its successor", async (t) => {
+    const result = await job(t, 601, "loss");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.calls.filter(c => c.epoch === result.epochs[1]).length, 1, "no result GET from the stale claim");
+    assert.equal(result.calls.filter(c => c.epoch === result.epochs[2]).length, 2);
+  });
+
+  test("a repeated explicit collect does not reopen the finished delivery", async (t) => {
+    const result = await job(t, 601, "replay");
+    assert.equal(result.epochs.length, 1);
+    assert.equal(result.downloads, 1);
+    assert.equal(result.calls.filter(c => c.method === "GET" && !c.url.endsWith("/status")).length, 1);
+  });
+
+  test("an explicit collection during a wake shares the read, save and charge", async (t) => {
+    const result = await job(t, 601, "race");
+    assert.equal(result.downloads, 1);
+    assert.equal(result.calls.filter(c => c.method === "GET" && !c.url.endsWith("/status")).length, 1);
+  });
+
+  test("a second park cannot reset the first deadline", async (t) => {
+    const result = await job(t, 2101, "twice");
+    assert.equal(result.epochs.length, 3);
+    assert.equal(result.files.length, 0);
+    assert.match(result.timeline, /delivery expired/i);
+    assert.ok(result.calls.every(c => c.epoch !== result.epochs[2]));
+  });
+
+  test("a held computer shortens the wait to ten minutes from the pending answer", async (t) => {
+    const before = await job(t, 1199, "held");
+    assert.equal(before.files.length, 1);
+    const result = await job(t, 1201, "held");
+    assert.equal(result.files.length, 0);
+    assert.match(result.timeline, /delivery expired/i);
+    assert.ok(result.calls.every(c => c.epoch === result.epochs[0]));
+  });
+
+  for (const ready of [1847, 2099, 2101]) {
+    test("delivery at " + ready + " seconds respects the first pending time", async (t) => {
+      const result = await job(t, ready);
+      assert.equal(result.files.length, ready < 2100 ? 1 : 0);
+      assert.ok(result.epochs.length > 1);
+      if (ready > 2100) {
+        assert.match(result.timeline, /delivery expired/i);
+        assert.ok(result.calls.every(c => c.epoch === result.epochs[0]));
+      }
+    });
+  }
+
+  for (const mode of ["cancel", "cancel-poll", "cancel-between", "cancel-result", "cancel-save", "steer"]) {
+    test(mode + " during collection uses the original run", async (t) => {
+      const result = await job(t, 601, mode);
+      if (mode === "steer") assert.equal(result.files.length, 1);
+      else {
+        assert.equal(result.files.length, 0);
+        const expected = { cancel: 0, "cancel-poll": 1, "cancel-between": 1, "cancel-result": 2, "cancel-save": 2 };
+        assert.equal(result.calls.filter(c => c.epoch !== result.epochs[0]).length, expected[mode]);
+        assert.equal(result.downloads, mode === "cancel-save" ? 1 : 0);
+      }
+    });
+  }
+
+  for (const [loss, code] of [["park", 70], ["get", 71], ["save", 72]]) {
+    test("a fresh process recovers after a crash at " + loss, async (t) => {
+      const db = await stores({ runners: 0 });
+      if (db.file.startsWith("pg:")) return t.skip("file-backed process restart");
+      const dir = mkdtempSync(join(tmpdir(), "fal-resume-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      await queue(db.server, "run-1");
+      for (const [cut, expected] of [[loss, code], ["end", 0]]) {
+        const env = { ...process.env, FAL_TEST_CUT: JSON.stringify({ file: db.file, dir, cut, resume: cut === "end" }) };
+        delete env.NODE_TEST_CONTEXT;
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], { env, encoding: "utf8", timeout: 60_000 });
+        assert.equal(child.status, expected, cut + " " + child.stderr);
+      }
+      const trace = readFileSync(join(dir, "trace"), "utf8").split("\n");
+      assert.equal(trace.filter(s => s === "POST").length, 1);
+      assert.equal(trace.filter(s => s === "save").length, 1);
+      assert.equal((await runUsageOverStore(db.server, "run-1")).total.usd, 0.35);
+    });
+  }
+}

@@ -1248,7 +1248,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
     ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
     : undefined;
-  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { disk: archil.disk.id } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1693,6 +1693,7 @@ export function valueCut(tool: string, value: JsonValue, cut: Redact): JsonValue
  *  session's viewer over through (the store, never files), and the run's own Workspace (`workspace`: in Mode 2 its folder
  *  on the run's disk), where a tool files what the run's read finds later. */
 export function buildToolHost(opts: {
+  readonly disk?: string;
   readonly root: string;
   readonly workspace: Workspace;
   readonly claim: Claim;
@@ -1735,6 +1736,13 @@ export function buildToolHost(opts: {
     env: opts.env,
     install: (extension) => run.registry.install(extension),
     onConversation: life.register.onConversation,
+    ...(run.falDelivery ? {
+      falDelivery: run.falDelivery,
+      falWorkspace: async () => {
+        const workspace = await opts.store.runs.workspace(claim.runId);
+        return workspace === undefined ? undefined : JSON.stringify([workspace, opts.disk ?? root]);
+      },
+    } : {}),
     beforeResume: life.register.beforeResume,
     beforeRelease: life.register.beforeRelease,
     releaseCut: life.register.releaseCut,
