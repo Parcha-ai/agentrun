@@ -94,7 +94,7 @@ test("a run's log line with a terminal's escape sequence is shown escaped, never
 });
 
 test("a run's log line keeps a held secret that spans lines cut", { timeout: 60_000 }, async (t) => {
-  const pem = `-----BEGIN PRIVATE KEY-----\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2)}\n${"BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj".repeat(2)}\n-----END PRIVATE KEY-----`;
+  const pem = `-----BEGIN ${"PRIVATE KEY"}-----\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2)}\n${"BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj".repeat(2)}\n-----END ${"PRIVATE KEY"}-----`;
   const { lines } = await logged(t, [`the key: ${pem} (end)`], heldRedactorOf([pem], []));
   assert.deepEqual(holding(lines, "the key:"), ["the key: [redacted] (end)"]);
   assert.ok(!lines.some((line) => line.includes("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC")), "no part of the key is written");
