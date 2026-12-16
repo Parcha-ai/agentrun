@@ -265,24 +265,24 @@ test("heavy checks are not held back for good: with light checks always waiting,
 test("a workspace that starts waiting starts level with the workspace the worker last took a check of: time the worker gave others before it came buys it no run of turns", async (t) => {
   const slow = escapedListing(64 * 2 ** 10, 2);
   assert.equal(pathOf(slow), "light");
-  await inWorkspace("ws-lv-warm", () => unechoedOff(slow, SENT, undefined, LEFT));
-  const alone = await outcome(() => inWorkspace("ws-lv-warm", () => unechoedOff(slow, SENT, undefined, LEFT)));
-  t.diagnostic(`one check alone: ${alone.ms.toFixed(0)} ms`);
   const done = [];
   const check = (workspace, name) => inWorkspace(workspace, () => unechoedOff(slow, SENT, undefined, LEFT)).then(() => done.push(name));
-  // ws-lv-u and ws-lv-x take turns, two checks each taken; ws-w starts waiting while ws-lv-u's third runs.
-  let started;
-  const w = new Promise((settle) => (started = settle));
-  const all = [];
-  for (const n of [1, 2, 3, 4]) all.push(check("ws-lv-u", `u${n}`), check("ws-lv-x", `x${n}`).then((at) => (n === 2 && setTimeout(started, Math.min(30, alone.ms / 3)), at)));
-  await w;
-  all.push(...[1, 2, 3].map((n) => check("ws-lv-w", `w${n}`)));
-  await Promise.all(all);
+  // ws-lv-u queues eight checks; ws-lv-w comes with five once three of ws-lv-u's have been answered, so the worker has
+  // given ws-lv-u at least two checks' time by then.
+  let third;
+  const came = new Promise((settle) => (third = settle));
+  const u = Array.from({ length: 8 }, (_, at) => check("ws-lv-u", `u${at + 1}`).then((count) => (at === 2 && third(), count)));
+  await came;
+  const w = Array.from({ length: 5 }, (_, at) => check("ws-lv-w", `w${at + 1}`));
+  await Promise.all([...u, ...w]);
   t.diagnostic(done.join(" "));
-  // Level with the others, ws-lv-w takes its turn among theirs: ws-lv-x's third comes before ws-lv-w's second, and
-  // ws-lv-w's first before ws-lv-u's fourth. One that started at nothing would take its first two ahead of both.
-  assert.ok(done.indexOf("x3") < done.indexOf("w2"), done.join(" "));
-  assert.ok(done.indexOf("w1") < done.indexOf("u4"), done.join(" "));
+  // Level with ws-lv-u, ws-lv-w takes turns with it: never three of its checks in a row. One that started at nothing would
+  // take three or more in a row before ws-lv-u's next.
+  let run = 0;
+  let longest = 0;
+  for (const name of done) longest = Math.max(longest, (run = name.startsWith("w") ? run + 1 : 0));
+  assert.ok(longest < 3, `${longest} of ws-lv-w's checks in a row: ${done.join(" ")}`);
+  assert.ok(done.indexOf("w1") < done.indexOf("u8"), done.join(" "));
 });
 
 test("heavy checks wait for LIGHT_TURN_MS (3 s) of light checks at most: with light checks always waiting, a heavy one is taken after about 3 s of them", async (t) => {
