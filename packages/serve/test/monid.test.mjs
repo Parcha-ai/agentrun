@@ -946,6 +946,47 @@ test("/usage by meter during a monid run in flight: tokens are the run's model c
   assert.ok((await api("POST", `/runs/${id}/cancel`, {})).status < 300);
 });
 
+// The read after a stop monid took is bounded (STOP_READ_MS, 15 s), and so is each read in it (what is left of the 15 s,
+// at most a stop's own limit): the caller is gone, so nothing else ends it. Each row runs on a clock the test moves, from
+// monid's default bound (no stopReadMs given), and asserts the answer lands within 16 s of the stop.
+for (const { row, after } of [
+  { row: "its every read RUNNING", after: "running" },
+  { row: "its every read hanging unanswered", after: "hang" },
+]) {
+  test(`a run its caller stopped, its stop taken and then ${row}, is answered within 16 s of the stop, its run's id kept`, async (t) => {
+    let wall = 1_000_000;
+    let stoppedAt;
+    const limits = new Map();
+    const reads = [];
+    t.mock.method(Date, "now", () => wall);
+    // A request's own limit, kept with its signal: a read left hanging ends at it, the clock moved by it.
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      const limit = new AbortController();
+      limits.set(limit.signal, { limit, ms });
+      return limit.signal;
+    });
+    const fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (/^\/v1\/runs\/[^/]+\/stop$/.test(path)) stoppedAt ??= wall;
+      if (stoppedAt === undefined || init.method !== "GET" || !/^\/v1\/runs\//.test(path)) return fakeMonid(url, init);
+      reads.push(wall - stoppedAt);
+      assert.ok(reads.length < 50, `read past its bound: ${reads.join(", ")}`);
+      if (after === "running") return Response.json({ runId: path.split("/")[3], status: "RUNNING" });
+      const held = limits.get(init.signal);
+      assert.ok(held, "a read after the stop has its own limit");
+      wall += held.ms;
+      held.limit.abort(new DOMException("the read timed out", "TimeoutError"));
+      throw init.signal.reason;
+    };
+    const answered = await monidClient({ key: KEY, fetch, sleep: async (ms) => void (wall += ms) }).run({ provider: "faux", endpoint: "/slow" }, AbortSignal.abort());
+    const took = wall - stoppedAt;
+    assert.ok(took <= 16_000, `answered ${took} ms after the stop (reads at ${reads.join(", ")})`);
+    assert.ok(took >= 14_000, `read for its bound, not cut short: ${took} ms`);
+    assert.match(answered.error ?? "", /monid was asked to stop it/, JSON.stringify(answered));
+    assert.match(String(answered.runId ?? ""), /^run\d+$/, "its run's id kept, to read it back by");
+  });
+}
+
 test("a run its caller stops is asked to stop at monid and answers so; one that outlasts the wait is stopped too", async () => {
   const controller = new AbortController();
   const from = calls.length;

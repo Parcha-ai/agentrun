@@ -2916,7 +2916,7 @@ const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
   retry_after: value => typeof value === "number" && Number.isFinite(value) && value >= 0,
   terminal: flag, all_terminal: flag, has_result: flag, submission_replayed: flag,
   request_id: value => typeof value === "string" && FAL_REQUEST_ID.test(value),
-  endpoint_id: value => typeof value === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(value),
+  endpoint_id: value => typeof value === "string",
   submission_key: value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value),
   status_url: queueUrl, response_url: queueUrl, cancel_url: queueUrl,
   status: pendingStatus, queue_status: queueStatus, job_outcome: value => value === "pending",
@@ -2925,16 +2925,50 @@ const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
   result: value => value === null, media: empty, logs: empty,
 };
 const receiptField = (key: string, value: unknown): boolean => Object.hasOwn(RECEIPT_FIELDS, key) && RECEIPT_FIELDS[key]!(value);
-const receipt = (row: unknown): boolean => isObject(row) && row.has_result !== true && !ended(row) &&
-  (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
-  Object.entries(row).every(([key, value]) => receiptField(key, value));
+
+// A new gateway can receive a poll without its submission. Only a compact owner/app[/path] fits that case.
+const endpointPath = (value: string) => value.length <= 64 && value.includes("/") &&
+  value.split("/").every(part => /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part));
+
+/** One gateway's recent submissions, independent of settlement. Only the sent jobs supply endpoint identities.
+ *  A compacted batch sends fewer jobs, and its projected answer uses the original indices. */
+export function falReceiptEndpoints() {
+  const recent = new Map<string, string>();
+  return (server: string, tool: string, args: Record<string, unknown>, indices?: readonly number[]) => {
+    const jobs = falJobsOf(tool, args);
+    const sent = jobs && new Map(jobs.map((job, at) => [indices?.[at] ?? job.index ?? at, job.endpoint]));
+    const single = jobs?.length === 1 ? jobs[0]!.endpoint : undefined;
+    return (row: Record<string, unknown>) => {
+      const id = row.request_id ?? (jobs ? undefined : args.request_id);
+      const key = typeof id === "string" && FAL_REQUEST_ID.test(id) ? server + "\0" + id.toLowerCase() : undefined;
+      const index = typeof row.index === "number" ? row.index : -1;
+      const expected = sent ? single ?? sent.get(index) : key && recent.get(key);
+      const endpoint = row.endpoint_id;
+      if (endpoint !== undefined) {
+        if (typeof endpoint !== "string" || !endpoint) return false;
+        if (sent || expected) {
+          if (endpoint !== expected) return false;
+        } else if (!endpointPath(endpoint)) return false;
+      }
+      if (key && expected) {
+        recent.delete(key);
+        recent.set(key, expected);
+        if (recent.size > 256) recent.delete(recent.keys().next().value!);
+      }
+      return true;
+    };
+  };
+}
 
 /** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
-export function falResultParts(tool: string, text: string, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
+export function falResultParts(tool: string, text: string, matchesEndpoint: (row: Record<string, unknown>) => boolean, localRejections?: ReadonlySet<string>): { text: string; pending?: string } {
   if (!falBills(tool) && !ENDS_JOBS.has(tool)) return { text };
   let body: unknown;
   try { body = JSON.parse(text); } catch { return { text }; }
   if (!isObject(body)) return { text };
+  const receipt = (row: unknown): boolean => isObject(row) && row.has_result !== true && !ended(row) &&
+    (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
+    Object.entries(row).every(([key, value]) => receiptField(key, value)) && matchesEndpoint(row);
   if (receipt(body)) return { text: "", pending: text };
   const key = Array.isArray(body.jobs) ? "jobs" : "results";
   const rows = body[key];
@@ -2944,7 +2978,7 @@ export function falResultParts(tool: string, text: string, localRejections?: Rea
   if (!pending.length) return { text };
   // A compacted submission can also include local budget rejections for jobs that never left.
   const onlyReceipts = body.has_result !== true && !ended(body) &&
-    check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
+    matchesEndpoint(body) && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row))) &&
     Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
   return onlyReceipts ? { text: "", pending: text }
     : { text: JSON.stringify({ ...body, [key]: check }), pending: JSON.stringify({ [key]: pending }) };
