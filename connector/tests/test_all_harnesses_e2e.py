@@ -2324,4 +2324,211 @@ class AllHarnessesE2ETest(TestCase):
         )
         self.assertEqual(cop_parsed["reply_text"], "Copilot answer")
 
+    def test_partial_text_followed_by_terminal_error_fails_instead_of_completing(self):
+        secret_tok = "sk-" + "partialerrsecret123456789"
+
+        oc_bin = self.root / "fake-oc-partial-err.sh"
+        oc_bin.write_text(
+            "#!/bin/sh\n"
+            "python3 -c 'import json; "
+            "print(json.dumps({\"type\":\"text\",\"sessionID\":\"ses_p1\",\"part\":{\"sessionID\":\"ses_p1\",\"type\":\"text\",\"text\":\"Half-finished answer...\"}})); "
+            f"print(json.dumps({{\"type\":\"error\",\"sessionID\":\"ses_p1\",\"error\":{{\"name\":\"APIError\",\"data\":{{\"message\":\"upstream stream reset \" + {json.dumps(secret_tok)}}}}}}}))'\n"
+        )
+        oc_bin.chmod(oc_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_OPENCODE": str(oc_bin)}):
+            oc_res = execute_reply(
+                "opencode", "run", project_path=str(self.project),
+                secrets=(secret_tok,), own_permissions=True,
+            )
+        self.assertEqual(oc_res["status"], "failed")
+        self.assertEqual(oc_res["reply_text"], "Half-finished answer...")
+        self.assertEqual(oc_res["native_session_id"], "ses_p1")
+        self.assertIn("upstream stream reset", oc_res["error"])
+        self.assertNotIn("partialerrsecret", oc_res["error"])
+
+        pi_bin = self.root / "fake-pi-partial-err.sh"
+        pi_bin.write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "python3 -c 'import json; "
+            "print(json.dumps({\"type\":\"session\",\"id\":\"pi-p1\"})); "
+            "print(json.dumps({\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step 1 done\"}]}})); "
+            f"print(json.dumps({{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"rate limit hit \" + {json.dumps(secret_tok)}}}}}))'\n"
+        )
+        pi_bin.chmod(pi_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(pi_bin)}):
+            pi_res = execute_reply(
+                "pi", "run", project_path=str(self.project),
+                secrets=(secret_tok,), own_permissions=True,
+            )
+        self.assertEqual(pi_res["status"], "failed")
+        self.assertEqual(pi_res["reply_text"], "Step 1 done")
+        self.assertEqual(pi_res["native_session_id"], "pi-p1")
+        self.assertIn("rate limit hit", pi_res["error"])
+        self.assertNotIn("partialerrsecret", pi_res["error"])
+
+        # Transient error followed by a real Codex agent_message recovers and completes.
+        codex_bin = self.root / "fake-codex-recover.sh"
+        codex_bin.write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s\\n' "
+            "'{\"type\":\"thread.started\",\"thread_id\":\"th-rec-1\"}' "
+            "'{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}' "
+            "'{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Recovered ok\"}}'\n"
+        )
+        codex_bin.chmod(codex_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_CODEX": str(codex_bin)}):
+            codex_res = execute_reply("codex", "run", project_path=str(self.project), own_permissions=True)
+        self.assertEqual(codex_res["status"], "completed")
+        self.assertEqual(codex_res["reply_text"], "Recovered ok")
+
+    def test_goose_upgrade_seeds_newly_read_accumulated_cost_without_billing_historical_spend(self):
+        goose_dir = self.root / "goose-upg"
+        (goose_dir / "sessions").mkdir(parents=True)
+        db_path = goose_dir / "sessions" / "sessions.db"
+        now = time.time()
+        before_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 7200))
+        after_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 10))
+        since = now - 600
+
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            "CREATE TABLE sessions ("
+            "id TEXT PRIMARY KEY, name TEXT, description TEXT, working_dir TEXT, "
+            "provider_name TEXT, model_config_json TEXT, "
+            "accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER, "
+            "accumulated_cost REAL, created_at TEXT, updated_at TEXT);"
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("goose-upg-quiet", "Quiet Upgrade", "", str(self.project), "anthropic", '{"model_name":"claude-sonnet-5"}',
+             50000, 10000, 12.50, before_iso, after_iso),
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("goose-upg-active", "Active Upgrade", "", str(self.project), "anthropic", '{"model_name":"claude-sonnet-5"}',
+             50200, 10040, 12.60, before_iso, after_iso),
+        )
+        conn.commit()
+        conn.close()
+
+        state_dir = self.root / "state-goose-upg"
+        state_dir.mkdir()
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+
+        cand_quiet = SimpleNamespace(
+            id="ext-goose-upg-quiet", harness="goose", native_id="goose-upg-quiet",
+            project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+        )
+        cand_active = SimpleNamespace(
+            id="ext-goose-upg-active", harness="goose", native_id="goose-upg-active",
+            project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+        )
+
+        # Pre-seed harness_requests rows saved by an older connector (token baselines only, no cost fields).
+        def req_hash(native_id):
+            return hashlib.sha256(
+                json.dumps(["goose", native_id, "session-total"], sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+
+        queue.db.execute(
+            "INSERT OR REPLACE INTO harness_requests VALUES (?,?,?)",
+            (req_hash("goose-upg-quiet"), cand_quiet.id, json.dumps({
+                "counts": {"input_tokens": 50000, "output_tokens": 10000},
+                "baseline": {"input_tokens": 50000, "output_tokens": 10000},
+                "reported": False,
+            })),
+        )
+        queue.db.execute(
+            "INSERT OR REPLACE INTO harness_requests VALUES (?,?,?)",
+            (req_hash("goose-upg-active"), cand_active.id, json.dumps({
+                "counts": {"input_tokens": 50100, "output_tokens": 10020},
+                "baseline": {"input_tokens": 50000, "output_tokens": 10000},
+                "reported": True,
+            })),
+        )
+        queue.db.commit()
+
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_dir)}):
+            # Poll 1: quiet session seeds baseline_cost_usd=12.50 with zero events;
+            # active session reports its +100/+20 token delta WITHOUT billing historical $12.60.
+            queue.observe("src-g1", cand_quiet, collect_usage=True, collect_cost=True, since=since, usage_workspace="a" * 64)
+            queue.observe("src-g2", cand_active, collect_usage=True, collect_cost=True, since=since, usage_workspace="a" * 64)
+            batch1 = queue.batch()
+            by_ext1 = {e["external_session_id"]: e["usage"] for e in batch1 if e.get("usage")}
+            self.assertNotIn("ext-goose-upg-quiet", by_ext1)
+            self.assertIn("ext-goose-upg-active", by_ext1)
+            self.assertEqual(by_ext1["ext-goose-upg-active"]["input_tokens"], 200)
+            self.assertNotIn("cost_usd", by_ext1["ext-goose-upg-active"])
+            queue.acknowledge({e["event_id"] for e in batch1})
+
+            # Poll 2: subsequent turns on both sessions report only the post-upgrade cost deltas ($0.05 and $0.04).
+            conn = sqlite3.connect(db_path)
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            conn.execute(
+                "UPDATE sessions SET accumulated_input_tokens=50100, accumulated_output_tokens=10020, accumulated_cost=12.55, updated_at=? WHERE id='goose-upg-quiet'",
+                (now_iso,),
+            )
+            conn.execute(
+                "UPDATE sessions SET accumulated_input_tokens=50300, accumulated_output_tokens=10060, accumulated_cost=12.64, updated_at=? WHERE id='goose-upg-active'",
+                (now_iso,),
+            )
+            conn.commit()
+            conn.close()
+
+            queue.observe("src-g1", cand_quiet, collect_usage=True, collect_cost=True, since=since, usage_workspace="a" * 64)
+            queue.observe("src-g2", cand_active, collect_usage=True, collect_cost=True, since=since, usage_workspace="a" * 64)
+            batch2 = queue.batch()
+            by_ext2 = {e["external_session_id"]: e["usage"] for e in batch2 if e.get("usage")}
+            self.assertAlmostEqual(by_ext2["ext-goose-upg-quiet"]["cost_usd"], 0.05, places=6)
+            self.assertAlmostEqual(by_ext2["ext-goose-upg-active"]["cost_usd"], 0.04, places=6)
+
+    def test_antigravity_discovery_fetches_only_selected_transcript_summary_ids(self):
+        from agentrun_connector import harnesses
+
+        agy_root = self.root / "agy-bounded"
+        now = time.time()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        for cid in ("recent-1", "recent-2"):
+            tdir = agy_root / "brain" / cid / ".system_generated" / "logs"
+            tdir.mkdir(parents=True)
+            (tdir / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": now_iso, "content": "hi"}) + "\n"
+            )
+
+        sdb = agy_root / "conversation_summaries.db"
+        conn = sqlite3.connect(sdb)
+        conn.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, workspace_uris TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+            [(f"hist-{i}", f"Old {i}", "CASCADE_RUN_STATUS_IDLE", '["file:///tmp/old"]') for i in range(500)]
+            + [
+                ("recent-1", "Recent 1", "CASCADE_RUN_STATUS_IDLE", '["file:///tmp/r1"]'),
+                ("recent-2", "Recent 2", "CASCADE_RUN_STATUS_IDLE", '["file:///tmp/r2"]'),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        decoded_count = [0]
+        orig_decode = harnesses._workspace_from_file_uris
+
+        def counting_decode(raw):
+            decoded_count[0] += 1
+            return orig_decode(raw)
+
+        with mock.patch.object(harnesses, "_workspace_from_file_uris", side_effect=counting_decode):
+            rows = harnesses._discover_antigravity(agy_root, now - 600)
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(set(by_id.keys()), {"recent-1", "recent-2"})
+        self.assertEqual(by_id["recent-1"]["cwd"], "/tmp/r1")
+        self.assertEqual(by_id["recent-2"]["cwd"], "/tmp/r2")
+        self.assertEqual(decoded_count[0], 2)
+
+
 

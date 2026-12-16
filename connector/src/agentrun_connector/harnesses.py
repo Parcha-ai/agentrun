@@ -898,7 +898,13 @@ def _workspace_from_file_uris(raw_uris):
     return None
 
 
-def _antigravity_summaries(root):
+def _antigravity_summaries(root, conversation_ids=None):
+    if conversation_ids is not None:
+        wanted = [cid for cid in dict.fromkeys(conversation_ids) if isinstance(cid, str) and cid]
+        if not wanted:
+            return {}
+    else:
+        wanted = None
     db_path = root / "conversation_summaries.db"
     if not db_path.is_file():
         return {}
@@ -916,18 +922,31 @@ def _antigravity_summaries(root):
         uri_col = "workspace_uris" if "workspace_uris" in cols else "''"
         title_col = "title" if "title" in cols else "''"
         status_col = "status" if "status" in cols else "''"
-        for r in conn.execute(
+        base_sql = (
             f"SELECT conversation_id, {uri_col} AS workspace_uris, {title_col} AS title, {status_col} AS status "
             "FROM conversation_summaries"
-        ):
-            cid = r["conversation_id"]
-            if not isinstance(cid, str) or not cid:
-                continue
-            summaries[cid] = {
-                "cwd": _workspace_from_file_uris(r["workspace_uris"]),
-                "title": r["title"].strip() if isinstance(r["title"], str) and r["title"].strip() else None,
-                "status": r["status"] if isinstance(r["status"], str) else None,
-            }
+        )
+        if wanted is None:
+            cursor_iters = [conn.execute(base_sql)]
+        else:
+            # Query only the selected candidate IDs in bound chunks (well below SQLite's variable limit).
+            cursor_iters = [
+                conn.execute(
+                    f"{base_sql} WHERE conversation_id IN ({','.join('?' for _ in wanted[i:i + 256])})",
+                    wanted[i:i + 256],
+                )
+                for i in range(0, len(wanted), 256)
+            ]
+        for cur in cursor_iters:
+            for r in cur:
+                cid = r["conversation_id"]
+                if not isinstance(cid, str) or not cid:
+                    continue
+                summaries[cid] = {
+                    "cwd": _workspace_from_file_uris(r["workspace_uris"]),
+                    "title": r["title"].strip() if isinstance(r["title"], str) and r["title"].strip() else None,
+                    "status": r["status"] if isinstance(r["status"], str) else None,
+                }
     except sqlite3.Error:
         pass
     finally:
@@ -938,7 +957,6 @@ def _antigravity_summaries(root):
 def _discover_antigravity(root, since):
     if not root.is_dir():
         return []
-    summaries = _antigravity_summaries(root)
     rows = {}
     candidates = []
     for pattern in ("brain/*/.system_generated/logs/transcript.jsonl", "conversations/*.jsonl"):
@@ -949,11 +967,12 @@ def _discover_antigravity(root, since):
                     candidates.append((info.st_mtime, path))
             except OSError:
                 continue
+    selected = []
     for mtime, path in heapq.nlargest(256, candidates):
-        if path.name == "transcript.jsonl":
-            sid = path.parent.parent.parent.name
-        else:
-            sid = path.stem
+        sid = path.parent.parent.parent.name if path.name == "transcript.jsonl" else path.stem
+        selected.append((mtime, path, sid))
+    summaries = _antigravity_summaries(root, [sid for _, _, sid in selected])
+    for mtime, path, sid in selected:
         summary = summaries.get(sid) or {}
         cwd = None
         model = None
@@ -1100,20 +1119,32 @@ def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model,
     # Truncate pairing start to whole seconds so CLIs emitting second-precision ISO timestamps in the pairing second are counted.
     before_pairing = since is not None and when.timestamp() < int(since)
     seed_only = (before_pairing and not saved.get("reported")) or (seed_if_unseen and not saved)
+    # If an upgraded connector begins reading cumulative cost for a pre-pairing session whose token baseline was
+    # already saved without a cost baseline, seed the newly available cost baseline so historical spend is not billed.
+    seed_cost_upgrade = (
+        not seed_only
+        and seed_if_unseen
+        and bool(saved)
+        and prev_cost is None
+        and "baseline_cost_usd" not in saved
+        and merged_cost is not None
+    )
     if seed_only:
         baseline = dict(merged)
         base_cost = merged_cost or 0.0
+    elif seed_cost_upgrade:
+        base_cost = merged_cost
 
     new_state = {
         "counts": merged,
         "baseline": baseline,
-        "reported": bool(saved.get("reported")) or (not before_pairing and not seed_only),
+        "reported": bool(saved.get("reported")) or (not before_pairing and not seed_only and not (seed_cost_upgrade and not any(delta.values()))),
     }
     if merged_cost is not None:
         new_state["cost_usd"] = merged_cost
         new_state["baseline_cost_usd"] = base_cost
     db.execute("INSERT OR REPLACE INTO harness_requests VALUES (?,?,?)", (key_hash, candidate.id, json.dumps(new_state)))
-    if before_pairing or seed_only:
+    if before_pairing or seed_only or (seed_cost_upgrade and not any(delta.values())):
         return None
 
     cumulative = {f: max(0, merged[f] - baseline.get(f, 0)) for f in merged}
@@ -1126,7 +1157,7 @@ def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model,
 
     req_usage = {"model": model, **cumulative}
     delta_usage = {"model": model, **delta}
-    if merged_cost is not None:
+    if merged_cost is not None and not seed_cost_upgrade:
         net_cost = round(max(0.0, merged_cost - float(base_cost or 0.0)), 8)
         req_usage["cost_usd"] = net_cost
         delta_usage["cost_usd"] = round(max(0.0, merged_cost - float(prev_cost or base_cost or 0.0)), 8)

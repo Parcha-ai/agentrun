@@ -428,6 +428,8 @@ def _parse_stream_output(harness, stdout_text):
             item = obj["item"]
             if item.get("type") in ("agent_message", "message") and isinstance(item.get("text"), str):
                 reply_parts.append(item["text"])
+                if item["text"].strip():
+                    stream_error = None
         elif etype == "turn.completed" and isinstance(obj.get("usage"), dict):
             usage = dict(obj["usage"])
         elif etype in ("text", "message", "assistant_message", "assistant.message", "PLANNER_RESPONSE"):
@@ -679,12 +681,12 @@ def execute_reply(
             "model": parsed["model"],
             "elapsed_ms": elapsed_ms,
         }
-    if parsed.get("error") and not reply_text:
+    if parsed.get("error"):
         err_clean, _ = clipped(clean(parsed["error"], secrets)[:2000])
         return {
             "status": "failed",
             "error": err_clean,
-            "reply_text": "",
+            "reply_text": reply_text,
             "native_session_id": parsed["native_session_id"] or native_id,
             "model": parsed["model"],
             "elapsed_ms": elapsed_ms,
