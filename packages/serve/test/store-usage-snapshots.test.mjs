@@ -236,5 +236,30 @@ test("only a settled runner booking contributes overlap in the pinned journal, n
   }
   assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
     { "booked-step": { turnId, micros: 400_000_000 } });
-  assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /ledgerCharges|booked-step/);
+  const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const settled = 400_000_000;
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), {
+    epoch: claim.epoch, settled, turn: { id: turnId, settled }, open: {},
+    charges: { "booked-step": { turnId, micros: settled } },
+  }, undefined, claim);
+  const ledger = runnerLedger(store, claim, 1000, undefined, undefined, () => store.runs.turnBudget(claim));
+  let nextId;
+  const booking = ledger.over({ admit: async request => { nextId = request.ledgerId; }, settle: async () => {} });
+  await booking.admit({ id: "next", name: "job", basis: "quote", holdUsd: 600 });
+  await booking.settle("next", 100);
+  assert.equal(await ledger.spentUsd(), 500);
+  const compact = await usageJournalSample(store, runId, T0);
+  assert.equal(compact.ledgerCharges, undefined);
+  assert.equal(await usage.recordSource(compact), "stored");
+  await assert.rejects(booking.admit({ id: "over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await commitWrites(journal, [
+    await paid(3, nextId),
+    await entry(conversation, "runner.turn", { turn: 3, usd: 100, bookedUsd: 100, rule: "answered" }),
+  ], BACKGROUND_CONTEXT);
+  const extended = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(extended.ledgerCharges.map(charge => charge.id), [nextId]);
+  assert.equal(await usage.recordSource(extended), "stored");
+  await assert.rejects(booking.admit({ id: "still-over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await booking.admit({ id: "fits", name: "job", basis: "quote", holdUsd: 500 });
+  assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /ledgerProof|ledgerCharges|booked-step/);
 });
