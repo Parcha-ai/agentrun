@@ -283,26 +283,38 @@ test("heavy checks are not held back for good: with light checks always waiting,
 });
 
 test("a workspace that starts waiting starts level with the workspace the worker last took a check of: time the worker gave others before it came buys it no run of turns", async (t) => {
-  const slow = escapedListing(64 * 2 ** 10, 2);
-  assert.equal(pathOf(slow), "light");
+  // ws-lv-u's checks are a quarter the size of ws-lv-w's, so each of ws-lv-w's takes about four of ws-lv-u's time.
+  const short = escapedListing(16 * 2 ** 10, 2);
+  const long = escapedListing(64 * 2 ** 10, 2);
+  assert.deepEqual([short, long].map((listed) => pathOf(listed)), ["light", "light"]);
   const done = [];
-  const check = (workspace, name) => inWorkspace(workspace, () => unechoedOff(slow, SENT, undefined, LEFT)).then(() => done.push(name));
-  // ws-lv-u queues eight checks; ws-lv-w comes with five once three of ws-lv-u's have been answered, so the worker has
-  // given ws-lv-u at least two checks' time by then.
-  let third;
-  const came = new Promise((settle) => (third = settle));
-  const u = Array.from({ length: 8 }, (_, at) => check("ws-lv-u", `u${at + 1}`).then((count) => (at === 2 && third(), count)));
+  const check = (workspace, listed, name) => inWorkspace(workspace, () => unechoedOff(listed, SENT, undefined, LEFT)).then(() => done.push(name));
+  // ws-lv-u has sixteen checks, its cap's eight waiting or running at once, the next sent as each is answered; ws-lv-w
+  // comes with four once ten of ws-lv-u's have been answered, so the worker has given ws-lv-u about ten short checks' time
+  // by then, two and a half of ws-lv-w's.
+  let tenth;
+  const came = new Promise((settle) => (tenth = settle));
+  const u = [];
+  const sendU = () => {
+    const at = u.length;
+    if (at === 16) return;
+    u.push(check("ws-lv-u", short, `u${at + 1}`).then(() => (at === 9 && tenth(), sendU())));
+  };
+  for (let at = 0; at < LISTING_CHECKS_PER_WORKSPACE; at++) sendU();
   await came;
-  const w = Array.from({ length: 5 }, (_, at) => check("ws-lv-w", `w${at + 1}`));
-  await Promise.all([...u, ...w]);
+  const w = Array.from({ length: 4 }, (_, at) => check("ws-lv-w", long, `w${at + 1}`));
+  await Promise.all(w);
+  while (u.length < 16 || done.filter((name) => name.startsWith("u")).length < 16) await Promise.all(u);
   t.diagnostic(done.join(" "));
-  // Level with ws-lv-u, ws-lv-w takes turns with it: never three of its checks in a row. One that started at nothing would
-  // take three or more in a row before ws-lv-u's next.
+  // Level with ws-lv-u, ws-lv-w takes turns with it: after each of its checks ws-lv-u has the worker until it has had as
+  // much, so two of ws-lv-w's in a row would take one of them shorter than one of ws-lv-u's, a quarter its size. One that
+  // started at nothing would take two or more in a row before ws-lv-u's next: its first takes less than ten short checks.
+  // Counted while ws-lv-u has checks: once its last is answered, ws-lv-w's others follow one another.
   let run = 0;
   let longest = 0;
-  for (const name of done) longest = Math.max(longest, (run = name.startsWith("w") ? run + 1 : 0));
-  assert.ok(longest < 3, `${longest} of ws-lv-w's checks in a row: ${done.join(" ")}`);
-  assert.ok(done.indexOf("w1") < done.indexOf("u8"), done.join(" "));
+  for (const name of done.slice(0, done.indexOf("u16"))) longest = Math.max(longest, (run = name.startsWith("w") ? run + 1 : 0));
+  assert.equal(longest, 1, `${longest} of ws-lv-w's checks in a row: ${done.join(" ")}`);
+  assert.ok(done.indexOf("w1") < done.indexOf("u13"), done.join(" "));
 });
 
 test("heavy checks wait for LIGHT_TURN_MS (3 s) of light checks at most: with light checks always waiting, a heavy one is taken after about 3 s of them", async (t) => {
