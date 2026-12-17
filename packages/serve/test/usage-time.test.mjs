@@ -164,15 +164,18 @@ test("free local computers remain priced at zero without size evidence", () => {
 });
 
 test("a provider billing disk needs its size as well as CPU and memory", () => {
-  const read = (provider, diskGb, end = 5000) => {
+  const read = (provider, diskGb, end = 5000, priced = true) => {
     const recorded = prices.slice(0, 2);
-    if (diskGb !== null) recorded.push({ resource: "disk", gpuType: null, rate: 0.08, perSecond: diskGb / (730 * 3600) });
+    if (priced) recorded.push({ resource: "disk", gpuType: null, rate: 0.08, perSecond: (diskGb ?? 0) / (730 * 3600) });
     const holds = [{ ...history.holds[0], provider, to: end, prices: recorded }];
     return computeTime({ ...history, holds }, [{ ...open, provider, gpuType: null, gpuCount: null, diskGb, endedAt: end }]);
   };
   const missing = read("agent37", null);
   assert.deepEqual(missing.lines.map(line => [line.resource, line.providerMicros]), [["vcpu", 1000], ["memory", 150]]);
   assert.equal(missing.complete, false);
+  const unpriced = read("agent37", null, 5000, false);
+  assert.equal(unpriced.complete, true);
+  assert.deepEqual(unpriced.lines.map(line => line.providerMicros), [1000, 150]);
   const known = read("agent37", 100);
   assert.equal(known.complete, true);
   assert.deepEqual(known.lines.map(line => line.providerMicros), [1000, 150, 15]);
@@ -182,4 +185,18 @@ test("a provider billing disk needs its size as well as CPU and memory", () => {
   const closed = read("agent37", null, 0);
   assert.equal(closed.complete, true);
   assert.deepEqual(closed.lines.map(line => line.providerMicros), [0, 0]);
+});
+
+test("missing disk size on a standalone computer matters only with a configured disk price", () => {
+  const row = { ...open, provider: "agent37", gpuType: null, gpuCount: null, endedAt: 5000 };
+  for (const priced of [false, true]) {
+    const settings = {
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_AGENT37: "0.0001",
+      AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_AGENT37: "0.00002",
+      ...(priced && { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_AGENT37: "0.08" }),
+    };
+    const result = computeTime({ ...history, holds: [], attempts: [], activeEpoch: null, env: settings }, [row]);
+    assert.equal(result.complete, !priced);
+    assert.deepEqual(result.lines.map(line => line.providerMicros), [1000, 150]);
+  }
 });

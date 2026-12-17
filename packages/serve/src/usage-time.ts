@@ -109,8 +109,6 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
     const end = row.endedAt ?? history.through;
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
-    if (row.diskGb === null && (row.endedAt === null || lifetime > 0) &&
-        DESCRIPTORS.some(d => d.id === row.provider && d.metered && "billableDisk" in d && d.billableDisk)) sums.gap();
     const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
       .sort((a, b) => a.from - b.from);
     const unheld = idleMs(history, row, holds, end);
@@ -122,6 +120,12 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
       // Only agentless intervals can use the observer's configured prices.
       const agentless = !holds.length && !history.attempts.length;
       const prices = holds[i]?.prices;
+      if (row.diskGb === null && (row.endedAt === null || lifetime > 0) &&
+          DESCRIPTORS.some(d => d.id === row.provider && d.metered && "billableDisk" in d && d.billableDisk)) {
+        const rate = agentless ? computeRate(row.provider, "disk", null, history.env)
+          : prices?.find(p => p.resource === "disk")?.rate;
+        if (rate != null) sums.gap();
+      }
       const from = i === 0 ? row.startedAt : holds[i]!.from;
       const to = holds[i + 1]?.from ?? end;
       if (from > to || from < row.startedAt || to > end) { sums.gap(); continue; }
