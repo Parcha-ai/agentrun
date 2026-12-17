@@ -82,7 +82,7 @@ async function gatewayFor(t, options) {
  *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
  *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
  *  model key is opened only where its model is real. Each run's row once all end. */
-async function workflowRuns(t, { gw, env, runs, sealed = {}, model }) {
+async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated }) {
   const workflow = structuredClone(FLOW);
   if (model !== undefined) workflow.root.steps[0].model = model;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
@@ -106,7 +106,10 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model }) {
     routeOf: async () => assert.fail("a judge-only workflow resolves no model route"),
     computerForClaim: async () => ({ release: async () => {} }),
   };
-  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) }) });
+  const createLoop = isolated
+    ? (await import("../dist/runner/run-child-host.js")).childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => isolated.push(line) })
+    : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) });
+  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop });
   const from = Date.now();
   const rows = {};
   for (const run of runs) {
@@ -505,7 +508,42 @@ test("hosted Jev: ranking uses only the selected account across key changes and 
       assert.equal(found.error, undefined);
       assert.equal(/^jev ordered/.test(found.sift ?? ""), Boolean(payer));
       assert.deepEqual([...new Set(gw.requests.slice(start).map(r => r.bearer))], payer ? [payer] : []);
-      assert.equal(paidBookings(await ledger.records()).some(r => r.charged_by === "jev" && r.kind === "agentrun.tool_cost"), Boolean(payer));
+      assert.equal(paidBookings(await ledger.records()).some(r => r.charged_by === (route === "operator_gateway" ? "typesafe" : "jev") && r.kind === "agentrun.tool_cost"), Boolean(payer));
     }
   }
+});
+
+for (const absorbed of ["", "typesafe"]) test(`isolated operator workflow keeps the direct route's customer total (absorbed=${absorbed})`, async t => {
+  const gw = await gatewayFor(t);
+  const run = async overrides => {
+    const isolated = [];
+    const env = { PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed, ...overrides };
+    const { rows } = await workflowRuns(t, { gw, env, isolated, runs: [{ id: "run-1", doc: "sample" }] });
+    assert.equal(rows["run-1"].state, "ended", rows["run-1"].summary ?? isolated.slice(-8).join("\n"));
+    return rows["run-1"].costUsd;
+  };
+  const { CANARY } = await import("./fixtures/faux-jev.mjs");
+  const direct = await run({ TYPESAFE_API_KEY: CANARY, [FAUX_ENV]: new URL("./fixtures/faux-model.mjs", import.meta.url).pathname, [FAUX_JEV_ENV]: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname });
+  const via = await run({ ...hosted(gw), TYPESAFE_BASE_URL: undefined });
+  assert.deepEqual(gw.requests.map(r => r.bearer), [OPERATOR]);
+  assert.equal(via, direct);
+});
+
+test("the operator ceiling fails a decision before dispatch", async t => {
+  const gw = await gatewayFor(t);
+  const env = { ...hosted(gw), TYPESAFE_BASE_URL: undefined, AGENTRUN_JEV_OPERATOR_RUN_USD: "0.000001" };
+  const { rows, journal } = await workflowRuns(t, { gw, env, isolated: [], runs: [{ id: "run-1", doc: "sample" }] });
+  assert.equal(rows["run-1"].state, "failed");
+  assert.match(JSON.stringify(journal), /operator.*ceiling/i);
+  assert.deepEqual(gw.requests, []);
+});
+
+test("an operator ranking refusal returns no unsifted hits", async t => {
+  const gw = await gatewayFor(t, { exhausted: [OPERATOR] });
+  const env = { ...hosted(gw), [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY, AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL,
+    PARALLEL_API_KEY: PARALLEL_KEY, [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) };
+  const found = await bookedIn({ call: "rank", paid: await toolLedger() }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
+  assert.equal(gw.requests.length, 1);
+  assert.match(found.error, /ranking/i);
+  assert.equal(found.results, undefined);
 });

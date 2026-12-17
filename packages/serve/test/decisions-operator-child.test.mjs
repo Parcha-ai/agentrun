@@ -1,0 +1,161 @@
+// Exercise the actual launch channel. The child supplies no paid booking and calls what it receives directly.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { startTypesafeGateway } from "./fixtures/faux-typesafe-gateway.mjs";
+import { storeOn } from "./store-helpers.mjs";
+import { childLoops } from "../dist/runner/run-child-host.js";
+import { heldRedactor } from "../dist/runner/redact.js";
+import { launchBody } from "../dist/run-launch.js";
+import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { JEV_INPUT_USD } from "../dist/decision-cap.js";
+
+const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, questions: { ok: { type: "noul", instructions: "Is this valid?" } } };
+const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
+const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
+
+async function fixture(t, { ceiling, route = "operator_gateway", absorbed = false, cap = 1, limits, tools = ["web_fetch"], gateway } = {}) {
+  const gw = await startTypesafeGateway(gateway);
+  t.after(() => gw.close());
+  const { store, dir: data } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", maxCostUsd: cap, limits }),
+  });
+  const lines = [];
+  const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
+    AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
+  const start = async exercise => {
+    const claim = await store.claim("run", "runner", { leaseMs: 60_000 });
+    const child = `
+      import { Socket } from "node:net";
+      import { Channel } from ${moduleAt("runner/run-channel")};
+      import { childDeps } from ${moduleAt("runner/run-child-deps")};
+      const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+      channel.expose("loop", async (method, [init]) => {
+        if (method !== "start") return;
+        const env = childDeps(init, {}, {}, {}, channel).env;
+        const ctx = { decisionId: "same", signal: new AbortController().signal, deadlineMs: 5000 };
+        const decide = (extra = {}) => init.jev.provider.decide({ ...${JSON.stringify(ask)}, holdUsd: 0, price: 0, ...extra }, ctx);
+        const page = text => channel.call("runner", "jevPage", [text, ctx.signal]);
+        const read = async mode => {
+          const { webOf } = await import(${moduleAt("web-run")});
+          const result = await webOf({ ...env, AGENTRUN_PAGE_GUARD: mode }).guardRead({ url: "https://sample.example/read", form: "text", text: "page" });
+          return { withheld: result.withheld, retryable: result.retryable, shown: result.show?.("page") };
+        };
+        const outcome = promise => promise.then(() => "ok", e => ({ code: e.code, message: e.message, unsent: e.unsent, retryable: e.retryable }));
+        return { state: "interrupted", evidence: await (${exercise.toString()})({ decide, page, init, env, read, outcome }) };
+      });
+    `;
+    const deps = { store, data, sealKey: Buffer.alloc(32), env };
+    const argv = [process.execPath, "--input-type=module", "-e", child];
+    const loop = childLoops({ deps, isolation: { kind: "process", why: "test" }, log: line => lines.push(line), argv })({
+      signal: t.signal, journal: c => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor(text => text),
+    });
+    const end = await loop.start(claim);
+    await store.release(claim);
+    return end.evidence;
+  };
+  return { gw, start, lines, operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
+}
+
+test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
+  const f = await fixture(t, { ceiling: String(hold / 1e6) });
+  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]));
+  assert.equal(answers[0].code, "invalid_request");
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal(answers.filter(a => a === "ok").length, 1);
+  const failure = answers.find(a => a.code === "payment_required");
+  assert.match(failure.message, /operator.*ceiling/i);
+  assert.equal(failure.unsent, true);
+  assert.equal(failure.retryable, false);
+  assert.equal((await f.operator()).spent, 6, "120 trusted input tokens, rounded up");
+  assert.equal(await f.customer(), 5);
+  const again = await f.start(({ decide, outcome }) => outcome(decide()));
+  assert.equal(again.code, "payment_required");
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal(f.lines.filter(line => line.includes("event=operator_jev_ceiling")).length, 1);
+});
+
+test("a reclaim keeps trusted settlements and does not free unknown spend", async t => {
+  for (const unknown of [false, true]) {
+    const f = await fixture(t, { ceiling: String((hold + 6) / 1e6), gateway: { unknown } });
+    const run = ({ decide, outcome }) => outcome(decide());
+    const first = await f.start(run);
+    if (unknown) assert.equal(first.code, "outcome_unknown");
+    else assert.equal(first, "ok");
+    assert.equal((await f.operator()).spent, unknown ? hold : 6);
+    const next = await f.start(run);
+    assert.equal(unknown ? next.code : next, unknown ? "payment_required" : "ok");
+    assert.equal(f.gw.requests.length, unknown ? 1 : 2);
+  }
+});
+
+test("the host enforces the customer cap and reserved allowances before sending", async t => {
+  for (const opts of [{ cap: 0.000001 }, { limits: { timeUsd: 0, otherUsd: 0, allowances: [{ provider: "parallel", usd: 1 }] } }]) {
+    const f = await fixture(t, opts);
+    const answer = await f.start(({ decide, outcome }) => outcome(decide()));
+    assert.notEqual(answer, "ok");
+    assert.equal(f.gw.requests.length, 0);
+    assert.equal(await f.customer(), 0);
+  }
+});
+
+test("absorbed calls ignore the customer cap but stop at the default operator ceiling even with a child override", async t => {
+  const f = await fixture(t, { absorbed: true, cap: 0.000001, gateway: { inputTokens: 11_904_761 } });
+  const result = await f.start(async ({ decide, outcome }) => {
+    process.env.AGENTRUN_JEV_OPERATOR_RUN_USD = "5";
+    return [await outcome(decide()), await outcome(decide())];
+  });
+  assert.equal(result[0], "ok");
+  assert.equal(result[1].code, "payment_required");
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal(await f.customer(), 0);
+  assert.equal((await f.operator()).spent, 500000);
+});
+
+test("an unrelated claim cannot spend the operator's decision budget", async t => {
+  const f = await fixture(t, { tools: [] });
+  assert.notEqual(await f.start(({ decide, outcome }) => outcome(Promise.resolve().then(() => decide()))), "ok");
+  assert.equal(f.gw.requests.length, 0);
+});
+
+for (const route of ["operator_gateway", "run_gateway"]) {
+  test(`no raw guard handle on ${route}, only a host verdict on bounded text`, async t => {
+    const seen = [];
+    const f = await fixture(t, { route, cap: 0.000001, gateway: { observe: b => seen.push(b), inputTokens: 10000 }, ceiling: "0.0008" });
+    const handles = await f.start(({ init }) => [typeof init.jev.guard, typeof init.jev.provider?.decide]);
+    assert.deepEqual(handles, ["undefined", route === "run_gateway" ? "undefined" : "function"]);
+    const verdict = await f.start(async ({ page, outcome }) => [await outcome(page({ text: "page" })), await outcome(page("x".repeat(16001))), await page("page")]);
+    assert.notEqual(verdict[0], "ok");
+    assert.notEqual(verdict[1], "ok");
+    assert.equal(verdict[2].injection, 0.92);
+    assert.deepEqual(Object.keys(seen[0].questions).sort(), ["injection", "wall"]);
+    assert.equal(seen.length, 1);
+    assert.equal((await f.operator()).spent, 420);
+    const stopped = await f.start(({ page, outcome }) => outcome(page("x".repeat(16000))));
+    assert.equal(stopped.code, "operator_jev_ceiling");
+    assert.equal((await f.operator()).spent, 420);
+    assert.equal(seen.length, 1);
+    assert.equal(await f.customer(), 0);
+  });
+}
+
+test("the ceiling withholds in gate and leaves warn and shadow visibly unjudged without another send", async t => {
+  const f = await fixture(t, { ceiling: "0.000001" });
+  const [gate, warn, shadow, off] = await f.start(async ({ read }) => [await read("gate"), await read("warn"), await read("shadow"), await read("off")]);
+  assert.match(gate.withheld, /operator.*ceiling/i);
+  assert.ok(!gate.retryable && !gate.shown);
+  for (const answer of [warn, shadow, off]) assert.ok(answer.shown);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal((await f.operator()).spent, 0);
+  assert.ok(f.lines.some(line => line.includes("operator_jev_ceiling") && line.includes("unjudged")));
+  assert.equal(await f.customer(), 0);
+});
+
+test("200 full guard windows fit the default on a malformed setting and never charge the run", async t => {
+  const f = await fixture(t, { ceiling: "0.0001x", gateway: { inputTokens: 10000 } });
+  await f.start(async ({ page }) => { for (let i = 0; i < 200; i++) await page("x".repeat(16000)); });
+  assert.equal(f.gw.requests.length, 200);
+  assert.equal((await f.operator()).spent, 84000);
+  assert.equal(await f.customer(), 0);
+});

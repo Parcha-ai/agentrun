@@ -32,7 +32,7 @@ function answersOf(questions) {
 }
 
 /**
- * @param {{ keys?: string[], exhausted?: string[], exhaustedStatus?: number, rateLimited?: boolean, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
+ * @param {{ observe?: (body: any) => void, unknown?: boolean, inputTokens?: number, keys?: string[], exhausted?: string[], exhaustedStatus?: number, rateLimited?: boolean, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
  * @returns {Promise<{ url: string, requests: { method: string, path: string, bearer: string | undefined, doc: unknown, model: unknown }[], release(): void, close(): Promise<void> }>}
  */
 export async function startTypesafeGateway(options = {}) {
@@ -63,7 +63,9 @@ export async function startTypesafeGateway(options = {}) {
       if (options.exhausted?.includes(bearer)) return json(options.exhaustedStatus ?? 400, { ...BUDGET_EXCEEDED, error: { ...BUDGET_EXCEEDED.error, code: String(options.exhaustedStatus ?? 400) } });
       if (options.keys && !options.keys.includes(bearer)) return json(401, { error: { message: "invalid key" } });
       if (options.hold?.(request)) await released;
-      json(200, { model: "jev-1.14.0", answers: answersOf(body.questions), usage: { input_tokens: 120, output_tokens: 0 } });
+      options.observe?.(body);
+      if (options.unknown) return res.destroy();
+      json(200, { model: "jev-1.14.0", answers: answersOf(body.questions), usage: { input_tokens: options.inputTokens ?? 120, output_tokens: 0 } });
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
