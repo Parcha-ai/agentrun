@@ -37,13 +37,13 @@ export async function recordCustody(db: StoreConnection, now: () => number, clai
       params: [JSON.stringify({ ...identity, prices, to }), to, key, start] }], { full: true });
     return;
   }
-  await db.transaction(async tx => {
+  return db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
     const fence = claimFence(claim, storeNow(tx.dialect, now));
-    await tx.run(`INSERT INTO settings (key, value, updated_at)
+    return !!await tx.get(`INSERT INTO settings (key, value, updated_at)
       SELECT ?, ?, ? FROM runs WHERE ${fence.where} AND EXISTS
       (SELECT 1 FROM run_launch WHERE run_id = ? AND ${tx.dialect.jsonText(readableJson(tx.dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL)
-      ON CONFLICT (key) DO NOTHING`, key, start, from, ...fence.params, runId);
+      ON CONFLICT (key) DO NOTHING RETURNING key`, key, start, from, ...fence.params, runId);
   }, { full: true });
 }
 

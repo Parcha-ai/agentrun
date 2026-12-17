@@ -1152,3 +1152,32 @@ test("the runner released-time watcher uses its settings for older browser recor
   const { cut } = await server.usageSnapshots.latest(runId, clock.now());
   assert.equal(cut.lines.find(l => l.meter === "browser_time").providerMicros, 500);
 });
+
+for (const live of [false, true]) test(live ? "a rejected custody stop still books and drops once" : "a metered stop without live usage writes no custody", async t => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  const runId = "meter";
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: live ? {
+    host_scope: { source: "example", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } : {} });
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  const writes = intervalWrites(store, assert.fail, () => clock.now, claim);
+  const events = [], logs = [];
+  const meter = computeMeter({ env, runId, now: () => clock.now, log: line => logs.push(line),
+    ledger: { paid: { admit: async () => {}, settle: async (_, usd) => events.push(usd) } },
+    async custody(provider, id, from, to, prices) {
+      if (to === undefined) return writes.custody(provider, id, from, to, prices);
+      events.push("stop");
+      throw new Error("write unavailable");
+    },
+  });
+  await meter.start("sample", "one", { cpus: 2, memoryMb: null, diskGb: null, gpuType: null, gpuCount: null });
+  clock.now += 5000;
+  assert.equal((await store.usageSnapshots.computeHolds(runId)).length, Number(live));
+  await meter.stopAll();
+  await meter.stopAll();
+  assert.deepEqual(events, live ? ["stop", 0.001, 0] : [0.001, 0]);
+  if (live) assert.match(logs.join(" "), /sample.*one.*write unavailable/);
+});

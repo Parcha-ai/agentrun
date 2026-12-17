@@ -28,7 +28,7 @@ export interface IntervalWrites {
   kept(provider: string, providerId: string): Promise<void>;
   /** Its provider's delete answered ok. Confirm only when the interval store acknowledges the end. */
   ended(provider: string, providerId: string, confirm?: () => void): Promise<void>;
-  custody(provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<void>;
+  custody(provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<boolean | void>;
   /** A claim booked `ms` more of its time on the run's ledger (compute-cost.ts). */
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** A claim held it from `from` to `to`, its resources priced as `priced`, and the run's ledger refused to book that
@@ -74,10 +74,13 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
       safely(`${provider} ${providerId} (run ${runId})`, (to) => to.opened({ runId, provider, providerId, kind, ...figures, startedAt: now() })),
     kept: (provider, providerId) => safely(`${provider} ${providerId}`, (to) => to.kept(provider, providerId)),
     ended: (provider, providerId, confirm) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, now()), confirm),
-    custody: (provider, providerId, from, to, prices) =>
-      safely(`${provider} ${providerId} custody`, async intervals => {
-        if (claim) await intervals.custody?.(claim, provider, providerId, from, to, prices);
-      }),
+    custody: async (provider, providerId, from, to, prices) => {
+      let recorded = false;
+      await safely(`${provider} ${providerId} custody`, async intervals => {
+        if (claim && intervals.custody) recorded = await intervals.custody(claim, provider, providerId, from, to, prices) !== false;
+      });
+      return recorded;
+    },
     // A store with no booked writes (an older test's) keeps none.
     booked: (provider, providerId, ms) => safely(`${provider} ${providerId}'s booked time`, async (to) => void (await to.booked?.(provider, providerId, ms))),
     // A store with no owed writes (an older test's) keeps none.
