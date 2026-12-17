@@ -103,9 +103,11 @@ export const computerHeldWords = (kind: string): string => `The ${kind} wasn't k
  *  its settings, so they go to the runner's log alone (computer-for-claim.ts reattach), never to the person. */
 export const computerRefusedWords = (kind: string): string => `The ${kind} wasn't kept: it couldn't be taken back.`;
 
-/** The live view's words once the kept computer's time passed, the run still parked. */
+/** The live view's words once the kept computer's time passed, the run still parked. With its park's cause known (the live
+ *  view), they name it: the delivery's wait, or KEEP_WORDS. Without it (GET /computer reads only the keep's row, whose
+ *  `until` may be a delivery's, far under KEEP_MS), they name no length. */
 export const lapsedWords = (kind: string, cause?: ParkCause): string =>
-  `${cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
+  `${cause === undefined ? `The time to keep the ${kind} has expired.` : cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
 
 /** The live view's words, the run still parked, for a kept computer whose end began before its time: a claim that could
  *  not reach it went on without it (restoreKept), or a later park kept nothing beside another runner's row (keepKept).

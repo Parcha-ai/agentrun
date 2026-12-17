@@ -4509,7 +4509,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const own = family === "computer" ? await runComputerKind(store, run.id) : undefined;
         const viewed = own === "desktop" || own === "phone" ? own : undefined;
         // A parked run's desktop or phone is no screen being opened: its claim let it go, or kept it for the resume
-        // (computer-kept.ts; the run's timeline says until when), and once its time passed, the timeout's words.
+        // (computer-kept.ts; the run's timeline says until when), and once its time passed, that it expired.
         const parked = family === "computer" && !run.terminal && (await store.runs.get(run.id))?.state === "parked";
         const view = await computerView({
           viewer: async () => {
