@@ -9,7 +9,7 @@ import { DaemonClient } from "./client.js";
 import { kindServed } from "./kinds.js";
 import { EPOCH_LABEL, epochOf } from "./labels.js";
 import { checkMount, type MountReadBack, WORKSPACE } from "./mount.js";
-import { type ComputerClient, type ComputerKind, type ComputerOs, type DaemonMethod, type DaemonMethods, type HelloResult, helloProblem, PROTOCOL_VERSION } from "./protocol.js";
+import { type ComputerClient, type ComputerKind, type ComputerOs, type DaemonMethod, type DaemonMethods, embeddedHelloProblem, type HelloResult, helloProblem, PROTOCOL_VERSION } from "./protocol.js";
 import { type ComputerCapabilities, type ComputerConnection, type ComputerProvider, type ComputerRef, checkLifetime, kindRefusals, runLifetimeMs } from "./provider.js";
 import { fail, ok, type Result } from "./result.js";
 
@@ -307,6 +307,8 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 	if (missing.length > 0) {
 		return { code: ATTACH_CLOSE.protocol, message: `${paired.name}'s driver ${hello.version} answered a protocol ${PROTOCOL_VERSION} hello without ${missing.join(", ")}: ${update}` };
 	}
+	const embedded = embeddedHelloProblem(hello);
+	if (embedded) return { code: ATTACH_CLOSE.protocol, message: `${paired.name}: ${embedded}. ${update}` };
 	if (paired.minted) {
 		// A minted desktop says linux until its display answers: its create starts the X server over this socket (desktop.ts).
 		const kind = hello.kind === paired.hello.kind || (paired.hello.kind === "desktop" && hello.kind === "linux");
@@ -319,6 +321,12 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 		// amd64 (under Rosetta) to arm64 on the same machine.
 		const was = paired.hello;
 		return { code: ATTACH_CLOSE.mismatch, message: `${paired.name} paired as a ${was.os} ${was.kind} on ${was.arch} and now says ${hello.os} ${hello.kind} on ${hello.arch}: pair it again` };
+	}
+	// An events-only pairing may announce presence. Neither a minted machine nor
+	// a Wasm computer may switch to that role (or back) on reconnect.
+	if (hello.kind === "embedded" && (hello.groups.includes("events") || paired.hello.groups.includes("events"))) {
+		if (!paired.minted && hello.groups[0] === "events" && paired.hello.groups[0] === "events") return undefined;
+		return { code: ATTACH_CLOSE.mismatch, message: "The driver changed its embedded pairing role" };
 	}
 	// A computer that lacks a group its kind needs can't be given to an agent: refused at connect, in the hello's own
 	// words for what it is, never at a run's first call.
@@ -369,7 +377,7 @@ export class AttachHub {
 	 * newest dial wins whichever hello answers first: a socket whose hello ends after a newer one went live is closed,
 	 * never put in its place.
 	 */
-	async accept(paired: PairedComputer, socket: AttachSocket): Promise<Result<HelloResult>> {
+	async accept(paired: PairedComputer, socket: AttachSocket, acceptsHello?: (hello: HelloResult) => boolean): Promise<Result<HelloResult>> {
 		const dial = ++this.#dials;
 		const pending = this.#pending.get(paired.id) ?? new Set<AttachSocket>();
 		this.#pending.set(paired.id, pending);
@@ -405,6 +413,12 @@ export class AttachHub {
 		if (wrong !== undefined) {
 			socket.close(wrong.code, wrong.message);
 			return fail("refused", wrong.message);
+		}
+		// An installation can narrow a pairing further. Reject before publishing or replacing a live socket.
+		if (acceptsHello && !acceptsHello(hello.value)) {
+			const why = "The driver does not match the assigned computer";
+			socket.close(ATTACH_CLOSE.mismatch, why);
+			return fail("refused", why);
 		}
 		const older = this.#live.get(paired.id);
 		if (older !== undefined && older.dial > dial) {

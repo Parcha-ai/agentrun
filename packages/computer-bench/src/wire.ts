@@ -42,6 +42,7 @@ export const PROTOCOL_METHODS: ReadonlySet<string> = new Set([
 	"hello",
 	"ping",
 	"exec.run",
+	"wasm.run",
 	"files.read",
 	"files.write",
 	"files.stat",
@@ -80,6 +81,7 @@ export const PROTOCOL_METHODS: ReadonlySet<string> = new Set([
 export function groupOf(method: string): string | undefined {
 	if (method === "hello" || method === "ping" || method === "deadline.extend" || method === "mount.sync") return undefined;
 	if (method === "exec.run") return "exec";
+	if (method === "wasm.run") return "wasm";
 	if (method.startsWith("files.") || method.startsWith("tar.")) return "files";
 	if (method.startsWith("process.")) return "processes";
 	if (method.startsWith("screen.")) return "screen";

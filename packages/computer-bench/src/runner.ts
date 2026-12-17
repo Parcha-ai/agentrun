@@ -57,7 +57,7 @@ export interface AgentRequest {
 	budget: ResolvedTask["budget"];
 	/** Ends at the wall budget, or when the step budget is spent, or when the bench run is stopped. */
 	signal: AbortSignal;
-	/** Whether the agent may run programs on its computer: deny gives it no exec or processes group and no shell. */
+	/** Whether the agent may run programs on its computer: deny gives it no exec, processes or wasm group and no shell. */
 	exec: "allow" | "deny";
 	/** The agent's wire: route every one of the agent's computer calls through it (it records, budgets and grants, and
 	 *  is the arm's surface: on "code" calls go through its script). A backend whose steps are recorded elsewhere
@@ -74,7 +74,7 @@ export interface Episode {
 	 *  not given (exec on a phone). */
 	bench: Wire;
 	/** The groups the agent is given, from those the computer offers. Absent: all of them. A task that denies exec takes
-	 *  exec and processes out of either. */
+	 *  exec, processes and wasm out of either. */
 	agentGroups?: readonly string[];
 	/** The agent that will drive it, where the backend names one (serve's agent id). */
 	agentId?: string;
@@ -185,7 +185,7 @@ const PING_MS = 15_000;
 const sinceS = (t0: number) => Math.round((Date.now() - t0) / 100) / 10;
 
 /** The groups a task that denies exec takes from the agent: running a program, and starting one. */
-const NO_EXEC = new Set(["exec", "processes"]);
+const NO_EXEC = new Set(["exec", "processes", "wasm"]);
 
 /** A task's platform, its os and kind: "android phone", "linux desktop", "macos desktop". */
 export const platformOf = (task: Task): string => `${task.spec.needs.os} ${task.spec.needs.kind}`;
@@ -197,7 +197,7 @@ const jobOf = (task: Task, seed: number, arm: Arm) => ({ task: task.spec.id, ver
 export function helloMismatch(hello: Hello, task: Task, agentGroups: readonly string[], mode: "agent" | "null" | "oracle" = "agent"): string | undefined {
 	const needs = task.spec.needs;
 	if (hello.os !== needs.os) return `the task needs ${needs.os}; this computer is ${hello.os}`;
-	const kinds: Record<string, string[]> = { desktop: ["desktop"], phone: ["android", "ios"], sandbox: ["linux"], browser: ["browser"] };
+	const kinds: Record<string, string[]> = { desktop: ["desktop"], phone: ["android", "ios"], sandbox: ["linux"], browser: ["browser"], embedded: ["embedded"] };
 	if (!(kinds[needs.kind] ?? []).includes(hello.kind)) return `the task needs a ${needs.kind}; this computer is a ${hello.kind}`;
 	if (needs.osVersion !== undefined && !(hello.osVersion ?? "").startsWith(needs.osVersion)) return `the task was written for ${needs.os} ${needs.osVersion}; this computer runs ${hello.osVersion ?? "an unknown version"}`;
 	// A task names a group only when it can't be done without it (a drag needs input.pointer); the agent drives the rest
@@ -352,6 +352,10 @@ async function runCalls(wire: Wire, calls: readonly Call[], signal: AbortSignal)
 		if (call.method === "ui.act") {
 			const short = actShortfall(result.value);
 			if (short) return `ui.act: ${short}`;
+		}
+		if (call.method === "wasm.run") {
+			const outcome = (result.value as { outcome?: unknown } | null)?.outcome;
+			if (outcome !== "completed") return outcome === "rejected" ? "wasm.run rejected the program" : "wasm.run returned no valid outcome";
 		}
 		if (call.method === "exec.run") {
 			const value = result.value as { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };

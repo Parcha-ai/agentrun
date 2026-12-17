@@ -339,17 +339,50 @@ test("the arm's surface is real: tools gives the agent one method per tool call,
 	assert.match(seen.code.bare, /^denied: .*code mode.*script/);
 });
 
-test("exec deny: the agent's grant has no exec or processes, the record and result say so; exec allow keeps the shell", async () => {
+const wasm = { method: "wasm.run", params: { module: "AGFzbQEAAAABBQFgAAF/AwIBAAcHAQNydW4AAAoGAQQAQSoL" } };
+
+test("a rejected Wasm setup is an infrastructure failure even when the RPC succeeds", async () => {
+	const [task] = fakeTasks("fake.settings.dark-theme");
+	class Board extends FakeWorld {
+		async call(method, params) {
+			if (method !== "wasm.run") return super.call(method, params);
+			return { ok: true, value: { outcome: "rejected", effects: [], effectsApplied: false } };
+		}
+	}
+	const backend = fakeBackend({ agents: FAKE_AGENTS, world: () => new Board({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+	const [result] = await runBench({ tasks: [withSpec(task, { setup: [wasm] })], arms: [arm("fake-right")], seeds: [1], backend, store: store(), grade: "never" });
+	assert.equal(result.phase, "setup");
+	assert.equal(result.scored, false);
+	assert.match(result.why, /wasm.run.*rejected/);
+});
+
+test("Wasm modules reach the wire but only their size and hash appear in the record", async () => {
+	const s = store();
+	const probe = async (wire) => {
+		await wire.call(wasm.method, wasm.params);
+		return { outcome: "done" };
+	};
+	const backend = fakeBackend({ agents: { probe }, world: () => new FakeWorld({ groups: [...new FakeWorld().hello().groups, "wasm"] }) });
+	const [result] = await runBench({ tasks: fakeTasks("fake.settings.dark-theme"), arms: [arm("probe")], seeds: [1], backend, store: s, grade: "never" });
+	const rows = recordOf(s, result.run);
+	const step = rows.find(({ data }) => data.method === wasm.method).data;
+	assert.equal(step.params.module.bytes, Buffer.from(wasm.params.module, "base64").length);
+	assert.match(step.params.module.sha256, /^[a-f0-9]{64}$/);
+	assert.ok(!JSON.stringify(rows).includes(wasm.params.module));
+});
+
+test("exec deny: the agent's grant has no exec, processes or wasm, the record and result say so; exec allow keeps the shell", async () => {
 	const [task] = fakeTasks("fake.settings.dark-theme");
 	const deny = withSpec(task, { exec: "deny" });
 	const shell = async (wire) => {
 		const ran = await wire.call("exec.run", { argv: ["set", "dark", "yes"] });
 		const started = await wire.call("process.start", { argv: ["true"] });
+		await wire.call(wasm.method, wasm.params);
 		return { outcome: "done", message: `${ran.ok ? "ran" : ran.error.code} ${started.ok ? "started" : started.error.code}` };
 	};
 	const worlds = [];
 	const s = store();
-	const groups = ["exec", "processes", "files", "screen", "input.pointer", "input.keys", "apps", "ui"];
+	const groups = ["exec", "processes", "wasm", "files", "screen", "input.pointer", "input.keys", "apps", "ui"];
 	const [denied] = await runBench({ tasks: [deny], arms: [arm("shell")], seeds: [1], backend: fakeBackend({ agents: { shell }, worlds, world: () => new FakeWorld({ groups }) }), store: s, grade: "never" });
 	assert.equal(denied.exec, "deny");
 	assert.equal(denied.outcome, "fail");
@@ -358,7 +391,7 @@ test("exec deny: the agent's grant has no exec or processes, the record and resu
 	const header = recordOf(s, denied.run)[0].data;
 	assert.deepEqual(header.agent, { surface: "tools", exec: "deny", groups: ["files", "screen", "input.pointer", "input.keys", "apps", "ui"] });
 	const refused = recordOf(s, denied.run).filter((entry) => entry.kind === ENTRY.step && entry.data.phase === "agent").map((entry) => [entry.data.method, entry.data.error?.code]);
-	assert.deepEqual(refused, [["exec.run", "denied"], ["process.start", "denied"]]);
+	assert.deepEqual(refused, [["exec.run", "denied"], ["process.start", "denied"], ["wasm.run", "denied"]]);
 	const [allowed] = await runBench({ tasks: [task], arms: [arm("shell")], seeds: [1], backend: fakeBackend({ agents: { shell } }), store: store(), grade: "never" });
 	assert.equal(allowed.exec, "allow");
 	assert.equal(allowed.outcome, "pass", "exec allow: the agent may use the shell");
