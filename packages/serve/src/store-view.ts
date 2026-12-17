@@ -914,7 +914,7 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
 
-type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: number };
+type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: { usd: number; billable_usd: number } };
 
 /** The job's tool cost and its non-billable cost. The internal absorbed_usd includes every line
  *  with billable false, including retries without an absorbed tag. An unknown excluded cost makes
@@ -935,7 +935,12 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const booked = ended && bound && runRow.costAtMostUsd === bound.usd
     ? usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended })
     : undefined;
-  const exactBill = booked && bound ? billAtBound(bound, booked) : undefined;
+  const full = records.entries as unknown as EntryLike[];
+  const whole = booked && entries.length !== full.length
+    ? usageLinesOf(full, launch, new Map(), { rows: [], at: 0 }, attempts, full, { ended }) : booked;
+  const bill = booked && bound ? billAtBound(bound, booked, whole) : undefined;
+  const exactBill = bill !== undefined && booked && booked.total.usd !== null
+    ? { usd: booked.total.usd, billable_usd: bill } : undefined;
   const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(entries, attempts, ended);
   if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
