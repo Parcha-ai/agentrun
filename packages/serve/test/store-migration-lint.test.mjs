@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
-import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { breakingStatements, statements } from "../dist/store/postgres/migration-lint.js";
 import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
@@ -12,6 +12,13 @@ const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
 test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
   assert.deepEqual(migrationFindings(migrationsIn()), []);
+});
+
+test("every PostgreSQL upgrade ends by recording its own version in store_meta", () => {
+  for (const m of migrationsIn().slice(1)) {
+    const last = statements(m.sql).at(-1);
+    assert.equal(last?.words.join(" ").toLowerCase(), `update store_meta set schema_version = ${m.version} where singleton = 1`, name(m));
+  }
 });
 
 // From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the

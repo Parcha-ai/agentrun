@@ -160,3 +160,42 @@ test("a superseded claim's first read after the next claim's is refused: the nex
   assert.equal(await holder.booking.amend("receipt", delivered(16)), 0.048);
   near(await holder.own.spentUsd(), 0.048, "lowered once");
 });
+
+// A priced receipt's evidence (its quote's listed rate, unit and units, read at its submit) is kept beside it as written,
+// carried to the next claim, and handed to its report exactly so: never worked out again from the charge.
+const EVIDENCE = { listedUsd: 0.05, listedUnit: "1000 characters", quotedUnits: 2 };
+
+test("a priced receipt's evidence survives its close and a reclaim, and its report is handed it byte for byte", async () => {
+  const { claim, row } = await run({ hold: 0.1, receipt: { key: "receipt", unitUsd: 0.05, ceilingUsd: CHARGE, ...EVIDENCE } });
+  assert.deepEqual([row().awaiting.receipt.listedUsd, row().awaiting.receipt.listedUnit, row().awaiting.receipt.quotedUnits], [0.05, "1000 characters", 2], "kept on the row as written");
+  const next = await claim(2);
+  const handed = [];
+  assert.equal(await next.booking.amend("receipt", (unitUsd, _receipt, ceilingUsd, evidence) => (handed.push(evidence), ceilingUsd === undefined ? undefined : 0.05005)), 0.05005);
+  assert.ok(handed.length >= 1 && handed.every((evidence) => JSON.stringify(evidence) === JSON.stringify(EVIDENCE)), JSON.stringify(handed));
+});
+
+test("a receipt with no evidence, or with some of its fields missing, hands its report none", async () => {
+  for (const partial of [{}, { listedUsd: 0.05 }, { listedUsd: 0.05, listedUnit: "1000 characters" }, { listedUsd: "0.05", listedUnit: "1000 characters", quotedUnits: 2 }]) {
+    const { booking } = await run({ receipt: { key: "receipt", unitUsd: RATE, ceilingUsd: CHARGE, ...partial } });
+    const handed = [];
+    await booking.amend("receipt", (_unitUsd, _receipt, _ceilingUsd, evidence) => (handed.push(evidence), undefined));
+    assert.ok(handed.length >= 1 && handed.every((evidence) => evidence === undefined), `${JSON.stringify(partial)}: ${JSON.stringify(handed)}`);
+  }
+});
+
+test("an open step's remembered receipt carries its evidence to the next claim's row", async () => {
+  const sessions = memorySessionStore();
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value), replaceIf: async (_, old, value) => row === old && Boolean(row = value) };
+  const claim = async (epoch) => {
+    const own = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, 10);
+    const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    return { own, booking: own.over(paid) };
+  };
+  const { booking } = await claim(1);
+  await booking.admit({ id: "job", name: "fal fal-ai/elevenlabs/tts/turbo-v2.5", holdUsd: 0.05, basis: "quote", chargedBy: "fal" });
+  await booking.rememberCharge("job", { key: "receipt", ...EVIDENCE });
+  await (await claim(2)).own.spentUsd();
+  const kept = row.awaiting.receipt;
+  assert.deepEqual([kept.listedUsd, kept.listedUnit, kept.quotedUnits], [0.05, "1000 characters", 2]);
+});

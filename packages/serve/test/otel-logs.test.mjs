@@ -127,8 +127,12 @@ test("a line as a record: its fields (logLine) as attributes under agentrun., it
   const ofRun = logRecordOf("Runner r1: renew run_9: the store said no", "error", 1_000, "run_9");
   assert.deepEqual(ofRun.attributes, { "agentrun.run": "run_9" });
   assert.equal(ofRun.run, "run_9");
-  // A line's own run field is its run, whatever its caller names.
-  assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000, "run_other").run, "run_own");
+  // The run its caller names is the record's, whatever run field the line holds (a line a run wrote names no other run).
+  const named = logRecordOf(logLine("run_started", { run: "run_said" }), "info", 1_000, "run_caller");
+  assert.equal(named.run, "run_caller");
+  assert.equal(named.attributes["agentrun.run"], "run_caller");
+  // With no run its caller names, the line's own field is its run.
+  assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000).run, "run_own");
 });
 
 test("a line's own level field (logLine's level: warn or error) raises its record's severity and never lowers it; a level in a quoted value, one that is no level, or one in a line in words leaves the caller's", () => {

@@ -8,7 +8,8 @@ export interface MutationKey {
   readonly scope: string;
   readonly key: string;
   readonly fingerprint: string;
-  readonly lifetimeMs: number;
+  /** null keeps a turn command until the run is purged. */
+  readonly lifetimeMs: number | null;
 }
 
 export interface MutationResult {
@@ -21,13 +22,14 @@ export interface CommandReceipt extends MutationKey {
   readonly answer: MutationResult["answer"];
 }
 
+export const turnScope = (runId: string): string => "turn." + runId;
 export const messageScope = (runId: string): string => "messages." + runId;
 
 export async function readReceipt(db: Pick<StoreConnection, "dialect" | "get">, slot: MutationKey, now: () => number): Promise<MutationResult | undefined> {
   const clock = storeNow(db.dialect, now);
   const row = await db.get<{ response: string }>(
-    `SELECT response FROM idempotency WHERE scope = ? AND key = ? AND at >= ${clock.sql} - ?`,
-    slot.scope, slot.key, ...clock.params, slot.lifetimeMs,
+    `SELECT response FROM idempotency WHERE scope = ? AND key = ? ${slot.lifetimeMs === null ? "" : `AND at >= ${clock.sql} - ?`}`,
+    slot.scope, slot.key, ...(slot.lifetimeMs === null ? [] : [...clock.params, slot.lifetimeMs]),
   );
   return row && JSON.parse(row.response);
 }
@@ -40,6 +42,7 @@ export class AlreadyCommitted extends Error {
 export async function reserveReceipt(tx: Tx, slot: MutationKey, now: () => number): Promise<void> {
   const existing = await readReceipt(tx, slot, now);
   if (existing) throw new AlreadyCommitted(existing);
+  if (slot.lifetimeMs === null) return;
   // Amortize cleanup over writes to this resource. Purge also erases the entire scope.
   const clock = storeNow(tx.dialect, now);
   await tx.run(`DELETE FROM idempotency WHERE scope = ? AND at < ${clock.sql} - ?`,
