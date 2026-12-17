@@ -1250,7 +1250,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinned = await pinnedOf();
   if (!pinned) throw invalid([{ field: "revision", reason: "not_an_option", message: typeof body.revision === "string" ? `${body.revision} is not a revision of the agent ${entry.agent.id}` : `the agent ${entry.agent.id} has no current revision` }]);
   const { revision } = pinned;
-  const hostScope = hostScopeOf(body.host_scope);
+  const heldUsage = internal && !("media" in internal) ? internal.heldUsage : undefined;
+  const hostScope = heldUsage?.hostScope ?? hostScopeOf(body.host_scope);
   if (body.host_scope !== undefined && !hostScope) {
     throw invalid([{ field: "host_scope", reason: "wrong_type", message: "Send only source and kind names, an id (1–255 characters) and a text version (1–128 characters)." }]);
   }
@@ -1423,7 +1424,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
-    ...(hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
+    ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
+      : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
