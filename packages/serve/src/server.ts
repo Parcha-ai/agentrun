@@ -3931,6 +3931,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
+    heldLiveUsage: runSwitches.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
@@ -4955,6 +4956,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
+    heldUsageFor: async (runId) => {
+      const launch = readLaunchBody((await store.runs.launch(runId)).body);
+      if (!launch) throw new Error("Cannot read the held computer launch.");
+      if (!launch.heldUsageDigest) return undefined;
+      if (!launch.hostScope || !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+        throw new Error("Incomplete held computer usage binding.");
+      }
+      return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
         (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));
