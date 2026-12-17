@@ -33,7 +33,7 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   const home = join(root, "home");
   await mkdir(join(config, "agentrun"), { recursive: true, mode: 0o700 });
   await mkdir(join(home, ".agentrun"), { recursive: true, mode: 0o700 });
-  await writeFile(join(config, "agentrun", "config.json"), JSON.stringify({ base_url: "https://qa.example/v2", api_key: "fake-test-key" }), { mode: 0o600 });
+  await writeFile(join(config, "agentrun", "config.json"), JSON.stringify({ base_url: "https://QA.EXAMPLE:443/v2", api_key: "fake-test-key" }), { mode: 0o600 });
   const env = { XDG_CONFIG_HOME: config, HOME: home };
 
   // No enrolled connection yet: do not forward the saved login or inject --origin.
@@ -41,7 +41,7 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   assert.equal(empty.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
   assert.deepEqual(empty.args, ["disconnect"]);
 
-  // Enrolled at the same origin as the saved login (default state dir, no --origin): forwards key and matching origin.
+  // URL parsing recognizes a mixed-case host and its default port as the same origin.
   await writeFile(join(home, ".agentrun", "config.json"), JSON.stringify({ connector_id: "conn_1", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
   const sameDefault = observerCommand(["disconnect"], env);
   assert.equal(sameDefault.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
@@ -69,10 +69,10 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   assert.equal(stateDirOf(["--state-dir", `~${me.username}-other/.agentrun`], env), undefined);
   assert.equal(observerCommand(["disconnect", "--state-dir", `~${me.username}-other/.agentrun`], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
 
-  // Enrolled at a different origin than the saved login: never forward the saved login's token or origin.
+  // A host with the saved host as its prefix is still a different origin: never forward the saved login's token or origin.
   const otherState = join(root, "state-other");
   await mkdir(otherState, { mode: 0o700 });
-  await writeFile(join(otherState, "config.json"), JSON.stringify({ connector_id: "conn_3", origin: "https://enrolled.example", workspace_id: "team" }), { mode: 0o600 });
+  await writeFile(join(otherState, "config.json"), JSON.stringify({ connector_id: "conn_3", origin: "https://qa.example.evil.test", workspace_id: "team" }), { mode: 0o600 });
   const mismatched = observerCommand(["disconnect", "--state-dir", otherState], env);
   assert.equal(mismatched.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
   assert.deepEqual(mismatched.args, ["disconnect", "--state-dir", otherState]);
@@ -91,10 +91,17 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   assert.equal(withFile.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
   assert.deepEqual(withFile.args, ["disconnect", "--credential-file", "/example/key.json"]);
 
-  // Symlinked or non-private state directory never causes saved key forwarding.
+  // A symlinked state directory, or a real directory reached through a symlinked parent, never causes saved key forwarding.
   const linkedState = join(root, "state-link");
   await symlink(join(home, ".agentrun"), linkedState);
   assert.equal(observerCommand(["disconnect", "--state-dir", linkedState], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  const realParent = join(root, "real-parent");
+  const nestedState = join(realParent, "state");
+  await mkdir(nestedState, { recursive: true, mode: 0o700 });
+  await writeFile(join(nestedState, "config.json"), JSON.stringify({ connector_id: "conn_nested", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
+  const linkedParent = join(root, "parent-link");
+  await symlink(realParent, linkedParent);
+  assert.equal(observerCommand(["disconnect", "--state-dir", join(linkedParent, "state")], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
   const wideState = join(root, "state-wide");
   await mkdir(wideState, { mode: 0o755 });
   await chmod(wideState, 0o755);

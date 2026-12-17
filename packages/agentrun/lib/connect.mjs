@@ -1,7 +1,7 @@
 // Run the observation worker shipped with this CLI, including its detached daemon.
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, existsSync, lstatSync } from "node:fs";
+import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { constants as os, homedir, userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -112,7 +112,14 @@ function option(args, name) {
   }
 }
 
-const originOfBase = value => value?.replace(/\/(?:api\/)?v2\/?$/, "").replace(/\/$/, "");
+function originOfBase(value) {
+  if (!value) return undefined;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return undefined;
+  }
+}
 
 export function stateDirOf(args, env) {
   const home = env.HOME || homedir();
@@ -139,6 +146,7 @@ function enrolledOriginOf(args, env) {
   const dir = stateDirOf(args, env);
   if (dir === undefined) return undefined;
   try {
+    if (realpathSync(dir) !== resolve(dir)) return undefined;
     const info = lstatSync(dir);
     if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0) {
       return undefined;
