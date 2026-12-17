@@ -552,12 +552,13 @@ export const SUBAGENT_DEPTH_REFUSED = "sub-agent depth limit reached";
 
 /** A session's sub-agent tree as Codex's requests say it (0.172: `thread-id` names the thread that sends one, a spawned
  *  thread's also names its parent, `x-codex-parent-thread-id`, and every sub-agent's carries `x-openai-subagent`), each
- *  thread's depth kept from its first request, a root thread's 0. A request of a thread deeper than `maxDepth` is refused
+ *  thread's depth and root kept from its first request, a root thread's depth 0 and its root itself. A request of a thread deeper than `maxDepth` is refused
  *  before it is sent, so no turn of a sub-agent past the setting's depth runs, whatever Codex lets a model spawn (a V2
  *  model's spawns ignore Codex's own max_depth). A sub-agent whose parent this session never saw, or that names no
  *  thread, counts as too deep: the check fails closed. */
-export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequestContext | undefined): number; rootEffort?: string } {
+export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequestContext | undefined): { readonly depth: number; readonly root?: string } } {
   const depths = new Map<string, number>();
+  const roots = new Map<string, string>();
   const one = (context: ProxyRequestContext | undefined, name: string) => {
     const value = context?.headers?.[name];
     return typeof value === "string" && value !== "" ? value : undefined;
@@ -568,33 +569,39 @@ export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequ
       const parent = one(context, "x-codex-parent-thread-id");
       const known = thread === undefined ? undefined : depths.get(thread);
       const depth = known ?? (parent !== undefined ? (depths.get(parent) ?? Infinity) + 1 : one(context, "x-openai-subagent") !== undefined ? Infinity : 0);
-      if (thread !== undefined && known === undefined) depths.set(thread, depth);
+      if (thread !== undefined && known === undefined) {
+        depths.set(thread, depth);
+        const root = depth === 0 ? thread : parent === undefined ? undefined : roots.get(parent);
+        if (root !== undefined) roots.set(thread, root);
+      }
       if (depth > maxDepth) {
         throw new ProxyRefusal(403, Number.isFinite(depth)
           ? `${SUBAGENT_DEPTH_REFUSED}: this sub-agent is at depth ${depth}, and this run's sub-agents go ${maxDepth} deep at most`
           : `${SUBAGENT_DEPTH_REFUSED}: this sub-agent's parent thread is not one this session started, so its depth is not known`);
       }
-      return depth;
+      const root = thread === undefined ? undefined : roots.get(thread);
+      return { depth, ...(root !== undefined ? { root } : {}) };
     },
   };
 }
 
 /** `policy`, each request's thread first admitted by `depth` (subagentDepthGuard), and a sub-agent's request sent at the
- *  run's effort (`effort`, else the root thread's own as it last sent it): a spawn's reasoning_effort override never
+ *  run's effort (`effort`, else its own root thread's as that root last sent it): a spawn's reasoning_effort override never
  *  reaches the provider, as its model override never does (codexPolicy sets the session's model). The host's own side
  *  request (ProxyRequestContext.host) is no thread's. */
-function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentDepthGuard>, effort: string | undefined): ProviderPolicy {
+function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentDepthGuard>, effort: string | undefined, rootEfforts: Map<string, string>): ProviderPolicy {
   return {
     ...policy,
     apply: (body, route, context) => {
       if (context?.host !== undefined || body === null || typeof body !== "object" || Array.isArray(body)) return policy.apply(body, route, context);
       const sent = body as Record<string, unknown>;
       const reasoning = sent.reasoning !== null && typeof sent.reasoning === "object" && !Array.isArray(sent.reasoning) ? (sent.reasoning as Record<string, unknown>) : undefined;
-      if (depth.admit(context) === 0) {
-        if (typeof reasoning?.effort === "string") depth.rootEffort = reasoning.effort;
+      const { depth: at, root } = depth.admit(context);
+      if (at === 0) {
+        if (root !== undefined && typeof reasoning?.effort === "string") rootEfforts.set(root, reasoning.effort);
         return policy.apply(body, route, context);
       }
-      const runs = effort ?? depth.rootEffort;
+      const runs = effort ?? (root === undefined ? undefined : rootEfforts.get(root));
       if (reasoning === undefined && runs === undefined) return policy.apply(body, route, context);
       const { effort: _asked, ...rest } = reasoning ?? {};
       return policy.apply({ ...sent, reasoning: runs === undefined ? rest : { ...rest, effort: runs } }, route, context);
@@ -608,9 +615,11 @@ function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentD
 export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
   // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
   const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
+  // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
+  const rootEfforts = new Map<string, string>();
   const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
   return {
-    policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort) : own),
+    policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
     config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
   };
 }

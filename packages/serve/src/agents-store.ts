@@ -419,6 +419,9 @@ function buildEdit<T extends Draft>(
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
         ...((currentBody as AgenticBody).native && definition.native === undefined ? { native: (currentBody as AgenticBody).native } : {}),
         ...(definition.harness === undefined && currentBody.harness ? { harness: currentBody.harness } : {}),
+        // Its sub-agents are the host's too ({} clears them to the server's default): an edit or a template's update that
+        // leaves them out never turns an owner's choice back to the default. A package that names them sets them.
+        ...(definition.subagents === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).subagents !== undefined ? { subagents: (currentBody as AgenticBody).subagents } : {}),
         // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
         // it out keeps it; null clears it.
         ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
@@ -428,7 +431,7 @@ function buildEdit<T extends Draft>(
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // What the host owns (the sdk and native references, the harness, sub-agents, the computer and place) carries as an edit's does,
   // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
@@ -442,9 +445,6 @@ function buildEdit<T extends Draft>(
         // one out keeps it.
         ...(definition.input_schema === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).inputSchema !== undefined ? { input_schema: (currentBody as AgenticBody).inputSchema } : {}),
         ...(definition.output_schema === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).outputSchema !== undefined ? { output_schema: (currentBody as AgenticBody).outputSchema } : {}),
-        // So are its sub-agents ({} clears them to the server's default): an edit that knows nothing of them never turns
-        // an owner's choice back to the default.
-        ...(definition.subagents === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).subagents !== undefined ? { subagents: (currentBody as AgenticBody).subagents } : {}),
         // So is the checkout its runs start in (none clears it).
         ...(definition.checkout === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).checkout !== undefined ? { checkout: (currentBody as AgenticBody).checkout } : {}),
       }

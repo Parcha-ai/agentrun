@@ -213,6 +213,19 @@ test("a Codex child spawned after its parent thread resumed in a later rollout i
     rollout(5, "2026/01/01/rollout-2026-01-01T00-00-15-thread-2.jsonl", child),
   ]))();
   assert.deepEqual(nestedUnder(rows, "call_spawn").map((row) => `${row.kind} ${row.text ?? ""}`.trim()), ["user_message Count the files.", "final_answer Two."]);
+  // The child resumed in a later rollout of its own: both files are one child, nested under the one spawn.
+  const again = lines([meta(20, "thread-2", { source: { subagent: { thread_spawn: { parent_thread_id: "thread-1", depth: 1, agent_path: "/root/counter" } } } }), ctx(20),
+    item(21, { type: "message", role: "user", content: [{ type: "input_text", text: "Count them again." }] }), item(22, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Still two." }] })]);
+  const both = await (await paneTimeline(t, "codex", [
+    rollout(3, "2026/01/01/rollout-2026-01-01T00-00-00-thread-1.jsonl", first),
+    rollout(4, "2026/01/01/rollout-2026-01-01T00-00-10-thread-1.jsonl", resumed),
+    rollout(5, "2026/01/01/rollout-2026-01-01T00-00-15-thread-2.jsonl", child),
+    rollout(6, "2026/01/01/rollout-2026-01-01T00-00-20-thread-2.jsonl", again),
+  ]))();
+  const nested = nestedUnder(both, "call_spawn").filter((row) => row.kind === "user_message" || row.kind === "final_answer");
+  assert.deepEqual(nested.map((row) => `${row.kind} ${row.text ?? ""}`.trim()), ["user_message Count the files.", "final_answer Two.", "user_message Count them again.", "final_answer Still two."]);
+  assert.equal(new Set(nested.map((row) => row.conversation_id)).size, 1, "one child conversation");
+  assert.ok(!both.some((row) => row.parent_tool_use_id === undefined && row.text === "Count them again."), "never at the top");
 });
 
 test("a Claude Code Agent call that failed and its retry of the same prompt: the retry's child is nested under the retry, the failed one's stays hidden, whichever file is read first", async (t) => {

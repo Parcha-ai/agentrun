@@ -4,7 +4,9 @@
 // say which pane CLIs honour it. No key, no network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agent, serve, whenFree } from "./support.mjs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { agent, scratch, serve, whenFree } from "./support.mjs";
 
 const { claimSubagents, resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
@@ -82,4 +84,20 @@ test("a definition and a run's start take subagents, refuse a bad one by field, 
   const doc = (await api("GET", "/openapi.json")).body;
   for (const schema of ["RunCreate", "RunCreateInline", "DefinitionInput"]) assert.equal(doc.components.schemas[schema].properties.subagents?.["x-agentrun-serve"], "subagents/1", schema);
   assert.equal(doc.components.schemas.Features.properties.subagents?.["x-agentrun-serve"], "subagents/1");
+});
+
+test("a template's update in place keeps the owner's sub-agents when its package leaves them out", { timeout: 60_000 }, async (t) => {
+  const root = join(await scratch(t), "templates");
+  mkdirSync(join(root, "helper"), { recursive: true });
+  writeFileSync(join(root, "helper", "agent.md"), "---\nname: helper\nversion: 1.0.0\ndescription: Helps.\ntools: []\n---\nHelp.\n");
+  const { api } = await serve(t, { templates: root, runner: false });
+  const made = await whenFree(() => api("POST", "/templates/helper/apply", { parameters: {} }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const id = made.body.agent_id;
+  const { version: _version, ...definition } = (await api("GET", `/agents/${id}`)).body.definition;
+  const off = await api("PUT", `/agents/${id}/definition`, { definition: { ...definition, subagents: { enabled: false } } });
+  assert.equal(off.status, 200, JSON.stringify(off.body));
+  const update = await api("POST", "/templates/helper/apply", { parameters: {}, agent_id: id });
+  assert.equal(update.status, 200, JSON.stringify(update.body));
+  assert.deepEqual((await api("GET", `/agents/${id}`)).body.definition.subagents, { enabled: false }, "the owner's off, not the server's default");
 });

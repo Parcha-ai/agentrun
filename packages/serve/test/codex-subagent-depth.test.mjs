@@ -95,6 +95,7 @@ test("the depth guard keeps each thread's depth from its first request and fails
   assert.equal(refusal(as("root")), undefined, "a thread no sub-agent header names is a root, depth 0");
   assert.equal(refusal(as("other-root")), undefined, "a second root (a new thread in the TUI) too");
   assert.equal(refusal(as("child", "root")), undefined, "depth 1");
+  assert.deepEqual(guard.admit(as("child")), { depth: 1, root: "root" }, "a child's root is its parent's");
   assert.equal(refusal(as("child")), undefined, "the child's later request, known by its thread (a compaction says no parent)");
   assert.deepEqual(refusal(as("grandchild", "child")), [403, `${SUBAGENT_DEPTH_REFUSED}: this sub-agent is at depth 2, and this run's sub-agents go 1 deep at most`]);
   assert.ok(refusal(as("grandchild")), "and every later request of that thread");
@@ -116,4 +117,8 @@ test("a sub-agent's request goes at the run's effort, its spawn's reasoning_effo
   const none = attachPolicy(codexPaneSetup({ model: { model: "gpt-6.1-sol" }, subagents: { enabled: true, maxDepth: 1, maxThreads: 4 } }, codexPolicy).policy);
   assert.deepEqual(sent(none, "medium", root), { effort: "medium", summary: "auto" });
   assert.deepEqual(sent(none, "xhigh", child), { effort: "medium", summary: "auto" });
+  // Two roots at two efforts: each child goes at its own root's, whichever root spoke last.
+  assert.deepEqual(sent(none, "high", { headers: { "thread-id": "root-2" } }), { effort: "high", summary: "auto" });
+  assert.deepEqual(sent(none, "xhigh", child), { effort: "medium", summary: "auto" }, "the first root's child keeps the first root's");
+  assert.deepEqual(sent(none, "low", { headers: { "thread-id": "child-2", "x-codex-parent-thread-id": "root-2", "x-openai-subagent": "collab_spawn" } }), { effort: "high", summary: "auto" });
 });

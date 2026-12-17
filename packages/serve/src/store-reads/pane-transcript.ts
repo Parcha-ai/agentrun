@@ -42,7 +42,9 @@ type PaneFile = { readonly path: string; readonly text: string; readonly session
 /** A sub-agent's file (by its index), with the file and call that started it when they are found. */
 /** A sub-agent's file's link: the file and call that started it, and whether that call's answer came as it started
  *  (`spawnOnly`: a Codex spawn, a Claude Code agent run in the background) rather than as it ended. */
-type ChildLink = { readonly parent?: number; readonly callId?: string; readonly spawnOnly?: boolean };
+/** `sameAs`: the file of the same child thread linked first (a Codex thread resumed in a later rollout), whose
+ *  conversation this file's turns join. */
+type ChildLink = { readonly parent?: number; readonly callId?: string; readonly spawnOnly?: boolean; readonly sameAs?: number };
 
 const objectOf = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
 const jsonOf = (text: string): unknown => {
@@ -91,8 +93,12 @@ export function paneChildren(cli: string, files: readonly PaneFile[]): Map<numbe
   if (cli === CODEX_CLI) {
     const threads = files.map((file) => codexThreadOf(file.text));
     const spawn = (name: string) => name === "spawn_agent" || name.endsWith(".spawn_agent");
+    const linkedThread = new Map<string, number>();
     threads.forEach((thread, child) => {
       if (!thread.parent) return;
+      // A child thread resumed in a later rollout: that file joins the first one's link and conversation.
+      const first = thread.id === undefined ? undefined : linkedThread.get(thread.id);
+      if (first !== undefined) return void out.set(child, { ...out.get(first)!, sameAs: first });
       // Every rollout of the parent thread: a thread resumed in a later rollout may spawn its child there.
       const parents = threads.flatMap((other, i) => (i !== child && other.id === thread.parent ? [i] : []));
       const named = (text: string) => {
@@ -102,7 +108,10 @@ export function paneChildren(cli: string, files: readonly PaneFile[]): Map<numbe
       for (const parent of parents) {
         const call = results(parent).find((result) => spawn(result.name) && !taken.has(`${parent}:${result.callId}`) && named(result.text));
         // A spawn's answer names the child as it starts, not as it ends (Codex's sub-agents run beside their parent).
-        if (call) return link(child, parent, call.callId, true);
+        if (call) {
+          if (thread.id !== undefined) linkedThread.set(thread.id, child);
+          return link(child, parent, call.callId, true);
+        }
       }
       link(child, parents[0], undefined);
     });
@@ -334,9 +343,9 @@ export async function withPaneTranscripts(store: Store, runId: string, entries: 
   // names the child's conversation (`details.conversationId`), which the timeline adopts as a subagent's (timeline.ts),
   // and says when it answered as the child started (`details.spawnOnly`): the timeline then says no "Subagent done".
   const children = paneChildren(String(cli), sessions.files);
-  const conversationOf = (file: number) => (children.has(file) ? CHILD_BASE + file : conversationId);
+  const conversationOf = (file: number) => (children.has(file) ? CHILD_BASE + (children.get(file)!.sameAs ?? file) : conversationId);
   const spawned = new Map<string, { readonly conversationId: number; readonly spawnOnly?: true }>();
-  for (const [child, link] of children) if (link.parent !== undefined && link.callId) spawned.set(`${link.parent}:${link.callId}`, { conversationId: CHILD_BASE + child, ...(link.spawnOnly ? { spawnOnly: true } : {}) });
+  for (const [child, link] of children) if (link.parent !== undefined && link.callId && link.sameAs === undefined) spawned.set(`${link.parent}:${link.callId}`, { conversationId: CHILD_BASE + child, ...(link.spawnOnly ? { spawnOnly: true } : {}) });
   const said: EntryLike[] = [];
   sessions.files.forEach(({ session }, file) => {
     const base = ID_BASE + file * PER_FILE;
