@@ -86,7 +86,9 @@ function echo(channel, log) {
 				return channel.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
 			}
 			const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-			channel.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+			const headers = Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+			// Send the first frame in the same write as the handshake.
+			channel.write(Buffer.concat([headers, Buffer.from([0x81, 5]), Buffer.from("ready")]));
 			pending = pending.subarray(end + 4);
 			upgraded = true;
 		}

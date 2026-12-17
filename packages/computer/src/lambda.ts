@@ -8,7 +8,7 @@ import type { ProviderSecrets } from "./descriptor.js";
 import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL } from "./drift.js";
 import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { bounded, codeOfError, words } from "./hosted/process.js";
+import { bounded, codeOfError, orThrow, runToExit, words } from "./hosted/process.js";
 import { HostedProvider, NAME_LABEL, type HostedOptions } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
@@ -323,9 +323,19 @@ class LambdaHost implements MachineHost {
 		});
 		const id = answer.data.instance_ids[0];
 		if (!id) throw new HostError("vendor", "Lambda launch returned no instance id");
+		const phases = { booting: "Lambda is still booting", active: "Setting up the active Lambda instance", waiting: "Waiting for Lambda to become active" };
+		let phase: keyof typeof phases | undefined;
 		try {
 			for (;;) {
-				const machine = await this.get(id, left());
+				const read = await this.#read(id, left());
+				const machine = read?.machine;
+				// Publish only known phases, once per transition. The held start can time out
+				// and let go before this call finishes terminating the instance.
+				const next = read?.status === "booting" ? "booting" : machine?.state === "running" ? "active" : "waiting";
+				if (phase !== next) {
+					phase = next;
+					try { ctx.onProgress?.(phases[phase]); } catch { /* Reporting cannot change the launch. */ }
+				}
 				const remaining = left();
 				if (machine?.state === "running") return { id, machine };
 				if (machine?.state === "stopped") throw new HostError("vendor", "Lambda instance stopped during boot");
@@ -333,7 +343,10 @@ class LambdaHost implements MachineHost {
 			}
 		} catch (error) {
 			// The caller's deadline has passed. Give the ownership check and termination their own bound.
+			const expired = this.#now() >= end || (error instanceof HostError && error.code === "timeout");
 			await this.delete(id, { timeoutMs: 30000 });
+			if (expired && !ctx.signal?.aborted && phase === "booting")
+				throw new HostError("timeout", "Lambda was still booting at the start deadline");
 			throw error;
 		}
 	}
@@ -370,10 +383,15 @@ class LambdaHost implements MachineHost {
 	}
 
 	async get(id: string, ctx: HostCall) {
+		return (await this.#read(id, ctx))?.machine;
+	}
+
+	async #read(id: string, ctx: HostCall) {
 		if (!/^[a-zA-Z0-9_-]+$/.test(id)) return;
 		try {
 			const { data } = await this.#api<Instance>("/instances/" + id, ctx);
-			if (data.id === id) return this.#owned(data);
+			const machine = data.id === id && this.#owned(data);
+			if (machine) return { machine, status: data.status };
 		} catch (error) {
 			if (!(error instanceof HostError && error.code === "not_found")) throw error;
 			this.#forget(id);
@@ -432,6 +450,15 @@ class LambdaHost implements MachineHost {
 	async exec(id: string, argv: readonly string[], ctx: HostCall) {
 		await this.session(id, ctx);
 		return this.#ssh.exec(id, argv, ctx);
+	}
+
+	// SSH preserves binary stdin and EOF. Send the daemon's gzip as-is, without
+	// the extra third of a transfer needed by the default text-only upload.
+	async upload(id: string, path: string, bytes: Uint8Array, ctx: HostCall) {
+		const ran = orThrow(await runToExit(this, id, ["sh", "-c", 'umask 077 && cat > "$1"', "sh", path], {
+			ms: ctx.timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}), stdin: [bytes], what: "the Lambda daemon upload",
+		}));
+		if (ran.exitCode !== 0) throw new HostError("vendor", `The Lambda daemon upload exited with ${ran.exitCode}: ${ran.stderr.trim().slice(0, 300)}`);
 	}
 
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
@@ -507,7 +534,7 @@ export class LambdaProvider extends HostedProvider {
 		const arm: MachineHost = {
 			descriptor: LAMBDA, facts: { ...machines.facts, arch: "arm64" },
 			create: machines.create.bind(machines), get: machines.get.bind(machines), list: machines.list.bind(machines),
-			delete: machines.delete.bind(machines), exec: machines.exec.bind(machines), port: machines.port.bind(machines),
+			delete: machines.delete.bind(machines), exec: machines.exec.bind(machines), upload: machines.upload.bind(machines), port: machines.port.bind(machines),
 			check: machines.check.bind(machines),
 		};
 		this.#arm = new HostedProvider(arm, options);
