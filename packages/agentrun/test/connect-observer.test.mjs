@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,69 @@ test("connect uses the saved login only at its enrolled destination", async t =>
   await writeFile(join(dir, "config.json"), "malformed sensitive contents");
   assert.throws(() => observerCommand([], env), error => /not valid JSON/.test(error.message) && !error.message.includes("sensitive"));
   assert.deepEqual(observerCommand(["daemon", "stop", "--state-dir", "/example"], env).args, ["daemon", "stop", "--state-dir", "/example"]);
+});
+
+test("disconnect forwards the saved login only when it matches the enrolled connection origin, and explicit --origin wins", async t => {
+  const root = await mkdtemp(join(tmpdir(), "disconnect-target-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "xdg");
+  const home = join(root, "home");
+  await mkdir(join(config, "agentrun"), { recursive: true, mode: 0o700 });
+  await mkdir(join(home, ".agentrun"), { recursive: true, mode: 0o700 });
+  await writeFile(join(config, "agentrun", "config.json"), JSON.stringify({ base_url: "https://qa.example/v2", api_key: "fake-test-key" }), { mode: 0o600 });
+  const env = { XDG_CONFIG_HOME: config, HOME: home };
+
+  // No enrolled connection yet: do not forward the saved login or inject --origin.
+  const empty = observerCommand(["disconnect"], env);
+  assert.equal(empty.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  assert.deepEqual(empty.args, ["disconnect"]);
+
+  // Enrolled at the same origin as the saved login (default state dir, no --origin): forwards key and matching origin.
+  await writeFile(join(home, ".agentrun", "config.json"), JSON.stringify({ connector_id: "conn_1", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
+  const sameDefault = observerCommand(["disconnect"], env);
+  assert.equal(sameDefault.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
+  assert.deepEqual(sameDefault.args, ["disconnect", "--origin", "https://qa.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+
+  // Explicit --state-dir enrolled at the same origin also works with AGENTRUN_BASE_URL + AGENTRUN_API_KEY.
+  const matchingState = join(root, "state-matching");
+  await mkdir(matchingState, { mode: 0o700 });
+  await writeFile(join(matchingState, "config.json"), JSON.stringify({ connector_id: "conn_2", origin: "https://env.example", workspace_id: "team" }), { mode: 0o600 });
+  const fromEnv = observerCommand(["disconnect", "--state-dir", matchingState], { ...env, AGENTRUN_BASE_URL: "https://env.example/api/v2", AGENTRUN_API_KEY: "fake-env-key" });
+  assert.equal(fromEnv.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-env-key");
+  assert.equal(fromEnv.env.AGENTRUN_API_KEY, undefined);
+  assert.deepEqual(fromEnv.args, ["disconnect", "--state-dir", matchingState, "--origin", "https://env.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+
+  // Enrolled at a different origin than the saved login: never forward the saved login's token or origin.
+  const otherState = join(root, "state-other");
+  await mkdir(otherState, { mode: 0o700 });
+  await writeFile(join(otherState, "config.json"), JSON.stringify({ connector_id: "conn_3", origin: "https://enrolled.example", workspace_id: "team" }), { mode: 0o600 });
+  const mismatched = observerCommand(["disconnect", "--state-dir", otherState], env);
+  assert.equal(mismatched.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  assert.deepEqual(mismatched.args, ["disconnect", "--state-dir", otherState]);
+
+  // Explicit --origin still wins over the enrolled state: non-matching explicit --origin forwards no key,
+  // and matching explicit --origin forwards the key without duplicating --origin.
+  const explicitOther = observerCommand(["disconnect", "--origin", "https://elsewhere.example"], env);
+  assert.equal(explicitOther.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  assert.deepEqual(explicitOther.args, ["disconnect", "--origin", "https://elsewhere.example"]);
+  const explicitSame = observerCommand(["disconnect", "--state-dir", otherState, "--origin=https://qa.example"], env);
+  assert.equal(explicitSame.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
+  assert.deepEqual(explicitSame.args, ["disconnect", "--state-dir", otherState, "--origin=https://qa.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+
+  // Explicit credential flags suppress forwarding and do not inject --origin.
+  const withFile = observerCommand(["disconnect", "--credential-file", "/example/key.json"], env);
+  assert.equal(withFile.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  assert.deepEqual(withFile.args, ["disconnect", "--credential-file", "/example/key.json"]);
+
+  // Symlinked or non-private state directory never causes saved key forwarding.
+  const linkedState = join(root, "state-link");
+  await symlink(join(home, ".agentrun"), linkedState);
+  assert.equal(observerCommand(["disconnect", "--state-dir", linkedState], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
+  const wideState = join(root, "state-wide");
+  await mkdir(wideState, { mode: 0o755 });
+  await chmod(wideState, 0o755);
+  await writeFile(join(wideState, "config.json"), JSON.stringify({ connector_id: "conn_4", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
+  assert.equal(observerCommand(["disconnect", "--state-dir", wideState], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
 });
 
 test("the installed entry point renders connect help without a connector executable on PATH", async t => {

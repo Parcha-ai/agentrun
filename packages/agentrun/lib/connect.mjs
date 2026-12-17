@@ -1,10 +1,10 @@
 // Run the observation worker shipped with this CLI, including its detached daemon.
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, lstatSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { constants as os } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { constants as os, homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { cacheOf, onPath } from "./codex-pin.mjs";
@@ -114,6 +114,34 @@ function option(args, name) {
 
 const originOfBase = value => value?.replace(/\/(?:api\/)?v2\/?$/, "").replace(/\/$/, "");
 
+function stateDirOf(args, env) {
+  const home = env.HOME || homedir();
+  const given = option(args, "--state-dir");
+  if (given === undefined) return join(home, ".agentrun");
+  if (given === "~") return home;
+  if (given.startsWith("~/")) return join(home, given.slice(2));
+  return resolve(given);
+}
+
+function enrolledOriginOf(args, env) {
+  const dir = stateDirOf(args, env);
+  try {
+    const info = lstatSync(dir);
+    if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0) {
+      return undefined;
+    }
+    const text = privateFile(join(dir, "config.json"));
+    if (text === undefined) return undefined;
+    const data = JSON.parse(text);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+    if (typeof data.connector_id !== "string" || !data.connector_id) return undefined;
+    if (typeof data.origin !== "string" || !data.origin) return undefined;
+    return data.origin;
+  } catch {
+    return undefined;
+  }
+}
+
 export function observerCommand(argv, env) {
   const args = [...argv];
   const action = actions.has(args[0]) ? args.shift() : "connect";
@@ -127,16 +155,19 @@ export function observerCommand(argv, env) {
   if (action !== "connect" && action !== "disconnect") return { args: [action, ...args], env: childEnv };
   const file = configFileOf(env);
   const saved = readJson(file, privateFile(file)) ?? {};
-  const selected = option(args, "--origin") ?? (action === "connect"
-    ? originOfBase(env.AGENTRUN_BASE_URL || saved.base_url || env.AGENTRUN_CLOUD_URL || CLOUD_URL) : undefined);
-  if (selected && option(args, "--origin") === undefined) args.push("--origin", selected);
+  const explicitOrigin = option(args, "--origin");
+  const selected = explicitOrigin ?? (action === "connect"
+    ? originOfBase(env.AGENTRUN_BASE_URL || saved.base_url || env.AGENTRUN_CLOUD_URL || CLOUD_URL)
+    : enrolledOriginOf(args, env));
+  if (action === "connect" && selected && explicitOrigin === undefined) args.push("--origin", selected);
   const hasCredential = args.some(arg => ["--credential-env", "--credential-file", "--device-auth"].includes(arg.split("=")[0]));
   if (selected && !hasCredential) {
     // Never forward a token from one CLI login to another origin.
     const normalized = originOfBase(selected);
-    const key = normalized === originOfBase(env.AGENTRUN_BASE_URL) && env.AGENTRUN_API_KEY ||
-      normalized === originOfBase(saved.base_url) && saved.api_key;
+    const key = normalized && (normalized === originOfBase(env.AGENTRUN_BASE_URL) && env.AGENTRUN_API_KEY ||
+      normalized === originOfBase(saved.base_url) && saved.api_key);
     if (key && (option(args, "--workspace-id") || process.stdin.isTTY || action === "disconnect")) {
+      if (action === "disconnect" && explicitOrigin === undefined) args.push("--origin", normalized);
       childEnv.AGENTRUN_CONNECT_ENROLLMENT = key;
       args.push("--credential-env", "AGENTRUN_CONNECT_ENROLLMENT");
     }
