@@ -994,16 +994,18 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
 }
 
 /** What an unknown charge on the model gateway is booked at when its completed result states no price evidence: $0, as
- *  the gateway bills the run's key for the job and this line is no second charge. None on fal's own queue, and none for
- *  a result that states a cost (usage.cost, read or not) or billed units: those are priced by its receipt as before, and
- *  units it can't price, or priced above the hold it had, leave it unknown. The only unknown with a receipt on the
- *  gateway is an unpriced job whose submit stated no charge (takenAt). */
-function unstatedOnGateway(deps: FalJobDeps, result: unknown, billableUnits: number | null): number | undefined {
-  if (deps.route === "direct" || billableUnits !== null) return undefined;
-  if (result !== null && typeof result === "object" && !Array.isArray(result)) {
-    const usage = (result as { usage?: unknown }).usage;
-    if (usage !== null && typeof usage === "object" && "cost" in usage) return undefined;
-  }
+ *  the gateway bills the run's key for the job and this line is no second charge. Only a 200 that is the result itself:
+ *  any other success (a 202), or an answer that names a queue state other than COMPLETED (`{"status": "IN_PROGRESS"}`, a
+ *  result read before it is ready), is no result, and leaves it unknown for the result a later collection reads. None on
+ *  fal's own queue, and none for a result that states a cost (usage.cost, read or not) or billed units: those are priced
+ *  by its receipt as before, and units it can't price, or priced above the hold it had, leave it unknown. The only
+ *  unknown with a receipt on the gateway is an unpriced job whose submit stated no charge (takenAt). */
+function unstatedOnGateway(deps: FalJobDeps, httpStatus: number, result: unknown, billableUnits: number | null): number | undefined {
+  if (deps.route === "direct" || httpStatus !== 200 || billableUnits !== null) return undefined;
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
+  const { usage, status } = result as { usage?: unknown; status?: unknown };
+  if (typeof status === "string" && status !== "COMPLETED") return undefined;
+  if (usage !== null && typeof usage === "object" && "cost" in usage) return undefined;
   return 0;
 }
 
@@ -1158,7 +1160,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // An unknown charge on the model gateway whose result states no price evidence at all is booked at $0 (unstatedOnGateway);
   // its receipt is still the one that takes it, and a collection that matches no unknown receipt books nothing.
   const booked: typeof report = (unitUsd, receipt, ceilingUsd, evidence, limits) =>
-    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, result, billable_units) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
+    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered.status, result, billable_units) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
   if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);
     if (usd === undefined || amended !== undefined) usd = amended;

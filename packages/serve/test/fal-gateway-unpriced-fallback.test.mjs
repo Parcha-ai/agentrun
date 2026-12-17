@@ -272,6 +272,27 @@ test("a first read that does not complete leaves it unknown: units a later read 
   assert.equal((await charges(job.store)).length, 1);
 });
 
+test("a result read still in progress (a 202, or a queue status envelope) is no result: no $0, and the later result's units book it once", async () => {
+  const pending = [
+    ["a 202 IN_PROGRESS after a COMPLETED status", json({ status: "IN_PROGRESS" }, 202)],
+    ["a 200 IN_PROGRESS envelope", json({ status: "IN_PROGRESS" })],
+    ["a 200 IN_QUEUE envelope", json({ status: "IN_QUEUE", queue_position: 0 })],
+    ["a 202 with no body fields", json({}, 202)],
+  ];
+  for (const [what, first] of pending) {
+    const job = await ratedJob(first);
+    assert.deepEqual(job.cap.settled, [null], what);
+    assert.equal((await charges(job.store)).length, 0, `${what}: no $0 on a result not yet read`);
+    assert.equal(job.cap.paid.spentUsd(), 3, `${what}: still unknown, counted at its hold`);
+    const later = await job.later(90);
+    assert.equal(later.ok, true, `${what}: ${JSON.stringify(later)}`);
+    near(job.cap.paid.spentUsd(), 0.9, `${what}: 90 units at $0.01`);
+    await job.later(300);
+    near(job.cap.paid.spentUsd(), 0.9, `${what}: once`);
+    assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0.9], what);
+  }
+});
+
 /** One run whose model calls fal once for MODEL on the gateway, through the adapter loop, the runner, the store and the
  *  fal tool. `submit`: the submit's headers; `result`: its result's body; `collects`: collects by request id after it. */
 async function falRun(t, { submit = {}, result = { seed: 7 }, collects = 0 }) {
