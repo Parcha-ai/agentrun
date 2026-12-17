@@ -110,6 +110,12 @@ test("provider close bounds custody even if the meter stops later", () => {
   assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "8", 800, "0", 0]);
 });
 
+test("a claimed computer that closes at creation costs zero without custody or prices", () => {
+  const sample = computeTime({ ...history, holds: [], activeEpoch: null, env: {} }, [{ ...open, endedAt: 0 }]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(sample.lines.map(line => [line.quantity, line.providerMicros]), [["0", 0], ["0", 0], ["0", 0]]);
+});
+
 test("missing custody on a claimed computer stays incomplete after provider close", () => {
   const sample = computeTime({ ...history, holds: [], activeEpoch: null }, [{ ...open, endedAt: 5000 }]);
   assert.equal(sample.complete, false);
