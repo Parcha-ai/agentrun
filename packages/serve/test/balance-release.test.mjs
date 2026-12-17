@@ -36,7 +36,8 @@ test("the runner drains after commit, leaving the generation billable until conf
   assert.equal((await server.commands(runId, 0))[0].body.finished, false);
 });
 
-test("an expired claim, missing proof and stale generation survive restart and cancellation", async t => {
+for (const proven of [true, false]) test("an expired claim, missing proof and stale generation survive restart and cancellation " +
+  (proven ? "with a stopped meter" : "without meter proof"), async t => {
   // An unpriced final sample would keep its retry marker by design.
   const { withEnv } = await import("./support.mjs");
   withEnv(t, {
@@ -52,6 +53,12 @@ test("an expired claim, missing proof and stale generation survive restart and c
   const { server, file, runners: [other] } = await stores({ time: now });
   await setup(server, now, true);
   const claim = await server.claim(runId, "failed", { leaseMs: 60000 });
+  // A provider release establishes the interval end. Only the meter can
+  // establish which part of its lifetime the claim held before it expired.
+  const start = wall;
+  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start);
+  wall += 1000;
+  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start, wall);
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
     { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
@@ -78,7 +85,9 @@ test("an expired claim, missing proof and stale generation survive restart and c
   await releasePending(other, async ({ resource }) => ({ resource, billingStoppedAt: wall }), restart);
   assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, wall);
   assert.equal((await saved()).resources.find(r => r.kind === "fast").elapsedMs, 5400);
-  assert.deepEqual(await server.runs.timeSources(), []);
+  const { missing } = await server.usageSnapshots.latest(runId, wall);
+  assert.equal(missing.includes("compute_time"), !proven);
+  assert.deepEqual(await server.runs.timeSources(), proven ? [] : [{ runId, epoch: (await server.runs.get(runId)).epoch }]);
   assert.ok((await server.usageSnapshots.head(runId)).sequence >= 4);
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
 });
