@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead } from "./booking.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -1025,8 +1025,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       return data.owed === true && data.hold !== true ? [inherited[i]!] : [];
     }));
     const owed = left.filter((t) => !read.openHolds.has(t) && owedTurns.has(t) && (held.get(t) ?? 0) > 0);
-    // A pending step held at its price keeps that price. An estimate only reserves room.
-    // Keep it unknown even if the process died before the provider supplied a receipt.
+    // A pending step held at its price keeps that price, with the receipt kept for it when that receipt's ceiling is that
+    // price (a charge its provider may lower once, never raise). Any other receipt goes, so a priced step is not priced
+    // again. An estimate only reserves room: unknown even if the process died before the provider supplied a receipt.
     const estimates = new Set<number>();
     const receipts = new Map<number, AwaitingCharge>();
     for (const row of options.records) {
@@ -1066,7 +1067,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const receipt = receipts.get(turn);
         const data: SessionRecord["data"] = estimates.has(turn)
           ? { turn, usd: null, ...(receipt ? { awaitingCharge: receipt } : {}) }
-          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD };
+          : { turn, usd: held.get(turn)!, bookedUsd: held.get(turn)!, rule: PENDING_AT_HOLD, ...(receipt && receipt.ceilingUsd === held.get(turn) ? { awaitingCharge: receipt } : {}) };
         return { kind: RUNNER_RECORDS.turn, data };
       }));
       for (const turn of pending) {
@@ -1167,8 +1168,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         if (!paidTurns.has(turn) || (data.usd !== null && !priced)) return;
         const previous = held.get(turn);
         // The rate calculation may be a callback across the runner channel.
-        // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it.
-        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined);
+        // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
+        // the limits its report is priced within (ReceiptLimits) go with any receipt that names them.
+        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
