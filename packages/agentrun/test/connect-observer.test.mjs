@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { observerCommand } from "../lib/connect.mjs";
+import { observerCommand, stateDirOf } from "../lib/connect.mjs";
 import { stage } from "../scripts/pack-stage.mjs";
 
 test("connect uses the saved login only at its enrolled destination", async t => {
@@ -51,10 +51,23 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   const matchingState = join(root, "state-matching");
   await mkdir(matchingState, { mode: 0o700 });
   await writeFile(join(matchingState, "config.json"), JSON.stringify({ connector_id: "conn_2", origin: "https://env.example", workspace_id: "team" }), { mode: 0o600 });
-  const fromEnv = observerCommand(["disconnect", "--state-dir", matchingState], { ...env, AGENTRUN_BASE_URL: "https://env.example/api/v2", AGENTRUN_API_KEY: "fake-env-key" });
-  assert.equal(fromEnv.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-env-key");
+  const fromEnv = observerCommand(["disconnect", "--state-dir", matchingState], { ...env, AGENTRUN_BASE_URL: "https://env.example/api/v2", AGENTRUN_API_KEY: "test-key" });
+  assert.equal(fromEnv.env.AGENTRUN_CONNECT_ENROLLMENT, "test-key");
   assert.equal(fromEnv.env.AGENTRUN_API_KEY, undefined);
   assert.deepEqual(fromEnv.args, ["disconnect", "--state-dir", matchingState, "--origin", "https://env.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+
+  // Tilde expansion supports ~, ~/..., and ~<current-user>/..., while failing closed for other users.
+  const tildeState = join(home, "custom-state");
+  await mkdir(tildeState, { mode: 0o700 });
+  await writeFile(join(tildeState, "config.json"), JSON.stringify({ connector_id: "conn_tilde", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
+  const viaTilde = observerCommand(["disconnect", "--state-dir", "~/custom-state"], env);
+  assert.equal(viaTilde.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
+  assert.deepEqual(viaTilde.args, ["disconnect", "--state-dir", "~/custom-state", "--origin", "https://qa.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+  const me = userInfo();
+  assert.equal(stateDirOf(["--state-dir", `~${me.username}/.agentrun`], env), join(me.homedir, ".agentrun"));
+  assert.equal(stateDirOf(["--state-dir", `~${me.username}`], env), me.homedir);
+  assert.equal(stateDirOf(["--state-dir", `~${me.username}-other/.agentrun`], env), undefined);
+  assert.equal(observerCommand(["disconnect", "--state-dir", `~${me.username}-other/.agentrun`], env).env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
 
   // Enrolled at a different origin than the saved login: never forward the saved login's token or origin.
   const otherState = join(root, "state-other");

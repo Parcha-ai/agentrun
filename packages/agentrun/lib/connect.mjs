@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { constants as os, homedir } from "node:os";
+import { constants as os, homedir, userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -114,17 +114,30 @@ function option(args, name) {
 
 const originOfBase = value => value?.replace(/\/(?:api\/)?v2\/?$/, "").replace(/\/$/, "");
 
-function stateDirOf(args, env) {
+export function stateDirOf(args, env) {
   const home = env.HOME || homedir();
   const given = option(args, "--state-dir");
   if (given === undefined) return join(home, ".agentrun");
   if (given === "~") return home;
   if (given.startsWith("~/")) return join(home, given.slice(2));
+  if (given.startsWith("~")) {
+    const slash = given.indexOf("/");
+    const user = slash === -1 ? given.slice(1) : given.slice(1, slash);
+    const rest = slash === -1 ? "" : given.slice(slash + 1);
+    try {
+      const me = userInfo();
+      if (user === me.username && me.homedir) return rest ? join(me.homedir, rest) : me.homedir;
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
   return resolve(given);
 }
 
 function enrolledOriginOf(args, env) {
   const dir = stateDirOf(args, env);
+  if (dir === undefined) return undefined;
   try {
     const info = lstatSync(dir);
     if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0) {
