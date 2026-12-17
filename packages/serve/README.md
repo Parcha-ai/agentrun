@@ -1412,6 +1412,10 @@ the CLI sees it. Its file reads are not confined then. As the server's user, the
 server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
 such a host a pane is for a server whose users all trust each other.
 
+Where a pane has a dedicated account (tier A or A+B), the runner records its uid at startup. The jail checks the
+same uid each time it starts a CLI for that pane. If you install the runner and `agentrun-jail` separately on such a
+host, update both together. The container image already pairs them.
+
 Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
 network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
