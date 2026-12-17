@@ -1,10 +1,9 @@
-// A durable media step on the model gateway whose own live submit was unpriced and stated no charge keeps that fact in
-// its step's durable state (`unpriced: true`, written once by this server from its submit's answer, never read from a
-// gateway body). Its collection carries it (receiptUnpriced), so a completed result with no price evidence books the step
-// at $0 once, as a step-less collection of the same job does. Every other step keeps its unknown receipt and its hold:
-// a lost submit the gateway's lookup reconciled, a recovered priced step, a step written before the mark (no mark), a
-// mark a gateway's lookup supplies, and a mark that does not fit its receipt. A result that states its cost, billed
-// units or a read not ready yet is booked or parked as before. A reclaim replays the step once: one submit, one booking.
+// A durable media step on the model gateway whose result states no price evidence stays unknown at its hold, however it
+// was submitted: an unpriced submit that stated no charge or $0, a lost submit the gateway's lookup reconciled, a priced
+// step recovered at no figure. An empty result is no proof that the provider charged nothing: the gateway bills the run's
+// key for the job, and only that meter, or the key-metered close behind the server's switch, settles it. A field a
+// gateway's lookup or an earlier state carries (`unpriced`, `receiptUnpriced`) is never read as evidence. A result that
+// states its cost books it once; billed units with no rate stay unknown; a read not ready parks. One submit throughout.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
@@ -80,27 +79,30 @@ async function collect(s, ats = [7000, 9500, 12000]) {
 }
 
 for (const [what, submit] of [["states no charge", "none"], ["states $0 (no price on the gateway)", "zero"]]) {
-  test(`an unpriced durable submit that ${what}: its step keeps the mark, and a completed result with no price evidence books it $0 once; reclaims book nothing more, one submit`, async () => {
+  test(`an unpriced durable submit that ${what}, collected with no price evidence: unknown at its hold, never $0; one submit`, async () => {
     const s = step({ submit });
     assert.equal((await s.claim()).state, "parked");
-    assert.equal(s.state().unpriced, true, "the step's durable state keeps its submit's fact");
     assert.equal(s.state().usd, null);
+    assert.equal("unpriced" in s.state(), false, "the step's state carries no claim of its own");
     assert.equal(await s.spent(), CAP, "unknown at its submit, counted at its hold");
     assert.deepEqual(await collect(s), ["complete", "complete", "complete"]);
-    assert.deepEqual(await s.charges(), [0], "$0 once");
-    assert.equal(await s.spent(), 0);
+    assert.deepEqual(await s.charges(), [], "no booking: an empty result is no evidence of $0");
+    assert.equal(await s.spent(), CAP, "still counted at its hold");
     assert.equal(s.submits(), 1);
   });
 }
 
-test("a marked step whose result states its cost books that cost once, not $0", async () => {
+test("a durable step whose result states its cost: the unknown at its hold is amended by that evidence once; reclaims book nothing more", async () => {
   const s = step({ result: [() => Response.json({ seed: 17, usage: { cost: 0.2 } })] });
   await s.claim();
-  await collect(s);
-  assert.deepEqual(await s.charges(), [0.2]);
+  assert.equal(await s.spent(), CAP, "unknown at its submit, counted at its hold");
+  assert.deepEqual(await collect(s), ["complete", "complete", "complete"]);
+  assert.deepEqual(await s.charges(), [0.2], "booked once, at the stated cost");
+  assert.equal(await s.spent(), 0.2);
+  assert.equal(s.submits(), 1);
 });
 
-test("a marked step whose result bills units with no rate stays unknown at its hold: units are evidence, never $0", async () => {
+test("a durable step whose result bills units with no rate stays unknown at its hold", async () => {
   const s = step({ result: [() => Response.json({ seed: 17 }, { headers: { "x-fal-billable-units": "3" } })] });
   await s.claim();
   await collect(s);
@@ -108,39 +110,37 @@ test("a marked step whose result bills units with no rate stays unknown at its h
   assert.equal(await s.spent(), CAP);
 });
 
-test("a marked step whose first read is not ready parks with its mark, and the later evidence-free result books $0 once", async () => {
+test("a durable step whose first read is not ready parks, and the later evidence-free result stays unknown", async () => {
   const s = step({ result: [() => new Response(null, { status: 202 }), EVIDENCE_FREE] });
   await s.claim();
   assert.equal((await s.claim(7000)).state, "parked");
-  assert.equal(s.state().unpriced, true, "kept through the park");
   assert.deepEqual(await collect(s, [20000, 40000]), ["complete", "complete"]);
-  assert.deepEqual(await s.charges(), [0]);
+  assert.deepEqual(await s.charges(), []);
+  assert.equal(await s.spent(), CAP);
   assert.equal(s.submits(), 1);
 });
 
-test("a lost submit reconciled by the gateway's lookup at no figure is unmarked: an evidence-free result never books it $0", async () => {
+test("a lost submit reconciled by the gateway's lookup at no figure stays unknown at its hold", async () => {
   const s = step({ submit: "lost" });
   assert.equal((await s.claim()).state, "parked");
-  assert.equal(s.state().unpriced, undefined, "no mark: the submit's answer was lost");
   await collect(s);
   assert.deepEqual(await s.charges(), []);
-  assert.equal(await s.spent(), CAP, "still unknown, counted at its hold");
+  assert.equal(await s.spent(), CAP);
   assert.equal(s.submits(), 1);
 });
 
-test("a mark the gateway's lookup supplies is never read: a lost submit stays unknown at its hold", async () => {
+test("fields a gateway's lookup supplies (`unpriced`, `receiptUnpriced`) are never read: the step stays unknown", async () => {
   const s = step({ submit: "lost", lookup: { unpriced: true, receiptUnpriced: true } });
   await s.claim();
-  assert.equal(s.state().unpriced, undefined);
+  assert.equal("unpriced" in s.state(), false);
   await collect(s);
   assert.deepEqual(await s.charges(), []);
   assert.equal(await s.spent(), CAP);
 });
 
-test("a priced durable step recovered at no figure is unmarked and keeps its hold", async () => {
+test("a priced durable step recovered at no figure keeps its hold", async () => {
   const s = step({ submit: "lost", priced: 0.25 });
   await s.claim();
-  assert.equal(s.state().unpriced, undefined);
   const held = await s.spent();
   assert.ok(held > 0);
   await collect(s);
@@ -148,35 +148,11 @@ test("a priced durable step recovered at no figure is unmarked and keeps its hol
   assert.equal(await s.spent(), held);
 });
 
-test("a step written before the mark (an unpriced submit's state with none) stays unknown at its hold", async () => {
+test("a state that carries `unpriced: true` is no evidence: an evidence-free result stays unknown at its hold", async () => {
   const s = step();
   await s.claim();
-  const { unpriced, ...legacy } = s.state();
-  assert.equal(unpriced, true);
-  s.setState(legacy);
+  s.setState({ ...s.state(), unpriced: true });
   await collect(s);
   assert.deepEqual(await s.charges(), []);
   assert.equal(await s.spent(), CAP);
-});
-
-for (const [what, change] of [
-  ["a mark beside a known figure", (state) => ({ ...state, usd: 0.25 })],
-  ["a mark that is not `true`", (state) => ({ ...state, unpriced: "true" })],
-]) {
-  test(`a mismatched mark (${what}) is no mark: an evidence-free result never books $0`, async () => {
-    const s = step();
-    await s.claim();
-    s.setState(change(s.state()));
-    await collect(s);
-    assert.deepEqual(await s.charges(), []);
-    assert.equal(await s.spent(), CAP);
-  });
-}
-
-test("a mark on another step's or model's state never carries: the replay diverges before any read", async () => {
-  const s = step();
-  await s.claim();
-  s.setState({ ...s.state(), model: "fal-ai/other" });
-  await assert.rejects(s.claim(7000), /Media replay diverged/);
-  assert.deepEqual(await s.charges(), []);
 });

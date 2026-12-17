@@ -14,10 +14,7 @@ import { MediaProblem } from "./media-failure.js";
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
 type Intent = { turn_id?: string; decision_id?: string; step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
-/** `unpriced`: this server's own live submit of the step was unpriced and stated no charge (falJob's pending answer), so
- *  its unknown receipt is one that submit wrote. Written once, at that submit, and carried only from this state: never
- *  from a gateway's lookup (receiptOf reads no such field), a recovery, a lost submit or a figure. */
-export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string; unpriced?: true };
+export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -153,9 +150,6 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     }
   }
   if (prior && "request_id" in prior) {
-    // The step's own mark, only where it still fits: an unknown figure on the step's own receipt (never on the protected
-    // route, whose receipts this server's submit does not write).
-    const marked = !job.tools && prior.unpriced === true && prior.usd === null ? { unpriced: true as const } : {};
     const refresh = async () => {
       try { return await reconcile(job, intent); }
       catch (error) {
@@ -171,7 +165,6 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
       falJob({ model, request_id: receipt.request_id }, {
         ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
-        ...("unpriced" in marked ? { receiptUnpriced: true as const } : {}),
       }));
     signal.throwIfAborted();
     // The result read can itself publish metering. Reconcile that evidence
@@ -179,10 +172,10 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     if (job.tools && (answer.ok || !("pending" in answer)) && !await refresh()) return park(prior, prior.polls + 1);
     if (answer.ok) return { state: "complete", receipt, answer };
     // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
-    if ("pending" in answer) return park({ ...receipt, ...marked, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
+    if ("pending" in answer) return park({ ...receipt, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     if ("retryable" in answer && answer.retryable && (prior.failures ?? 0) < 5) {
       // The receipt is made from the intent: the save count it had is carried over, so a failed read never resets it.
-      return park({ ...receipt, ...marked, failures: (prior.failures ?? 0) + 1, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
+      return park({ ...receipt, failures: (prior.failures ?? 0) + 1, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     }
     // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
     // by its kind alone, as its body can quote that input.
@@ -239,15 +232,12 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
         : new Error("Media submission refused. No job was made for that step."));
     }
-    const live = !answer.ok && "pending" in answer ? answer : undefined;
-    receipt = live ? receiptOf(intent, { ...live, step }) : await reconcile(job, intent);
+    receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
     if (receipt.usd === null && settlement) {
       receipt.usd = settlement[1];
       if (receipt.usd === null && !settlement[2]?.awaitingCharge) settlement[2] = { ...settlement[2], ...awaiting(receipt) };
     }
-    // Marked only from this submit's own answer, and only while the figure it settled at is still unknown.
-    if (live?.unpriced === true && receipt.usd === null) receipt.unpriced = true;
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.
     if (settlement && !signal.aborted) await job.paid.settle(settlement[0], receipt?.usd ?? settlement[1], settlement[2]);

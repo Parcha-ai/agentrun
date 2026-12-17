@@ -222,12 +222,73 @@ for (const on of [true, false]) test(`a media run's lost fal job on the model ga
   }
 });
 
-// An unpriced media job on the model gateway (no operator price) whose submit states no charge: its step's durable state
-// keeps that its own submit was unpriced, so its collection books a completed result with no price evidence at $0, and
-// the run's cost is known with the server's switch off. Its submit's answer lost instead: the step is unmarked, and the
-// run's cost stays unknown with the switch off (its close reads it at $0 only with the switch on).
+// A media run of two durable steps on the model gateway, neither priced by the operator: the first's result states its
+// cost ($0.42, booked once), the second's states none, and its first status reads find it still in progress, so the run
+// parks with it. Live and parked, with the switch off or on, the evidence-free job is unknown at its hold: the run's
+// cost and its line say no figure. Collected, it stays unknown at the close with the switch off; with it on, the final
+// close reads it at $0 to the run's debit, marked on its line beside the known $0.42. Either way its provider cost was
+// never measured: its line is unknown or marked, the two shapes a host's usage cut reads as no provider measurement and
+// an incomplete cut, mixed line included (fal-key-metered-close.test.mjs, host coverage).
+for (const on of [false, true]) test(`a media run's durable evidence-free fal job beside a stated one, the switch ${on ? "on" : "off"}: unknown live and parked, ${on ? "marked $0 only at its final close" : "unknown at its close"}; provider coverage incomplete`, async (t) => {
+  withEnv(t, on ? { AGENTRUN_FAL_GATEWAY_METERED_CLOSE: "on" } : {}, on ? [] : ["AGENTRUN_FAL_GATEWAY_METERED_CLOSE"]);
+  const { inFirst } = await ready(t, false, {});
+  let posts = 0;
+  let released = false;
+  let polled = 0;
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname } = new URL(url);
+    if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit" }, { id: "demo/stated" }] });
+    if (pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+    if (pathname === "/fal-submit/demo/stated") return (posts += 1, Response.json({ request_id: "request-s" }));
+    if (pathname === "/fal-submit/demo/edit") return (posts += 1, Response.json({ request_id: "request-e" }));
+    if (pathname === "/fal-requests/demo/stated/requests/request-s/status") return Response.json({ status: "COMPLETED" });
+    if (pathname === "/fal-requests/demo/stated/requests/request-s") return Response.json({ text: "first", usage: { cost: 0.42 } });
+    if (pathname === "/fal-requests/demo/edit/requests/request-e/status") return (polled += 1, Response.json({ status: released ? "COMPLETED" : "IN_PROGRESS" }));
+    if (pathname === "/fal-requests/demo/edit/requests/request-e") return released ? Response.json({ text: "done" }) : new Response(null, { status: 202 });
+    return new Response(null, { status: 404 });
+  });
+  const request = make();
+  request.media_program.code = 'await media.run({model:"demo/stated",input:{prompt:"first"}}); return (await media.run({model:"demo/edit",input:{prompt:"second"}})).data.text';
+  const id = (await answered(inFirst("POST", path, request, { "idempotency-key": request.run_id }), 202)).body.run_id;
+  const deadline = Date.now() + 30_000;
+  while (polled === 0) {
+    assert.ok(Date.now() < deadline, "the evidence-free job is submitted and read in progress");
+    await wait(50);
+  }
+  const live = (await answered(inFirst("GET", "/runs/" + id), 200)).body;
+  assert.notEqual(live.status, "completed");
+  assert.equal(live.cost?.usd ?? null, null, "live or parked: unknown, " + JSON.stringify(live.cost));
+  released = true;
+  await follow(inFirst, id, ["completed", "failed"]);
+  const { body: result } = await answered(inFirst("GET", "/runs/" + id), 200);
+  const { body: usage } = await answered(inFirst("GET", "/runs/" + id + "/usage"), 200);
+  const lines = usage.lines.filter((line) => line.meter === "tools");
+  assert.equal(posts, 2, "each job sent once");
+  assert.equal(result.status, "completed", JSON.stringify(result.error));
+  assert.equal(lines.length, 1, JSON.stringify(usage.lines));
+  if (on) {
+    assert.ok(Math.abs(result.cost.usd - 0.42) < 1e-9, JSON.stringify(result.cost));
+    assert.ok(Math.abs(lines[0].usd - 0.42) < 1e-9, JSON.stringify(lines[0]));
+    assert.equal(lines[0].key_metered_unknown_calls, 1);
+  } else {
+    assert.equal(result.cost.usd, null, JSON.stringify(result.cost));
+    assert.equal(lines[0].usd, null, JSON.stringify(lines[0]));
+    assert.equal(lines[0].key_metered_unknown_calls, undefined);
+  }
+});
+
+// An unpriced media job on the model gateway (no operator price), collected with a result that states no price evidence:
+// an empty result is no proof the provider charged nothing (the gateway bills the run's key for it), so with the
+// server's switch off the job and the run's cost stay unknown at its hold, and only the switch's key-metered close reads
+// it at $0 to the run's debit, marked on its line (key_metered_unknown_calls), so its provider cost stays unmeasured.
+// Its submit's answer lost instead: the same, unknown with the switch off and marked $0 with it on.
 for (const [what, lost, on, usd] of [
-  ["collected, the switch off: its result books it $0, the run's cost known", false, false, 0],
+  ["collected with no price evidence, the switch off: unknown at its hold, never $0", false, false, null],
+  ["collected with no price evidence, the switch on: the close reads it at $0, marked", false, true, 0],
   ["its submit's answer lost, the switch off: unmarked, the run's cost unknown", true, false, null],
   ["its submit's answer lost, the switch on: the close reads it at $0", true, true, 0],
 ]) test(`a media run's unpriced fal job on the model gateway, ${what}`, async (t) => {
@@ -259,5 +320,5 @@ for (const [what, lost, on, usd] of [
   assert.equal(result.cost.usd, usd, JSON.stringify(result.cost));
   assert.equal(lines.length, 1, JSON.stringify(usage.lines));
   assert.equal(lines[0].usd, usd);
-  assert.equal(lines[0].key_metered_unknown_calls, lost && on ? 1 : undefined);
+  assert.equal(lines[0].key_metered_unknown_calls, on ? 1 : undefined);
 });
