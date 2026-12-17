@@ -145,3 +145,51 @@ test("the runner holds a run's monid call to the run's tool settings: an endpoin
   assert.match(answer.error, /needs a person's approval/);
   assert.equal(calls.length, before, "monid was sent nothing");
 });
+
+test("the runner's monid seam stops a run its launch bounds when a call priced by usage ends with its charge unknown: a cap, or no cap held to its turn's guard", async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { duplexPair } = await import("node:stream");
+  const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { Channel } = await import("../dist/runner/run-channel.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const { FAUX_MONID_ENV } = await import("../dist/monid.js");
+  const SEARCH = "monid:faux/person/search";
+  const pin = { [SEARCH]: { description: "faux /person/search.", input: { type: "object" }, usd: null } };
+  const body = { instructions: "Search.", tools: [SEARCH], toolSettings: { [SEARCH]: { permission: "allow" } } };
+  const words = `monid may have charged for ${SEARCH} and did not say how much, so this run's cap can't be kept; the run stopped`;
+  const before = process.env.AGENTRUN_TEST_FAUX_MONID_DOWN;
+  process.env.AGENTRUN_TEST_FAUX_MONID_DOWN = "1";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_TEST_FAUX_MONID_DOWN : (process.env.AGENTRUN_TEST_FAUX_MONID_DOWN = before)));
+  t.mock.method(console, "error", () => {});
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-u", name: "agent-u" }, { id: "rev-u", kind: "agentic", body, monidPin: pin });
+  // The guarded run's turn counter, as its ledger reads it to admit a step (store/turn-limits.ts readClaimBudget): a
+  // fresh turn, nothing spent. This store keeps no usage cut to read one from.
+  const turnBudget = store.runs.turnBudget.bind(store.runs);
+  store.runs.turnBudget = async (claim) => claim.runId === "run-guarded"
+    ? { turnId: "turn-1", baselineSequence: 0, heldByFlight: {}, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 }
+    : turnBudget(claim);
+  /** What run `id`, launched as `launch`, was stopped in after its monid search's charge came back unknown. */
+  const stopsOf = async (id, launch) => {
+    await store.runs.create({ id, agentId: "agent-u", revisionId: "rev-u" }, { body: launchBody({ input: { content: "Search." }, title: "Search", place: { mode: "runner" } }) });
+    const claim = await store.claim(id, "runner-1", { leaseMs: 60_000 });
+    const claimed = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, MONID_API_KEY: KEY };
+    const reads = { claim, run: { agentId: "agent-u", revisionId: "rev-u", signInHanded: null }, launch: { input: { content: "Search." }, ...launch }, revision: { kind: "agentic", body }, claimed };
+    const side = heldFor({ store, sealKey: Buffer.alloc(32, 9), env: {}, data: "/nonexistent-data" }, reads, heldRedactor((text) => text), () => {});
+    const [runnerEnd, childEnd] = duplexPair();
+    const runner = runChannel(runnerEnd, () => {}, undefined, { ledger: side.ledger });
+    const stops = [];
+    // The call's ledger as the run's process carries it: the runner books on its own (side.ledger) over it, and the run's
+    // pause is where a stop lands.
+    const child = new Channel(childEnd, { context: () => ({ call: "search-1", paid: { admit: async () => ({}), settle: async () => null }, pause: async (refusal) => void stops.push(refusal) }) });
+    runner.expose("held", (method, args) => side.held[method](...args));
+    t.after(() => (runner.close(), child.close()));
+    await child.remote("held").monidCall(SEARCH, { body: { name: "Ada", limit: 3 } }, { callId: "search-1" });
+    return stops.map((stop) => [stop.refuse, stop.forGood]);
+  };
+  assert.deepEqual(await stopsOf("run-capped", { maxCostUsd: 1 }), [[words, true]], "a capped run, as before");
+  assert.deepEqual(await stopsOf("run-guarded", { features: { turn_budget_v1: true } }), [[words, true]], "no cap, held to its turn's guard");
+  assert.deepEqual(await stopsOf("run-free", {}), [], "bound by neither: the call's answer says it, and the run goes on");
+});
