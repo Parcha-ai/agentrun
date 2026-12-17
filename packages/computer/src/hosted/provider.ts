@@ -1428,9 +1428,13 @@ export class HostedProvider implements ComputerProvider {
 		const sent = performance.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
-		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs, ...(onProgress ? { onProgress } : {}) }), createMs, signal, (made) =>
+		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
+		let progress = onProgress;
+		const report = (words: string) => { if (!signal?.aborted) progress?.(words); };
+		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs, ...(onProgress ? { onProgress: report } : {}) }), createMs, signal, (made) =>
 			made.ok ? this.#kill(made.value.id) : mayHaveMade(made.error.code) ? this.#deleteNamed(name, nameAsk(this.host, spec)) : undefined,
 		);
+		progress = undefined;
 		marked(mark, "create", sent);
 		if (!created.ok) {
 			// A machine of this create's that lands after this never dials: its token goes with the create.

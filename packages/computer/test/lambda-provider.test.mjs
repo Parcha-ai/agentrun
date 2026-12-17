@@ -443,6 +443,36 @@ for (const mode of ["timeout", "denied", "signal"]) test("SSH stops a privileged
 	}
 });
 
+for (const stop of ["aborted", "timeout"]) test("a Lambda boot stops progress and terminates the late active machine on " + stop, async (t) => {
+	if (stop === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = fakeLambda();
+	f.status = "booting";
+	const resume = Promise.withResolvers();
+	const booting = Promise.withResolvers();
+	f.options.sleep = async (ms) => {
+		if (ms === 5000) await resume.promise;
+		f.now += ms;
+	};
+	const provider = await create({ ...f.options, timeouts: { createMs: 30000 } });
+	const controller = new AbortController();
+	const phases = [];
+	const creating = provider.create({ gpu, image: "lambda-stack", lifetimeMs: 600_000, network: "none" }, {
+		requestId: "late-boot", signal: controller.signal,
+		onProgress: (phase) => { phases.push(phase); booting.resolve(); },
+	});
+	await Promise.race([booting.promise, creating]);
+	assert.deepEqual(phases, ["Lambda is still booting"]);
+	if (stop === "aborted") controller.abort();
+	else t.mock.timers.tick(35000);
+	assert.equal((await creating).error.code, stop);
+	f.instances[0].status = "active";
+	resume.resolve();
+	await new Promise(setImmediate);
+	assert.deepEqual(f.killed, ["1"]);
+	assert.equal(f.instances.length, 0);
+	assert.deepEqual(phases, ["Lambda is still booting"]);
+});
+
 test("a 25-minute boot still has time to come up in Lambda's start window", async () => {
 	const f = fakeLambda();
 	f.status = "booting";
