@@ -11362,7 +11362,7 @@
           "computers"
         ],
         "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
-        "description": "Starts a computer of `kind` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: `needs` picks only among the providers that give it. `provider` absent (or `auto`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within 90 s), its run is let go and the next is tried, up to 3; `tried` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its `id` and `tried`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers `skipped` or `tried`. With `wait` (default) the answer is 201 once the computer is up; with `wait: false` it is 202 at once, with the computer's `id` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (90 s for each provider tried): a client whose requests time out sooner sends `wait: false` and reads it. A start has 375 s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with `hold: true` and no agent: its `computer.held.agent` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled `agentrun.mcp: computer`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with `max_cost_usd` is 422 `not_allowed` at it, since a cap stops a run at its next model request and a held computer's run has no agent. `limits.max_seconds` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for `hold_minutes` (default 30), at its `limits.max_seconds`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its `name`, `limits`, `expires_at`, `age_s` and `gpu_seconds`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: `needs.size` names one of a provider's sizes (a pick's `sizes`), or `needs.cpus` and `needs.memory_gb` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside `needs.gpu` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's `size` says what the computer got, `size_file` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (`needs.gpu`, say).",
+        "description": "Starts a computer of `kind` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: `needs` picks only among the providers that give it. `provider` absent (or `auto`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within its start window, 90 s by default), its run is let go and the next is tried, up to 3; `tried` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its `id` and `tried`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers `skipped` or `tried`. With `wait` (default) the answer is 201 once the computer is up; with `wait: false` it is 202 at once, with the computer's `id` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (90 s for each provider tried): a client whose requests time out sooner sends `wait: false` and reads it. A start has 375 s by default, extended for images and longer provider windows: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with `hold: true` and no agent: its `computer.held.agent` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled `agentrun.mcp: computer`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with `max_cost_usd` is 422 `not_allowed` at it, since a cap stops a run at its next model request and a held computer's run has no agent. `limits.max_seconds` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for `hold_minutes` (default 30), at its `limits.max_seconds`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its `name`, `limits`, `expires_at`, `age_s` and `gpu_seconds`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: `needs.size` names one of a provider's sizes (a pick's `sizes`), or `needs.cpus` and `needs.memory_gb` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside `needs.gpu` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's `size` says what the computer got, `size_file` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (`needs.gpu`, say).",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -11607,6 +11607,7 @@
                     "image",
                     "gpu",
                     "size",
+                    "size_text",
                     "size_file",
                     "name",
                     "limits",
@@ -11768,7 +11769,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Its GPUs, as its run reads them: null for none."
+                      "description": "The GPU model and count for this attempt. Null for none."
                     },
                     "size": {
                       "oneOf": [
@@ -11811,6 +11812,13 @@
                         }
                       ],
                       "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "size_file": {
                       "type": [
@@ -12414,6 +12422,9 @@
                   "additionalProperties": false,
                   "required": [
                     "network",
+                    "gpu",
+                    "size",
+                    "size_text",
                     "id",
                     "kind",
                     "state",
@@ -12501,6 +12512,82 @@
                         }
                       ],
                       "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
+                    "gpu": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "type",
+                            "count"
+                          ],
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The GPU model and count for this attempt. Null for none."
+                    },
+                    "size": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "via"
+                          ],
+                          "properties": {
+                            "via": {
+                              "enum": [
+                                "range",
+                                "type",
+                                "configuration",
+                                "default"
+                              ],
+                              "description": "How its provider gives it: `range`, sized as asked; `type`, a named size its create picks by the CPUs and memory asked; `configuration`, an exact type with its pinned image; `default`, the provider's own with none asked."
+                            },
+                            "name": {
+                              "type": "string",
+                              "description": "The size's name, where it has one."
+                            },
+                            "cpus": {
+                              "type": "number",
+                              "description": "Its CPUs."
+                            },
+                            "memory_gb": {
+                              "type": "number",
+                              "description": "Its memory, in GB."
+                            },
+                            "disk_gb": {
+                              "type": "number",
+                              "description": "Its disk, in GB, where the provider says it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "id": {
                       "$ref": "#/components/schemas/Id"
@@ -12674,7 +12761,7 @@
           "computers"
         ],
         "summary": "The computers held for you now, and those let go in the last day",
-        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. A provider's attempt that never came up is not listed.",
+        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
         "parameters": [
           {
             "name": "name",
@@ -12714,7 +12801,9 @@
                           "ended_by",
                           "until",
                           "image",
+                          "gpu",
                           "size",
+                          "size_text",
                           "name",
                           "limits",
                           "expires_at",
@@ -12832,9 +12921,11 @@
                               "expired",
                               "idle",
                               "lost",
+                              "start_failed",
+                              "start_timeout",
                               null
                             ],
-                            "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say."
+                            "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. A listed attempt that never came up can say `start_failed` or `start_timeout`. Null while it is held, or where its run does not say."
                           },
                           "until": {
                             "type": [
@@ -12872,6 +12963,33 @@
                               }
                             ],
                             "description": "The image this computer started from, including an image selected by its provider or size. Null if unknown."
+                          },
+                          "gpu": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "type",
+                                  "count"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "count": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  }
+                                },
+                                "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The GPU model and count for this attempt. Null for none."
                           },
                           "size": {
                             "oneOf": [
@@ -12914,6 +13032,13 @@
                               }
                             ],
                             "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                          },
+                          "size_text": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                           },
                           "name": {
                             "type": [
@@ -13031,6 +13156,7 @@
                     "image",
                     "gpu",
                     "size",
+                    "size_text",
                     "size_file",
                     "name",
                     "limits",
@@ -13079,9 +13205,11 @@
                         "expired",
                         "idle",
                         "lost",
+                        "start_failed",
+                        "start_timeout",
                         null
                       ],
-                      "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say."
+                      "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. A listed attempt that never came up can say `start_failed` or `start_timeout`. Null while it is held, or where its run does not say."
                     },
                     "network": {
                       "oneOf": [
@@ -13220,7 +13348,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Its GPUs, as its run reads them: null for none."
+                      "description": "The GPU model and count for this attempt. Null for none."
                     },
                     "size": {
                       "oneOf": [
@@ -13263,6 +13391,13 @@
                         }
                       ],
                       "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "size_file": {
                       "type": [
@@ -13427,6 +13562,9 @@
                   "additionalProperties": false,
                   "required": [
                     "network",
+                    "gpu",
+                    "size",
+                    "size_text",
                     "id",
                     "kind",
                     "state",
@@ -13514,6 +13652,82 @@
                         }
                       ],
                       "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
+                    "gpu": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "type",
+                            "count"
+                          ],
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The GPU model and count for this attempt. Null for none."
+                    },
+                    "size": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "via"
+                          ],
+                          "properties": {
+                            "via": {
+                              "enum": [
+                                "range",
+                                "type",
+                                "configuration",
+                                "default"
+                              ],
+                              "description": "How its provider gives it: `range`, sized as asked; `type`, a named size its create picks by the CPUs and memory asked; `configuration`, an exact type with its pinned image; `default`, the provider's own with none asked."
+                            },
+                            "name": {
+                              "type": "string",
+                              "description": "The size's name, where it has one."
+                            },
+                            "cpus": {
+                              "type": "number",
+                              "description": "Its CPUs."
+                            },
+                            "memory_gb": {
+                              "type": "number",
+                              "description": "Its memory, in GB."
+                            },
+                            "disk_gb": {
+                              "type": "number",
+                              "description": "Its disk, in GB, where the provider says it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "id": {
                       "$ref": "#/components/schemas/Id"

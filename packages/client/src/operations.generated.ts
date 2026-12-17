@@ -3156,7 +3156,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
   network: {
     mode: "allow";
     managed_by: "server";
@@ -3186,6 +3186,7 @@ export type GetHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3225,6 +3226,18 @@ export type GetHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
@@ -3300,11 +3313,15 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
     until: string | null;
     image: {
       ref: string;
       id: string | null;
+    } | null;
+    gpu: {
+      type: string;
+      count: number;
     } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3313,6 +3330,7 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    size_text: string | null;
     name: string | null;
     limits: {
       max_seconds: number;
@@ -3627,6 +3645,7 @@ export type StartHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3737,6 +3756,18 @@ export type StartHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
