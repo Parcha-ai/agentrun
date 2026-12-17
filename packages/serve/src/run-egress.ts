@@ -5,7 +5,8 @@
 // the egress proxy's open: private ranges, CGNAT, link-local and cloud metadata, the machine's own addresses and mail's
 // ports stay refused (the computer package's egress proxies, computerd's and Docker's). Kept on the run's launch
 // (run-launch.ts egress), so every claim and turn of it reads the same answer; a run the server makes from it (an audit's
-// shadow, a replay) carries it, and nothing else a caller sends can set it.
+// shadow, a claim's replay) carries it, an owner's replay does not (runner/promotion.ts startReplay), and nothing else a
+// caller sends can set it.
 import { claimNetwork } from "./computer-network.js";
 import type { InputIssue } from "./errors.js";
 

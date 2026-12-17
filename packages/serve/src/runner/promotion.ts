@@ -1457,7 +1457,8 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };
-  return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}) };
+  // A person's ask (askReplay) claims no run: its replays take no open egress (startReplay), marked here so a relaunch knows.
+  return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}), ...(deps.runId === undefined ? { owner: true as const } : {}) };
 }
 
 /** Whether `was`, a digest's newest record now, is still the replay `record` reserved: replaying, under the same replay
@@ -1524,11 +1525,16 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const paidBy = launch.keyed && launch.handed_from ? { paidBy: launch.handed_from } : {};
   // Its start, and its deadline from it (learning-work.ts LEARNING_CHILD_MS): its runner cancels it there.
   const at = (deps.now ?? Date.now)();
-  // Its egress is the replayed run's own, never the shared launch's (the claimed run's): a listed run's input is replayed
-  // on the list, an open run's open (run-egress.ts).
-  // One this server does not read is carried as it was kept (run-launch.ts unreadEgress), so the replay's claim refuses it.
-  const { egress: _claimed, unreadEgress: _claimedUnread, ...shared } = base;
-  const replay: RunLaunch = { ...shared, ...(from.egress ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}), input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
+  // Its network is the replayed run's own, never the shared launch's (the claimed run's, read later): its list as its start
+  // stamped it (box_allow, with whether the operator set it) and its egress, so a run that was open under none replays open
+  // under none, and a listed run's input on its list. A launch from before box_allow was stamped keeps the shared list.
+  // Open egress is a server token's grant alone (run-egress.ts), so a replay its owner asked for (`launch.owner`, askReplay)
+  // runs without it, on the run's list: the owner's session could not have asked for it. One this server does not read is
+  // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
+  const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, ...shared } = base;
+  const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };
+  const network = { ...list, ...(from.egress && !launch.owner ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
+  const replay: RunLaunch = { ...shared, ...network, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that
   // its run's learning_work does not list; the same write moves that run's learning deadline to this one's.

@@ -238,6 +238,28 @@ test("each replay run has the egress of the run whose input it replays, never th
   assert.ok(seen.includes(true) && seen.includes(false), "both an open and a listed run's input were replayed");
 });
 
+// A replay's network is its earlier run's own, as that run's start stamped it, never the claimed run's later list: a run
+// that was open under box_allow none replays open under none (whose computer then has no network: workspace-computer-
+// deps.test.mjs), and a listed run on its own list. A claim's replay keeps the run's open egress; an owner's takes none
+// (learn-replay-api.test.mjs).
+test("each replay run has its earlier run's list with its egress, never the claimed run's later list: open under none stays none", { timeout: 180_000 }, async (t) => {
+  const openPrior = (i) => i % 2 === 0;
+  const { server, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (openPrior(i) ? { egress: "open", box_allow: "none" } : { box_allow: ["old.example"], box_allow_set: true }) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha), egress: "open", box_allow: ["later.example"], box_allow_set: true } });
+  await ended("run-1");
+  const runs = await replaysEnded(6);
+  const seen = new Set();
+  for (const row of runs) {
+    const launch = readLaunchBody((await server.runs.launch(row.id)).body);
+    const prior = Number(/^prior-(\d+)$/.exec(launch.replay.of)?.[1]);
+    assert.ok(Number.isInteger(prior), `a replay of an earlier run: ${launch.replay.of}`);
+    const want = openPrior(prior) ? [ "none", undefined, "open"] : [["old.example"], true, undefined];
+    assert.deepEqual([launch.boxAllow, launch.boxAllowSet, launch.egress], want, `the replay of ${launch.replay.of} keeps its own run's network`);
+    seen.add(openPrior(prior));
+  }
+  assert.equal(seen.size, 2, "both an open and a listed run's input were replayed");
+});
+
 // An earlier run's egress this server does not read (a later server's "open-v2", or a damaged "closed") is carried onto
 // its replay's launch as it was kept, never dropped to the list, which may reach more than it: the replay's claim
 // refuses it as the earlier run's would (workspace/computer-deps.ts claimComputer), so the replay makes no computer.

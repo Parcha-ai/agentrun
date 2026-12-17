@@ -2289,7 +2289,8 @@ CLI) and replayed under an idempotency key (a replay-only read too) by a server 
 made or joined. So is every route that drives such a run: a follow-up message, a resume, start or raise, a take-over
 or viewer (and the live view's socket), and a call into its computer. Answering its approvals, reading, stopping and
 releasing it are not. An approval's answer on such a run is taken without its note, so a deny reaches the model as the default
-refusal, never in the owner's words. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
+refusal, never in the owner's words. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
+run's list; one the owner asks for runs on that list without it. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
 retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
 run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
