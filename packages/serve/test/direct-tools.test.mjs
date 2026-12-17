@@ -5,11 +5,11 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { usageLinesOf } from "../dist/run-usage.js";
 import { paidBookings, scratch, toolLedger, withEnv } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { call, cases, read, request, response, scenario } from "./tool-admission-support.mjs";
+import { call, cases, finishUsage, openToolSession, read, request, response, scenario } from "./tool-admission-support.mjs";
 import { calls, KEY } from "./fixtures/faux-monid.mjs";
 import { FAUX_MONID_ENV } from "../dist/monid.js";
 import { FAUX_ENV } from "../dist/model.js";
-import { bookToolDecision, bookedIn, carriedLedger } from "../dist/paid-calls.js";
+import { bookToolDecision, bookedIn, carriedLedger, recoverMcpCuts } from "../dist/paid-calls.js";
 import { monidCaller, monidWhereHeld, readMonidReceipts } from "../dist/runner/monid-run.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { duplexPair } from "node:stream";
@@ -34,8 +34,8 @@ const key = { run_id: call.run_id, turn_id: call.turn_id, host_scope: call.host_
 const valid_until = "2026-01-01T00:00:30Z";
 const claim = { runId: call.run_id, epoch: 3, runner: "runner" };
 const sent = () => calls.filter(c => c.path === "/v1/run").map(c => c.body.maxCost);
-async function fixture(t) {
-  const { store, journal, clock, file, reclaim } = await scenario(t);
+async function fixture(t, live = false) {
+  const { store, journal, clock, file, reclaim } = await scenario(t, true, live);
   const restart = async () => (await storeOn(t, { file, clock, role: "runner" })).store.toolAdmissions;
   const assessed = [], events = [], booked = [], stops = [];
   const paid = {
@@ -62,7 +62,7 @@ async function fixture(t) {
   const run = (limit = 2, name = operation) => bookedIn({ call: "slot", paid }, () =>
     tool(name, { body: { limit, name: "sample" } }, { callId: "slot" }));
   calls.length = 0;
-  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim };
+  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim, clock };
 }
 
 test("an executing probe consumes the slot, including concurrent copies and replay", async t => {
@@ -792,4 +792,38 @@ test("a single Parallel search unit confirms the base rate but no extra results"
   }
   assert.deepEqual(events.map(e => [e.outcome, e.actual_provider_micros]), [["metered", 5000], ["uncertain", undefined]]);
   assert.deepEqual(booked.filter(b => b.amount !== undefined).map(b => b.amount), [0.005]);
+});
+
+for (const route of ["web", "monid", "lookup"]) test("direct settlement survives a lost meter: " + route, async t => {
+  const { direct, store, clock, reclaim, assessed } = await fixture(t, true);
+  const { runId } = claim;
+  const first = await openToolSession(store, runId, claim.epoch);
+  const result = { cost: { value: 0.005, currency: "USD" } };
+  const record = direct.journal.record;
+  const attempts = [];
+  direct.journal = { ...direct.journal, async record(event) {
+    if (event.outcome === "accepted") return record(event);
+    attempts.push(event.outcome);
+    throw new Error("lost write");
+  } };
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = { run: async () => route === "lookup" ? { runId: "job" } : result, lookup: async () => result };
+  const send = () => route === "web" ? bookedIn({ call: "search", paid: first.paid }, () =>
+    webPay(web, false)({ by: "parallel", name: "search", usd: 0.005, basis: "catalog" },
+      async () => ({ billed: true, providerUsd: 0.005 }), { path: "/v1/search", body: {} })) :
+    directMonid(direct, first.paid, new AbortController().signal, fixed, "price",
+      { provider: "faux", endpoint: "/price", input: {} }, client, 0.005, async () => ({ usd: 0.005 }), async () => undefined);
+  try { await assert.rejects(send()); } finally { await first.close(); }
+  assert.equal(attempts[0], "metered");
+  const epoch = await reclaim();
+  const next = await openToolSession(store, runId, epoch);
+  t.after(next.close);
+  const runner = runnerLedger(store, { ...claim, epoch }, 1);
+  await recoverMcpCuts({ key: { ...key, claim_epoch: epoch }, journal: store.toolAdmissions, runner,
+    paid: { ...next.paid, amend: assert.fail } }, [assessed[0].decision_id + ":0"]);
+  assert.deepEqual([await runner.spentUsd(), next.paid.spentUsd()], [0.005, 0.005]);
+  const live = await finishUsage(store, clock, epoch, next.paid.spentUsd());
+  assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), [5000]);
+  assert.equal(live.final, false);
 });
