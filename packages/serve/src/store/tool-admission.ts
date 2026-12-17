@@ -257,11 +257,12 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       ...f.params)) throw new Fenced(runId, epoch);
   }
 
-  async function requireAcknowledged(tx: Tx, r: ToolRequest) {
+  async function proofsAcknowledged(tx: Tx, r: ToolRequest) {
     for (const item of itemsOf(r)) {
-      requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-        WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
+      if (await tx.get(`SELECT 1 FROM tool_outcomes
+        WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id)) return false;
     }
+    return true;
   }
 
   async function unusedGenerations(tx: Tx, r: ToolRequest) {
@@ -320,7 +321,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       return locked(c, async tx => {
         await fence(tx, c.run_id, epoch);
         requireThat((await current(tx, c)).state === "unsent" && c.claim_epoch < epoch, "unsent proof required");
-        await requireAcknowledged(tx, c);
+        if (!await proofsAcknowledged(tx, c)) return [];
         return unusedGenerations(tx, c);
       });
     },
@@ -370,7 +371,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
             const prior = itemsOf(saved.candidate)[i]!;
             if (item.quote_id === prior.quote_id) requireThat(same(itemTerms(prior), itemTerms(item)));
           }
-          await requireAcknowledged(tx, r);
+          requireThat(await proofsAcknowledged(tx, r), "proof pending");
         } else {
           requireThat(!replace);
           for (const [i, item] of items.entries()) {
