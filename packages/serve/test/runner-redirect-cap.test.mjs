@@ -16,7 +16,8 @@ import { runUsageOverStore } from "../dist/run-usage.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
-import { billableOfRead, billableUsdOf, knownLinesOverStore, paidPartsOverStore } from "../dist/store-view.js";
+import { billableOfRead, billableUsdOf, knownLinesOverStore, paidPartsOverStore, runCostOverStore } from "../dist/store-view.js";
+import { learningSpendOf } from "../dist/learning-cost.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
@@ -229,6 +230,20 @@ for (const hold of [1, 2]) {
     assert.deepEqual(await readOf(run), { tools_usd: 1.5, lines: { usd: 1.5, billable_usd: 1.5 }, billable: 1.5 }, "the read, at /usage's figures");
   });
 }
+
+test("the run read's learning room, source redirected at 1.5 and refused, C's own report 0.4: the job is read at 1.9, so a $5 cap leaves learning $3.10 of room", async (t) => {
+  const run = await setup(t, { hold: 1 });
+  assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined, "refused");
+  assert.equal(await run.own(0.4), 0.4);
+  await run.usage();
+  // As the run read reads it (run-read.ts allInViewOf): its cost unknown, its known lines, the job's figure from them.
+  const { all, absorbed_usd, known_lines } = await runCostOverStore(run.store, runId, null, undefined, true);
+  assert.deepEqual(known_lines, { usd: 1.9, billable_usd: 1.9 });
+  const { billable_usd, usd } = billableOfRead(null, all?.usd ?? null, absorbed_usd, known_lines);
+  assert.deepEqual({ billable_usd, usd }, { billable_usd: 1.9, usd: 1.9 }, "the job the room is read against");
+  const spend = learningSpendOf({ capUsd: 5, usd, billableUsd: billable_usd, lines: { compile: 4, followup: 0, check: 0, shadow: 0 } });
+  assert.deepEqual({ room: spend.room_usd, billable: spend.billable_usd, absorbed: spend.absorbed_usd, bill: spend.bill_usd }, { room: 3.1, billable: 3.1, absorbed: 0.9, bill: 5 }, "the room past the job's 1.9, the rest of learning absorbed");
+});
 
 test("the run read, controls: the source's own report committed after the refusal, and no redirect at all, read as before", async (t) => {
   // The source's own report commits the recorded 1.5 (B2): nothing in the journal is left with no figure but C, if unreported.
