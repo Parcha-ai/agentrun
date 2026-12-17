@@ -120,7 +120,7 @@ function terms(r: ToolRequest): ToolKey & Group<ToolItem> {
 }
 
 function requireThat(ok: unknown, reason = "call_conflict"): asserts ok {
-  if (!ok) throw new Error(reason);
+  if (!ok) throw Object.assign(new Error(reason), { retryable: false });
 }
 
 async function latest(tx: Tx, r: ToolRequest): Promise<Saved | undefined> {

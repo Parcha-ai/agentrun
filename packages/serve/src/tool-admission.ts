@@ -216,9 +216,14 @@ export function cancelTool(journal: ToolAdmissions, request: Candidate) {
   return journal.cancelAssessment(request);
 }
 
+export function permanentDeliveryFailure(error: unknown) {
+  return error instanceof Error && (("retryable" in error && error.retryable === false) ||
+    ("status" in error && error.status === 403));
+}
+
 // Strict preflight can select just the calls whose proof is required. An
 // unacknowledged sequence blocks its successors, never a sibling's receipt.
-export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
+export async function deliverToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
   callIds?: readonly string[]) {
   const blocked = new Set<string>();
   let failure: unknown;
@@ -229,10 +234,13 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHos
         if (event.outcome === "unsent" && error?.status === 409) await journal.rejectRetirement(event);
         throw error;
       });
-      if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
+      if (ack?.call_id !== event.call_id || ack.sequence !== event.sequence) {
+        throw Object.assign(new Error("tool outcome acknowledgment mismatch"), { retryable: false });
+      }
       await journal.ack(event);
     } catch (error) {
-      if (!blocked.size || (error instanceof Error && "status" in error && error.status === 403)) failure = error;
+      if (!blocked.size || (permanentDeliveryFailure(error) && !permanentDeliveryFailure(failure)) ||
+          (error instanceof Error && "status" in error && error.status === 403)) failure = error;
       blocked.add(event.call_id);
     }
   }
@@ -241,7 +249,7 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHos
 
 // Final delivery must preserve the sender's reply or original failure.
 // The host deduplicates by the original call and sequence on redelivery.
-export async function flushToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
+export async function flushToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
   log: (line: string) => void = console.warn, callIds?: readonly string[]) {
   try {
     await deliverToolOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds);
