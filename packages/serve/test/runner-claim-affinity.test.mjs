@@ -470,7 +470,7 @@ test("park on A, A goes stale: B claims it, starts a new desktop, and the run sa
   assert.deepEqual(creates(one.hosts.a), ["a-d1"], "nothing more on A's");
   assert.equal(said.filter((summary) => summary.includes(`${LOST} ${NEW}`)).length, 1, `said once, with why: ${JSON.stringify(said)}`);
   assert.deepEqual(said.filter((summary) => summary.endsWith(SAME)), [], "never called the same one");
-  assert.deepEqual(said.filter((summary) => summary.includes("10 minutes passed")), [], "not the lapsed words: its time had not passed");
+  assert.deepEqual(said.filter((summary) => summary.includes("10 minutes passed") || summary.includes("has expired")), [], "not the lapsed words: its time had not passed");
   assert.equal((await readKept(one.server.settings, RUN))?.ending, true, "the keep given back marked ending, for any janitor to end: no claim takes it");
 });
 
@@ -533,7 +533,7 @@ test("park on A, A there but refusing, B gives the row back, goes on on a new de
   const said = await ends(one);
   assert.deepEqual(creates(one.hosts.a), ["a-d1", "a-d2"], "a new desktop on A's host: the one A kept stopped being the run's when B went on without it");
   assert.deepEqual(said.filter((summary) => summary.endsWith(SAME)), [], `never called the same one: ${JSON.stringify(said)}`);
-  assert.deepEqual(said.filter((summary) => summary.includes("10 minutes passed")), [], "nor said to have lapsed: its time had not passed");
+  assert.deepEqual(said.filter((summary) => summary.includes("10 minutes passed") || summary.includes("has expired")), [], "nor said to have lapsed: its time had not passed");
   assert.equal(said.filter((summary) => summary.includes(NEW)).length, 2, "each resume said its desktop is a new one");
 });
 
