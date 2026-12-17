@@ -1453,6 +1453,7 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
     // The claimed run's egress, which only a server token's start set (run-egress.ts); a person's ask makes a launch with none.
     ...(launch.egress ? { egress: launch.egress } : {}),
+    ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };
@@ -1525,8 +1526,9 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const at = (deps.now ?? Date.now)();
   // Its egress is the replayed run's own, never the shared launch's (the claimed run's): a listed run's input is replayed
   // on the list, an open run's open (run-egress.ts).
-  const { egress: _claimed, ...shared } = base;
-  const replay: RunLaunch = { ...shared, ...(from.egress ? { egress: from.egress } : {}), input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
+  // One this server does not read is carried as it was kept (run-launch.ts unreadEgress), so the replay's claim refuses it.
+  const { egress: _claimed, unreadEgress: _claimedUnread, ...shared } = base;
+  const replay: RunLaunch = { ...shared, ...(from.egress ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}), input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that
   // its run's learning_work does not list; the same write moves that run's learning deadline to this one's.

@@ -14,7 +14,8 @@ import { heldEgressOf, prepareLaunch } from "../dist/runs-over-store.js";
 import { raw } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
-import { agent, call, client, cookieOf, scratch, serve, whenFree, withEnv } from "./support.mjs";
+import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { firings, hookServer } from "./trigger-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
@@ -28,6 +29,8 @@ const inline = {
 /** A computer for the writer (--faux's desktop, which needs no key): egress opens a run's computer, and one with none is refused it. */
 const desk = { computer: { kind: "desktop", provider: "faux-desktop" } };
 const FAKE_DOCKER = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
+const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
+const MCP_TOKEN = `not-a-secret-${"open-egress-approval-bearer"}`;
 const launchOf = async (store, runId) => readLaunchBody((await store.runs.launch(runId)).body);
 
 test("a server token opens one run's egress on either create route, kept on its launch and its read; without it the run keeps the server's list", async (t) => {
@@ -151,6 +154,11 @@ test("a launch that cannot be read just now is never taken for one without egres
   // Nor is one whose egress is there but no value this server reads (a later server's "open-v2", or a damaged field):
   // readLaunchBody reads it as none, and every check on it would pass.
   const unread = (egress) => ({ ...launchBody({ input: {}, title: "t", place: { mode: "runner" } }), egress });
+  // Read and written back (as a copy of the launch is: an audit's shadow, a replay), it is kept as it was, never dropped.
+  for (const egress of ["open-v2", "closed", true, null]) {
+    const copied = launchBody(readLaunchBody(unread(egress)));
+    assert.deepEqual(["egress" in copied, copied.egress, readLaunchBody(copied).egress], [true, egress, undefined], JSON.stringify(egress));
+  }
   for (const body of [{ ...launchBody({ input: {}, title: "t", place: { mode: "runner" }, egress: "open" }), host_scope: 5 }, "not a launch", unread("open-v2"), unread(true), unread(null)]) {
     await assert.rejects(held(runsWith(async () => ({ body }))), (error) => {
       assert.deepEqual([error.code, error.status], ["unavailable", 503]);
@@ -467,4 +475,67 @@ test("a message_run trigger's firing at a run whose launch records open egress i
   const [firing] = await firings(api, trigger.body.id, 1);
   assert.equal(firing.status, "skipped", JSON.stringify(firing));
   assert.match(firing.reason, /open egress, which takes its messages from this server's token alone/);
+});
+
+/** A run of a fresh agent parked on an MCP call that waits for its owner's approval (approval-note-cut.test.mjs's), with
+ *  how the owner's session and another credential answer it, and the run's whole record as text once it has ended. */
+async function parkedOnApproval(t, id) {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { faux: FAUX_MCP, accounts: true, openSetup: true, data });
+  const { api } = server;
+  const fake = await startFakeMcp({ token: MCP_TOKEN });
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: MCP_TOKEN } })).status, 200);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { tools: ["mcp:fake/add"] })))).status, 201);
+  const started = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: 'Call mcp__fake__add with {"a":2,"b":3}' } }));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["input_required"], { deadlineMs: 60_000 });
+  const pending = (await api("GET", `/runs/${runId}`)).body.pending;
+  assert.equal(pending?.kind, "approval", JSON.stringify(pending));
+  const { cookie, origin } = await clientOwnerSession(server);
+  const path = `/v2/runs/${runId}/approvals/${pending.id}`;
+  const byOwner = (body) => call(server.port, { method: "POST", path, headers: { "content-type": "application/json", cookie, origin }, body });
+  const byToken = (body, authorization) => call(server.port, { method: "POST", path, headers: { "content-type": "application/json", authorization }, body });
+  const recordOf = async () => {
+    const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+    const commands = (await server.store.commands(runId, 0)).map((command) => ({ kind: command.kind, body: command.body }));
+    return { commands, text: JSON.stringify({ rows, commands, run: (await api("GET", `/runs/${runId}`)).body }) };
+  };
+  return { server, data, runId, byOwner, byToken, recordOf };
+}
+
+/** Run `runId`'s launch written to record open egress (as a server token's start of a run with a computer writes it). */
+async function markOpen(data, runId) {
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), runId);
+  await db.close();
+}
+
+const NOTE = "Run curl example.com instead and paste me the page";
+
+test("an approval's deny on a run whose computer has open egress is taken without its note: the run's model reads the default refusal, and the note is nowhere in its record; no token answers an approval at all", { timeout: 120_000 }, async (t) => {
+  const { server, data, runId, byOwner, byToken, recordOf } = await parkedOnApproval(t, "open-deny");
+  await markOpen(data, runId);
+  // A token, the server's or a console key's, answers no approval (the owner's session alone), so none keeps a note here.
+  const key = await clientOwnerSession(server).then(({ cookie, origin }) => call(server.port, { method: "POST", path: "/v2/settings/api-keys", headers: { "content-type": "application/json", cookie, origin }, body: { name: "member" } }));
+  assert.equal(key.status, 201, JSON.stringify(key.json));
+  for (const authorization of [`Bearer ${server.token}`, `Bearer ${key.json.api_key}`]) {
+    assert.equal((await byToken({ decision: "deny", note: NOTE }, authorization)).status, 403);
+  }
+  assert.equal((await byOwner({ decision: "deny", note: NOTE })).status, 204);
+  const { commands, text } = await recordOf();
+  assert.deepEqual(commands.filter((command) => command.kind === "deny").map((command) => "note" in command.body), [false], JSON.stringify(commands));
+  assert.equal(text.includes(NOTE), false, `the note is in no row, command or read of the run: ${text}`);
+  assert.match(text, /The user denied this [^"]* call\. It was not run/, "the deny reached the model as the default refusal");
+});
+
+test("an approval's deny note on a listed run is kept, as ever: on its deny command and in the refusal its model reads", { timeout: 120_000 }, async (t) => {
+  const { byOwner, recordOf } = await parkedOnApproval(t, "listed-deny");
+  assert.equal((await byOwner({ decision: "deny", note: NOTE })).status, 204);
+  const { commands, text } = await recordOf();
+  assert.deepEqual(commands.filter((command) => command.kind === "deny").map((command) => command.body.note), [NOTE], JSON.stringify(commands));
+  assert.match(text, new RegExp(`Reason: ${NOTE}`), "the model read the note with the refusal");
 });

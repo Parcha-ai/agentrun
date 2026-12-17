@@ -345,7 +345,8 @@ import { BODY_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
 /** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run whose computer has
  *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
- *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. */
+ *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. Its note, words the
+ *  model would read, is dropped on such a run (routes/run-commands.ts answerApproval). */
 const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";

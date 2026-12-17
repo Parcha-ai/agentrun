@@ -5,11 +5,12 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { handedSecretValues } from "../handed-values.js";
 import { DEFAULT_HARNESS } from "../harness.js";
+import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, heldEgressOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
@@ -226,6 +227,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return send(res, answer.status, answer.body, answer.headers);
   }
 
+  /** Whether run `runId`'s launch records open egress, or cannot be read just now to say (heldEgressOf's 503): either way an
+   *  approval's note does not reach its model. */
+  const openRunSays = (runId: string): Promise<boolean> =>
+    heldEgressOf(store.runs, runId, "unread").then((egress) => egress === RUN_EGRESS_OPEN, () => true);
+
   async function answerApproval(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {
     // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
     const run = await needRun(id);
@@ -236,7 +242,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
-    const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+    const said = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+    // On a run whose computer has open egress (its launch's `egress`, a server token's start alone) the answer goes through
+    // and its note does not: a deny's note is words the run's model reads (tool-gate.ts refusedText), which would steer a
+    // run only a server token drives (refuseOpenRun). No token answers here (the owner's session alone), so no answer
+    // here keeps one; a deny reads the default refusal. A launch that cannot be read now is taken for open: the note is
+    // dropped, never the answer.
+    const note = said === undefined || !(await openRunSays(run.id)) ? said : undefined;
     await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
     return empty(res);
   }
