@@ -180,6 +180,63 @@ function ledgerFixture(initial, cap, rateOf) {
 
 const job = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
 
+test("a turn reload keeps keyed holds separate from priced and ordinary steps across two reclaims", async () => {
+  const { claim, turn, read } = ledgerFixture(undefined, undefined, () => 2);
+  const ids = {};
+  const child = {
+    admit: async ({ id, ledgerId }) => { ids[id] = ledgerId; },
+    amend: (key, price) => price(undefined, key),
+  };
+  const first = claim(1);
+  const paid = first.over(child, new Map([["unused", 40_000], ["sent", 70_000]]));
+  const limits = { limitUsd: 0.125, unitLimit: 25 };
+  const receipt = { key: "priced", unitUsd: 0.005, ceilingUsd: 0.125, ...limits };
+  for (const name of ["unused", "sent", "priced", "ordinary"]) {
+    await paid.admit(job(name, 0.125));
+    assert.ok(ids[name]);
+  }
+  assert.equal(new Set(Object.values(ids)).size, 4);
+  await paid.rememberCharge("sent", { ...receipt, key: "provider" });
+  await paid.rememberCharge("priced", receipt);
+  assert.equal(await first.spentUsd(), 0.61);
+
+  const next = claim(2);
+  assert.equal(await next.spentUsd(), 0.61);
+  const row = read();
+  assert.deepEqual(Object.keys(row.open).sort(), ["sent", "unused"]);
+  assert.equal(row.open.unused.ledgerId, ids.unused);
+  assert.equal(row.open.sent.ledgerId, ids.sent);
+  assert.equal(row.open.sent.admittedUsd, 0.125);
+  assert.equal(row.open.sent.usd, 70_000);
+  assert.equal(row.open.sent.receipt.key, "provider");
+  assert.deepEqual(Object.keys(row.awaiting), ["priced"]);
+  assert.equal(row.awaiting.priced.ledgerId, ids.priced);
+  assert.equal(row.awaiting.priced.turnId, turn.turnId);
+  assert.equal(row.settled, 500_000);
+  assert.equal(row.turn.settled, 500_000);
+  const charge = micros => ({ turnId: turn.turnId, micros });
+  assert.deepEqual(row.charges, { [ids.priced]: charge(250_000), [ids.ordinary]: charge(250_000) });
+  assert.equal(await next.over(child).amend("priced", (unit, _, ceiling, evidence, bounds) => {
+    assert.equal(ceiling, 0.125);
+    assert.deepEqual(bounds, limits);
+    return 10 * unit;
+  }), 0.05);
+
+  const last = claim(3);
+  assert.equal(await last.spentUsd(), 0.46);
+  assert.equal(await last.over(child).amend("priced", () => 0), undefined);
+  await last.releaseUnusedTool("unused");
+  await last.over().settle("sent", 0.01);
+  await last.releaseUnusedTool("sent");
+  assert.equal(await last.spentUsd(), 0.42);
+  assert.deepEqual(read().open, {});
+  assert.equal(read().settled, 420_000);
+  assert.equal(read().turn.settled, 420_000);
+  assert.deepEqual(read().charges, {
+    [ids.priced]: charge(100_000), [ids.ordinary]: charge(250_000), [ids.sent]: charge(70_000),
+  });
+});
+
 for (const state of ["open", "settled"]) {
   test(`a reclaimed ${state} estimate keeps its price limits and lowers the same turn booking once`, async () => {
     const { claim, turn, read } = ledgerFixture(undefined, undefined, provider => provider === "fal" ? 2 : 1);

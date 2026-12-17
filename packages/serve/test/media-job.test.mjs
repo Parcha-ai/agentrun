@@ -1,10 +1,15 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import assert from "node:assert/strict";
 import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const model = "fal-ai/flux/schnell";
 const request_id = "request-12345";
@@ -70,6 +75,8 @@ test("an endpoint can return a different queue app for live and recovered receip
     const requests = [];
     f.job.gateway.fetch = async (url, init) => {
       const path = new URL(url).pathname;
+      // fal's price, read before admission: none here, so the job is held at the operator's price.
+      if (path === "/fal-pricing") return new Response(null, { status: 404 });
       requests.push(path);
       if (init.method === "POST") {
         if (lost) throw new Error("lost");
@@ -291,7 +298,9 @@ test("a missing or wrong receipt never permits another submit, including on a le
   for (const answer of [new Response(null, { status: 404 }), Response.json({ step: "other", request_id, model, usd: 0 }), new Response("x".repeat(3000))]) {
     const f = fixture();
     const requests = [];
-    f.job.gateway.fetch = async (_, init) => {
+    f.job.gateway.fetch = async (url, init) => {
+      // fal's price, read before admission: none here, so the job is held at the operator's price.
+      if (new URL(url).pathname === "/fal-pricing") return new Response(null, { status: 404 });
       requests.push(init.method);
       return init.method === "POST" ? new Response(null, { status: 503 }) : answer.clone();
     };

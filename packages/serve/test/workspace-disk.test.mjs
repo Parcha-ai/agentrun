@@ -60,8 +60,10 @@ test("placement creates the workspace disk in its own account, and retries and f
   const { store } = await storeOn(t);
   const env = {
     AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY,
-    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1",
   };
+  // The launcher supplies regional keys as non-enumerable properties.
+  Object.defineProperty(env, "ARCHIL_API_KEY_AWS_US_EAST_1", { value: API, configurable: true });
   const fake = archilControlFetch({ region: REGION, strict: true });
   const disk = new FakeArchilDisk();
   const hosts = [], files = [];
@@ -71,14 +73,17 @@ test("placement creates the workspace disk in its own account, and retries and f
   } });
   const first = await routes.ensureWorkspaceDisk("team-a", []);
   const diskId = first.workspace_disk.disk_id;
+  assert.equal(first.workspace_disk.region, REGION);
   assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
   // The server can stop between publishing the disk and seeing it become available.
   await store.settings.put("archil.workspace-disk.team-a", { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" }, pending: true });
   delete env.AGENTRUN_ARCHIL_PLACEMENT;
+  assert.ok(!Object.hasOwn((await routes.workspaceDiskView("team-a")).workspace_disk, "region"), "a regional key alone does not opt in to the placement view");
   const again = await routes.ensureWorkspaceDisk("team-a", []);
   assert.equal(again.made, false);
   assert.equal(again.workspace_disk.disk_id, diskId);
   assert.deepEqual(await store.settings.get("archil.workspace-disk.team-a"), { diskId, region: REGION, scope: { kind: "workspace", id: "team-a" } });
+  assert.ok(!Object.hasOwn(again.workspace_disk, "region"));
   env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
   const region = await routes.checkLaunchDisk(diskId, { launch: { workspace: "team-a" } });
   assert.equal(region, REGION, "a named workspace disk pins its region for the claim and cleanup");
@@ -95,6 +100,21 @@ test("placement creates the workspace disk in its own account, and retries and f
   const before = hosts.length;
   await assert.rejects(routes.ensureWorkspaceDisk("team-a", []), (error) => error.code === "unavailable" && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message));
   assert.equal(hosts.length, before, "a missing regional key never sends the default key");
+});
+
+test("workspace placement alone shows the stored GCP region even when new disks go to AWS", async (t) => {
+  const { store } = await storeOn(t);
+  const region = "gcp-us-central1", diskId = "dsk-1234567890abcdef";
+  const env = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: DEFAULT_KEY, AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" };
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env, control: { fetch: control.fetch, makeDisk: () => new FakeArchilDisk() } });
+  await store.settings.put(workspaceDiskKey(null), { diskId, region, scope: { kind: "workspace", id: null } });
+  const read = await routes.workspaceDiskView(null);
+  assert.equal(read.workspace_disk.region, region);
+  assert.equal(control.requests.length, 0);
+  const again = await routes.ensureWorkspaceDisk(null, []);
+  assert.equal(again.made, false);
+  assert.deepEqual(again.workspace_disk, read.workspace_disk);
 });
 
 test("a concurrent first ensure in another region cannot replace the first workspace disk record", async (t) => {

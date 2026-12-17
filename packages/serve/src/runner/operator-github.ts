@@ -28,7 +28,6 @@
 import { GITHUB_API } from "../github.js";
 import { githubTokenOf } from "../learning-judge.js";
 import { MIN_SECRET } from "../redact/secrets.js";
-import type { Settings } from "../store/index.js";
 import { held } from "./held.js";
 
 /** The one value RunCreate's `github` takes: the run's GitHub token comes from its operator's launch hook. */
@@ -165,7 +164,7 @@ export async function revokeInstallationToken(token: string, api: string = GITHU
 /** What a claim's operator tokens are asked through: the store's settings (the server's row says whether it has a launch
  *  hook), the data directory (a runner beside the server asks it in its process), the runner's seal key (it opens the
  *  relay's sealed answer; none in a run's own process, which asks its runner instead), and GitHub's API (a test's fake). */
-export type OperatorGithubDeps = { readonly store: { readonly settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf"> }; readonly sealKey?: Buffer | undefined; readonly data: string; readonly githubApi?: string | undefined };
+export type OperatorGithubDeps = { readonly store: { readonly settings: Parameters<typeof githubTokenOf>[0] }; readonly sealKey?: Buffer | undefined; readonly data: string; readonly githubApi?: string | undefined };
 
 /** Run `run`'s operator tokens for one claim, each handed to `hold` (which holds it in the claim's redactors and carries
  *  it for the run, so its journal is cut of it):
