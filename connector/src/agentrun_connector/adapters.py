@@ -1,10 +1,13 @@
 """Read-only harness boundaries; raw harness output stays inside this module."""
 
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import selectors
 import re
+import stat
 import subprocess
 import time
 from typing import Literal
@@ -35,9 +38,63 @@ class Candidate(BaseModel):
     project_name: str | None = None
     project_path: str | None = None
     session_role: Literal["root", "delegated", "unknown"] = "unknown"
+    updated_at: float | None = None
 
     def public(self):
-        return self.model_dump(exclude={"native_id", "usage_path", "model", "display_name", "project_name", "project_path", "session_role"})
+        return self.model_dump(exclude={"native_id", "usage_path", "model", "display_name", "project_name", "project_path", "session_role", "updated_at"})
+
+
+def _parse_timestamp(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return float(value) / 1000.0 if value > 1e12 else float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            ts = dt.timestamp()
+            return ts if math.isfinite(ts) and ts > 0 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def file_recency(usage_path):
+    """Return the latest regular-file mtime for a session file or SQLite store (+ WAL/meta sidecars)."""
+    if not isinstance(usage_path, str) or not usage_path:
+        return None
+    paths = [usage_path]
+    if usage_path.endswith(".db"):
+        paths.append(usage_path + "-wal")
+        if Path(usage_path).name == "store.db":
+            paths.append(str(Path(usage_path).with_name("meta.json")))
+    best = None
+    for candidate_path in paths:
+        try:
+            info = os.stat(candidate_path, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and (best is None or info.st_mtime > best):
+                best = info.st_mtime
+        except OSError:
+            pass
+    return best
+
+
+def _row_updated_at(row, usage_path):
+    best = None
+    for key in ("updatedAt", "updated_at", "updatedAtMs", "createdAt", "created_at", "createdAtMs"):
+        ts = _parse_timestamp(row.get(key))
+        if ts is not None and (best is None or ts > best):
+            best = ts
+    file_ts = file_recency(usage_path)
+    if file_ts is not None:
+        if isinstance(usage_path, str) and usage_path.endswith(".db"):
+            if best is None:
+                best = file_ts
+        elif best is None or file_ts > best:
+            best = file_ts
+    return best
 
 
 def command_json(command):
@@ -267,13 +324,15 @@ def candidates(state, harness, rows, *, selections=None, diagnostic=None):
             activity = raw_act if raw_act in {"unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"} else "idle"
         display_name, project_name = native_labels(row, harness, identity, cwd)
         title_prefix = HARNESS_NAMES.get(harness, harness.title())
+        usage_path = row.get("path") if isinstance(row.get("path"), str) else None
         candidates.append(Candidate(id=identity, harness=harness, project_id=project,
                                     project_label=re.sub(r"[^\w .-]", "", Path(cwd).name)[:80] or "Project",
                                     label=title_prefix + " " + re.sub(r"[^A-Za-z0-9_-]", "", native)[:8],
                                     native_id=native, activity=activity, display_name=display_name, project_name=project_name,
                                     project_path=cwd, session_role=session_role(harness, row),
-                                    usage_path=row.get("path") if isinstance(row.get("path"), str) else None,
-                                    model=row.get("model") if isinstance(row.get("model"), str) else None))
+                                    usage_path=usage_path,
+                                    model=row.get("model") if isinstance(row.get("model"), str) else None,
+                                    updated_at=_row_updated_at(row, usage_path)))
     return candidates
 
 
@@ -312,6 +371,68 @@ def discover(state):
     return rows
 
 
+def observe_harness(state, harness, *, selections=None, stopping=None, since=None, persist_poll_state=False):
+    """Discover authorized sessions for a single harness without widening selections or allocating projects."""
+    if stopping is not None and stopping():
+        return [], None
+    active_selections = state.data["selections"] if selections is None else selections
+    selected = [source for source in active_selections if source.get("harness") == harness]
+    if not selected:
+        return [], None
+    if harness == "claude":
+        claude = command_json(["claude", "agents", "--json", "--all"])
+        diagnostic = {
+            "harness": "claude",
+            "status": "available" if isinstance(claude, list) else "unavailable",
+            "reason": None if isinstance(claude, list) else "interface_unavailable",
+        }
+        if since is not None:
+            claude = native_rows("claude", since, claude)
+        observed = candidates(state, "claude", claude, selections=selected, diagnostic=diagnostic)
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    if harness == "codex":
+        identifiers = {source["external_session_id"] for source in selected if source["mode"] == "session"}
+        native_ids = [
+            key.split(":", 1)[1]
+            for key, value in state.data["identities"].items()
+            if key.startswith("codex:") and value in identifiers
+        ]
+        diagnostic: dict[str, object] = {"harness": "codex"}
+        saved_poll = state.data.get("codex_poll", {})
+        poll_state = (
+            {key: saved_poll[key] for key in ("explicit", "loaded", "next", "retry") if key in saved_poll}
+            if isinstance(saved_poll, dict)
+            else {}
+        )
+        native = codex_rows(
+            native_ids,
+            diagnostic=diagnostic,
+            stopping=stopping,
+            loaded_only=any(source["mode"] != "session" for source in selected),
+            poll_state=poll_state,
+        )
+        if since is not None:
+            native = native_rows("codex", since, native)
+        observed = candidates(state, "codex", native, selections=selected, diagnostic=diagnostic)
+        if persist_poll_state:
+            state.data["codex_poll"] = poll_state
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    if harness in EXTRA_HARNESSES:
+        discovery_since = (time.time() - 30 * 86400) if since is None else since
+        extra_rows = discover_extra_rows(harness, discovery_since)
+        diagnostic = {
+            "harness": harness,
+            "status": "available" if extra_rows else "unavailable",
+            "reason": None if extra_rows else "interface_unavailable",
+        }
+        observed = candidates(state, harness, extra_rows, selections=selected, diagnostic=diagnostic)
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    return [], None
+
+
 def observe(state, stopping=None, *, usage_since=None):
     usage_since = usage_since or {}
     if stopping is not None and stopping():
@@ -319,51 +440,20 @@ def observe(state, stopping=None, *, usage_since=None):
     selections = state.data["selections"]
     rows = []
     diagnostics = []
-    if any(source["harness"] == "claude" for source in selections):
-        claude = command_json(["claude", "agents", "--json", "--all"])
-        diagnostic = {"harness": "claude", "status": "available" if isinstance(claude, list) else "unavailable",
-                      "reason": None if isinstance(claude, list) else "interface_unavailable"}
-        if 'claude' in usage_since:
-            claude = native_rows('claude', usage_since['claude'], claude)
-        observed = candidates(state, "claude", claude, selections=selections, diagnostic=diagnostic)
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
-        rows.extend(observed)
-    if stopping is not None and stopping():
-        return rows
-    codex = [source for source in selections if source["harness"] == "codex"]
-    if codex:
-        identifiers = {source["external_session_id"] for source in codex if source["mode"] == "session"}
-        native_ids = [key.split(":", 1)[1] for key, value in state.data["identities"].items()
-                      if key.startswith("codex:") and value in identifiers]
-        diagnostic = {"harness": "codex"}
-        saved_poll = state.data.get('codex_poll', {})
-        poll_state = {key: saved_poll[key] for key in ('explicit', 'loaded', 'next', 'retry') if key in saved_poll} if isinstance(saved_poll, dict) else {}
-        native = codex_rows(native_ids,
-                              diagnostic=diagnostic, stopping=stopping, loaded_only=any(source["mode"] != "session" for source in codex),
-                              poll_state=poll_state)
-        if 'codex' in usage_since:
-            native = native_rows('codex', usage_since['codex'], native)
-        observed = candidates(state, "codex", native, selections=selections, diagnostic=diagnostic)
-        state.data['codex_poll'] = poll_state
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
-        rows.extend(observed)
-    for extra in EXTRA_HARNESSES:
+    for harness in ("claude", "codex", *EXTRA_HARNESSES):
         if stopping is not None and stopping():
             return rows
-        if not any(source["harness"] == extra for source in selections):
-            continue
-        discovery_since = time.time() - 30 * 86400
-        extra_rows = discover_extra_rows(extra, discovery_since)
-        diagnostic = {
-            "harness": extra,
-            "status": "available" if extra_rows else "unavailable",
-            "reason": None if extra_rows else "interface_unavailable",
-        }
-        observed = candidates(state, extra, extra_rows, selections=selections, diagnostic=diagnostic)
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
+        since = usage_since.get(harness) if harness in ("claude", "codex") else (time.time() - 30 * 86400)
+        observed, diagnostic = observe_harness(
+            state,
+            harness,
+            selections=selections,
+            stopping=stopping,
+            since=since,
+            persist_poll_state=True,
+        )
+        if diagnostic is not None:
+            diagnostics.append(diagnostic)
         rows.extend(observed)
     found = {row.id for row in rows}
     for source in selections:
