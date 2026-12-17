@@ -546,6 +546,16 @@ export function codexPanePolicy(codexPolicy: typeof CodexPolicy, model: { readon
   return (tools) => codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
 }
 
+/** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
+ *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
+ *  reaches both here. */
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
+  return {
+    policy: opts.policy ?? codexPanePolicy(codexPolicy, opts.model, opts.subagents),
+    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+  };
+}
+
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
 export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
@@ -692,7 +702,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const make = opts.policy ?? codexPanePolicy(codex.codexPolicy, opts.model, opts.subagents);
+    const setup = codexPaneSetup(opts, codex.codexPolicy);
+    const make = setup.policy;
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
@@ -716,7 +727,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
-    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }), { mode: 0o600 });
+    await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(
