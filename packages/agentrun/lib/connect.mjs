@@ -121,6 +121,11 @@ function originOfBase(value) {
   }
 }
 
+function targetOfBase(value) {
+  if (!originOfBase(value)) return undefined;
+  return value.replace(/\/(?:api\/)?v2\/?$/, "").replace(/\/$/, "");
+}
+
 export function stateDirOf(args, env) {
   const home = env.HOME || homedir();
   const given = option(args, "--state-dir");
@@ -178,7 +183,7 @@ export function observerCommand(argv, env) {
   const saved = readJson(file, privateFile(file)) ?? {};
   const explicitOrigin = option(args, "--origin");
   const selected = explicitOrigin ?? (action === "connect"
-    ? originOfBase(env.AGENTRUN_BASE_URL || saved.base_url || env.AGENTRUN_CLOUD_URL || CLOUD_URL)
+    ? targetOfBase(env.AGENTRUN_BASE_URL || saved.base_url || env.AGENTRUN_CLOUD_URL || CLOUD_URL)
     : enrolledOriginOf(args, env));
   if (action === "connect" && selected && explicitOrigin === undefined) args.push("--origin", selected);
   const hasCredential = args.some(arg => ["--credential-env", "--credential-file", "--device-auth"].includes(arg.split("=")[0]));

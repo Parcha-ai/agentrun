@@ -12,11 +12,11 @@ test("connect uses the saved login only at its enrolled destination", async t =>
   t.after(() => rm(config, { recursive: true, force: true }));
   const dir = join(config, "agentrun");
   await mkdir(dir);
-  await writeFile(join(dir, "config.json"), JSON.stringify({ base_url: "https://qa.example/v2", api_key: "fake-test-key" }), { mode: 0o600 });
+  await writeFile(join(dir, "config.json"), JSON.stringify({ base_url: "https://QA.EXAMPLE:443/v2", api_key: "fake-test-key" }), { mode: 0o600 });
   const env = { XDG_CONFIG_HOME: config };
   const paired = observerCommand(["--workspace-id", "team"], env);
   assert.equal(paired.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
-  assert.deepEqual(paired.args, ["connect", "--workspace-id", "team", "--origin", "https://qa.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+  assert.deepEqual(paired.args, ["connect", "--workspace-id", "team", "--origin", "https://QA.EXAMPLE:443", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
   const other = observerCommand(["--origin=https://elsewhere.example", "--workspace-id", "team"], env);
   assert.equal(other.env.AGENTRUN_CONNECT_ENROLLMENT, undefined);
   assert.ok(!other.args.includes("--credential-env"));
