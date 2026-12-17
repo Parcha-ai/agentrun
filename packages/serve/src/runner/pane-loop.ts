@@ -773,7 +773,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const admission = turnAdmission(launch, host.store, claim);
             // A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap, as on every other run:
             // its step is held at its fee but never asked of the rule, and its admission bounds nothing (Admission.uncapped).
-            const absorbed = absorbedProviders(process.env);
+            // Read from the host's environment, the runner's word (host.env), never this process's own.
+            const absorbed = absorbedProviders(host.env);
             const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, absorbs: (provider) => absorbed.has(provider) });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).

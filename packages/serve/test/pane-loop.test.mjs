@@ -2147,9 +2147,9 @@ test("a Codex pane's calls of an agent's MCP tool count against the run's tool q
 /** A capped Codex pane whose session calls the agent's server's add, its owner's price `price`: what the call answered,
  *  how many calls reached the server, the call's journal records and id, the paid requests booked on the run's ledger, and
  *  the run read's tool spend once the pane has stopped. */
-async function pricedMcpCall(t, price) {
+async function pricedMcpCall(t, price, hostEnv = {}) {
   const { revised, calls } = await agentMcp(t, "calc", { approvals: "never" }, { add: price });
-  const { server, entries, logged } = await paneRun(t, { revised, launched: { max_cost_usd: 5 }, hosted: { mcpLoopback: true } });
+  const { server, entries, logged } = await paneRun(t, { revised, launched: { max_cost_usd: 5 }, hostEnv, hosted: { mcpLoopback: true } });
   const said = () => logged.join("\n");
   const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
@@ -2187,14 +2187,15 @@ test("a Codex pane's call of an agent's priced MCP tool is booked on the run's l
   assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - 0.05) < 1e-9, `tools_usd is the tool's price: ${JSON.stringify(parts)}`);
 });
 
-// A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of a pane run's cap, as out of every other run's:
-// a call of its tool priced $6 on a $5 cap is never asked of the cap's rule, so it runs and is booked at its price. The same
-// call from a provider the server does not absorb is refused for room, nothing sent.
-for (const absorbed of [true, false]) test(`a Codex pane's call of an agent's MCP tool priced $6 on a $5 cap, its provider ${absorbed ? "absorbed by the server: kept out of the cap, it runs and is booked at its price" : "not absorbed: refused for room, nothing sent"}`, { timeout: 120_000 }, async (t) => {
+// A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS, in the runner's environment: the pane's host.env) is kept out
+// of a pane run's cap, as out of every other run's: a call of its tool priced $6 on a $5 cap is never asked of the cap's
+// rule, so it runs and is booked at its price. The same call from a provider the host does not absorb is refused for room,
+// nothing sent, whatever the pane process's own environment says.
+for (const [host, own] of [["calc", undefined], [undefined, undefined], [undefined, "calc"]]) test(`a Codex pane's call of an agent's MCP tool priced $6 on a $5 cap, ${host ? "its provider absorbed by the host: kept out of the cap, it runs and is booked at its price" : own ? "its provider absorbed by the pane process's own environment alone, not the host's: refused for room, nothing sent" : "its provider not absorbed: refused for room, nothing sent"}`, { timeout: 120_000 }, async (t) => {
   const { withEnv } = await import("./support.mjs");
-  withEnv(t, absorbed ? { AGENTRUN_ABSORBED_PROVIDERS: "calc" } : {}, absorbed ? [] : ["AGENTRUN_ABSORBED_PROVIDERS"]);
-  const { answer, sent, statuses, booked } = await pricedMcpCall(t, 6);
-  if (absorbed) {
+  withEnv(t, own ? { AGENTRUN_ABSORBED_PROVIDERS: own } : {}, own ? [] : ["AGENTRUN_ABSORBED_PROVIDERS"]);
+  const { answer, sent, statuses, booked } = await pricedMcpCall(t, 6, host ? { AGENTRUN_ABSORBED_PROVIDERS: host } : {});
+  if (host) {
     assert.equal(answer, "5", "the server's answer, not a refusal");
     assert.equal(sent, 1);
     assert.deepEqual(statuses, ["started", "done"]);
@@ -2210,7 +2211,7 @@ for (const absorbed of [true, false]) test(`a Codex pane's call of an agent's MC
 // From a provider the server does not absorb, the same search is refused for room.
 for (const absorbed of [true, false]) test(`a Codex pane on a $5 cap whose model answer costs $3, its provider ${absorbed ? "absorbed by the server: written on its request, kept out of the cap, so a $3 paid search after it is admitted" : "not absorbed: a $3 paid search after it is refused for room"}`, { timeout: 120_000 }, async (t) => {
   const { withEnv } = await import("./support.mjs");
-  withEnv(t, absorbed ? { AGENTRUN_ABSORBED_PROVIDERS: "openai" } : {}, absorbed ? [] : ["AGENTRUN_ABSORBED_PROVIDERS"]);
+  withEnv(t, {}, ["AGENTRUN_ABSORBED_PROVIDERS"]);
   const outcomes = [];
   const stub = {
     web_search: async () => {
@@ -2232,7 +2233,7 @@ for (const absorbed of [true, false]) test(`a Codex pane on a $5 cap whose model
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
   };
-  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: 5 }, chargedBy: "openai", answer, hosted: { paneWeb: () => stub } });
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: 5 }, chargedBy: "openai", answer, ...(absorbed ? { hostEnv: { AGENTRUN_ABSORBED_PROVIDERS: "openai" } } : {}), hosted: { paneWeb: () => stub } });
   const said = () => logged.join("\n");
   await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
   await sendCommand(server, RUN, { kind: "stop" });
