@@ -1,5 +1,5 @@
 import type { Amounts, Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
-import { admitTool, deliverToolOutcomes, flushToolOutcomes, type Admission } from "./tool-admission.js";
+import { admitTool, deliverToolOutcomes, flushToolOutcomes, permanentDeliveryFailure, type Admission } from "./tool-admission.js";
 import type { PaidBooking } from "./paid-calls.js";
 
 export type MediaToolKey = ToolKey & { call_id: string; claim_epoch: number };
@@ -19,14 +19,17 @@ export interface MediaToolAdapter {
 export type MediaTools = Omit<Admission, "paid" | "signal"> & {
   key: ToolKey & { claim_epoch: number };
   adapter: MediaToolAdapter;
+  onReceiptRejected?(callId: string): void;
 };
 
 export class MediaWait extends Error {
-  constructor(readonly reason: "retry" | "pause_budget" | "pause_balance", message: string) { super(message); }
+  constructor(readonly reason: "retry" | "receipt" | "pause_budget" | "pause_balance", message: string) { super(message); }
 }
 
-function terminal(error: unknown) {
-  if (error instanceof Error && "status" in error && error.status === 403) throw error;
+function terminal(tools: MediaTools, call: string, error: unknown) {
+  if (!permanentDeliveryFailure(error)) return;
+  tools.onReceiptRejected?.(call);
+  throw error;
 }
 
 async function deliver(tools: MediaTools, signal: AbortSignal, call: string) {
@@ -34,8 +37,8 @@ async function deliver(tools: MediaTools, signal: AbortSignal, call: string) {
     await deliverToolOutcomes(tools.journal, tools.host, tools.key, signal, [call]);
   } catch (error) {
     signal.throwIfAborted();
-    terminal(error);
-    throw new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
+    terminal(tools, call, error);
+    throw new MediaWait("receipt", error instanceof Error ? error.message : "Media receipt pending.");
   }
 }
 
@@ -86,7 +89,7 @@ export async function lookupMedia(tools: MediaTools, model: string, step: string
     await observe(tools, c, events);
   } finally {
     const failure = await flushToolOutcomes(tools.journal, tools.host, c, signal, tools.log, [c.call_id]);
-    if (failure) terminal(failure.error);
+    if (failure) terminal(tools, c.call_id, failure.error);
   }
   return receipt(tools, c);
 }
@@ -129,8 +132,8 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
     event.decision_id === replace && event.outcome === "unsent" && event.reason === "stale_quote")) throw new Error("stale_quote");
   let pending: MediaWait | undefined;
   const onDeliveryFailure = (error: unknown) => {
-    terminal(error);
-    pending = new MediaWait("retry", error instanceof Error ? error.message : "Media receipt pending.");
+    terminal(tools, key.call_id, error);
+    pending = new MediaWait("receipt", error instanceof Error ? error.message : "Media receipt pending.");
   };
   const answer = await admitTool({ ...tools, paid, signal, onDeliveryFailure }, { ...item, ...key }, async (c, booking, d) => {
     mediaCandidate(c, model);
@@ -148,6 +151,7 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
     return { c, release: events[0]!.outcome === "unsent" ? booking.release : undefined };
   }, replace);
   if (!("result" in answer) || !answer.result) {
+    if (pending) throw pending;
     const { decision } = answer;
     if (decision.decision === "allow") throw unknown();
     if (decision.decision === "refuse_step") throw new Error("Media submission refused.");

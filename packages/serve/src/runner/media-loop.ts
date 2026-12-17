@@ -188,7 +188,15 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       let end: EndData;
       let cancelled: boolean | undefined;
       let budgetDelayMs = 5_000;
+      let midReceiptDelayMs = 5_000;
+      let receiptRejected = false;
       let activeTurn: string | undefined;
+      async function takeCancel(summary: string) {
+        const reason = stop.snapshot.reason;
+        if (reason?.kind === "command") {
+          await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
+        }
+      }
       try {
         await deps.delivered;
         collecting = false;
@@ -207,19 +215,17 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
         const history = all.filter(entry => !activeTurn || (entry.turn_id ?? launch.initialTurnId) === activeTurn);
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
-        async function takeCancel(summary: string) {
-          const reason = stop.snapshot.reason;
-          if (reason?.kind === "command") {
-            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel, ...(activeTurn ? { turn_id: activeTurn } : {}) }, { summary }, reason.commandId);
-          }
-        }
         const delivery = history.findLast(entry => entry.type === "delivery");
+        let failedCall = delivery?.failedCall;
         let actions: MediaHost | undefined;
         let outcome: MediaOutcome;
         if (delivery?.type === "delivery") {
           // Only the receipt journal and the host sink are needed on a delivery wake.
           outcome = { state: "ended", output: delivery.output };
         } else {
+          if (launch.features?.tool_admission_v1 && typeof host.mediaOutcomeHost?.toolOutcome !== "function") {
+            throw new Error("Protected media requires a receipt sink.");
+          }
           const commands = launch.features?.tool_admission_v1 ? await host.store.commands(claim.runId, 0) : [];
           const effective = { ...launch, maxCostUsd: capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
           harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
@@ -228,8 +234,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           // or program end. A different wait or a new turn resets the delay.
           if (last?.type === "job" && !("request_id" in last.job)) {
             const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
-              { budgetDelayMs?: number; turn_id?: string } | undefined;
-            if (wait?.turn_id === activeTurn) budgetDelayMs = nextDelay(wait?.budgetDelayMs);
+              { budgetDelayMs?: number; receiptDelayMs?: number; turn_id?: string } | undefined;
+            if (wait && wait.turn_id === activeTurn) {
+              budgetDelayMs = nextDelay(wait.budgetDelayMs);
+              midReceiptDelayMs = nextDelay(wait.receiptDelayMs);
+            }
           }
           actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
             () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
@@ -238,7 +247,15 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
             await actions.persist(entry);
             history.push(entry);
           }
-          outcome = await mediaEffects(program, actions, history);
+          if (actions.tools) actions.tools.onReceiptRejected = call => { failedCall = call; };
+          try {
+            outcome = await mediaEffects(program, actions, history);
+          } catch (error) {
+            // A terminal receipt stops the program, but earlier calls can
+            // still have a meter or credit waiting for the host.
+            if (!failedCall) throw error;
+            outcome = { state: "ended", output: null };
+          }
         }
         signal.throwIfAborted();
         if (outcome.state === "parked") {
@@ -254,34 +271,55 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         if (actions?.tools || delivery) {
           if (!activeTurn || !launch.hostScope) throw new Error("Media turn binding changed.");
           const key = { run_id: claim.runId, turn_id: activeTurn, host_scope: launch.hostScope };
+          const prior = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_DELIVERY)?.data as
+            { receiptDelayMs?: number; turn_id: string; rejected?: string[] } | undefined;
+          const previousWait = prior?.turn_id === activeTurn ? prior : undefined;
+          const rejected = new Set(previousWait?.rejected ?? delivery?.rejected);
+          if (failedCall) rejected.add(failedCall);
           const sink = actions?.tools?.host ?? host.mediaOutcomeHost;
           const failure = sink
-            ? await flushToolOutcomes(host.store.toolAdmissions, sink, key, signal, actions?.tools?.log ?? host.log)
-            : { error: new Error("Media receipt delivery unavailable.") };
+            ? await flushToolOutcomes(host.store.toolAdmissions, sink, key, signal, actions?.tools?.log ?? host.log, undefined, rejected)
+            : { error: new Error("Media receipt delivery unavailable."), failures: undefined };
           signal.throwIfAborted();
-          if (failure && permanentDeliveryFailure(failure.error)) {
-            end = { state: "failed", cause: "platform", summary: "The media program completed, but the host could not accept its receipts." };
-            host.log?.(mediaFailureLine(claim.runId, "platform", failure.error));
-          } else if (failure) {
-            if (actions) await actions.persist({ type: "delivery", output: outcome.output });
+          // Remember terminal calls across claims, but let every other call
+          // finish its ordered delivery before reporting the failed receipt.
+          let retry = false;
+          if (failure?.failures) {
+            for (const [call, error] of failure.failures) {
+              if (permanentDeliveryFailure(error)) rejected.add(call);
+              else retry = true;
+            }
+          } else if (failure) retry = !permanentDeliveryFailure(failure.error);
+          if (!retry && (failure || rejected.size)) {
+            receiptRejected = true;
+            const summary = failedCall ? "The host could not accept the media receipts."
+              : "The media program completed, but the host could not accept its receipts.";
+            end = { state: "failed", cause: "platform", summary };
+            host.log?.(mediaFailureLine(claim.runId, "platform", failure?.error ?? new Error("Media receipt previously rejected.")));
+          } else if (retry) {
+            if (actions) await actions.persist({ type: "delivery", output: outcome.output,
+              ...(failedCall ? { failedCall } : {}), ...(rejected.size ? { rejected: [...rejected] } : {}) });
             signal.throwIfAborted();
             const summary = "Waiting for media receipts.";
             await takeCancel(summary);
-            const prior = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_DELIVERY)?.data as
-              { receiptDelayMs?: number; turn_id?: string } | undefined;
-            const receiptDelayMs = nextDelay(prior?.turn_id === activeTurn ? prior.receiptDelayMs : undefined);
+            const receiptDelayMs = nextDelay(previousWait?.receiptDelayMs);
             const wakeAt = Date.now() + receiptDelayMs;
-            await append(journal, MEDIA_DELIVERY, { wakeAt, receiptDelayMs, turn_id: activeTurn }, { summary });
+            await append(journal, MEDIA_DELIVERY, { wakeAt, receiptDelayMs, turn_id: activeTurn, rejected: [...rejected] }, { summary });
             return { state: "parked", again: true, wakeAt };
           }
         }
       } catch (error) {
         if (signal.aborted) return { state: "interrupted" };
-        if (error instanceof MediaWait && !stop.snapshot.reason) {
+        if (error instanceof MediaWait && (!stop.snapshot.reason || error.reason === "receipt")) {
           const budget = error.reason === "pause_budget";
-          const wake = error.reason === "pause_balance" ? {} : { wakeAt: Date.now() + (budget ? budgetDelayMs : 5_000) };
+          const receipt = error.reason === "receipt";
+          if (receipt) await takeCancel("Waiting for media receipts.");
+          const delay = budget ? budgetDelayMs : receipt ? midReceiptDelayMs : 5_000;
+          const wake = error.reason === "pause_balance" ? {} : { wakeAt: Date.now() + delay };
           await append(journal, MEDIA_WAIT, { ...wake, reason: error.reason,
-            ...(budget ? { budgetDelayMs, turn_id: activeTurn } : {}) }, { summary: "Waiting for media admission." });
+            ...(budget ? { budgetDelayMs, turn_id: activeTurn } : {}),
+            ...(receipt ? { receiptDelayMs: midReceiptDelayMs, turn_id: activeTurn } : {}) },
+            { summary: receipt ? "Waiting for media receipts." : "Waiting for media admission." });
           return { state: "parked", again: true, ...wake };
         }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
@@ -308,9 +346,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       }
       const reason = stop.snapshot.reason;
       if (signal.aborted) return { state: "interrupted" };
-      if (reason?.kind === "command") end = stopEnd(reason.cancel);
-      else if (cancelled !== undefined) end = stopEnd(cancelled);
-      else if (reason || signal.aborted) return { state: "interrupted" };
+      if (reason && reason.kind !== "command") return { state: "interrupted" };
+      if (!receiptRejected) {
+        if (reason?.kind === "command") end = stopEnd(reason.cancel);
+        else if (cancelled !== undefined) end = stopEnd(cancelled);
+      }
       // Closing the harness closes its journal. Finalize under a new handle to this same claim.
       const final = deps.journal(claim);
       const cost = endCostOf(runCostOf(inLogOrder(await journalEntries(final, ctx))));

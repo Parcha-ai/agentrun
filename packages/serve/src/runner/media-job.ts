@@ -5,6 +5,7 @@ import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from
 import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
+import { permanentDeliveryFailure } from "../tool-admission.js";
 import { lookupMedia, submitMedia, type MediaTools } from "../media-tools.js";
 import { MediaProblem } from "./media-failure.js";
 
@@ -137,7 +138,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
       try { return await reconcile(job, intent); }
       catch (error) {
         signal.throwIfAborted();
-        if (error instanceof Error && (error.message === "tool receipt conflict" || ("status" in error && error.status === 403))) throw error;
+        if (permanentDeliveryFailure(error) || (error instanceof Error && error.message === "tool receipt conflict")) throw error;
         return undefined;
       }
     };

@@ -495,8 +495,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     // later sequence can exist while the proposal occupies the next slot.
     rejectRetirement(event: Receipt) {
       return locked(event, async tx => {
-        await tx.run(`DELETE FROM tool_outcomes WHERE run_id = ? AND turn_id = ? AND call_id = ?
-          AND sequence = ? AND record_id = ? AND acknowledged = -1`, ...key(event), event.call_id, event.sequence, event.record_id);
+        return await tx.runCounted(`DELETE FROM tool_outcomes WHERE run_id = ? AND turn_id = ? AND call_id = ?
+          AND sequence = ? AND record_id = ? AND acknowledged = -1`, ...key(event), event.call_id, event.sequence, event.record_id) === 1;
       }, true);
     },
 
