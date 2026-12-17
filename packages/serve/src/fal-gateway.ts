@@ -999,8 +999,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  any other success (a 202), or an answer with a `status` other than "COMPLETED" (`{"status": "IN_PROGRESS"}`, a
  *  result read before it is ready; a status of any other type), is no result, and leaves it unknown for the result a
  *  later collection reads. Any sign of price evidence, read or not, leaves it to its receipt as before: a billed-units
- *  header (one that doesn't read too, `unitsSaid`, as `billableUnits` is null for it), or a `usage` other than an object
- *  with no `cost`. None on fal's own queue. Only a receipt this server's unpriced submit wrote: the only unknown with
+ *  header (one that doesn't read too, `unitsSaid`, as `billableUnits` is null for it), a `billable_units` field in the
+ *  result (of any value: a held receipt prices it, estimatedEntryCost), or a `usage` other than an object with no
+ *  `cost`. None on fal's own queue. Only a receipt this server's unpriced submit wrote: the only unknown with
  *  no ceiling a collection with no media step can match on the gateway is an unpriced job whose submit stated no charge
  *  (takenAt). A media step's receipt (`receiptStep`) may be one a recovered submit wrote with no figure, priced or not
  *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
@@ -1010,6 +1011,7 @@ function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billabl
   const { usage, status } = result as { usage?: unknown; status?: unknown };
   if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
   if (Object.hasOwn(result, "usage") && (usage === null || typeof usage !== "object" || Array.isArray(usage) || "cost" in usage)) return undefined;
+  if (Object.hasOwn(result, "billable_units")) return undefined;
   return 0;
 }
 

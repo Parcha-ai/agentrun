@@ -164,6 +164,18 @@ test("no charge stated and a result that states its cost: booked once at it, wha
   near(await journalSpend(store), 0.2, "the journal");
 });
 
+test("a result's numeric usage.cost wins beside billed units in its body: booked once at it", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway", { result: json({ usage: { cost: 0.2 }, billable_units: 9 }) });
+  const answer = await submit(cap, gw);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(cap.settled, [null]);
+  near(answer.usd, 0.2, "its answer");
+  await collect(cap, gw);
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0.2]);
+});
+
 test("price evidence the receipt can't price leaves it unknown: no $0 for billed units with no rate, or a cost that doesn't read", async () => {
   const results = [
     ["billed units, no rate", json({ seed: 7 }, 200, { "x-fal-billable-units": "2" })],
@@ -377,6 +389,10 @@ const NOT_EVIDENCE_FREE = [
   ["a usage that is a string", json({ text: "done", usage: "0.2" })],
   ["a usage of null", json({ text: "done", usage: null })],
   ["a usage that is an array", json({ text: "done", usage: [0.2] })],
+  ["billed units in the result's body", json({ text: "done", billable_units: 9 })],
+  ["billed units in the result's body that do not read", json({ text: "done", billable_units: "9" })],
+  ["billed units of 0 in the result's body", json({ text: "done", billable_units: 0 })],
+  ["billed units of null in the result's body", json({ text: "done", billable_units: null })],
 ];
 for (const [what, first] of NOT_EVIDENCE_FREE) {
   test(`no $0 for ${what}: unknown at its hold until a later result's units book it once, replays included`, async () => {
