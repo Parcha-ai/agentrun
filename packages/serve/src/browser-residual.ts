@@ -3,7 +3,7 @@
 // request was journaled earlier. Each session has its own price and minimum.
 import type { BrowserSessionLine } from "./browser-sessions.js";
 import type { RunBrowserSession, RunUsageLine } from "./run-usage.js";
-import type { CostWords } from "./runner/metrics.js";
+import { costWordsOf, usageParts, type CostWords } from "./runner/metrics.js";
 
 type Price = { usdPerHour: number | null; minimumS: number };
 type Opening = { tag: string; opened_at: number; price?: Price };
@@ -17,10 +17,9 @@ export const withResidual = (a: number | null, b: number | null) =>
 /** Add only a proved residual. Preserve any known portion of an unpriced total. */
 export function residualWords(cost: CostWords, extra: number | null): CostWords {
   if (extra === 0) return cost;
-  const usd = withResidual(cost.usd, extra);
-  if (usd !== null) return { ...cost, usd };
-  return { usd: null, so_far_usd: withResidual(cost.usd ?? cost.so_far_usd ?? 0, extra ?? 0)!,
-    unpriced: (cost.unpriced ?? 0) + (extra === null ? 1 : 0) };
+  return costWordsOf([usageParts(cost), usageParts(extra === null
+    ? { usd: null, so_far_usd: 0, unpriced: 1 }
+    : { usd: extra })]);
 }
 
 /** A missing key means no release owns the session. An explicit undefined
@@ -72,7 +71,8 @@ export function residualLines(lines: readonly RunUsageLine[], parts: readonly Pa
     const words = residualWords(line ?? { usd: 0 }, usd);
     if (line) {
       const seconds = quantity === null || line.quantity === null ? null : Math.round((line.quantity + quantity) * 1e6) / 1e6;
-      result[i] = { ...line, ...words, quantity: seconds, basis: words.usd === null ? "unpriced" : line.basis };
+      const { upper_bound, ...original } = line;
+      result[i] = { ...original, ...words, quantity: seconds, basis: words.usd === null ? "unpriced" : line.basis };
     } else {
       result.push({ meter: "browser_time", provider, model: null, charged_by: null, unit: "second", attempt, billable: true,
         quantity, basis: usd === null ? "unpriced" : "estimate", ...words });

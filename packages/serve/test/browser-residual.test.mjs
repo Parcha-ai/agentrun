@@ -64,3 +64,20 @@ test("the remainder joins only the matching billable line and never mutates the 
   assert.deepEqual(residualLines(original, parts), adjusted);
   assert.equal(residualLines([], read({ end: null }).parts)[0].usd, null);
 });
+
+const bounded = { usd: 10, so_far_usd: 2, unpriced: 1, upper_bound: true };
+test("an unknown remainder never turns a bound into known spend", () => {
+  assert.deepEqual(residualWords(bounded, null), { usd: null, so_far_usd: 2, unpriced: 2 });
+  const line = { meter: "browser_time", provider: "sample", attempt: 1, billable: true, quantity: 2, ...bounded };
+  const [adjusted] = residualLines([line], read({ end: null, session: { attempt: 1 } }).parts);
+  assert.equal(adjusted.upper_bound, undefined);
+  assert.equal(adjusted.so_far_usd, 2);
+});
+
+test("a priced remainder adds to both known spend and its bound", () => {
+  assert.deepEqual(residualWords(bounded, 3), { ...bounded, usd: 13, so_far_usd: 5 });
+  assert.deepEqual(residualWords({ usd: 10, upper_bound: true }, 3), { ...bounded, usd: 13, so_far_usd: 3 });
+  const unknown = { usd: null, unpriced: 1, so_far_usd: 2 };
+  assert.deepEqual(residualWords(unknown, 3), { ...unknown, so_far_usd: 5 });
+  assert.deepEqual(residualWords(unknown, null), { ...unknown, unpriced: 2 });
+});
