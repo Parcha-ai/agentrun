@@ -136,7 +136,7 @@ const providerTo = (origin) => () => ({
 
 /** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
  *  go to `origin`, its loop made with `loopOptions`, each claim's spec passed through `specWith` (as it is, by default). */
-async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf) {
+async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf, balance) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -149,9 +149,16 @@ async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, spe
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100,
+    ...(balance && { features: { turn_budget_v1: true, live_usage_v1: true }, turn_id: "first",
+      host_scope: { source: "example", kind: "session", id: "one", version: "1" } }) } });
   const providerOf = providerTo(origin);
-  runner = startRunner({ store, createLoop: createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions), name: "runner-a", ...TIMING });
+  const make = createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions);
+  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop(deps) {
+    const loop = make(deps);
+    if (!balance) return loop;
+    return { ...loop, stop(reason) { balance.resolve(); return loop.stop(reason); } };
+  } });
   return { server, store };
 }
 
@@ -251,6 +258,56 @@ async function rowWithin(server, done, ms) {
 const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATION_ID)).filter((entry) => entry.kind === KINDS.pause).length;
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
+
+for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding during " + phase, async t => {
+  const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const origin = scriptedOrigin();
+  const stopped = Promise.withResolvers(), reached = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const gate = () => { reached.resolve(); return proceed.promise; };
+  const options = { workflowsOf(host) {
+    const extension = createWorkflowExtension(host);
+    return { ...extension, async start(...args) {
+      if (phase === "start") await gate();
+      return extension.start(...args);
+    } };
+  } };
+  const { server } = await worldWith(t, origin, twoNodes(), options, build => async (...args) => {
+    if (phase !== "start") await gate();
+    return build(...args);
+  }, stopped);
+  const runId = "run-1", turnId = "first";
+  const host = { verifyBalanceStop: async () => ({ ok: true, revision: 1 }), verifyFundedResume: async () => ({ ok: true, revision: 2 }) };
+  try {
+    await reached.promise;
+    const claimEpoch = (await server.runs.get(runId)).epoch;
+    for (const source of ["gateway", "journal", "tools", "browser_time", "compute_time"]) {
+      const sample = { runId, turnId, claimEpoch, source, observedThrough: new Date().toISOString(),
+        complete: true, lines: [], unmatched: [], revision: (await server.usageSnapshots.head(runId)).sequence + 1 };
+      const usage = server.usageSnapshots;
+      assert.equal(await (source.endsWith("_time") ? usage.recordTimeSample(sample) : usage.recordSource(sample)), "stored");
+    }
+    if (phase !== "uninterrupted") {
+      const pause = await pauseForBalance(server, host, { runId, turnId, stopId: "wait" });
+      await stopped.promise;
+      proceed.resolve();
+      await rowWhen(server, pausedRow, "park before sending");
+      assert.deepEqual(Object.values(origin.counts), [0, 0, 0]);
+      if (phase === "spec") {
+        const root = await server.readJournal(runId).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT);
+        assert.deepEqual(root.items, []);
+      } else assert.deepEqual(await bookedTurns(server), []);
+      const resumed = await fundedResume(server, host, runId, turnId, pause.pause_id,
+        { scope: turnScope(runId), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => server.runs.get(runId));
+      assert.equal(resumed.status, 200);
+    }
+  } finally { proceed.resolve(); }
+  const end = await rowWhen(server, endedRow, "the funded workflow finishes");
+  assert.equal(end.state, "ended", end.summary);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+  assert.equal(eight(end.costUsd), 0.003);
+  assert.deepEqual(await bookedTurns(server), [1, 2, 3]);
+});
 
 test("the control: a run never paused ends with each request sent once, its cost three requests'", async (t) => {
   const origin = scriptedOrigin();

@@ -3730,8 +3730,10 @@ class SqliteStore implements Store, LeaseStore {
       const lostOf = (state: RunState, held: string | null) => (state === "running" && held !== null ? held : undefined);
       const attempts = await this.#attemptsAt(tx, runner, stamp, picked.map(({ id, state, runner: held }) => ({ runId: id, epoch: epochs.get(id)!, from: state, lost: lostOf(state, held) !== undefined })));
       return picked.map(({ id, state, runner: held, started_at }) => {
-        const lost = lostOf(state, held);
         const at = attempts.get(id);
+        // A balance reaper has already cleared runs.runner. Count that
+        // lease loss after assigning the attempt at the released epoch.
+        const lost = lostOf(state, held) ?? at?.lapsedRunner;
         return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, startedAt: Number(started_at), ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
       });
     });
@@ -3747,13 +3749,13 @@ class SqliteStore implements Store, LeaseStore {
    *  epoch - 1 (its lease ran out) or epoch - 2 (released). A row further back belongs to an earlier claim, past one that
    *  wrote none (a runner of an earlier build, beside this server): that unrecorded claim's turn is not that row's, so this
    *  claim starts a new turn, and nothing that row's claim did is read as redone. */
-  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>> {
-    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>();
+  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number; lapsedRunner?: string }>> {
+    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number; lapsedRunner?: string }>();
     if (claims.length === 0) return out;
     const ids = claims.map((claim) => claim.runId);
     const marks = ids.map(() => "?").join(", ");
-    const before = new Map((await tx.all<{ run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cut: string | null }>(
-      `SELECT run_id, epoch, turn, attempt, cut FROM run_attempts a WHERE run_id IN (${marks}) AND epoch = (SELECT max(epoch) FROM run_attempts b WHERE b.run_id = a.run_id)`, ...ids,
+    const before = new Map((await tx.all<{ run_id: string; epoch: number | string; turn: number | string; attempt: number | string; runner: string; cut: string | null }>(
+      `SELECT run_id, epoch, turn, attempt, runner, cut FROM run_attempts a WHERE run_id IN (${marks}) AND epoch = (SELECT max(epoch) FROM run_attempts b WHERE b.run_id = a.run_id)`, ...ids,
     )).map((row) => [row.run_id, row]));
     // How many claims of each run's latest turn let it go because its process died (run_attempts.died), on any runner:
     // read under this claim's hold of the run's row, so no death's hand-back lands between the count and the claim.
@@ -3778,7 +3780,8 @@ class SqliteStore implements Store, LeaseStore {
       const attempt = redone ? Number(redone.attempt) + 1 : 1;
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
       const counted = redone ? counts.get(claim.runId) : undefined;
-      out.set(claim.runId, { turn, attempt, deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
+      out.set(claim.runId, { turn, attempt, ...(redone?.cut === "lease_lapse" && { lapsedRunner: redone.runner }),
+        deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
       rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, version, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
     }
     await tx.run(

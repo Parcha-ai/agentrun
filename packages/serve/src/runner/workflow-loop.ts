@@ -513,8 +513,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const registry = createRegistry();
     for (const extension of extensions) registry.install(extension);
     registry.install(workflows.extension);
+    // A funding stop during setup has no harness to close yet.
+    if (deps.signal.aborted) return { state: "interrupted" };
     harness = await Harness.open(deps.journal(claim), { models: spec.models, registry, onReport: () => {}, ...(spec.restartLimit !== undefined ? { settings: { restartLimit: spec.restartLimit } } : {}) }, context);
     harnessClosed = false;
+    if (deps.signal.aborted) return { state: "interrupted" };
     // The run's model booking lives on the Harness (the journal's sessions), so it is wired now, before the workflow's
     // first model request goes through the proxy. A resume rebuilds it on the reopened Harness.
     await spec.harnessReady?.(harness, context);
@@ -590,6 +593,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       return await writeEnd(endJournal, context, { ...carry, review: { kind: escalation?.kind ?? null, node: escalation?.label ?? escalatedAt?.label ?? null, reason: escalation?.summary ?? carry.summary } });
     }
     return await writeEnd(endJournal, context, carry);
+    } catch (error) {
+      if (!harness && deps.signal.aborted) return { state: "interrupted" };
+      throw error;
     } finally {
       // The claim is done however it ended (ended, stopped, failed, parked, interrupted): its Harness is closed (once: every
       // path closed it already but a throw before the workflow ran), which is what a step that asked for a pause waits

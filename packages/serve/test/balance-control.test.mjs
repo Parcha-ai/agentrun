@@ -138,7 +138,7 @@ async function crashFixture(features) {
     await evidence(store, id, 5);
   }
   return {
-    store,
+    store, reaper, clock,
     pause: async () => ({ body: await pauseForBalance(store, { verifyBalanceStop: async () => ({ ok: true, revision: 1 }) },
       { runId: id, turnId: "first", stopId: "stop" }) }),
     recover: async runId => {
@@ -150,6 +150,30 @@ async function crashFixture(features) {
       id, "first", pauseId, { scope: turnScope(id), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => store.runs.get(id)),
   };
 }
+
+test("a third lost runner during a balance stop still ends the turn without opening a loop", async t => {
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { fauxLoops, until, STEADY_LEASE } = await import("./runner-support.mjs");
+  const { store, reaper, clock, pause, recover, resume } = await crashFixture(true);
+  for (const name of ["first", "second", "third"]) {
+    if (name !== "first") clock.skewMs += 60001;
+    assert.ok(await store.claim(id, name, { leaseMs: 60000 }));
+  }
+  const stop = await pause();
+  await recover(id);
+  assert.equal((await resume(stop.body.pause_id)).status, 200);
+  const loops = fauxLoops(), events = [];
+  const runner = startRunner({ store: reaper, createLoop: loops.createLoop, name: "fourth", live: false,
+    ...STEADY_LEASE, pollMs: 25, commandPollMs: 20, onEvent: e => events.push(e) });
+  t.after(() => runner.close());
+  const end = await until(async () => {
+    const row = await store.runs.get(id);
+    return row.runner === null && ["failed", "ended"].includes(row.state) && row;
+  }, "the turn ended");
+  assert.equal(end.state, "failed");
+  assert.deepEqual(events.filter(e => e.type === "lost-too-often").map(e => e.lost), [3]);
+  assert.equal(loops.loops.length, 0);
+});
 
 for (const mode of ["drain with balance pause", "pause between requests", "drain without features",
   "crash with balance pause", "crash without stop", "crash without features"]) {
@@ -203,7 +227,7 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
       assert.equal(next.selfCloses, 0);
       assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cause]), [[1, 1, null], [1, 2, stop ? "lease_lapse" : "crash"]]);
       assert.equal(attempts[0].cut, stop ? "lease_lapse" : null);
-      if (!stop) assert.equal(next.lost.runner, "one");
+      assert.equal(next.lost.runner, "one");
     } else assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
       ? [[1, 1, "drain"], [1, 2, null]] : [[1, 1, null], [2, 1, null]]);
   });
