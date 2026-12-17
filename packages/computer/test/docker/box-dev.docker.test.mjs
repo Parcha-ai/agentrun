@@ -1,0 +1,68 @@
+// The dev box image on real Docker (AGENTRUN_COMPUTER_LIVE_DOCKER=1 only): box/dev built FROM this release's published
+// box image (boxImageRef, pulled from GHCR), or AGENTRUN_BOX_DEV_IMAGE when it names one already built, then used as
+// a computer's tools use it: as agentrun-tool (uid 2510), with only PATH and HOME=/tmp, no root. It starts Postgres and
+// Valkey with agentrun-dev-services, then reads, writes and stops them. It also compiles C and Go, runs bun, uv, pnpm
+// and both Nodes, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
+// A build takes a few minutes; the image it tags is removed after.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { boxImageRef } from "../../dist/box-image.js";
+import { devRecipeHash } from "../../box/recipe.mjs";
+
+const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
+const GIVEN = process.env.AGENTRUN_BOX_DEV_IMAGE;
+const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+/** A computer's tool: uid 2510, PATH and HOME alone, with an init that reaps the daemons the helper starts. */
+const asTool = (image, script) => docker("run", "--rm", "--init", "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", image, "sh", "-ec", script);
+
+describe("the dev box image on real Docker", { skip: LIVE ? false : "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker" }, () => {
+	const image = GIVEN ?? `agentrun-box-dev-test:${devRecipeHash()}`;
+
+	before(() => {
+		if (GIVEN) return;
+		docker("build", "--build-arg", `BOX_IMAGE=${boxImageRef()}`, "--tag", image, fileURLToPath(new URL("../../box/dev/", import.meta.url)));
+	});
+
+	after(() => {
+		if (GIVEN) return;
+		try {
+			docker("image", "rm", "--force", image);
+		} catch {
+			// Never built.
+		}
+	});
+
+	it("starts Postgres with pgvector and Valkey as the tool user on loopback, serves both, and stops them", () => {
+		const out = asTool(image, `
+			eval "$(agentrun-dev-services start)"
+			psql -tAc "create extension vector; select array[1,2,3]::vector <-> array[1,2,4]::vector"
+			redis-cli -u "$REDIS_URL" set k v >/dev/null && redis-cli -u "$REDIS_URL" get k
+			agentrun-dev-services status
+			agentrun-dev-services stop
+			agentrun-dev-services status || echo down
+			id -u`);
+		assert.deepEqual(out.trim().split("\n"), ["CREATE EXTENSION", "1", "v", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379", "postgres: down", "valkey: down", "down", "2510"]);
+	});
+
+	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
+		const out = asTool(image, `
+			cd "$(mktemp -d)"
+			printf '#include <stdio.h>\\nint main(void){puts("c");return 0;}\\n' > c.c && gcc c.c -o c && ./c
+			printf 'package main\\nimport "fmt"\\nfunc main(){fmt.Println("go")}\\n' > m.go && go run m.go
+			echo 'console.log("bun")' > b.ts && bun b.ts
+			uv venv -q v && echo uv
+			node --version; node22 --version; pnpm --version; make --version | head -1
+			command -v sudo || echo no-sudo
+			head -1 "$(command -v op)"`);
+		const lines = out.trim().split("\n");
+		assert.deepEqual(lines.slice(0, 4), ["c", "go", "bun", "uv"]);
+		assert.match(lines[4], /^v24\./);
+		assert.match(lines[5], /^v22\./);
+		assert.equal(`pnpm@${lines[6]}`, JSON.parse(readFileSync(new URL("../../../../package.json", import.meta.url), "utf8")).packageManager);
+		assert.match(lines[7], /^GNU Make /);
+		assert.deepEqual(lines.slice(8), ["no-sudo", "#!/bin/sh"]);
+	});
+});

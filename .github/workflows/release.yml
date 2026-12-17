@@ -1183,6 +1183,95 @@ jobs:
           E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
         run: node packages/computer/box/build-e2b.mjs --image "$BOX_IMAGE" --public
 
+  # The dev box image (packages/computer/box/dev): the box image plus a coding agent's compilers, runtimes and databases,
+  # built FROM the box image the box job published for this tag, and published the same way, once per recipe, as
+  # ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash> (box/recipe.mjs devRecipeHash, which covers the box recipe's
+  # hash) and tagged with the release, for linux/amd64. An agent whose setting names image "dev" starts from it on a
+  # provider that offers it (Archil). No environment and no secret: it waits for box, which the approval covered.
+  box-dev:
+    needs: [box]
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    concurrency:
+      group: box-dev-beta-release
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/parcha-ai/agentrun-box-dev
+      BOX_IMAGE: ghcr.io/parcha-ai/agentrun-box:${{ needs.box.outputs.recipe }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      # The dev recipe's hash, and the box recipe's from the same checkout, which must be the one box published.
+      - name: The recipe's hash
+        id: recipe
+        env:
+          BOX_RECIPE: ${{ needs.box.outputs.recipe }}
+        run: |
+          read -r box hash < <(node --input-type=module -e "import { recipeHash, devRecipeHash } from './packages/computer/box/recipe.mjs'; console.log(recipeHash(), devRecipeHash())")
+          [[ "$hash" =~ ^[0-9a-f]{12}$ ]] || { echo "box/recipe.mjs printed '$hash', not a recipe hash" >&2; exit 1; }
+          [ "$box" = "$BOX_RECIPE" ] || { echo "::error::the box job published the box recipe $BOX_RECIPE, but this checkout's is $box" >&2; exit 1; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # As the box job's: only the registry's "not found" builds it; any other failed read stops the job.
+      - name: Is this recipe published already?
+        id: published
+        env:
+          RECIPE: ${{ steps.recipe.outputs.hash }}
+        run: |
+          if read_error="$(docker buildx imagetools inspect "$IMAGE:$RECIPE" 2>&1 >/dev/null)"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:$RECIPE is published already: tagging it $RELEASE_TAG"
+          elif [[ "$read_error" == *": not found"* ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::reading $IMAGE:$RECIPE failed, so whether it is published is unknown: $read_error" >&2
+            exit 1
+          fi
+      - if: steps.published.outputs.published != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: packages/computer/box/dev
+          file: packages/computer/box/dev/Dockerfile
+          build-args: BOX_IMAGE=${{ env.BOX_IMAGE }}
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
+            ${{ env.IMAGE }}:${{ inputs.tag }}
+      - if: steps.published.outputs.published == 'true'
+        name: Tag the published recipe with the release
+        env:
+          RECIPE: ${{ steps.recipe.outputs.hash }}
+        run: docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "$IMAGE:$RECIPE"
+      # Archil pulls the image with no credentials, so a private package fails here, saying so.
+      - name: The image is public
+        env:
+          DEV_IMAGE: ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
+        run: |
+          node scripts/ghcr-published.mjs "$DEV_IMAGE" || { echo "::error::$DEV_IMAGE can't be pulled with no credentials (GHCR's answer is the line above): the package is private. An org admin makes ${DEV_IMAGE%:*} public once, in the package's settings, then re-runs this job" >&2; exit 1; }
+
   # The Helm chart (deploy/helm/agentrun) as oci://ghcr.io/parcha-ai/charts/agentrun, once the image it installs is tagged
   # (image-release). Packaged from Chart.yaml, which the release pull request moves (railway-template.test.mjs).
   # The same GITHUB_TOKEN with packages: write as image-release, in this job alone: no environment and no secret. A re-run
@@ -1242,13 +1331,13 @@ jobs:
             || { echo "::error::$CHART/agentrun ${RELEASE_TAG#v} can't be read with no credentials: the package is private. An org admin makes ghcr.io/parcha-ai/charts/agentrun public once, in the package's settings, then re-runs this job." >&2; exit 1; }
 
   # The GitHub release, once everything it names is out: the npm packages (publish, then fresh-install), the Python client (pypi), the server
-  # image (image-release), the Helm chart (chart), and the box image and template (box). Its notes are the package changelogs' Breaking
+  # image (image-release), the Helm chart (chart), the box image and template (box), and the dev box image (box-dev). Its notes are the package changelogs' Breaking
   # entries and the version's CHANGELOG.md section as the verify job's fold left them (the release-changelog artifact), then the install
   # lines (scripts/release-notes.mjs).
   # scripts/release-github.mjs publishes it on the existing tag, a prerelease for a beta: it never creates or moves a tag,
   # and stops, saying so, when the tag has a release already. The one job that writes to the repository.
   github-release:
-    needs: [fresh-install, pypi, image-release, chart, box]
+    needs: [fresh-install, pypi, image-release, chart, box, box-dev]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 10

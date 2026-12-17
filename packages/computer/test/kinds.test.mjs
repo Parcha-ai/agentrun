@@ -377,7 +377,8 @@ const BUILT = {
 	maritime: [() => new MaritimeProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	freestyle: [() => new FreestyleProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	tensorlake: [() => new TensorlakeProvider({ apiKey: "fake-test-key", ssh2: AGENT37_SSH2, fetch: async () => new Response(null, { status: 500 }) })],
-	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil })],
+	// The box image's sandbox, and the dev box image's (box "dev").
+	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil }), () => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil, box: "dev" })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
 	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),

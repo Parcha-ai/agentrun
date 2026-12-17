@@ -118,6 +118,9 @@ for (const app of (await readdir(join(root, 'apps'), { withFileTypes: true }).ca
     vendored.push({ name: manifest.name, version: manifest.version, source: manifest.source, where: `apps/${app}/vendor/${name}`, licenses, bytes: manifest.files.reduce((sum, file) => sum + file.bytes, 0) });
   }
 }
+// What the dev box image adds to the box image (packages/computer/box/dev/licenses.json): binaries in a published image,
+// not packages in the lockfile, so listed apart.
+const devBox = JSON.parse(await readFile(join(root, 'packages/computer/box/dev/licenses.json'), 'utf8'));
 const flagged = [...rows, ...vendored.flatMap(row => row.licenses.map(license => ({ ...row, license })))].filter(row => !permissive.has(row.license)).map(row => ({ name: row.name, version: row.version, license: row.license, reason: row.license === 'UNKNOWN' ? 'Missing license metadata' : /GPL|AGPL|LGPL|SSPL|BUSL|BSL|UNLICENSED/i.test(row.license) ? 'Restrictive or reciprocal metadata needs release-owner review' : 'License expression needs release-owner review' }));
 const fromSource = rows.filter(row => declared[`${row.name}@${row.version}`] == null && LICENSE_FROM_SOURCE.has(`${row.name}@${row.version}`)).map(row => ({ ...row, source: LICENSE_FROM_SOURCE.get(`${row.name}@${row.version}`).source }));
 const missingOptional = [...new Map(unresolved.map(item => [`${item.from}:${item.dependency}`, item])).values()];
@@ -152,7 +155,15 @@ Release files kept in the repository rather than installed, so not in \`pnpm-loc
 | Package | Version | Licenses | Where | Source | Bytes |
 | --- | --- | --- | --- | --- | --- |
 ${vendored.map(row => `| ${cell(row.name)} | ${cell(row.version)} | ${row.licenses.map(cell).join(', ')} | ${cell(row.where)} | ${cell(row.source)} | ${row.bytes} |`).join('\n')}
-` : ''}`;
+` : ''}
+## Dev box image
+
+${devBox.note} Published as \`${devBox.image}\`.
+
+| Tool | Version | License | Source | Where | Review |
+| --- | --- | --- | --- | --- | --- |
+${devBox.tools.map(row => `| ${cell(row.name)} | ${cell(row.version)} | ${cell(row.license)} | ${cell(row.source)} | ${cell(row.where)} | ${cell(row.review ?? '')} |`).join('\n')}
+`;
 await writeFile(join(root, 'docs/dependencies.md'), dependencyDoc);
 if (arguments_.includes('--inventory-only')) {
   console.log(`Dependency inventory updated: ${rows.length} locked runtime package/version pairs.`);
@@ -201,7 +212,7 @@ async function collect(relative = '') {
     if (entry.isDirectory()) { await collect(path); continue; }
     if (!entry.isFile()) throw new Error(`Source export refuses special file: ${path}`);
     const ext = extension(path);
-    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve|slack|workflow-ui)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path) || /^scripts\/published-text\.(?:deny|allow)list$/.test(path) || /^scripts\/pnpm-patches\/[^/]+\.patch$/.test(path);
+    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve|slack|workflow-ui)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || /^packages\/computer\/box\/dev\/(?:Dockerfile|agentrun-dev-services|op)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path) || /^scripts\/published-text\.(?:deny|allow)list$/.test(path) || /^scripts\/pnpm-patches\/[^/]+\.patch$/.test(path);
     if (!isText && !binaryExtensions.has(ext)) throw new Error(`Unreviewed source-export file type: ${path}`);
     const bytes = await readFile(join(root, path));
     if (ext === '.pdf' && !assetsLines.some(line => line.includes(`\`${path.split('/').at(-1)}\``) && line.includes(sha256(bytes)))) throw new Error(`Unreviewed PDF: ${path} is not in ASSETS.md with its SHA-256 ${sha256(bytes)} on its line`);

@@ -639,3 +639,22 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | zod-to-json-schema | 3.25.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | zod | 4.6.6 | MIT | agentrun, client, eve, pi-browser, run-adapters-acp, run-adapters-claude-agent, serve, slack | no | 1 |
 | zwitch | 2.0.4 | MIT | slack | no | 1 |
+
+## Dev box image
+
+What the dev box image adds to the box image, unmodified, with the license each project publishes. The image redistributes these binaries; Debian's packages keep their copyright files under /usr/share/doc, and their source is on Debian's mirrors. install-dev.sh pins the release downloads; box-dev-recipe.test.mjs holds this file's versions to its pins. Published as `ghcr.io/parcha-ai/agentrun-box-dev`.
+
+| Tool | Version | License | Source | Where | Review |
+| --- | --- | --- | --- | --- | --- |
+| Go | 1.27.5 | BSD-3-Clause | https://go.dev/dl/ (release tarball, sha256) | /usr/local/go |  |
+| Node.js | 22.24.0 | MIT | https://nodejs.org/dist/ (release tarball, sha256) | /opt/node22 | its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others) |
+| bun | 1.3.14 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
+| uv | 0.13.17 | MIT OR Apache-2.0 | https://github.com/astral-sh/uv/releases (release tarball, sha256) | /usr/local/bin/uv, uvx |  |
+| pnpm | 12.22.0 | MIT | https://registry.npmjs.org/pnpm (npm tarball, sha512) | /usr/local/lib/node_modules/pnpm |  |
+| PostgreSQL | 17 (Debian 13 postgresql-17) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17 |  |
+| pgvector | 0.8 (Debian 13 postgresql-17-pgvector) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17/lib/vector.so |  |
+| Valkey | 8.1 (Debian 13 valkey-server) | BSD-3-Clause | Debian 13 main | /usr/bin/valkey-server, valkey-cli (also redis-server, redis-cli) |  |
+| GCC, GNU Make, glibc headers (build-essential) | Debian 13 | GPL-3.0-or-later WITH GCC-exception-3.1, GPL-3.0-or-later, LGPL-2.1-or-later | Debian 13 main | /usr/bin/gcc, g++, make | GPL tools shipped unmodified in an image; their source is Debian's |
+| pkg-config, libpq, libffi, OpenSSL headers | Debian 13 | GPL-2.0-or-later, PostgreSQL, MIT, Apache-2.0 | Debian 13 main | /usr/include, /usr/lib |  |
+| jq, zip, unzip, openssh-client, procps, lsof, less | Debian 13 | MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause | Debian 13 main | /usr/bin |  |
+| 1Password CLI (op) | not in the image | proprietary (1Password's terms) | https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256) | $HOME/.local/share/agentrun-op | not redistributed: the image carries only the shim, since 1Password's terms give no right to redistribute the binary |

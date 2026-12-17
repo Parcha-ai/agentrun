@@ -37,3 +37,33 @@ scripts here say how to build it for each provider. `build-daytona.py --document
 on top (`../documents/documents.sh`, the libraries that write Office files, which the Docker box's documents image runs
 too) as a snapshot of its own, `agentrun-documents-<hash>`, the hash covering this recipe and that layer: this recipe's
 hash, and the snapshot named by it, stay as they are.
+
+## The dev box image
+
+`dev/` is a second recipe, built FROM the box image: the same tool user and no sudo, plus the tools a coding agent
+builds and tests with. Those are gcc, g++ and make with the common C headers, Go, pnpm, bun, uv, Node 22 at `/opt/node22`
+(the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, and Valkey (also `redis-server` and `redis-cli`).
+Tools never get root, so anything a run needs from apt has to be baked in here. `dev/install-dev.sh` is the whole build.
+It pins every release download by version and sha256 (pnpm's npm tarball by sha512) and installs the rest from Debian.
+`dev/licenses.json` lists each tool's license, and `docs/dependencies.md` repeats that list.
+
+Postgres and Valkey are installed with no cluster and nothing running. `agentrun-dev-services start` starts both as
+whoever runs it, listening on 127.0.0.1 only. Their data goes in `$AGENTRUN_DEV_SERVICES_DIR`, which defaults to
+`$HOME/.agentrun-dev-services`. The command then prints `DATABASE_URL`, `REDIS_URL` and the `PG*` variables to eval.
+`stop`, `status` and `env` do what their names say.
+
+`op` in the image is a shim, not the 1Password CLI. 1Password's terms give no right to redistribute the binary, so the
+image doesn't carry it. On a user's first `op` call, the shim downloads the pinned release from
+`cache.agilebits.com`, checks its SHA-256, and unpacks it into `$HOME/.local/share/agentrun-op`. Later calls run it
+from there. A download whose sum doesn't match is removed, and nothing runs.
+
+The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
+files in `dev/`, so a box change also makes a new dev image. Each release's `box-dev` job publishes it as
+`ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>`, passing the box image the `box` job published as `BOX_IMAGE`.
+An agent picks it with `computer: { kind: "sandbox", provider: "archil", image: "dev" }`, and its sandbox starts from
+that image (`src/box-image.ts` `boxDevImageRef`). To build it locally from the repository's root:
+
+```sh
+box=$(node --input-type=module -e "import { recipeHash } from './packages/computer/box/recipe.mjs'; console.log(recipeHash())")
+docker build --build-arg BOX_IMAGE=ghcr.io/parcha-ai/agentrun-box:$box -t agentrun-box-dev packages/computer/box/dev
+```

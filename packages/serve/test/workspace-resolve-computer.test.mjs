@@ -612,3 +612,29 @@ test("registryHere: a connect setting no provider knows leaves that provider on 
   assert.equal(registry.PROVIDERS.find((one) => one.id === either.id), either);
   assert.equal(registry.PROVIDERS.length, REAL.length);
 });
+
+test("Archil's image \"dev\" launches its dev configuration (the dev box image, which holds Archil's client, so the run's folder stays Archil's mount); another name is refused before anything starts, naming dev", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { runFolderOf } = await import("../dist/workspace/resolve-computer.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const root = scratch();
+  const archilClaim = () => ({ ...claim(root, { archil: { ARCHIL_API_KEY: "fake-test-key" } }), settings: { archilRegion: "aws-us-east-1" } });
+  const side = archilClaim();
+  const resolved = await resolveComputer({ kind: "sandbox", provider: "archil", image: "dev" }, 2, real, side);
+  assert.equal(resolved.refused, undefined, JSON.stringify(resolved));
+  assert.deepEqual([resolved.kind, resolved.provider, resolved.folder], ["sandbox", "archil", "archil"]);
+  assert.equal(runFolderOf({ kind: "sandbox", provider: "archil", image: "dev" }, 2, real), "archil", "the dev image is Archil's own, not the caller's");
+  const plain = await resolveComputer({ kind: "sandbox", provider: "archil" }, 2, real, side);
+  assert.equal(plain.refused, undefined, JSON.stringify(plain));
+  const launches = [];
+  const launching = { ...side, launch: async (entry, spec) => { launches.push(spec); throw new Error("stop at the launch"); } };
+  for (const image of ["dev", undefined]) {
+    await (await resolveComputer({ kind: "sandbox", provider: "archil", ...(image ? { image } : {}) }, 2, real, launching)).start({ workspace: localWorkspace(root), check: { readBackOf } }).catch(() => undefined);
+  }
+  assert.equal(launches.length, 2, "both reached the launch");
+  assert.deepEqual([launches[0].configuration.image, launches[0].configuration.options, launches[0].image], ["dev", { box: "dev" }, undefined], "dev: the dev configuration, no caller's image");
+  assert.deepEqual([launches[1].configuration.image, launches[1].configuration.options], [undefined, undefined], "none: the box image's configuration");
+  const refusing = archilClaim();
+  assert.deepEqual(await resolveComputer({ kind: "sandbox", provider: "archil", image: "devel" }, 2, real, refusing), { refused: 'Archil has no sandbox image "devel". It offers the sandbox image dev: pick one for this agent\'s computer in Settings → Computers.' });
+  assert.deepEqual(refusing.launched, [], "nothing was launched");
+});
