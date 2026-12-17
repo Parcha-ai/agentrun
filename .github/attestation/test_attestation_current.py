@@ -116,6 +116,17 @@ class RedTests(Base):
         passed, lines = self.check(head)
         self.assertTrue(passed, lines)
 
+    def test_a_locale_conflict_resolved_with_a_mode_change_fails(self):
+        # the same key-level resolution as the regen case, but the head also makes the catalog executable
+        self.main_moves(locales__en_json=locale({'a': 'A', 'b': 'B', 'main1': 'M1', 'z': 'Z', 'zz': 'ZZ'}))
+        p = subprocess.run(['git', 'merge', '-q', '--no-edit', 'main'], cwd=self.r.dir, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)   # the catalog conflicts
+        self.r.write('locales/en.json', locale({'a': 'A', 'b': 'B', 'main1': 'M1', 'pr': 'PR', 'z': 'Z', 'zz': 'ZZ'}), mode=0o755)
+        self.r.git('add', '-A'); self.r.git('commit', '-q', '--no-edit')
+        passed, lines = self.check(self.r.git('rev-parse', 'HEAD'))
+        self.assertFalse(passed)
+        self.assertIn('locales/en.json', '\n'.join(lines))
+
     def test_a_locale_regen_alone_passes(self):
         head = self.r.commit('regen', locales__en_json=json.dumps({'z': 'Z', 'pr': 'PR', 'b': 'B', 'a': 'A'}, indent=1))
         self.assertTrue(self.check(head)[0])

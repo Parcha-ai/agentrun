@@ -165,7 +165,8 @@ def stale_paths(base_tip, approved, head, keyed, cwd=None):
                 continue
         bad.add(path)
     for path in conflicted:
-        if any(fnmatch.fnmatchcase(path, g) for g in keyed):
+        # a mode change on the head is not part of the key-level comparison: such a path stays stale
+        if differing.get(path, True) and any(fnmatch.fnmatchcase(path, g) for g in keyed):
             a = keyed_component(blob(old, path, cwd), blob(approved, path, cwd))
             if a is not None and a == keyed_component(blob(new, path, cwd), blob(head, path, cwd)):
                 bad.discard(path)         # a keyed file conflicts on main's neighbouring keys; its own key changes match
