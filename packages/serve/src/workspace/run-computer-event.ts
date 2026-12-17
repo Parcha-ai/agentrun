@@ -70,7 +70,7 @@ export function leftToRemove<T extends { readonly entry: Left }>(held: T | undef
     case "take": {
       const { holder, claim, match } = event;
       if (!holder || entry.holder.runner !== holder.runner || entry.holder.incarnation !== holder.incarnation) return undefined;
-      if (entry.epoch >= claim.epoch || entry.provider !== match.provider || entry.kind !== match.kind || entry.folder !== match.folder) return undefined;
+      if (entry.epoch >= claim.epoch || entry.provider !== match.provider || entry.kind !== match.kind || entry.folder !== match.folder || entry.region !== match.region) return undefined;
       return held;
     }
   }

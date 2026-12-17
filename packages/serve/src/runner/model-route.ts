@@ -195,7 +195,9 @@ async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.Pro
     return {
       ...route, ...heldOn(to), model: to.modelId, ...plan,
       provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
-      like: onPlan ? { ...settings, developerRole: true } : settings,
+      // A gateway model that takes its tools as text (local-models.ts gatewayToolsAs): pi's session writes them into each
+      // request and reads its calls back (text-tools-session.ts); the request still goes on this route.
+      like: { ...settings, ...(onPlan ? { developerRole: true } : {}), ...(target.toolsAs === "text" && chosen.model.provider === MODEL_PROVIDER ? { toolsAsText: true } : {}) },
     };
   }
   // The translation writes an answer's cost in its usage only where pi-ai read the provider's own (OpenRouter's): the
@@ -545,7 +547,8 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             // only out of what the cap held for this one request (reaskTokens): the re-ask's output limit is what is
             // left of it once the tries so far and the re-ask's own input, uncached, are paid.
             const tools = built.tools ?? [];
-            const used = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+            // Its reasoning tokens too, when a reply states them (Particle's), as the streamed branch reports them.
+            const used: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number } = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
             // The provider's cost of every try, summed while each stated one; unknown once one did not.
             let reported: number | undefined = 0;
             const outputHeld = body.max_tokens ?? target.maxTokens;
@@ -589,6 +592,8 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                 used.output += part.output;
                 used.cacheRead += part.cacheRead;
                 used.cacheWrite += part.cacheWrite;
+                const thinking = (message.usage as { reasoning?: number } | undefined)?.reasoning;
+                if (thinking !== undefined) used.reasoning = (used.reasoning ?? 0) + thinking;
                 const cost = reportedOf(message.usage);
                 reported = reported === undefined || cost === undefined ? undefined : reported + cost;
                 if (attempt === 1 && outputHeld !== undefined) heldUsd = priceOn(target, { ...part, output: outputHeld });
@@ -627,7 +632,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                   send({ type: "content_block_stop", index });
                 }
                 const reason = read.calls.length ? "tool_use" : stopReasonOf(event.reason === "toolUse" ? "stop" : event.reason ?? message.stopReason);
-                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(reported === undefined ? {} : { cost: reported }) } });
+                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(reported === undefined ? {} : { cost: reported }) } });
                 send({ type: "message_stop" });
               }
               if (!again) break;
