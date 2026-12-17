@@ -897,11 +897,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // A missing charge remains unknown in usage. Only the cap counts the hold. An estimated job on fal's own queue is
   // charged its hold, its estimate, which its receipt lowers once to fal's bill (collect); on the model gateway, at the
   // charge the gateway states ($0 included), else at $0, as the gateway bills the run's key for it and this line is no
-  // second charge.
+  // second charge. An unpriced job on the gateway, at the charge it states ($0 included, which is final), else unknown
+  // with its receipt: its result's stated cost is booked into it once when collected, else $0 (unstatedOnGateway).
   const takenAt = (result: { cost?: number }): number | null => {
     const stated = deps.route === "direct" ? undefined : result.cost;
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
-    return unpriced ? stated || null : stated ?? settleUsd;
+    return unpriced ? stated ?? null : stated ?? settleUsd;
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {
@@ -962,7 +963,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     submitted = stepped.result;
   } catch (error) {
     const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
-    const booked = stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
+    const booked = stated !== undefined ? `it is charged ${money(stated)}, as the gateway's answer stated`
       : estimatedLength ? (deps.route === "direct" ? "its charge is unknown until fal states one" : "it is booked at $0 here, as the model gateway bills the run's key for it")
       : unpriced ? "its charge is unknown" : "it is booked at its price";
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
@@ -990,6 +991,20 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const unitsOf = typeof operator === "number" && !unpriced && quotedUnits === undefined ? async () => (await unitsQuoted(deps, key, model, sent))?.quotedUnits : undefined;
   const done = await collect(deps, key, model, id, charge ?? undefined, submitted.routes, unitsOf, estimatedLength !== undefined && deps.route === "direct");
   return sized && done.ok ? { ...done, sized } : done;
+}
+
+/** What an unknown charge on the model gateway is booked at when its completed result states no price evidence: $0, as
+ *  the gateway bills the run's key for the job and this line is no second charge. None on fal's own queue, and none for
+ *  a result that states a cost (usage.cost, read or not) or billed units: those are priced by its receipt as before, and
+ *  units it can't price, or priced above the hold it had, leave it unknown. The only unknown with a receipt on the
+ *  gateway is an unpriced job whose submit stated no charge (takenAt). */
+function unstatedOnGateway(deps: FalJobDeps, result: unknown, billableUnits: number | null): number | undefined {
+  if (deps.route === "direct" || billableUnits !== null) return undefined;
+  if (result !== null && typeof result === "object" && !Array.isArray(result)) {
+    const usage = (result as { usage?: unknown }).usage;
+    if (usage !== null && typeof usage === "object" && "cost" in usage) return undefined;
+  }
+  return 0;
 }
 
 /** The most of the input fields' words a refusal carries. */
@@ -1140,8 +1155,12 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // A collection by its id alone holds no quote: a length its output states is reported too, for a receipt whose
   // LengthBook prices it (an estimated job's); any other receipt prices nothing from a length.
   const lengthSaid = usd === undefined && unitsAfter("seconds", result) !== undefined;
-  if (usd === undefined ? billable_units !== null || lengthSaid || report() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
-    const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), report);
+  // An unknown charge on the model gateway whose result states no price evidence at all is booked at $0 (unstatedOnGateway);
+  // its receipt is still the one that takes it, and a collection that matches no unknown receipt books nothing.
+  const booked: typeof report = (unitUsd, receipt, ceilingUsd, evidence, limits) =>
+    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, result, billable_units) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
+  if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
+    const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);
     if (usd === undefined || amended !== undefined) usd = amended;
   }
   const files: FalSaved[] = [];

@@ -1,0 +1,301 @@
+// An unpriced fal job on the model gateway (the run's own key) whose submit states no charge is booked as unknown with
+// its receipt, and its completed result books it once: at the cost the result states, else, with no price evidence at
+// all (no usage.cost, no billed units), at $0, as the gateway bills the run's key for the job. So its hold is released,
+// never kept by a figure nothing settles. A charge the submit states wins, and a stated $0 is final. fal's own queue
+// (direct) is unchanged: there, a job with no figure stays unknown. Each row reads the run cap's ledger (spend, the
+// session's charges), and the last rows read the run's usage through the real runner and store.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookedIn } from "../dist/paid-calls.js";
+import { localWorkspace } from "../dist/workspace/index.js";
+import { FAL_COST_HEADER, FAL_PRICING_PATH, falJob, falTool } from "../dist/fal-gateway.js";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+
+after(closeOpenSessions);
+const KEY = "sk-run-key-unpriced-fallback";
+const MODEL = "google/nano-banana-3/layer-decomposition";
+const APP = "google/nano-banana-3";
+const REQ = "6d1e2f30-2b5c-4e7d-9f80-9b0c1d2e3f40";
+const INPUT = { image_url: "https://v3b.fal.media/files/b/x/y.png" };
+const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }), worstFor: async () => ({ why: "is not read in this test" }) };
+const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+let bases = 0;
+const baseOf = () => `https://gw-fallback-${(bases += 1)}.example`;
+const json = (body, status = 200, headers = {}) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+const pricing = (base) => `${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(MODEL)}`;
+const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-fallback-")));
+
+/** A fal fake at `base` on `route`: fal's price for MODEL can't be read (403), so its jobs are unpriced. `submit`: the
+ *  submit's headers; `result`: its result's answer (a route's function, so a row may change it between collects). */
+function fake(route, { submit = {}, result = json({ seed: 7 }) } = {}) {
+  const base = baseOf();
+  const submitAt = route === "gateway" ? `${base}/fal-submit` : base;
+  const requests = route === "gateway" ? `${base}/fal-requests/${APP}/requests` : `${base}/${APP}/requests`;
+  const routes = {
+    [`GET ${pricing(base)}`]: json({ error: { message: "key not allowed to access this route" } }, 403),
+    [`POST ${submitAt}/${MODEL}`]: json({ request_id: REQ }, 200, submit),
+    [`GET ${requests}/${REQ}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${requests}/${REQ}`]: result,
+  };
+  const calls = [];
+  const fetch = async (input, init = {}) => {
+    const url = String(input);
+    calls.push({ method: init.method ?? "GET", url });
+    const answer = routes[`${init.method ?? "GET"} ${url}`];
+    return answer ? answer() : new Response(JSON.stringify({ detail: "no such route" }), { status: 404, headers: { "content-type": "application/json" } });
+  };
+  return { base, route, routes, requests, calls, fetch };
+}
+
+/** The run cap's paid-tools ledger over `store` (a new one over the same store is a reclaim: it reads the journal again),
+ *  with every figure its submit settled at kept in `settled`. */
+async function capOver(store, capUsd = 1) {
+  const paid = await runCap({ sessions: store, capUsd: () => capUsd, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const settled = [];
+  const settle = paid.settle.bind(paid);
+  paid.settle = (id, usd, options) => (settled.push(usd), settle(id, usd, options));
+  return { paid, settled };
+}
+const deps = (gw) => ({ base: gw.base, route: gw.route, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models: [MODEL], lengths: NO_DEFAULT });
+const submit = (cap, gw) => bookedIn({ call: "call-1", paid: cap.paid }, () => falJob({ model: MODEL, input: INPUT }, deps(gw)));
+const collect = (cap, gw, id = REQ) => bookedIn({ call: `collect-${id}`, paid: cap.paid }, () => falJob({ model: MODEL, request_id: id }, deps(gw)));
+const charges = async (store) => (await store.read(TOOL_SESSION)).filter((e) => e.kind === "runner.charge");
+const journalSpend = async (store) => sessionSpendOf(await store.read(TOOL_SESSION)).spentUsd;
+
+test("no charge stated and a result with no price evidence: unknown at its submit, then $0 once, and its hold is released", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway");
+  const answer = await submit(cap, gw);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(cap.settled, [null], "its submit stated none: unknown, never $0 or its hold");
+  assert.equal(answer.usd, 0, "its result stated no cost: $0");
+  assert.equal(cap.paid.spentUsd(), 0, "the cap counts $0, not the hold");
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0], "one charge, into its own receipt");
+  assert.equal(await journalSpend(store), 0, "the journal reads $0");
+  await cap.paid.admit({ id: "next", name: "next", holdUsd: 1, basis: "price" });
+  assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
+});
+
+test("a charge the submit states wins, and the result's stated cost does not move it", async () => {
+  for (const [stated, usd] of [["0.42", 0.42], ["4.20", 4.2]]) {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 10);
+    const gw = fake("gateway", { submit: { [FAL_COST_HEADER]: stated }, result: json({ usage: { cost: 0.2 } }) });
+    const answer = await submit(cap, gw);
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.deepEqual(cap.settled, [usd]);
+    near(cap.paid.spentUsd(), usd, stated);
+    assert.equal((await charges(store)).length, 0, `${stated}: no charge after it`);
+    await collect(cap, gw);
+    near(cap.paid.spentUsd(), usd, `${stated}, collected again`);
+  }
+});
+
+test("a stated $0 is final: the result's stated cost does not raise it, on this collect or a later one", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway", { submit: { [FAL_COST_HEADER]: "0" }, result: json({ usage: { cost: 0.2 } }) });
+  const answer = await submit(cap, gw);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(cap.settled, [0], "booked at the $0 the gateway stated");
+  await collect(cap, gw);
+  await Promise.all([collect(cap, gw), collect(cap, gw)]);
+  assert.equal(cap.paid.spentUsd(), 0);
+  assert.equal((await charges(store)).length, 0, "no charge raises a stated $0");
+  assert.equal(await journalSpend(store), 0);
+});
+
+test("no charge stated and a result that states its cost: booked once at it, whatever collects it again or at once", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway", { result: json({ usage: { cost: 0.2 } }) });
+  const answer = await submit(cap, gw);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(cap.settled, [null]);
+  near(answer.usd, 0.2, "its answer");
+  gw.routes[`GET ${gw.requests}/${REQ}`] = json({ usage: { cost: 0.9 } });
+  await Promise.all([collect(cap, gw), collect(cap, gw)]);
+  gw.routes[`GET ${gw.requests}/${REQ}`] = json({ seed: 7 });
+  await collect(cap, gw);
+  near(cap.paid.spentUsd(), 0.2, "the cap");
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0.2], "one charge: no second cost, and no $0 after it");
+  near(await journalSpend(store), 0.2, "the journal");
+});
+
+test("price evidence the receipt can't price leaves it unknown: no $0 for billed units with no rate, or a cost that doesn't read", async () => {
+  const results = [
+    ["billed units, no rate", json({ seed: 7 }, 200, { "x-fal-billable-units": "2" })],
+    ["a cost that is not a number", json({ usage: { cost: "0.2" } })],
+    ["a negative cost", json({ usage: { cost: -1 } })],
+    ["a cost of null", json({ usage: { cost: null } })],
+  ];
+  for (const [what, result] of results) {
+    const store = memorySessionStore();
+    const cap = await capOver(store);
+    const gw = fake("gateway", { result });
+    const answer = await submit(cap, gw);
+    assert.equal(answer.ok, true, `${what}: ${JSON.stringify(answer)}`);
+    assert.deepEqual(cap.settled, [null], what);
+    assert.equal(cap.paid.spentUsd(), 1, `${what}: still unknown, counted at its hold`);
+    assert.equal((await charges(store)).length, 0, `${what}: no charge`);
+  }
+});
+
+test("a collection that matches no unknown receipt books nothing, even with a result that states no price evidence", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway", { result: json({ seed: 7 }, 200, { "x-fal-billable-units": "2" }) });
+  await submit(cap, gw);
+  assert.equal(cap.paid.spentUsd(), 1, "unknown: its units have no rate");
+  const other = `${REQ.slice(0, -2)}99`;
+  gw.routes[`GET ${gw.requests}/${other}/status`] = json({ status: "COMPLETED" });
+  gw.routes[`GET ${gw.requests}/${other}`] = json({ seed: 8 });
+  const answer = await collect(cap, gw, other);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(answer.usd, undefined, "no figure for a job this run holds no receipt of");
+  assert.equal(cap.paid.spentUsd(), 1);
+  assert.equal((await charges(store)).length, 0);
+});
+
+test("a priced job is unchanged: collected later with a result that states no price evidence, it keeps its price", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway");
+  const priced = { ...deps(gw), prices: { prices: new Map([[MODEL, 0.35]]) } };
+  const answer = await bookedIn({ call: "call-1", paid: cap.paid }, () => falJob({ model: MODEL, input: INPUT }, priced));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(cap.settled.length, 1);
+  const price = cap.settled[0];
+  assert.ok(typeof price === "number" && price > 0, `booked at its price: ${price}`);
+  await bookedIn({ call: "collect", paid: cap.paid }, () => falJob({ model: MODEL, request_id: REQ }, priced));
+  near(cap.paid.spentUsd(), price, "not lowered to $0");
+  assert.equal((await charges(store)).length, 0);
+});
+
+test("fal's own queue (direct) is unchanged: a job with no figure stays unknown, and a cost header there is not read", async () => {
+  for (const submitHeaders of [{}, { [FAL_COST_HEADER]: "0" }]) {
+    const store = memorySessionStore();
+    const cap = await capOver(store);
+    const gw = fake("direct", { submit: submitHeaders });
+    const answer = await submit(cap, gw);
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.deepEqual(cap.settled, [null]);
+    assert.equal(answer.usd, undefined);
+    assert.equal(cap.paid.spentUsd(), 1, "unknown, counted at its hold");
+    assert.equal((await charges(store)).length, 0, "no $0 off the gateway");
+  }
+});
+
+test("a reclaim reads the same figure: a collect after it books the job once, and one after a second reclaim books nothing", async () => {
+  const store = memorySessionStore();
+  const first = await capOver(store);
+  // Its result can't be read at first: the job stays unknown, its hold counted (a later collect books it).
+  const gw = fake("gateway", { result: json({ detail: "upstream down" }, 500) });
+  const answer = await submit(first, gw);
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.deepEqual(first.settled, [null]);
+  assert.equal(first.paid.spentUsd(), 1);
+  assert.equal((await charges(store)).length, 0, "an unread result books nothing");
+  const second = await capOver(store);
+  assert.equal(second.paid.spentUsd(), 1, "reclaimed: still unknown");
+  gw.routes[`GET ${gw.requests}/${REQ}`] = json({ seed: 7 });
+  const later = await collect(second, gw);
+  assert.equal(later.ok, true, JSON.stringify(later));
+  assert.equal(later.usd, 0);
+  assert.equal(second.paid.spentUsd(), 0);
+  const third = await capOver(store);
+  assert.equal(third.paid.spentUsd(), 0, "a second reclaim reads $0");
+  gw.routes[`GET ${gw.requests}/${REQ}`] = json({ usage: { cost: 0.5 } });
+  await collect(third, gw);
+  assert.equal(third.paid.spentUsd(), 0, "and no later cost raises it");
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0], "one charge in all");
+  assert.equal(await journalSpend(store), 0);
+  assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
+});
+
+/** One run whose model calls fal once for MODEL on the gateway, through the adapter loop, the runner, the store and the
+ *  fal tool. `submit`: the submit's headers; `result`: its result's body; `collects`: collects by request id after it. */
+async function falRun(t, { submit = {}, result = { seed: 7 }, collects = 0 }) {
+  const dir = mkdtempSync(join(tmpdir(), "fal-fallback-run-"));
+  const db = await stores({ runners: 1, time: () => Date.now() });
+  await queue(db.server, "run-1");
+  const answers = [];
+  const calls = [];
+  const gateway = `https://gateway-fallback-${(bases += 1)}.invalid`;
+  const requests = [];
+  const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+  const spec = piAdapterSpec({ script: [{ call: "fal" }, { say: "done" }], tools: { fal: { name: "fal", run() { assert.fail(); } } }, hooks }, { requests });
+  const createLoop = createAdapterLoop(async (claim, run) => {
+    const base = await spec(claim, run);
+    const falDeps = {
+      runId: claim.runId, base: gateway, key: () => "fixture", models: [MODEL], prices: { prices: new Map() }, lengths: NO_DEFAULT,
+      work: localWorkspace(dir), workspace: "original", wait: async () => {},
+      fetch: async (url, init = {}) => {
+        const { method = "GET", signal } = init;
+        signal?.throwIfAborted();
+        calls.push({ method, url: String(url) });
+        if (String(url).includes(FAL_PRICING_PATH)) return Response.json({ error: { message: "key not allowed to access this route" } }, { status: 403 });
+        if (method === "POST") return Response.json({ request_id: REQ }, { headers: submit });
+        if (String(url).endsWith("/status")) return Response.json({ status: "COMPLETED" });
+        return Response.json(result);
+      },
+    };
+    const tool = falTool(() => falDeps, [MODEL], "gateway", falDeps.prices, undefined, false, false, run.falDelivery);
+    const call = async (_, context) => {
+      const done = await tool.execute({ model: MODEL, input: INPUT }, { callId: context.callId }, { abortSignal: context.signal });
+      answers.push(done.details);
+      for (let n = 0; n < collects; n++) answers.push((await tool.execute({ model: MODEL, request_id: REQ }, { callId: `collect-${n}` }, { abortSignal: context.signal })).details);
+      return { text: JSON.stringify(done.details) };
+    };
+    return { ...base, modelKey: { fresh: async () => {} }, release: async () => {}, session: { ...base.session, tools: [{ ...base.session.tools[0], call }] } };
+  });
+  const runner = startRunner({ store: db.runners[0], createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 20 });
+  t.after(async () => {
+    await runner.close();
+    await release(db);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await until(async () => {
+    const row = await db.server.runs.get("run-1");
+    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
+  }, "settled run", 40_000);
+  const usage = await runUsageOverStore(db.server, "run-1");
+  return { usage, lines: (usage?.lines ?? []).filter((l) => l.meter === "tools"), answers, posts: calls.filter((c) => c.method === "POST").length };
+}
+
+test("run read: a job whose submit and result state no cost ends with its line known at $0, absorbed by no one", async (t) => {
+  const run = await falRun(t, {});
+  assert.equal(run.answers[0].ok, true, JSON.stringify(run.answers[0]));
+  assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
+  assert.equal(run.lines[0].usd, 0, "its line: a known $0");
+  assert.equal(run.lines[0].absorbed, undefined, "not left for the infrastructure to absorb");
+  assert.equal(run.usage.total.usd, 0, "the run's total is known");
+  assert.equal(run.posts, 1);
+});
+
+test("run read: a result's stated cost is the line's, and collecting again books nothing more", async (t) => {
+  const run = await falRun(t, { result: { usage: { cost: 0.2 } }, collects: 2 });
+  assert.equal(run.answers[0].ok, true, JSON.stringify(run.answers[0]));
+  assert.equal(run.lines.length, 1);
+  near(run.lines[0].usd, 0.2, "its line");
+  near(run.usage.total.usd, 0.2, "the run's total");
+  assert.equal(run.posts, 1);
+});
+
+test("run read: a stated $0 stays $0 whatever its result states", async (t) => {
+  const run = await falRun(t, { submit: { [FAL_COST_HEADER]: "0" }, result: { usage: { cost: 0.2 } }, collects: 1 });
+  assert.equal(run.lines.length, 1);
+  assert.equal(run.lines[0].usd, 0);
+  assert.equal(run.usage.total.usd, 0);
+});

@@ -95,7 +95,8 @@ test("only the original unknown receipt can accept a report, even with concurren
     const result = path + "/" + APP + "/requests/";
     const headers = { [FAL_COST_HEADER]: "0", "x-fal-billable-units": "2" };
     const routes = {
-      ["POST " + submit + "/" + MODEL]: json({ request_id: REQ }, 200, { [FAL_COST_HEADER]: "0" }),
+      // No charge stated on the gateway (a stated "0" there is final): unknown, with its receipt. Direct reads none.
+      ["POST " + submit + "/" + MODEL]: json({ request_id: REQ }, 200, route === "gateway" ? {} : { [FAL_COST_HEADER]: "0" }),
       ["GET " + result + REQ + "/status"]: json({ status: "COMPLETED" }),
       ["GET " + result + REQ]: json({ seed: 7 }, 200, headers),
     };
@@ -154,7 +155,7 @@ test("with estimates off the gateway can still state a charge", async () => {
     const book = ledger();
     const answer = await job(book, base, gw.fetch, { estimate: false });
     assert.ok(answer.ok);
-    assert.deepEqual(book.settles, [Number(cost) || null]);
+    assert.deepEqual(book.settles, [cost === undefined ? null : Number(cost)], "a stated $0 is booked at $0");
     assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
     assert.match(book.admits[0].basis, /its get_pricing answered 403: key not allowed to access this route/);
   }
