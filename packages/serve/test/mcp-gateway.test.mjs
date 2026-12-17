@@ -13,6 +13,7 @@ import { FILED_LINE_MAX, LAYOUT_DEPTH_MAX, fileable, laidOut, layoutBound } from
 import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { bookedServers } from "../dist/runner/pane-loop.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 
@@ -198,6 +199,49 @@ test("a tool named like an object's own property (__proto__) keeps its price: pi
   await room.call(() => gateway.call("fake", "__proto__", {}, { signal: signal(), callId: "c2" }));
   assert.equal(fake.log.filter((entry) => entry.method === "tools/call").length, 1);
   assert.equal(room.paid.spentUsd(), 0.05);
+});
+
+/** The gateway's `add` served on a pane as the pane loop serves an agent's tool (bookedServers), each call on the ledger
+ *  `ledgerOf` gives it: what it answered, what reached the server, and each step the ledger was asked to hold and settle. */
+async function paneServed(t, prices, ledgerOf) {
+  const { fake, gateway } = await setup(t, prices ? { prices } : {});
+  const steps = [];
+  const paid = {
+    admit: async (request) => (steps.push({ admit: request.holdUsd, call: request.call, chargedBy: request.chargedBy }), {}),
+    settle: async (_id, usd) => void steps.push({ settle: usd }),
+  };
+  const [served] = bookedServers([{ name: "fake", tools: [{ name: "add", description: "", input: schema, replaySafe: true, catalog: "mcp:fake/add", call: async (args, each, callId) => {
+    const answer = await gateway.call("fake", "add", args, { signal: each, callId });
+    return { ok: answer.isError !== true, text: textOf(answer) };
+  } }] }], (callId) => ledgerOf(callId, paid));
+  const answer = await served.tools[0].call({ a: 2, b: 3 }, signal(), "call-1");
+  return { answer, sent: fake.log.filter((entry) => entry.method === "tools/call").length, steps };
+}
+const onRun = (call, paid) => ({ call, paid });
+
+test("a pane's call of an agent's tool priced at $0 is booked on the run's ledger at $0 and answers, not refused for want of a run", async (t) => {
+  const { answer, sent, steps } = await paneServed(t, { add: 0 }, onRun);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.equal(sent, 1);
+  assert.deepEqual(steps, [{ admit: 0, call: "call-1", chargedBy: "fake" }, { settle: 0 }], "held and settled at $0 under the pane's call");
+});
+
+test("a pane's call of an agent's priced tool is held at its price on the run's ledger and settled at it once it left", async (t) => {
+  const { answer, sent, steps } = await paneServed(t, { add: 0.05 }, onRun);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.equal(sent, 1);
+  assert.deepEqual(steps, [{ admit: 0.05, call: "call-1", chargedBy: "fake" }, { settle: 0.05 }]);
+});
+
+test("a pane's call of an agent's tool with no run's ledger yet: a priced one ($0 too) is refused unsent, an unpriced one runs unbooked", async (t) => {
+  for (const price of [0, 0.05]) {
+    const { answer, sent, steps } = await paneServed(t, { add: price }, () => undefined);
+    assert.deepEqual(answer, { ok: false, text: "mcp:fake/add was not sent: this call has no run to book its price under." }, `at $${price}`);
+    assert.deepEqual([sent, steps], [0, []]);
+  }
+  const { answer, sent, steps } = await paneServed(t, undefined, () => undefined);
+  assert.deepEqual(answer, { ok: true, text: "5" });
+  assert.deepEqual([sent, steps], [1, []]);
 });
 
 test("a call that never left (its server is down) books nothing: a priced one is charged nothing on the ledger, an unpriced one is not marked not metered", async () => {

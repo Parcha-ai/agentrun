@@ -240,6 +240,21 @@ for (const state of ["ready", "dispatching", "uncertain", "accepted"]) {
   });
 }
 
+for (const [carrier, route, name] of [["fal", "direct", "unknown"], ["mcp", "mcp", "equality"], ["mcp", "gateway", "equality"]]) {
+  test(`cancellation fences a gateway retirement proof for ${carrier} on the ${route} route`, async t => {
+    const { store, journal } = await scenario(t);
+    const { candidate: c } = await journal.begin({ ...request(name), carrier, route }, read);
+    await journal.decide(c, { ...response(name), decision_id: c.decision_id });
+    assert.equal((await journal.claim(c, read, current)).won, true);
+    await store.command(c.run_id, { kind: "cancel", body: {} });
+    const proof = { ...evidence("stale_unsent", c), call_id: c.call_id, quote_id: c.quote_id, input_digest: c.input_digest,
+      sequence: undefined, reason: "gateway_refused", record_id: `fal:${c.decision_id}:unsent` };
+    await assert.rejects(journal.record(proof, c.claim_epoch), /fenced/i);
+    assert.equal((await journal.lookup(c)).state, "dispatching");
+    assert.deepEqual(await journal.pending(c), []);
+  });
+}
+
 test("cancellation still fences dispatch and stale claims while the current claim retires an uncertain proxy call", async t => {
   const { store, journal, reclaim } = await scenario(t);
   const c = await ready(journal);

@@ -260,7 +260,7 @@ export type ComputeMeterOptions = {
   readonly env: NodeJS.ProcessEnv;
   readonly ledger: ComputeLedger;
   /** Claim custody is continuous across ledger ticks and ends before any park gap. */
-  readonly custody?: (provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]) => Promise<void>;
+  readonly custody?: (provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]) => Promise<boolean | void>;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
   /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
@@ -313,7 +313,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
    *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+  type Held = { custody?: boolean; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
   /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
@@ -378,7 +378,15 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // steps waiting for it, and never waited for here, where the build may be what lets it go (a computer deleted
       // because the build failed). A spec never built books none: book says so on the log.
       const to = now();
-      await options.custody?.(provider, providerId, one.since, to, one.priced.map(owedPriceOf));
+      // Only a recorded start needs a stop. An evidence failure cannot
+      // cancel money already owed or prevent release of the advance hold.
+      if (one.custody) {
+        try {
+          await options.custody?.(provider, providerId, one.since, to, one.priced.map(owedPriceOf));
+        } catch (error) {
+          log(`Could not close custody for ${provider} ${providerId}: ${String(error)}`);
+        }
+      }
       if (judging()) await book(one, to);
       else void book(one, to);
       const last = one.hold;
@@ -433,7 +441,8 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         one.cancel = () => {};
       };
       if (endingNow) one.cancel();
-      return options.custody?.(provider, providerId, since, undefined, priced.map(owedPriceOf));
+      return options.custody?.(provider, providerId, since, undefined, priced.map(owedPriceOf))
+        .then(recorded => { one.custody = recorded !== false; });
     },
     stop,
     async stopAll() {

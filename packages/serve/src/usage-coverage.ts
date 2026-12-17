@@ -48,7 +48,7 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
       // A racing adapter advances the sequence even when its checkpoint says
       // nothing about the journal. Observe again before sending or retiring the run.
       for (let attempt = 0; attempt < 3; attempt++) {
-        const { live, cut, closed, completedTurn } = await store.usageSnapshots.latest(id, now);
+        const { live, cut, closed, completedTurn, held } = await store.usageSnapshots.latest(id, now);
         if (signal.aborted) return;
         if (!live) { idle.set(id, -1); return; }
         const run = await store.runs.get(id);
@@ -56,7 +56,7 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
         const final = closed && run.endedAt !== null && completedTurn === run.epoch + "." + run.endedAt;
         // A different runner can append a late charge without a local wake.
         const idleAt = final || run.purgedAt !== null ? cut.sequence : undefined;
-        if (idleAt === undefined) {
+        if (idleAt === undefined && !held) {
           const sample = await usageJournalSample(store, id, now);
           if (!sample || signal.aborted) return;
           if (await store.usageSnapshots.recordSource(sample) === "stale") continue;
