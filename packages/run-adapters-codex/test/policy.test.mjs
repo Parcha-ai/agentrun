@@ -898,7 +898,7 @@ test('Responses only changes paired keywords at schema positions in strict catal
   const pair = { type: 'string', minLength: 2, pattern: '^ok' };
   const literal = { pattern: 'keep', maxLength: 8 };
   const props = { pattern: pair, nested: { type: 'array', items: { anyOf: [pair, { type: 'null' }] } } };
-  const parameters = { type: 'object', properties: props, $defs: { field: pair }, default: literal, examples: [literal] };
+  const parameters = { type: 'object', properties: props, $defs: { field: pair }, propertyNames: { ...pair, pattern: "^[a-z]" }, default: literal, examples: [literal] };
   const mcp = { type: 'function', name: 'mcp__example__search', parameters, strict: true };
   const untouched = [
     { ...mcp, strict: false },
@@ -914,7 +914,7 @@ test('Responses only changes paired keywords at schema positions in strict catal
   const plain = { type: 'string', minLength: 2 };
   assert.deepEqual(sent.parameters, { ...parameters, properties: {
     pattern: plain, nested: { type: 'array', items: { anyOf: [plain, { type: 'null' }] } },
-  }, $defs: { field: plain } });
+  }, $defs: { field: plain }, propertyNames: plain });
   assert.ok(toolArgumentProblems(parameters, { pattern: 'no' }).length, 'original schema still rejects the argument');
   assert.deepEqual(toolArgumentProblems(parameters, { pattern: 'ok' }), []);
 });
