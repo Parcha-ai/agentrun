@@ -593,8 +593,9 @@ export function subagentDepthGuard(maxDepth: number): { admit(context: ProxyRequ
 
 /** `policy`, each request's thread first admitted by `depth` (subagentDepthGuard), and a sub-agent's request sent at the
  *  run's effort (`effort`, else its own root thread's as that root last sent it): a spawn's reasoning_effort override never
- *  reaches the provider, as its model override never does (codexPolicy sets the session's model). The host's own side
- *  request (ProxyRequestContext.host) is no thread's. */
+ *  reaches the provider, as its model override never does (codexPolicy sets the session's model). A review with neither
+ *  effort known (a fresh pane's first /review) keeps its own. The host's own side request (ProxyRequestContext.host) is
+ *  no thread's. */
 function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentDepthGuard>, effort: string | undefined, rootEfforts: Map<string, string>): ProviderPolicy {
   return {
     ...policy,
@@ -608,7 +609,7 @@ function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentD
         return policy.apply(body, route, context);
       }
       const runs = effort ?? (root === undefined ? undefined : rootEfforts.get(root));
-      if (reasoning === undefined && runs === undefined) return policy.apply(body, route, context);
+      if (runs === undefined && (reasoning === undefined || context?.headers?.["x-openai-subagent"] === "review")) return policy.apply(body, route, context);
       const { effort: _asked, ...rest } = reasoning ?? {};
       return policy.apply({ ...sent, reasoning: runs === undefined ? rest : { ...rest, effort: runs } }, route, context);
     },

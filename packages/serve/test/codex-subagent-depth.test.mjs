@@ -160,6 +160,22 @@ test("a sub-agent's request goes at the run's effort, its spawn's reasoning_effo
   assert.deepEqual(sent(none, "low", { headers: { "thread-id": "child-2", "x-codex-parent-thread-id": "root-2", "x-openai-subagent": "collab_spawn" } }), { effort: "high", summary: "auto" });
 });
 
+test("a review with no run effort and no root effort keeps its own; with either known it goes at that one; any other child is unchanged", () => {
+  const route = { method: "POST", path: "/v1/responses" };
+  const body = (effort) => ({ model: "gpt-6.1-sol", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true, reasoning: { effort, summary: "auto" } });
+  const review = { headers: { "thread-id": "review", "x-codex-parent-thread-id": "root", "x-openai-subagent": "review" } };
+  const sent = (policy, effort, context) => policy.apply(body(effort), route, context).reasoning;
+  const setup = (effort) => attachPolicy(codexPaneSetup({ model: { model: "gpt-6.1-sol" }, ...(effort ? { effort } : {}), subagents: { enabled: true, maxDepth: 1, maxThreads: 4 } }, codexPolicy).policy);
+  assert.deepEqual(sent(setup(), "high", review), { effort: "high", summary: "auto" }, "a fresh pane's first /review, no run effort: its own effort reaches the provider");
+  assert.deepEqual(sent(setup("low"), "high", review), { effort: "low", summary: "auto" }, "a run effort under the review's: the run's");
+  const rooted = setup();
+  sent(rooted, "medium", { headers: { "thread-id": "root" } });
+  assert.deepEqual(sent(rooted, "high", review), { effort: "medium", summary: "auto" }, "a root effort under the review's: the root's");
+  const none = setup();
+  sent(none, undefined, { headers: { "thread-id": "root" } });
+  assert.deepEqual(sent(none, "xhigh", { headers: { "thread-id": "child", "x-codex-parent-thread-id": "root", "x-openai-subagent": "collab_spawn" } }), { summary: "auto" }, "a spawned child with no effort known: its override dropped, as before");
+});
+
 test("a review as a fresh pane's first action runs: its parent, the root, has sent nothing yet, and the review is placed at max_depth, not refused", { timeout: 400_000, skip: process.platform !== "linux" && "the pinned Codex is fetched for linux here" }, async (t) => {
   const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
   mkdirSync(cache, { recursive: true });
