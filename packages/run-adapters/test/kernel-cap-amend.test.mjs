@@ -4,6 +4,20 @@ import { reportedTurns, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { createCap, memoryMarks, openCap, runCap, spendOf, TOOL_SESSION } from "../dist/kernel/cap/index.js";
 
+for (const keyed of [false, true]) test("pending admission records a recovery key only when supplied: " + keyed, async () => {
+  const sessions = memorySessionStore();
+  const claim = async () => runCap({ sessions, capUsd: () => 0.03, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const first = await claim();
+  await first.admit({ id: "call", name: "render", basis: "catalog", holdUsd: 0.02, pending: true,
+    ...(keyed ? { pendingReceiptKey: "unused" } : {}) });
+  const records = await sessions.read(TOOL_SESSION);
+  assert.deepEqual(records.map(r => r.kind), keyed ? ["runner.request", "runner.pending"] : ["runner.request"]);
+  const next = await claim();
+  assert.equal(next.spentUsd(), 0.02);
+  assert.equal(await next.amend("unused", () => 0), keyed ? 0 : undefined);
+  assert.equal((await claim()).spentUsd(), keyed ? 0 : 0.02);
+});
+
 test("a cap without a marks store can amend the original booking exactly once", async () => {
   const cap = createCap({ capUsd: () => 1 });
   await cap.admit({ kind: "tool", id: "job", name: "render", holdUsd: 1, basis: "estimate" });
