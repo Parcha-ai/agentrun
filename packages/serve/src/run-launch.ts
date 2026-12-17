@@ -57,6 +57,7 @@ function storedFeatures(value: unknown): value is RunFeatures {
 export interface RunLaunch {
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
+  readonly heldUsageDigest?: string;
   readonly hostScope?: HostScope;
   readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
@@ -319,6 +320,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
@@ -435,6 +437,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
+    ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
     ...(nativeOf(stored) ? {native:nativeOf(stored)}:{}),
