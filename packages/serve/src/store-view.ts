@@ -974,7 +974,9 @@ export async function knownLinesOverStore(store: Store, runId: string): Promise<
   if (unpricedPaidCalls(entries).size === 0) return undefined;
   // A CLI run whose model worked with nothing booked (its requests went past its proxy) has no known model cost, as its
   // booking reads it (bookedCostOf): never a known bill without it.
-  const known = runCostOf(withoutAbsorbed(entries, true), { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never) });
+  // By what its final end decided (metrics.ts keyMeteredOf), as its booking reads it (bookedCostOf): a call that end marked
+  // is $0 to the run's debit here too, never an unknown that leaves the remaining lines unknown.
+  const known = runCostOf(withoutAbsorbed(entries, true), { unbooked: isCliRecord(records.entries as never) && cliModelWorked(records.entries as never), keyMetered: keyMeteredOf(entries) });
   // Any other part with no figure leaves the booking unknown (usd null); a bound leaves it a bound (atMost).
   if (known.usd === null || known.atMost > 0) return undefined;
   const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { KINDS, keys, storeOf } from "./fixtures/paid-no-figure.mjs";
 
 const { billableOfRead, knownLinesOverStore, paidPartsOverStore } = await import("../dist/store-view.js");
+const { KEY_METERED_RULE } = await import("../dist/runner/metrics.js");
 
 let id = 10_000;
 const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
@@ -43,6 +44,21 @@ test("mixed: an absorbed call beside another unknown or a bound reports no known
     "a browser's absorbed time with no figure": [...cut, e(9, "runner.request", { turn: 5, model: "paid:browser", paid: true, charged_by: "steel", tool: "browser", tag: "unheld:s1", owed: true, heldUsd: 0.01 }), e(9, "runner.turn", { turn: 5, usd: null })],
   };
   for (const [name, entries] of Object.entries(mixed)) assert.equal(await known(entries), undefined, name);
+});
+
+test("a fal job on the model gateway its final end marked (the key-metered switch on at its close) beside an absorbed call: $0 to the run's debit, so the known lines read and learning's room is known; unmarked (switch off), none", async () => {
+  const fal = [
+    e(9, "runner.request", { turn: 4, model: "paid:fal x", paid: true, charged_by: "fal", tool: "fal", on_model_key: true, heldUsd: 0.04 }),
+    e(9, "runner.turn", { turn: 4, usd: null }),
+  ];
+  const marked = [...KINDS["lost-claim-cut"](), ...fal, e(1, "agentrun.end", { state: "ended", keyMetered: { rule: KEY_METERED_RULE, turns: ["9:4"] } })];
+  const lines = await known(marked);
+  assert.deepEqual(lines, { usd: 0.023, billable_usd: 0.023 }, "the model's request and the call with a figure; the marked job $0");
+  assert.deepEqual(billableOfRead(null, null, null, lines), { billable_usd: 0.023, usd: 0.023 }, "billable, and the job learning's room is read against");
+  const unmarked = [...KINDS["lost-claim-cut"](), ...fal, e(1, "agentrun.end", { state: "ended" })];
+  assert.equal(await known(unmarked), undefined, "switch off at its close: the job unknown, no known lines");
+  const reopened = [...marked, e(7, "runner.request", { turn: 9, model: "claude-sonnet-5-5" })];
+  assert.equal(await known(reopened), undefined, "a request after that end: not its final end, no mark read");
 });
 
 test("a CLI run whose model worked with no request booked (past its proxy): no known lines, its model cost unknown", async () => {
