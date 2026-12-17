@@ -451,7 +451,7 @@ const marking = (marker) => `import { writeFileSync } from "node:fs"; writeFileS
 
 /** claude-agent's install in an image under a scratch directory, used directly on an API-only first use: the
  *  SDK, the MCP library's two parts and this platform's CLI stand-ins, at the pin serve ships. */
-async function shippedClaude(t) {
+async function shippedClaude(t, binary) {
   const dir = mkdtempSync(join(tmpdir(), "runtime-fetch-claude-"));
   t.after(() => {
     held(dir);
@@ -465,7 +465,9 @@ async function shippedClaude(t) {
     const sdk = join(at, "node_modules", CLAUDE_SDK);
     writeFileSync(join(sdk, "package.json"), JSON.stringify({ name: CLAUDE_SDK, version: pins.version, type: "module", exports: { ".": "./sdk.mjs" } }));
     writeFileSync(join(sdk, "sdk.mjs"), `export const from = "the image";\n`);
-    writeFileSync(join(at, "node_modules", `${CLAUDE_SDK}-${pins.platform}`, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+    const cli = join(at, "node_modules", `${CLAUDE_SDK}-${pins.platform}`, "claude");
+    if (binary) copyFileSync(binary, cli);
+    else writeFileSync(cli, "#!/bin/sh\n", { mode: 0o755 });
     const mcp = join(at, "node_modules", "@modelcontextprotocol", "sdk");
     const manifest = JSON.parse(readFileSync(join(mcp, "package.json"), "utf8"));
     writeFileSync(join(mcp, "package.json"), JSON.stringify({ ...manifest, type: "module", exports: { "./server/mcp.js": "./dist/mcp.js", "./types.js": "./dist/types.js" } }));
@@ -493,6 +495,20 @@ async function shippedClaude(t) {
 
 /** Whether `path` is inside `at`, both by their real paths. */
 const inside = (path, at) => realpathSync(path).startsWith(realpathSync(at) + sep);
+
+test("a fresh Claude pane uses the image CLI without opening or creating a local install", async (t) => {
+  const { claudeAgentExecutable, claudeAgentPlatform } = await import("@parcha/agentrun-harness-claude");
+  const { claudeDriver } = await import("../dist/runner/pane-drivers.js");
+  const binary = claudeAgentExecutable();
+  if (claudeAgentPlatform() !== "linux-x64" || !binary) return t.skip("the image fixture needs the pinned Linux x64 CLI");
+  const s = await shippedClaude(t, binary);
+  const data = join(s.dir, "fresh");
+  mkdirSync(data, { mode: 0o700 });
+  const cli = await claudeDriver.prepare({ data, takePaneSlot: async () => assert.fail("prepare does not reserve a second account") });
+  assert.ok(inside(cli, s.at));
+  assert.equal(existsSync(install.harnessesOf(data)), false);
+  assert.equal(statSync(data).mode & 0o777, 0o700);
+});
 
 test("a claim loads the image's install at the pin from its own path: a folder the run lays in the data stays untouched and loads nothing", async (t) => {
   const s = await shippedClaude(t);

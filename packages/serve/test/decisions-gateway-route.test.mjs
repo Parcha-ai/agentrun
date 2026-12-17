@@ -135,6 +135,7 @@ test("1. a workflow's Jev judge on a gateway server with no TypeSafe key reaches
   // AGENT_MODEL_BASE_URL with /v1, as a gateway's OpenAI base is often given: Jev's base drops it.
   const { rows } = await workflowRuns(t, { gw, env: { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: MODEL }, runs: [{ id: "run-1", doc: "Certificate of incorporation of Acme, Inc.", key: RUN_KEY }] });
   assert.equal(rows["run-1"].state, "ended", `the judge decided: ${JSON.stringify({ state: rows["run-1"].state, summary: rows["run-1"].summary })}`);
+  assert.deepEqual(gw.requests.map(r => r.model), ["jev-1.16.0"]);
   assert.deepEqual(gw.requests.map((r) => [r.method, r.path, r.bearer]), [["POST", SYSTEMONE_PATH, RUN_KEY]], "one System One request to the gateway's TypeSafe route, on the run's own key");
   assert.ok(!JSON.stringify(process.env).includes(RUN_KEY), "the run's key is in no environment of this process");
 });

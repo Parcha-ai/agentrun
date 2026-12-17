@@ -129,3 +129,23 @@ test("the head the jail's lines take is bounded: so many lines, so many bytes, t
   assert.deepEqual(throughHead([wide]), { shown: wide, said: [] });
   assert.deepEqual(throughHead([`${wide}\n`]), { shown: `${wide}\n`, said: [] });
 });
+
+test("a reserved terminal uses its account with the full jail, the network jail and no jail", () => {
+  const account = { helper: "/opt/runas", slot: 7, uid: 1008 };
+  const terminal = { account, session: "term-1" };
+  for (const isolation of [{ tier: "A", uid: 1008 }, { tier: "A+B", uid: 1008 }, { tier: "none", network: { held: true } }, { tier: "none" }]) {
+    const reach = ptyReach({ ...jailed, listens: 2 }, isolation, own);
+    const started = ptyProgramIn(program, isolation, "/opt/jail", reach, terminal);
+    assert.equal(started.file, account.helper);
+    assert.deepEqual(started.args.slice(0, 3), ["run", "7", "--"]);
+    assert.ok(!started.args.join(" ").includes(SECRET_MARK));
+    if (isolation.tier !== "none") {
+      assert.deepEqual(started.args.slice(3, 13), ["/opt/jail", "pane", "--terminal-session", "term-1", "--parent", String(process.pid), "--pane-uid", "1008", "--listen", "2"]);
+    } else if (isolation.network) {
+      assert.deepEqual(started.args.slice(3, 6), ["/opt/jail", "pane", "--network-only"]);
+      assert.ok(!started.args.includes("--terminal-session") && !started.args.includes("--pane-uid"));
+    } else {
+      assert.deepEqual(started.args.slice(3), [program.file, ...program.args]);
+    }
+  }
+});

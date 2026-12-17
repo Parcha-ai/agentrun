@@ -24,6 +24,7 @@
 // `jailed` names, write its home, its working folder and the private folder, and connect to the session's ports alone.
 // Where the host can't give the jail, the CLI runs without it. Either way its environment is the names its setup gives
 // alone: the terminal host adds nothing of the runner's.
+import type { PaneSlot } from "./run-child-host.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
@@ -35,7 +36,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneAccount, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -48,6 +49,7 @@ const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const
 
 /** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
 export type PtyPaneCommon = {
+  readonly paneSlot?: PaneSlot;
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
@@ -153,12 +155,20 @@ export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; 
 
 /** `program` as a terminal runs it under `isolation`: in the jail (its arguments, every environment name kept by name,
  *  the terminal's names among them), or as it is. */
-export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: PtyReach): PtyProgram {
+export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: PtyReach, terminal?: { account: PaneAccount; session: string }): PtyProgram {
   const env = { ...TERMINAL_ENV, ...program.env };
-  if (!inJail(isolation)) return { ...program, env };
-  // With none, in the network-only jail: its ports alone, no file confined, its listening sockets the jail's.
-  const cli = { program: program.file, args: program.args, cwd: program.cwd, env, ...reach };
-  return { file: jail, args: paneJailArgs(cli, process.pid, isolation.tier === "none", isolation.uid), cwd: program.cwd, env };
+  let { file, args } = program;
+  if (inJail(isolation)) {
+    const cli = { program: file, args, cwd: program.cwd, env, ...reach, ...(terminal ? { terminalSession: terminal.session } : {}) };
+    args = paneJailArgs(cli, process.pid, isolation.tier === "none", isolation.uid);
+    file = jail;
+  }
+  // The account also holds on a host with only network isolation or no jail.
+  if (terminal) {
+    const { helper, slot } = terminal.account;
+    return { file: helper, args: ["run", String(slot), "--", file, ...args], cwd: program.cwd, env };
+  }
+  return { file, args, cwd: program.cwd, env };
 }
 
 /** The most of the jail's own lines, and of their bytes, that jailHead takes from the head of a terminal's output. */
@@ -220,19 +230,27 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
   };
+  let hostFailure: unknown;
   let stopped: Promise<void> | undefined;
   const stopOnce = () => (stopped ??= (async () => {
     await stopAll();
+    if (hostFailure) throw hostFailure;
     say?.("stopped");
   })());
   try {
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
-    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
-    // Asked first: a jail that fails its probe fails the pane before anything else starts.
+    if (!opts.paneSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    // On a reserved account, finish writing the configuration as the runner before
+    // handing over the directory. Probe under that account before opening the host.
     const jail = opts.jail ?? PANE_JAIL;
-    const probe = { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
-    const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe);
-    say?.(paneIsolationLine(isolation));
+    const check = async (terminal?: { account: PaneAccount; session: string }) => {
+      const probe = { ...(terminal ? { account: terminal.account, terminalSession: terminal.session } : {}), program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
+      const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe);
+      say?.(paneIsolationLine(isolation));
+      return isolation;
+    };
+    const checked = opts.paneSlot ? undefined : await check();
+    const runUid = opts.paneSlot?.uid ?? checked?.uid;
 
     // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
     // provider lost is let go (only while it is still the current one), so the next tool makes a new one.
@@ -272,17 +290,20 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
         // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
         // Enforced, unless the host's environment asks for log only or off (PEER_CHECK_ENV), as every adapter's proxy.
-        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(isolation.tier !== "none" && isolation.uid !== undefined ? { runUid: isolation.uid } : {}) },
+        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(runUid !== undefined ? { runUid } : {}) },
       },
       key,
     );
     stops.push(() => proxy.close());
 
     const program = await opts.configure({ bridge, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
+    const terminal = opts.paneSlot ? { account: await opts.paneSlot.prepare(), session: randomBytes(16).toString("hex") } : undefined;
+    const isolation = checked ?? await check(terminal);
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
     const jailed = inJail(isolation);
     const host = await startPtyHost({
-      program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
+      program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach, terminal),
+      ...(opts.paneSlot ? { stopProcesses: opts.paneSlot.stopProcesses } : {}),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
       spawned: (pid) => proxy.admitProcess(jailed ? jailedProcessOf(pid) : pid),
       ...(opts.live ? { bind: opts.live.bind } : {}),
@@ -295,7 +316,9 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       // to the run's log, never the screen.
       ...(opts.secrets || jailed ? { mask: () => paneMask(jailed ? jailHead((line) => say?.(redact(line).slice(0, 600))) : undefined, opts.secrets && streamMask(() => opts.secrets!.shown())) } : {}),
     });
-    stops.push(() => host.stop());
+    // Close every other resource even if the account could not be stopped. The
+    // loop must know the files may still be changing when it mirrors them.
+    stops.push(() => host.stop().catch((error) => { hostFailure = error; }));
 
     const handed = await opts.hand.put({ cli: opts.cli, port: host.port, token: host.token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");

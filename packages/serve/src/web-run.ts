@@ -197,7 +197,7 @@ export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> |
   return { guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) };
 }
 
-/** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0; the Web ranks what it scores): on the TypeSafe key the claim handed
+/** Jev for the run's web tools (web's jevWebDecider: jev-1.16.0; the Web ranks what it scores): on the TypeSafe key the claim handed
  *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), else, on the gateway route, through the
  *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf): a decider the Web
  *  asks for at each call, none while the run holds no key of its own, so a run a message hands its first key has its

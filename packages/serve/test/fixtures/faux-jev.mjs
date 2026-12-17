@@ -43,5 +43,5 @@ export default async function fakeJev(url, init = {}) {
   const cost = process.env.AGENTRUN_TEST_FAUX_JEV_COST ? { cost: Number(process.env.AGENTRUN_TEST_FAUX_JEV_COST) } : {};
   // AGENTRUN_TEST_FAUX_JEV_NO_USAGE: the answer counts no tokens, so its cost is unknown even at a published price.
   const usage = process.env.AGENTRUN_TEST_FAUX_JEV_NO_USAGE ? {} : { usage: { input_tokens: 120, output_tokens: 0, ...cost } };
-  return new Response(JSON.stringify({ model: "jev-1.14.0", answers, ...usage }), { status: 200, headers: { "content-type": "application/json", "x-typesafe-request-id": "req-faux-1" } });
+  return new Response(JSON.stringify({ model: "jev-1.16.0", answers, ...usage }), { status: 200, headers: { "content-type": "application/json", "x-typesafe-request-id": "req-faux-1" } });
 }
