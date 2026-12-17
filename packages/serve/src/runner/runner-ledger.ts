@@ -382,7 +382,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       const step = row?.open[id];
       if (step?.admittedUsd === undefined) return undefined;
       const rated = Math.round(providerMicros * (step.rate ?? 1));
-      return Number.isSafeInteger(rated) && rated > 0 ? rated : undefined;
+      // Keep the admitted floor. The rate cannot reconstruct sponsorship,
+      // so this cap bound can exceed the payer's share on an overage.
+      return Number.isSafeInteger(rated) && rated > 0 ? Math.max(rated, step.usd) : undefined;
     },
     async releaseUnusedTool(id) {
       const current = row ?? await load();
