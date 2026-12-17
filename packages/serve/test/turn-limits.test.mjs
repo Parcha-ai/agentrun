@@ -173,12 +173,122 @@ function ledgerFixture(initial, cap, rateOf) {
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
   const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
-  const claim = epoch => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
-    cap, undefined, rateOf, async () => turn);
+  const claim = (epoch, readTurn = async () => turn) => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
+    cap, undefined, rateOf, readTurn);
   return { turn, claim, read: () => row };
 }
 
 const job = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+
+for (const { name, guard, earlier, other, billed, spent, held, room } of [
+  { name: "same id and price", billed: 0.4, spent: 0.4, held: 0, room: 0.6 },
+  { name: "smaller bill", billed: 0.3, spent: 0.3, held: 0.1, room: 0.6 },
+  { name: "larger bill", billed: 0.5, spent: 0.5, held: 0, room: 0.5 },
+  { name: "unrelated id", other: true, billed: 0.4, spent: 0.4, held: 0.4, room: 0.2 },
+  { name: "earlier bill under a run cap", earlier: true, billed: 0.4, spent: 0.4, held: 0, room: 0.6 },
+  { name: "current bill under a guard", guard: true, billed: 0.4, spent: 0.4, held: 0, room: 0.6 },
+  { name: "earlier bill outside the guard", guard: true, earlier: true, billed: 0.4, spent: 0, held: 0.4, room: 0.6 },
+]) {
+  test("open hold overlap across a reclaim and turn boundary: " + name, async () => {
+    const { claim, turn, read } = ledgerFixture(undefined, guard ? undefined : 1);
+    turn.guardUsd = 1;
+    const first = claim(1);
+    let ledgerId;
+    const child = { admit: async request => { ledgerId = request.ledgerId; } };
+    await first.over(child, new Map([["keyed", 400_000]])).admit(job("keyed", 0.2));
+    assert.ok(ledgerId);
+    const billedId = other ? "another" : ledgerId;
+    Object.assign(turn, {
+      turnId: "next", baselineSequence: 1, spentUsd: earlier ? 0 : billed, earlierUsd: earlier ? billed : 0,
+      ledgerCharges: { [billedId]: { turnId: earlier ? "now" : "next", micros: billed * 1e6 } },
+    });
+
+    const next = claim(2);
+    const paid = next.over();
+    await assert.rejects(paid.admit(job("too much", room + 0.01)), error => {
+      assert.equal(error.name, "CapRefusal");
+      assert.equal(error.figures.spentUsd, spent);
+      assert.equal(error.figures.heldUsd, held);
+      return true;
+    });
+    await paid.admit(job("fits", room));
+    assert.equal(read().open.keyed.usd, 400_000);
+    await paid.settle("fits", 0, { givenBack: true });
+    await next.releaseUnusedTool("keyed");
+    const retired = claim(3).over();
+    await retired.admit(job("measured only", 1 - spent));
+    await assert.rejects(retired.admit(job("extra", 0.000001)), { name: "CapRefusal" });
+  });
+}
+
+test("a racing journal bill credits only its own share of a rated hold", async () => {
+  const { claim, turn } = ledgerFixture(undefined, 15);
+  const reading = Promise.withResolvers(), sampled = Promise.withResolvers();
+  let ledgerId;
+  const ledger = claim(1, async () => {
+    if (ledgerId) {
+      reading.resolve();
+      await sampled.promise;
+    }
+    return turn;
+  });
+  const paid = ledger.over({
+    async admit(request) { ledgerId = request.ledgerId; },
+    async settle() {
+      // The journal has the $3 bill and $5 unrelated spend while the $4 hold is still open.
+      turn.spentUsd = 8;
+      turn.ledgerCharges = { [ledgerId]: { turnId: turn.turnId, micros: 3_000_000 } };
+      sampled.resolve();
+    },
+  }, new Map([["first", 4_000_000]]));
+  await paid.admit(job("first", 3));
+  assert.ok(ledgerId);
+  const next = ledger.over();
+  const admission = next.admit(job("too much", 6.5));
+  await reading.promise;
+  const closing = paid.settle("first", 3);
+  await assert.rejects(admission, error => {
+    assert.equal(error.name, "CapRefusal");
+    assert.deepEqual([error.figures.spentUsd, error.figures.heldUsd], [8, 1]);
+    return true;
+  });
+  await closing;
+  await next.admit(job("fits", 6));
+});
+
+test("a prior turn's bill cannot credit a carried hold against new guard spend", async () => {
+  const { claim, turn } = ledgerFixture();
+  let ledgerId;
+  const paid = claim(1).over({ async admit(request) { ledgerId = request.ledgerId; } }, new Map([["pending", 4_000_000]]));
+  await paid.admit(job("pending", 4));
+  assert.ok(ledgerId);
+  Object.assign(turn, {
+    turnId: "next", baselineSequence: 1, earlierUsd: 4, spentUsd: 5,
+    ledgerCharges: { [ledgerId]: { turnId: "now", micros: 4_000_000 } },
+  });
+  const next = claim(2).over();
+  await assert.rejects(next.admit(job("too much", 991.000001)), error => {
+    assert.equal(error.name, "CapRefusal");
+    assert.deepEqual([error.figures.spentUsd, error.figures.heldUsd], [5, 4]);
+    return true;
+  });
+  await next.admit(job("fits", 991));
+});
+
+test("open hold overlap cannot reuse the measured credit for a settlement or offset other holds", async () => {
+  const booked = { turnId: "now", micros: 250_000 };
+  const { claim, turn } = ledgerFixture({
+    epoch: 1, settled: 250_000, turn: { id: "now", settled: 250_000 },
+    charges: { paid: booked }, open: { step: { ledgerId: "keyed", admittedUsd: 0.2, usd: 400_000 } },
+  }, 1);
+  // Only 50,000 measured micros remain after the settlement. Another 100,000 are held elsewhere.
+  Object.assign(turn, { spentUsd: 0.3, heldUsd: 0.1, ledgerCharges: {
+    paid: booked, keyed: { turnId: "now", micros: 400_000 },
+  } });
+  const next = claim(2).over();
+  await assert.rejects(next.admit(job("over", 0.250001)), { name: "CapRefusal" });
+  await next.admit(job("fits", 0.25));
+});
 
 test("a turn reload keeps keyed holds separate from priced and ordinary steps across two reclaims", async () => {
   const { claim, turn, read } = ledgerFixture(undefined, undefined, () => 2);
