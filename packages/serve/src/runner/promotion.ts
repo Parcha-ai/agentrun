@@ -1451,6 +1451,8 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    // The claimed run's egress, which only a server token's start set (run-egress.ts); a person's ask makes a launch with none.
+    ...(launch.egress ? { egress: launch.egress } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };

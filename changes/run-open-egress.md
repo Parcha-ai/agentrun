@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-computer
+kind: feature
+---
+A run's start takes `egress: "open"` from a server token (RunCreate `egress`, `capabilities.features.egress_open`): the run's computer reaches the public internet in place of the server's host list (`AGENTRUN_BOX_ALLOW`), where its provider makes an open network. A provider that makes none keeps the list. Any other credential, a console key or session included, gets 403 `forbidden` with `details.reason: "server_token_only"`. The run's launch and its read keep the field. An audit's shadow and a replay made from the run carry it. A trigger's run gets it only when the launch hook's host sends it on the firing's start. A pane start that asks for open egress does not join a live pane held to the list (409).
+Under open, the egress proxy (computerd's and Docker's) still refuses private and shared ranges, loopback, link-local and cloud metadata, and the machine's own addresses. It now also refuses mail ports 25, 465 and 587 under every network form (class `smtp`). An open computer's proxy allows 100,000 connections over its lifetime, up from 20,000; a list keeps 20,000. Docker's proxy container logs the budget on its `egress cap` line.

@@ -7608,6 +7608,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -9915,6 +9916,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -10580,6 +10582,7 @@ class RunCreate(_RunCreateRequired, total=False):
     revision: str
     limits: RunCreateLimits
     github: Literal["operator"]
+    egress: Literal["open"]
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     raises: Literal["never"]
@@ -11301,6 +11304,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     github_operator: bool
     operator_system: bool
+    egress_open: bool
     media_program: bool
     inline_media_program: bool
     caller_run_id: bool

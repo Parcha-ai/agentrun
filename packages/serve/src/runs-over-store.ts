@@ -1,6 +1,7 @@
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
+import { RUN_EGRESS_OPEN, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -1003,6 +1004,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
+        // Its computer's egress is fixed at its start: a start that asks open joins no pane held to the list, which would
+        // answer it a computer that reaches less than it asked. A start that asks nothing joins the live pane as it is.
+        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN) {
+          throw new ApiError("agent_not_runnable", `The live pane's computer has this server's list, and this start asks for open egress. End it (run ${error.runId}) before starting a pane with egress "open".`);
+        }
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
         const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
@@ -1449,6 +1455,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldNetwork ? { heldNetwork } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
     ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    // Open egress for its computer (RunCreate `egress`, run-egress.ts): only a server token's start carries it here (the
+    // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
+    ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),

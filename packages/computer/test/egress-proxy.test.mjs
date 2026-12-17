@@ -12,7 +12,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
-import { parseAllow, startEgressProxy } from '../dist/docker/egress-proxy.js';
+import { MAX_CONNECTIONS, OPEN_MAX_CONNECTIONS, parseAllow, SMTP_PORTS, startEgressProxy } from '../dist/docker/egress-proxy.js';
 import { addressBytes, checkAddress, EGRESS_RANGES } from '../dist/docker/egress-table.js';
 
 const MAIN = fileURLToPath(new URL('../dist/docker/egress-main.js', import.meta.url));
@@ -288,6 +288,35 @@ test('CONNECT to a private or local target is refused with its class, before any
 	} finally {
 		await t.close();
 	}
+});
+
+test('mail ports (25, 465, 587) are refused before any lookup or dial, open or a list, over CONNECT, plain HTTP and SOCKS5; 443 on the same host still tunnels', async () => {
+	for (const options of [{}, { allow: ['origin.test'] }]) {
+		const t = await proxy({ options });
+		try {
+			for (const port of SMTP_PORTS) {
+				const answer = head((await talk(t.path, CONNECT(`origin.test:${port}`), ended)).got);
+				assert.equal(answer.status, 403, answer.line);
+				if (!options.allow) assert.match(answer.text, /x-egress-refused: smtp\r\n/, `${port}`);
+			}
+			if (!options.allow) {
+				const plain = head((await talk(t.path, 'GET http://origin.test:25/ HTTP/1.1\r\nHost: origin.test:25\r\n\r\n', ended)).got);
+				assert.equal(plain.status, 403, plain.line);
+				assert.match(plain.text, /x-egress-refused: smtp\r\n/);
+				assert.equal((await socks(t.path, 1, 3, 'origin.test', 465)).reply, 2, 'SOCKS5 to 465');
+				assert.deepEqual(t.lookups, [], 'a mail port is refused before its lookup');
+				assert.ok(t.lines.some((line) => line === 'egress connect host="origin.test" port=25 ip=- class=smtp'), t.lines.join('\n'));
+				const ok = await talk(t.path, CONNECT('origin.test:443'), ended);
+				assert.equal(head(ok.got).status, 200);
+				ok.socket.destroy();
+			}
+			assert.ok(t.dials.every((dial) => dial.endsWith(':443')), `only 443 was dialled: ${t.dials}`);
+		} finally {
+			await t.close();
+		}
+	}
+	assert.deepEqual([...SMTP_PORTS], [25, 465, 587]);
+	assert.ok(OPEN_MAX_CONNECTIONS > MAX_CONNECTIONS, 'an open box has the larger budget');
 });
 
 test('a name is resolved once and the checked address is the one dialled', async () => {
@@ -934,11 +963,13 @@ test("the proxy container's entry with --open public says it is ready open, take
 	const run = entry(['--socket', path, '--deadline', deadline, '--open', 'public', '--local', PUBLIC], (out) => out.includes('egress ready'));
 	try {
 		await run.seen;
-		assert.match(run.out(), /^egress ready open$/m);
+		assert.match(run.out(), /^egress cap tunnels=64 connections=100000\negress ready open$/m, 'open has the larger budget');
 		const self = head((await talk(path, CONNECT(`${PUBLIC}:443`), ended)).got);
 		assert.equal(self.line, 'HTTP/1.1 403 Egress refused: this-host', '--local is refused as the host\'s own');
 		const meta = head((await talk(path, CONNECT(`${METADATA}:80`), ended)).got);
 		assert.match(meta.line, /^HTTP\/1\.1 403 Egress refused: /, 'metadata is refused under open');
+		const mail = head((await talk(path, CONNECT('smtp.example.com:587'), ended)).got);
+		assert.equal(mail.line, 'HTTP/1.1 403 smtp.example.com:587 is mail (SMTP), which this box\'s network does not carry', 'mail is refused under open');
 		assert.doesNotMatch(run.out(), /not-listed/, 'open has no list to be off');
 		run.child.kill('SIGTERM');
 		assert.deepEqual(await run.exited, { code: 0, signal: null });
@@ -955,7 +986,7 @@ test("the proxy container's entry holds connections open at once to the operator
 		const run = entry(['--socket', path, '--deadline', deadline, '--allow', 'pypi.org', ...cap], (out) => out.includes('egress ready'));
 		try {
 			await run.seen;
-			assert.match(run.out(), new RegExp(`^egress cap tunnels=${held}\negress ready allow=pypi\\.org$`, 'm'), run.out());
+			assert.match(run.out(), new RegExp(`^egress cap tunnels=${held} connections=20000\negress ready allow=pypi\\.org$`, 'm'), run.out());
 			run.child.kill('SIGTERM');
 			assert.deepEqual(await run.exited, { code: 0, signal: null });
 		} finally {

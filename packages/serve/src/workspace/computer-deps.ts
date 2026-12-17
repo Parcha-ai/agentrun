@@ -40,6 +40,7 @@ import { computerProviderFactories, computerProviderMakers, type ProviderLoad, p
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork } from "../computer-network.js";
+import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -261,6 +262,10 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
  *  default list, which is a sandbox's package-install list and no browsing policy. A desktop, whose browser is one, is
  *  "open" under the default list too, where its provider makes "open" (Docker's, Agent37's, E2B's, Modal's, Daytona's). */
 function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun, current: () => readonly string[] | "none", currentSet: () => boolean): ComputerSpec["network"] {
+  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open where its provider makes
+  // an open network, whatever this server's list says; a provider that makes none keeps the list as below, which
+  // reaches less, never more. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
+  if (run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
@@ -361,7 +366,9 @@ export const claimComputer = async (
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
+  const egress = body?.egress ? { egress: body.egress } : {};
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer

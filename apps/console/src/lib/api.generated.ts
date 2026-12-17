@@ -742,6 +742,7 @@ export interface components {
     tool_quota_check?: boolean;
     github_operator?: boolean;
     operator_system?: boolean;
+    egress_open?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
     caller_run_id?: boolean;
@@ -1168,6 +1169,7 @@ export interface components {
       permission: "deny";
     }>;
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
@@ -1453,6 +1455,7 @@ export interface components {
       rates?: Record<string, number>;
     };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1538,6 +1541,7 @@ export interface components {
       rates?: Record<string, number>;
     };
     github?: "operator";
+    egress?: "open";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
