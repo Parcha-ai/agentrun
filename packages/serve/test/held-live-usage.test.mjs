@@ -127,14 +127,63 @@ test("a held binding survives capacity fallback and replay, with only nonpartici
   assert.equal(kept.lines[0].unheld_quantity, "12");
 });
 
+function assertInProgress(answer) {
+  assert.equal(answer.status, 409);
+  const error = answer.body.error;
+  assert.equal(error.code, "idempotency_in_progress");
+  assert.equal(error.retryable, true);
+  assert.ok(Number.isFinite(error.retry_after_ms) && error.retry_after_ms > 0);
+}
+
+for (const held of [true, false]) {
+  test("held retry after the first create " + (held ? "starts" : "finishes"), { timeout: 120_000 }, async t => {
+    liveUsageReady(t);
+    enable(t);
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const { api, store } = await serve(t, { runner: false, mcpRouteTable: tableNow(),
+      async keyAtWorkAt(step) {
+        if (held && step === "work") {
+          entered.resolve();
+          await resume.promise;
+        }
+      },
+    });
+    const start = () => api("POST", path, { ...request, wait: false }, key);
+    const first = start();
+    if (held) {
+      try {
+        await Promise.race([entered.promise, first.then(() => assert.fail("create finished before the key was held"))]);
+        assertInProgress(await start());
+      } finally {
+        resume.resolve();
+      }
+    }
+    const created = await answered(first, 202);
+    const replay = await answered(start(), 202);
+    assert.equal(created.headers.get("idempotent-replayed"), null);
+    assert.equal(replay.headers.get("idempotent-replayed"), "true");
+    assert.equal(replay.body.id, created.body.id);
+    assert.equal((await store.runs.list({})).length, 1);
+  });
+}
+
 test("a queued held computer has a turn before any claim, including across simultaneous retries", async t => {
   liveUsageReady(t);
   enable(t);
   const { api, store } = await serve(t, { runner: false, mcpRouteTable: tableNow() });
   const caps = await answered(api("GET", "/capabilities"), 200);
   assert.equal(caps.body.features.live_usage_v1, true);
-  const start = () => answered(api("POST", path, { ...request, wait: false }, key), 202);
-  const [one, two] = await Promise.all([start(), start()]);
+  const start = () => api("POST", path, { ...request, wait: false }, key);
+  const pair = await Promise.all([start(), start()]);
+  const busy = pair.findIndex(answer => answer.status === 409);
+  if (busy !== -1) {
+    assertInProgress(pair[busy]);
+    assert.equal(pair[1 - busy].status, 202);
+    pair[busy] = await start();
+    assert.equal(pair[busy].headers.get("idempotent-replayed"), "true");
+  }
+  const [one, two] = await Promise.all(pair.map(answer => answered(answer, 202)));
+  assert.deepEqual(pair.map(answer => answer.headers.get("idempotent-replayed")).sort(), [null, "true"]);
   const id = one.body.id;
   assert.equal(two.body.id, id);
   assert.equal((await store.runs.list({})).length, 1);
