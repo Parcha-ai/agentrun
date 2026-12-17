@@ -99,7 +99,7 @@ test("the GPU model selects the daemon architecture and the vendor gives a whole
 	assert.equal(choice.arch, "arm64");
 	assert.equal(capacity(f.types, gpu).arch, "amd64");
 	const entry = PROVIDERS.find((one) => one.id === "lambda");
-	assert.equal(entry.startMs, 900000);
+	assert.equal(entry.startMs, 1_800_000);
 	const route = (gpu) => routeComputer({ kind: "sandbox", prefer: "cheap", gpu }, { providers: [entry], ready: () => undefined }, [], { maxAgeDays: 7 });
 	const [pick] = route(gh).picks;
 	assert.equal(pick.billing, "per hour, from launch");
@@ -440,5 +440,31 @@ for (const mode of ["timeout", "denied", "signal"]) test("SSH stops a privileged
 		for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 	} else {
 		assert.match(answer.error.message, /process may still be running/);
+	}
+});
+
+test("a 25-minute boot still has time to come up in Lambda's start window", async () => {
+	const f = fakeLambda();
+	f.status = "booting";
+	f.options.sleep = async (ms) => {
+		f.now += ms;
+		if (f.instances[0] && f.now - f.launches[0].at >= 25 * 60_000) f.instances[0].status = "active";
+	};
+	const phases = [];
+	const { machine } = await (await create(f.options)).host.create(req, { timeoutMs: 2_000_000, onProgress: (words) => phases.push(words) });
+	assert.deepEqual(phases, ["Lambda is still booting", "Setting up the active Lambda instance"]);
+	assert.equal(machine.state, "running");
+	assert.deepEqual(f.killed, []);
+});
+
+test("Lambda reports a boot still in progress at 30 minutes or at an earlier caller or lifetime bound", async () => {
+	for (const [timeoutMs, lifetimeMs, limit] of [[2_000_000, req.lifetimeMs, 1_800_000], [30_000, req.lifetimeMs, 30_000], [60_000, 12_000, 12_000]]) {
+		const f = fakeLambda();
+		f.status = "booting";
+		const start = f.now;
+		const host = (await create(f.options)).host;
+		await assert.rejects(host.create({ ...req, lifetimeMs }, { timeoutMs }), { code: "timeout", message: /still booting.*deadline/ });
+		assert.equal(f.reads.findLast((r) => r.path === "/instances/1").at - start, limit);
+		assert.deepEqual(f.killed, ["1"]);
 	}
 });

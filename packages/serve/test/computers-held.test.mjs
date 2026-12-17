@@ -1761,7 +1761,7 @@ test("a slow GPU provider shows its hourly basis and gets its declared boot wind
   assert.equal(pick.usd_per_hour, 2.59);
   const body = { kind: "sandbox", provider: "lambda", wait: false, needs: { gpu: { type: "GH200", count: 1 } } };
   const { id } = (await routes.route("startHeldComputer", { body }, {})).body;
-  routes.runs.get(id).created -= 14 * 60_000;
+  routes.runs.get(id).created -= 29 * 60_000;
   assert.equal((await routes.route("getHeldComputer", { id }, {})).body.state, "starting");
   routes.runs.get(id).created -= 2 * 60_000;
   await assert.rejects(routes.route("getHeldComputer", { id }, {}), { code: "computer_unavailable" });

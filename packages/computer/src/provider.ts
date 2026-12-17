@@ -535,6 +535,8 @@ export interface CreateContext extends CallContext {
 	choice?: CapacityChoice;
 	requestId: string;
 	mark?: CreateMark;
+	/** A change in the vendor's boot phase, for the run timeline. */
+	onProgress?: (words: string) => void;
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;

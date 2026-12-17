@@ -323,9 +323,19 @@ class LambdaHost implements MachineHost {
 		});
 		const id = answer.data.instance_ids[0];
 		if (!id) throw new HostError("vendor", "Lambda launch returned no instance id");
+		const phases = { booting: "Lambda is still booting", active: "Setting up the active Lambda instance", waiting: "Waiting for Lambda to become active" };
+		let phase: keyof typeof phases | undefined;
 		try {
 			for (;;) {
-				const machine = await this.get(id, left());
+				const read = await this.#read(id, left());
+				const machine = read?.machine;
+				// Publish only known phases, once per transition. The held start can time out
+				// and let go before this call finishes terminating the instance.
+				const next = read?.status === "booting" ? "booting" : machine?.state === "running" ? "active" : "waiting";
+				if (phase !== next) {
+					phase = next;
+					try { ctx.onProgress?.(phases[phase]); } catch { /* Reporting cannot change the launch. */ }
+				}
 				const remaining = left();
 				if (machine?.state === "running") return { id, machine };
 				if (machine?.state === "stopped") throw new HostError("vendor", "Lambda instance stopped during boot");
@@ -333,7 +343,10 @@ class LambdaHost implements MachineHost {
 			}
 		} catch (error) {
 			// The caller's deadline has passed. Give the ownership check and termination their own bound.
+			const expired = this.#now() >= end || (error instanceof HostError && error.code === "timeout");
 			await this.delete(id, { timeoutMs: 30000 });
+			if (expired && !ctx.signal?.aborted && phase === "booting")
+				throw new HostError("timeout", "Lambda was still booting at the start deadline");
 			throw error;
 		}
 	}
@@ -370,10 +383,15 @@ class LambdaHost implements MachineHost {
 	}
 
 	async get(id: string, ctx: HostCall) {
+		return (await this.#read(id, ctx))?.machine;
+	}
+
+	async #read(id: string, ctx: HostCall) {
 		if (!/^[a-zA-Z0-9_-]+$/.test(id)) return;
 		try {
 			const { data } = await this.#api<Instance>("/instances/" + id, ctx);
-			if (data.id === id) return this.#owned(data);
+			const machine = data.id === id && this.#owned(data);
+			if (machine) return { machine, status: data.status };
 		} catch (error) {
 			if (!(error instanceof HostError && error.code === "not_found")) throw error;
 			this.#forget(id);

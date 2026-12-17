@@ -283,6 +283,8 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only used by create(): report a change in boot phase. */
+	onProgress?: (words: string) => void;
 	/** Only used by list(): the create knows which version of the name it wrote. */
 	exactName?: true;
 	/** Only used by list(): filter by vendor name before opening a guest. */

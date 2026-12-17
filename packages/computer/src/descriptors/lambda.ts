@@ -39,7 +39,7 @@ export const LAMBDA = defineProvider({
 	sized: true,
 	gpuShapes: LAMBDA_SHAPES,
 	billing: "per hour, from launch",
-	startMs: 900_000,
+	startMs: 1_800_000,
 	mounts: [],
 	network: ["none", "open", "allow"],
 	capabilities: [{ ...SANDBOX, isolation: "vm", gpu: { types: [...new Set(LAMBDA_SHAPES.map((s) => s.type))], max: 8 } }],

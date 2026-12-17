@@ -2530,8 +2530,8 @@ A check neither starts nor reserves a machine.
 
 Use a sandbox with provider `lambda` and an explicit GPU request, for example
 `{"kind":"sandbox","provider":"lambda","needs":{"gpu":{"type":"H100","count":1}},"wait":false}`.
-Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 15 minutes
-to boot, within the run's own limit. Read the returned computer id while it is starting.
+Set `LAMBDA_API_KEY` for the provider and install the optional `ssh2` package. Allow up to 30 minutes
+for startup, within the run's own limit. Read the returned computer id while it is starting.
 The provider uses the default Lambda Stack image. Files use the normal computer file operations.
 
 [Lambda Cloud API v1, OpenAPI 1.10.0](https://docs.lambda.com/api/cloud) documents bearer authentication,
