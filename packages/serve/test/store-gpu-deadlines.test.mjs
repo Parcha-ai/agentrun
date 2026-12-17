@@ -915,6 +915,52 @@ for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"],
   });
 }
 
+for (const [confirmed, type] of [[false, "H100-other"], [true, "H100-other"], [true, "H100-PCIe"]]) {
+  test(`late Lambda interval for ${type} ${confirmed ? "after" : "before"} confirmation keeps its admission evidence`, async t => {
+    const { sampleTime } = await import("../dist/usage-sampler.js");
+    const { liveUsageOverStore } = await import("../dist/run-usage.js");
+    const { computePriceEnvOf } = await import("../dist/compute-cost.js");
+    const { store, claim, clock, timer, host, watch, commands } = await setup(t, { count: 0 });
+    host.readRoom = async request => lambdaQuote(request);
+    await watch();
+    const providerId = "late-private";
+    const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: providerId } }) }, store, claim, "lambda");
+    assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" })).ok);
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0);
+    await timer.advance(50000);
+    const stopped = clock.now;
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0, stopped);
+    await store.release(claim);
+    let calls = 0;
+    const release = () => releasePending(store, async ({ resource }) => {
+      calls++;
+      return { resource, billingStoppedAt: stopped };
+    }, timer);
+    if (confirmed) await release();
+    clock.now += 500;
+    const warning = t.mock.method(console, "warn", () => {});
+    await store.computerIntervals.opened({ provider: "lambda", providerId, runId, startedAt: clock.now,
+      kind: "sandbox", gpuType: type, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
+    await release();
+    assert.deepEqual(await commands(), ["resource_release"]);
+    assert.equal(calls, 1);
+    const unexpected = type === "H100-other";
+    const resource = (await store.commands(runId, 0))[0].body.resources[0];
+    assert.equal(resource.closedAt, stopped);
+    const env = { [computePriceEnvOf("gpu", "lambda", type)]: "0.002",
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_LAMBDA: "0", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_LAMBDA: "0" };
+    await sampleTime(store, runId, () => clock.now, env);
+    const line = (await liveUsageOverStore(store, runId, clock.now, true)).lines.find(l => l.resource === "gpu");
+    assert.equal(line.provider_micros, 100000);
+    for (const record of [line, resource]) {
+      assert.equal(record.admitted_hold_micros, unexpected ? 300087 : undefined);
+      assert.equal(record.unexpected_variant, unexpected || undefined);
+    }
+    assert.equal(/unexpected GPU variant/i.test(warning.mock.calls.flatMap(c => c.arguments).join(" ")), unexpected);
+    assert.ok(!JSON.stringify(line).includes(providerId));
+  });
+}
+
 test("a second alias shares the earlier deadline when computing its own hold", async t => {
   const { store, claim, host, clock, watch, observe } = await setup(t, { count: 0 });
   host.readRoom = async request => ({ ...lambdaQuote(request),

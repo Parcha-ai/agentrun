@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
 import { storeNow } from "./fence.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
-import { unrecordedGpu } from "./gpu-deadlines.js";
+import { unrecordedGpu, warnUnexpectedGpu } from "./gpu-deadlines.js";
 import { commitReceipt, reserveReceipt, turnScope, type MutationKey, type MutationResult } from "./mutation-receipt.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
@@ -15,6 +15,7 @@ import { advanceUsageControl, readUsageCut, readUsageHead, releaseIdentity, type
 
 export type Resource = {
   provider: string; kind: string; id: string; startedAt: number;
+  pendingAlias?: { variants: string[]; count: number; hold: number };
   closedAt?: number; elapsedMs?: number; unexpected_variant?: true; admitted_hold_micros?: number;
 };
 type Start = { startedAt: number; processId: string; tick: number };
@@ -115,13 +116,26 @@ export const sameResource = (a: Resource, b: Resource) => a.provider === b.provi
 
 /** Under the run lock, recover the original start and any proof that
  * arrived before the delayed interval write, including finished commands. */
-export async function priorGpuRelease(tx: Tx, runId: string, provider: string, id: string) {
-  const releases = await tx.all<{ body: string }>(
-    "SELECT body FROM commands WHERE run_id = ? AND kind IN ('resource_release','balance_pause') ORDER BY id DESC", runId);
+export async function priorGpuRelease(tx: Tx, interval: {
+  runId: string; provider: string; providerId: string; gpuType: string | null; gpuCount: number | null;
+}) {
+  const releases = await tx.all<Row>(
+    "SELECT id, body FROM commands WHERE run_id = ? AND kind IN ('resource_release','balance_pause') ORDER BY id DESC", interval.runId);
   for (const row of releases) {
     const record: ReleaseRecord = JSON.parse(row.body);
-    const match = record.resources?.find(r => gpu(r.kind) && r.provider === provider && r.id === id);
-    if (match) return match;
+    const match = record.resources?.find(r => gpu(r.kind) && r.provider === interval.provider && r.id === interval.providerId);
+    if (!match) continue;
+    const alias = match.pendingAlias;
+    if (alias) {
+      if (interval.gpuCount !== alias.count || !alias.variants.includes(interval.gpuType?.trim().toLowerCase() ?? "")) {
+        match.unexpected_variant = true;
+        match.admitted_hold_micros = alias.hold;
+        warnUnexpectedGpu();
+      }
+      delete match.pendingAlias;
+      await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), row.id);
+    }
+    return match;
   }
 }
 

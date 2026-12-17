@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { gpuDecision, h100Variants, lambdaH100, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
+import { gpuDecision, gpuVariants, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
 import type { releaseStart } from "../balance-release.js";
 import { canonical } from "./agent-body.js";
 import { storeNow, type StoreNow } from "./fence.js";
@@ -20,7 +20,11 @@ const unpriced = (r: Resource) => !r.gpuType?.trim() || !Number.isSafeInteger(r.
 function matchesModel(resource: Resource, requested: string) {
   const model = resource.gpuType?.trim().toLowerCase();
   const wanted = requested.trim().toLowerCase();
-  return model === wanted || (lambdaH100(resource.provider, wanted) && h100Variants.includes(model ?? ""));
+  return model === wanted || gpuVariants(resource.provider, wanted)?.includes(model ?? "");
+}
+
+export function warnUnexpectedGpu() {
+  console.warn("Unexpected GPU variant. Release requested. The provider minimum may exceed the admission hold.");
 }
 
 function devices(r: Resource, state: "starting" | "open"): GpuRoomRequest["resources"] {
@@ -51,7 +55,11 @@ export async function unrecordedGpu(tx: Tx, runId: string) {
   // Even a closed interval takes precedence. Never reopen a proven end.
   if (await tx.get("SELECT 1 FROM computer_intervals WHERE provider = ? AND provider_id = ? AND run_id = ?",
     created.provider, created.providerId, runId)) return;
+  // A release retires the candidate. Preserve its admission evidence on
+  // the fallback until the provider's actual model and count arrive.
+  const variants = gpuVariants(created.provider, created.type);
   return { provider: created.provider, id: created.providerId, kind: created.type,
+    ...(variants && { pendingAlias: { variants, count: created.count, hold: created.holdMicros ?? 0 } }),
     startedAt: created.startedAt ?? Number(row.updated_at) };
 }
 
@@ -108,7 +116,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
     added.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
       r.gpuCount === starting.count && matchesModel(r, starting.type));
   const delivered = starting?.providerId && added.find(r => r.provider === starting.provider && r.providerId === starting.providerId);
-  const unexpected = delivered && lambdaH100(starting!.provider, starting!.type) &&
+  const unexpected = delivered && gpuVariants(starting!.provider, starting!.type) &&
     (!matchesModel(delivered, starting!.type) || delivered.gpuCount !== starting!.count)
     ? { provider: delivered.provider, id: delivered.providerId, hold: starting!.holdMicros ?? 0 } : undefined;
   if (!unexpected && expected && (!sameOwner || (added.length && !arrived))) return {};
@@ -118,7 +126,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const release = async (deadline: Saved, onlyNew = false): Promise<Result> => {
     const { enqueueRelease } = await import("./balance-control.js");
     if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew, unexpected)) return {};
-    if (unexpected) console.warn("Unexpected GPU variant. Releasing immediately. The provider minimum may exceed the admission hold.");
+    if (unexpected) warnUnexpectedGpu();
     // If a create was interrupted before an interval opened, keep its class for
     // the next admission check. Never send the request ID to the provider.
     const targets = deadline.candidate ? [...deadline.resources, requested(deadline.candidate)] : deadline.resources;
@@ -152,7 +160,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   // A known substitution keeps the ceiling that funded the generic
   // request, including after a restart. Its measured cost uses the actual model.
   const substitutions = resources.filter(r => saved?.substitutions?.includes(canonical(r)) ||
-    (arrived && r === delivered && lambdaH100(r.provider, starting!.type))).map(r => canonical(r));
+    (arrived && r === delivered && gpuVariants(r.provider, starting!.type))).map(r => canonical(r));
   if ((resources.length || pending) && (!sameOwner || !sameSet)) {
     const shared = resources.some(r => known.has(canonical(r)));
     // Retain the authorized instant for the same hardware across a handoff.
