@@ -3,9 +3,8 @@
 // Browserbase refuses a test key, 401. Installed once at the file's top, before its servers start, this answers those
 // two requests here with that same 401, so the file runs as it did, off the network. Any other request to
 // browserbase.com is refused and noted in `refused`, for the file's last test to read; the ones answered here are
-// counted in `answered`.
-import { after } from "node:test";
-
+// counted in `answered`. It is never restored: each test file runs in its own process, so interception lasts until that
+// process exits, and a request made late (after the last test, during teardown) still goes through it.
 const onBrowserbase = (url) => url.hostname === "browserbase.com" || url.hostname.endsWith(".browserbase.com");
 const ANSWERED = new Set(["GET api.browserbase.com/v1/sessions", "POST api.browserbase.com/v1/contexts"]);
 
@@ -23,6 +22,5 @@ export function offlineBrowserbase() {
     seen.refused.push(`${method} ${url.hostname}${url.pathname}`);
     return Promise.reject(new Error("this test reaches nothing on browserbase.com"));
   };
-  after(() => { globalThis.fetch = fetchAsGiven; });
   return seen;
 }
