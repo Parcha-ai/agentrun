@@ -393,11 +393,16 @@ test("a create refused for its spec is never tried again, says what to change an
 /** A run's ledger with room under its cap for one held stretch at a time: a hold admitted while another is held is
  *  refused at the cap (`room` 0: every hold is). A hold given back leaves the ledger `settleMs` after it is asked (never,
  *  with `settleMs` Infinity). A stretch owed (a made computer's first) is never refused. */
-function oneStretchLedger({ room = 1, settleMs = 60 } = {}) {
+function oneStretchLedger({ room = 1, settleMs = 60, laterAdmitMs = 0 } = {}) {
   const held = new Set();
   const record = { admitted: [], refused: [], givenBack: [] };
   const paid = {
     admit: async (request) => {
+      // A hold after the first is admitted laterAdmitMs late (Infinity: it never answers).
+      if (request.hold && !request.owed && record.admitted.length + record.refused.length > 0 && laterAdmitMs > 0) {
+        if (laterAdmitMs === Number.POSITIVE_INFINITY) return new Promise(() => {});
+        await new Promise((resolve) => setTimeout(resolve, laterAdmitMs));
+      }
       if (request.hold && !request.owed && held.size >= room) {
         record.refused.push(request.id);
         throw Object.assign(new Error("This run reached its spend cap of $0.05."), { code: "spend_cap_reached", forGood: true });
@@ -480,4 +485,38 @@ test("a stop while a failed try's hold is given back ends the wait at once: no o
   assert.deepEqual(record.requests, [REQUEST]);
   assert.equal(ledger.admitted.includes("compute:e2b#hold-2"), false, "no other stretch held");
   assert.equal(thrown.message.includes(NO_HOLD_BACK), false, thrown.message);
+});
+
+test("a retry's hold the ledger admits too late for a try to begin with leastMs left starts no other computer, the late hold is given back, and the start ends in words", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: 1, laterAdmitMs: 300 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create past the room a try begins with");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.ok(thrown.message.includes("was not held in time within the start's budget, so no other computer was started"), thrown.message);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.ok(ledger.givenBack.includes("compute:e2b#hold-2"), "the hold admitted after the start ended is given back");
+});
+
+test("a stop while a retry's hold is admitted ends the start at once: no other create, the failed try's refusal", async () => {
+  const { compute } = oneStretchLedger({ settleMs: 1, laterAdmitMs: Number.POSITIVE_INFINITY });
+  const stop = new AbortController();
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, signal: stop.signal });
+  setTimeout(() => stop.abort(new Error("the run was stopped")), 100);
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.ok(Date.now() - startedAt < 5_000, "ended by the stop, never by the 60 s budget");
+  assert.deepEqual(record.requests, [REQUEST]);
+  assert.equal(/not (given back|held) in time/.test(thrown.message), false, thrown.message);
+});
+
+test("a retry's computer.meter step is the hold alone, not the failed create, its cleanup or its pause before it", async () => {
+  const { answer, made, lines } = await claim({ creates: [GONE_404], slowCreates: [300] }, { ...PRICED, compute: oneStretchLedger({ settleMs: 1 }).compute });
+  await made;
+  const meters = lines.filter((line) => / step=computer\.meter /.test(line)).map((line) => Number(/ ms=(\d+)/.exec(line)[1]));
+  assert.equal(meters.length, 2, lines.join("\n"));
+  assert.ok(meters[1] < 200, `the retry's meter step took ${meters[1]} ms`);
+  await answer.release();
 });

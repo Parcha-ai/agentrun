@@ -1051,9 +1051,11 @@ async function providerLaunch(
   let healed = false;
   // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
   let machineRetried = false;
-  // The first stretch a failed try held on the run's ledger, being given back, and that try's failure: the next try's
-  // hold waits for it, so a run with room for one stretch has that room again for the next try.
-  let givingBack: { readonly back: Promise<void>; readonly after: ComputerError } | undefined;
+  // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a run
+  // with room for one stretch has that room again for the next try.
+  let givingBack: Promise<void> | undefined;
+  // The last try's failure: what a start stopped before its next try ends with, as a stop during a pause does.
+  let lastFailure: ComputerError | undefined;
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
   // computer.vendor.<step>, under the provider's registry id.
@@ -1066,6 +1068,22 @@ async function providerLaunch(
   let began = Date.now();
   const aborted = (): boolean => signal?.aborted === true;
   const budgetLeft = (): number => began + retry.totalMs - Date.now();
+  // Whether `work` settles (answered or refused) within `ms` and while the claim holds: false at once when either ends
+  // first; the work itself goes on.
+  const settlesInTime = (work: Promise<unknown>, ms: number): Promise<boolean> =>
+    aborted() || ms < 0
+      ? Promise.resolve(false)
+      : new Promise<boolean>((resolve) => {
+          const done = (answer: boolean): void => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", stopped);
+            resolve(answer);
+          };
+          const stopped = (): void => done(false);
+          const timer = setTimeout(() => done(false), ms);
+          signal?.addEventListener("abort", stopped, { once: true });
+          void work.then(() => done(true), () => done(true));
+        });
   // What a failed create left under the claim's labels, deleted: "nothing" only once the provider's listing answers and
   // every eligible computer it lists is deleted. A listing failure gives "kept", since a computer it could not list may
   // still be up. A delete that fails (a vendor busy with the sandbox's own state change answers 409 until it ends) is
@@ -1118,31 +1136,33 @@ async function providerLaunch(
       return !aborted() && inBounds(0);
     };
     // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
-    // Held only once the failed try's hold is given back, waited on while a try could still begin with leastMs of the
-    // budget left, and only while the claim holds: the give-back goes on either way. A stop ends the start as a stop
-    // during a pause does, with the failed try's refusal; a give-back not back in time, or one that leaves less than
-    // leastMs, ends it in serve's words, with no other try.
-    if (givingBack !== undefined) {
-      const { back, after } = givingBack;
-      givingBack = undefined;
+    // A later try's hold waits for the failed try's to be given back, so a run with room for one stretch has it again;
+    // that wait and the hold itself last only while a try could still begin with leastMs of the budget left (roomMs, read
+    // again once both are done) and while the claim holds. A give-back or a hold that answers later goes on unwaited (a
+    // hold then given back as it lands). A stop ends the start with the last try's refusal, as a stop during a pause
+    // does; too little time left ends it in serve's words. Either way no other computer is started.
+    at = stepNow();
+    let ahead: Awaited<ReturnType<ComputeMeter["before"]>>;
+    if (times === 0) ahead = await interval.meter?.before(entry, figuresOf(creating));
+    else {
       const roomMs = (): number => budgetLeft() - Math.max(1, retry.leastMs);
-      const inTime = aborted()
-        ? false
-        : await new Promise<boolean>((resolve) => {
-            const done = (answer: boolean): void => {
-              clearTimeout(timer);
-              signal?.removeEventListener("abort", stopped);
-              resolve(answer);
-            };
-            const stopped = (): void => done(false);
-            const timer = setTimeout(() => done(false), Math.max(0, roomMs()));
-            signal?.addEventListener("abort", stopped, { once: true });
-            void back.then(() => done(true), () => done(true));
-          });
-      if (aborted()) throw createRefusal(after, claim.runId, entry, log);
-      if (!inTime || roomMs() < 0) throw ownWords("the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started");
+      const endTry = (words: string): never => {
+        throw aborted() ? createRefusal(lastFailure ?? { code: "aborted", message: "the run was stopped before its computer started" }, claim.runId, entry, log) : ownWords(words);
+      };
+      const back = givingBack;
+      givingBack = undefined;
+      if (back !== undefined && !(await settlesInTime(back, roomMs()))) endTry("the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started");
+      const holding = interval.meter?.before(entry, figuresOf(creating));
+      if (holding !== undefined && !(await settlesInTime(holding, roomMs()))) {
+        void holding.then((hold) => hold?.drop(), () => undefined);
+        endTry("the run's spend for another try of its computer was not held in time within the start's budget, so no other computer was started");
+      }
+      ahead = await holding;
+      if (aborted() || roomMs() < 0) {
+        void ahead?.drop();
+        endTry("too little of the start's budget was left for another try of its computer once its spend was held, so no other computer was started");
+      }
     }
-    const ahead = await interval.meter?.before(entry, figuresOf(creating));
     mark("computer.meter", at);
     // The claim is the request: a retry of this launch under the same epoch gets the computer it made, never a second. A
     // try after one whose provider was not reached is a request of its own (retryRequestId).
@@ -1156,7 +1176,8 @@ async function providerLaunch(
       const back = ahead?.drop();
       // Cut by the budget, not the claim: a provider not reached in time.
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
-      if (back !== undefined) givingBack = { back, after: error };
+      givingBack = back;
+      lastFailure = error;
       if (await again(error, cleared)) continue;
       // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.
@@ -1206,6 +1227,7 @@ async function providerLaunch(
       if (released) await interval.meter?.stop(entry, ref.id);
       // A tripwire that failed is its refusal, never a provider not reached: no try again.
       if (refused) throw refused;
+      lastFailure = connected.error;
       if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
       throw failed(connected.error);
     }
