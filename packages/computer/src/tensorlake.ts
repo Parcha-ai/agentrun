@@ -383,6 +383,8 @@ class TensorlakeHost implements MachineHost {
 	readonly #pollMs: number;
 	readonly #ssh: SshExec;
 	readonly #labels: Kept["labels"];
+	/** A listing's verified run scope for the following get. Never substitutes for a complete labels file. */
+	readonly #verifiedRuns = new Map<string, Record<string, string>>();
 	readonly #ending: Kept["ending"];
 	/** Each running sandbox's proxy, once a read answered its sandbox_url. */
 	readonly #proxies = new Map<string, Proxy>();
@@ -518,7 +520,7 @@ class TensorlakeHost implements MachineHost {
 	 * A sandbox's labels: the ones this process knows, else its name's (nameLabels), else its labels file's, read once and
 	 * kept. `need`: a listing's labels; when the name's hold every one asked, no file is read. A sandbox not named as a
 	 * computer carries none; one deleted from this process its name's (its run as RUN_HASH_LABEL, the name's hash, unless
-	 * `need` names the run, so the janitor can still tell whose it is). A file whose run, epoch or deadline is not the
+	 * a listing verified the run, so the janitor can still tell whose it is). A file whose run, epoch or deadline is not the
 	 * name's (misnamed) is not read: the guest's root rewrote it. The read is held to `end` (epoch ms, the call's own
 	 * bound). One not running (no read wakes it), one with no file yet, or a read that fails, disagrees with the name, or
 	 * has no answer by then gives the name's, kept for nothing, so the next read tries again, with `unread`, why: get
@@ -530,10 +532,14 @@ class TensorlakeHost implements MachineHost {
 		if (parts === undefined) return { labels: {} };
 		const known = this.#labels.get(found.id);
 		if (known !== undefined) return { labels: known };
-		// The name's run is a hash: with no `need` that names the run, the hash is all there is to tell whose run it is.
-		const named = nameLabels(parts, need);
+		// Recheck the run hash against the current name even on a listing's follow-up get.
+		const named = nameLabels(parts, need ?? this.#verifiedRuns.get(found.id));
 		const own = named[RUN_LABEL] === undefined && parts.run !== undefined ? { ...named, [RUN_HASH_LABEL]: parts.run } : named;
-		if ((need !== undefined && Object.keys(need).every((key) => key in own)) || this.#ending.has(found.id)) return { labels: own };
+		if (need !== undefined && Object.keys(need).every((key) => key in own)) {
+			if (named[RUN_LABEL] !== undefined && Object.entries(need).every(([key, value]) => named[key] === value)) this.#verifiedRuns.set(found.id, named);
+			return { labels: own };
+		}
+		if (this.#ending.has(found.id)) return { labels: own };
 		// No read wakes a sandbox: one not running is left unread, and a listing that needs more than its name fails closed.
 		if (found.status !== "running") return { labels: own, unread: `it is ${found.status}, and its labels file is read only while it runs` };
 		const late = { labels: own, unread: `no answer within ${seconds(ctx.timeoutMs)}` };
@@ -557,6 +563,7 @@ class TensorlakeHost implements MachineHost {
 	/** A sandbox Tensorlake reads gone: its labels, its delete, its proxy and its login are let go. */
 	#forget(id: string): void {
 		this.#labels.delete(id);
+		this.#verifiedRuns.delete(id);
 		this.#ending.delete(id);
 		this.#proxies.delete(id);
 		this.#enables.delete(id);
@@ -667,7 +674,7 @@ class TensorlakeHost implements MachineHost {
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
 		const end = Date.now() + ctx.timeoutMs;
 		// Only what was kept before the listing began is let go: a sandbox made while it ran may not be on its pages.
-		const kept = [...new Set([...this.#labels.keys(), ...this.#ending])];
+		const kept = [...new Set([...this.#labels.keys(), ...this.#verifiedRuns.keys(), ...this.#ending])];
 		// One bound for the whole listing, its retries too: each page gets what is left of it, none is asked once it has
 		// passed, and one cut by it is a timeout.
 		const bound = AbortSignal.timeout(ctx.timeoutMs);

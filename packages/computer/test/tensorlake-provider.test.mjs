@@ -488,10 +488,32 @@ test("a sandbox whose labels can't be read (suspended after a restart, or its fi
 	assert.equal(listed.ok, true, JSON.stringify(listed.error));
 	assert.deepEqual(listed.value.map(({ ref, labels }) => [ref.name, labels[HASH]]).sort(), [["computer-0000000000f1", runHash("run-1")], ["computer-0000000000f2", runHash("run-1")], ["computer-0000000000f3", undefined]], "every computer listed, by the hash its name holds; the unparsed names are no computers");
 
+	await assert.rejects(host.list({ "agentrun.run": "run-1", team: "a" }, CTX), /could not read the labels/);
+	for (const id of [suspended, unreadable]) assert.equal((await host.get(id, CTX)).labels["agentrun.run"], undefined, "an incomplete match is not kept");
+
+	const scoped = await provider.list({ "agentrun.run": "run-1" });
+	assert.equal(scoped.ok, true, JSON.stringify(scoped.error));
+	const ours = [suspended, unreadable].sort();
+	assert.deepEqual(scoped.value.map(({ ref }) => ref.id).sort(), ours, "both verified names survive the listing's follow-up get");
 	const ended = await releaseOlder(provider, "run-1", 99);
 	assert.equal(ended.ok, true, JSON.stringify(ended.error));
-	assert.deepEqual(ended.value.released, [], "a run's end reads the run from the file alone: it matches none of them");
-	assert.ok([suspended, unreadable, noRun, ...badHashes].every((id) => rest.sandboxes.get(id).sandbox.status !== "terminated"), "nothing deleted");
+	assert.deepEqual(ended.value.released.map(({ id }) => id).sort(), ours);
+	for (const id of ours) assert.equal(rest.sandboxes.get(id).sandbox.status, "terminated");
+	for (const id of [noRun, ...badHashes]) assert.equal(rest.sandboxes.get(id).sandbox.status, "suspended");
+});
+
+test("a scoped listing after restart verifies the run from the name without masking a later labels file", async () => {
+	const { rest, provider, host } = restOnly();
+	const scope = { "agentrun.run": "shared", "agentrun.run.server": "server-a", "agentrun.run.start": "1234" };
+	const name = nameOf({ run: "shared" }).replace(runHash("shared"), runHashOf("shared", "server-a", "1234"));
+	const id = await madeElsewhere(rest, name, { status: "suspended", file: labelsOf({ ...scope, team: "a" }) });
+	const other = { ...scope, "agentrun.run.server": "server-b" };
+	assert.deepEqual((await provider.list(other)).value, []);
+	assert.equal((await host.get(id, CTX)).labels["agentrun.run"], undefined);
+	assert.deepEqual((await provider.list(scope)).value.map(({ ref }) => ref.id), [id]);
+	assert.deepEqual((await provider.list(other)).value, []);
+	rest.sandboxes.get(id).sandbox.status = "running";
+	assert.equal((await host.get(id, CTX)).labels.team, "a");
 });
 
 // --- exec over SSH ---
