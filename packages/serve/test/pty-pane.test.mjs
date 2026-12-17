@@ -25,18 +25,6 @@ test("a CLI that reads /proc runs in the jail only under tier A; under tier B al
   assert.deepEqual(ptyIsolation(host, proc), host, "the host's own none stands");
 });
 
-test("a CLI the jail can't hold at any tier (it listens on loopback) runs without it wherever the jail holds, saying why; the host's own none stands", () => {
-  const listens = { unjailed: "agy's language server listens on loopback, and the pane jail at a tier takes no listening socket" };
-  for (const tier of ["A", "B", "A+B"]) {
-    const none = ptyIsolation({ tier }, listens);
-    assert.equal(none.tier, "none");
-    assert.equal(none.why, `agy's language server listens on loopback, and the pane jail at a tier takes no listening socket; the jail here would give tier ${tier}`);
-  }
-  const host = { tier: "none", why: "gate: no Landlock" };
-  assert.deepEqual(ptyIsolation(host, listens), host);
-  assert.deepEqual(ptyIsolation({ tier: "A" }, { ...listens, proc: "reads /proc" }).tier, "none", "unjailed wins over proc");
-});
-
 test("its reach: its reads, /proc only under tier A, its writes and the private folder, the session's ports and its own", () => {
   const withProc = { ...jailed, proc: "reads /proc" };
   assert.deepEqual(ptyReach(withProc, { tier: "A" }, own), { read: ["/opt/claude", "/usr/lib", "/proc"], write: ["/h", "/w", "/private"], connect: [41000, 41001, 41002, 41003] });
@@ -79,12 +67,14 @@ test("a terminal's program in the network-only jail: --network-only, its ports, 
   assert.ok(!args.includes("--listen"), "a CLI that names no listening socket gets none");
 });
 
-test("a CLI that listens (agy's language server): the network-only jail makes its listening sockets; at a tier, none", () => {
+test("a CLI that listens (agy's language server): a tier keeps its file rules and the jail supplies both sockets", () => {
   const listening = { ...jailed, listens: 2 };
   const held = ptyProgramIn(program, { tier: "none", why: "gate", network: { held: true } }, "/usr/local/bin/agentrun-jail", ptyReach(listening, { tier: "none", why: "gate" }, own));
   assert.deepEqual(held.args.slice(0, 6), ["pane", "--network-only", "--parent", String(process.pid), "--listen", "2"]);
   const tier = ptyProgramIn(program, { tier: "B" }, "/usr/local/bin/agentrun-jail", ptyReach(listening, { tier: "B" }, own));
-  assert.ok(!tier.args.includes("--listen") && !tier.args.includes("--network-only"));
+  assert.deepEqual(tier.args.slice(0, 5), ["pane", "--parent", String(process.pid), "--listen", "2"]);
+  assert.ok(!tier.args.includes("--network-only"));
+  for (const path of [...jailed.read, ...jailed.write, ...own.write]) assert.ok(tier.args.includes(path), path);
 });
 
 /** What `chunks` draw through a jailHead, and the lines it said. */
