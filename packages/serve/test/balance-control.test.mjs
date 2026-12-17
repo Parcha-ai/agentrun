@@ -127,11 +127,37 @@ test("a newer stop or cancellation racing verification wins", async t => {
   assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
 });
 
-for (const mode of ["drain with balance pause", "pause between requests", "drain without features"]) {
+async function crashFixture(features) {
+  const { stores } = await import("./runner-support.mjs");
+  const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const { server: store, runners: [reaper], clock } = await stores();
+  const body = { host_scope: scope, turn_id: "first", features: { live_usage_v1: true, turn_budget_v1: true } };
+  if (features) {
+    await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
+    await evidence(store, id, 5);
+  }
+  return {
+    store,
+    pause: async () => ({ body: await pauseForBalance(store, { verifyBalanceStop: async () => ({ ok: true, revision: 1 }) },
+      { runId: id, turnId: "first", stopId: "stop" }) }),
+    recover: async runId => {
+      clock.skewMs += 60001;
+      await reaper.balance.recover(runId);
+      await reaper.balance.recover(runId);
+    },
+    resume: pauseId => fundedResume(store, { verifyFundedResume: async () => ({ ok: true, revision: 2 }) },
+      id, "first", pauseId, { scope: turnScope(id), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => store.runs.get(id)),
+  };
+}
+
+for (const mode of ["drain with balance pause", "pause between requests", "drain without features",
+  "crash with balance pause", "crash without stop", "crash without features"]) {
   test("attempt billing after " + mode, async t => {
     const { usageJournalSample, runUsageOverStore } = await import("../dist/run-usage.js");
-    const { store, pause, resume } = await setup(t);
-    const protectedRun = mode !== "drain without features";
+    const crash = mode.startsWith("crash");
+    const protectedRun = !mode.endsWith("without features");
+    const { store, pause, resume, recover } = crash ? await crashFixture(protectedRun) : await setup(t);
     const interrupted = mode !== "pause between requests";
     const runId = protectedRun ? id : "unprotected";
     if (!protectedRun) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {} });
@@ -149,8 +175,9 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
       await entry(original, "agentrun.session.key", { key: "harness", conversation }, 1),
       ...await request(original, 1, interrupted),
     ], BACKGROUND_CONTEXT);
-    const stop = protectedRun && await pause();
-    await store.release(first, { state: "running", ...(interrupted && { cut: "drain" }) });
+    const stop = protectedRun && mode !== "crash without stop" && await pause();
+    if (crash) await recover(runId);
+    else await store.release(first, { state: "running", ...(interrupted && { cut: "drain" }) });
     if (stop) {
       assert.equal((await store.runs.get(runId)).state, "parked");
       assert.equal(await store.claim(runId, "two", { leaseMs: 60000 }), null);
@@ -171,7 +198,13 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
         interrupted ? 1000000 : 2000000);
     }
     const attempts = await store.runAttempts.forRun(runId);
-    assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
+    if (crash) {
+      assert.equal(next.from, "running");
+      assert.equal(next.selfCloses, 0);
+      assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cause]), [[1, 1, null], [1, 2, stop ? "lease_lapse" : "crash"]]);
+      assert.equal(attempts[0].cut, stop ? "lease_lapse" : null);
+      if (!stop) assert.equal(next.lost.runner, "one");
+    } else assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
       ? [[1, 1, "drain"], [1, 2, null]] : [[1, 1, null], [2, 1, null]]);
   });
 }

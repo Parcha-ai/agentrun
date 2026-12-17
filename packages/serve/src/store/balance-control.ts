@@ -167,13 +167,18 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         const at = storeNow(tx.dialect, now);
         if (!await tx.get(`SELECT id FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${unfinished(tx.dialect)}`, runId)) return false;
         // The runner can commit its own wait between the stop and expiry.
-        const prior = await tx.get<{ state: string }>("SELECT state FROM runs WHERE id = ?", runId);
-        const expired = await tx.get(`UPDATE runs SET epoch = epoch + 1, runner = NULL, claimed_until = NULL,
-          state = 'parked', left_running_at = ${at.sql} WHERE id = ? AND claimed_until < ${at.sql}
-          AND state IN ('running','parked') RETURNING id`, ...at.params, runId, ...at.params);
-        if (!expired) return false;
+        const prior = await tx.get<{ state: string; epoch: number | string }>(
+          `SELECT state, epoch FROM runs WHERE id = ? AND claimed_until < ${at.sql}
+            AND state IN ('running','parked')`, runId, ...at.params);
+        if (!prior) return false;
+        // Recovery fences the old runner like a release. Preserve the unfinished
+        // attempt for a funded retry without consuming a self-close allowance.
+        if (prior.state === "running") await tx.run(
+          "UPDATE run_attempts SET cut = 'lease_lapse' WHERE run_id = ? AND epoch = ? AND cut IS NULL", runId, prior.epoch);
+        await tx.run(`UPDATE runs SET epoch = epoch + 1, runner = NULL, claimed_until = NULL,
+          state = 'parked', left_running_at = ${at.sql} WHERE id = ?`, ...at.params, runId);
         await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
-        return parkBalance(tx, runId, now(), prior?.state === "parked");
+        return parkBalance(tx, runId, now(), prior.state === "parked");
       }, { full: true });
       if (reaped) await sample(runId);
     },
