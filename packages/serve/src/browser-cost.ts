@@ -289,8 +289,16 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         state.move(data.tag, { kind: "reserve-status", hold: reserve, status: "reserved" });
         reserve = askReserve(data.tag, `${provider}'s next stretch of session time, asked again once the cap refused it`, data.call === null ? undefined : calls.get(data.call));
       } else if (session.reserve.usd !== stretch) {
-        const givenBack = session.reserve.drop();
-        reserve = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack }).hold;
+        // Keep the old reserve through any take already reading the ledger.
+        // Later takes must see its replacement, including one requested by
+        // the give-back's own settle callback.
+        const old = session.reserve;
+        const givenBack = checking.size ? Promise.all(checking).then(() => old.drop()) : old.drop();
+        const renewed = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack });
+        reserve = renewed.hold;
+        const done = renewed.admitted.then(() => undefined);
+        returning.add(done);
+        void done.finally(() => returning.delete(done));
       }
       state.move(data.tag, { kind: "reserve", replacing: session, open: { ...session, kind: reserve === session.reserve ? session.kind : "reserved", reserve, at: through, call: data.call ?? session.call } });
     } else {
