@@ -35,6 +35,12 @@ const counts: WrappedSummaryCounts = {
     { source: "claude-code", harness: "claude-agent", status: "read", qualifying_sessions: 10, requests: 260, unread_files: 0, first_day: "2026-02-03", last_day: "2026-09-07" },
     { source: "codex-with-a-source-label-that-is-intentionally-long-enough-to-wrap", harness: "codex", status: "partial", qualifying_sessions: 7, requests: 150, unread_files: 1, first_day: "2026-03-04", last_day: "2026-09-07" },
   ],
+  requests_by_local_hour: Array.from({ length: 24 }, (_, hour) => hour === 14 ? 420 : 0),
+  requests_by_local_weekday: [0, 210, 210, 0, 0, 0, 0],
+  untimed_requests: 0,
+  total_prompts: 210,
+  session_prompt_buckets: { zero: 0, one: 3, two_to_three: 5, four_to_nine: 10, ten_plus: 0 },
+  session_active_minute_buckets: { under_15: 4, from_15_to_59: 8, from_60_to_239: 6, from_240: 0 },
 };
 
 const fixture = (summary = deriveWrappedSummary(counts)): Wrapped => ({

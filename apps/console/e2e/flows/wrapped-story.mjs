@@ -54,10 +54,17 @@ const response = {
       ],
     },
     work_style: {
-      id: "switch_hitter",
-      rule_version: "work-style/1",
-      reason: "eligible",
-      basis: { qualifying_sessions: 12, active_days: 5, qualifying_harnesses: 2, busiest_fifth_days: 1, busiest_fifth_requests: 140, busiest_fifth_share: 0.58, calendar_weeks: 27, active_weeks: 5, active_week_share: 0.19 },
+      shift: {
+        id: "day",
+        reason: "eligible",
+        basis: { qualifying_sessions: 12, active_days: 5, total_requests: 240, timed_requests: 240, weekday_timed_requests: 240, untimed_requests: 0, untimed_share: 0, night_requests: 0, night_share: 0, early_requests: 0, early_share: 0, weekend_requests: 0, weekend_share: 0, busiest_fifth_days: 1, busiest_fifth_requests: 140, busiest_fifth_share: 0.58, calendar_weeks: 27, active_weeks: 5, active_week_share: 0.19 },
+      },
+      role: {
+        id: "multi_harness",
+        reason: "eligible",
+        basis: { qualifying_sessions: 12, active_days: 5, qualifying_harnesses: 2, dominant_harness_sessions: 7, dominant_harness_share: 0.58, total_prompts: 120, total_requests: 240, requests_per_prompt: 2, long_sessions: 4, long_session_share: 0.33, short_prompt_sessions: 3, short_prompt_session_share: 0.25 },
+      },
+      rule_version: "work-style/2",
       window: { first_day: "2026-03-02", last_day: "2026-09-03" },
     },
     cards: {
@@ -95,7 +102,7 @@ export default {
     await page.getByRole("button", { name: "Your toolkit" }).click();
     check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
     await page.getByRole("button", { name: "Your work style" }).click();
-    check(await page.getByText("The Flexible Integrator.").isVisible(), "the work style was not revealed");
+    check(await page.getByText("The Daylight Double Agent.").isVisible(), "the work style was not revealed");
     await page.locator('section[aria-label*="Left and Right Arrow"]').focus();
     await page.keyboard.press("ArrowRight");
     await page.getByRole("radiogroup", { name: "Card format" }).waitFor();

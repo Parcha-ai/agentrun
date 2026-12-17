@@ -1,4 +1,8 @@
-import type { WrappedWorkStyleId } from "@parcha/agentrun-wrapped";
+import {
+  WRAPPED_WORK_STYLE_COPY,
+  type WrappedRoleId,
+  type WrappedShiftId,
+} from "@parcha/agentrun-wrapped";
 
 export const UNWRAPPED_CAMPAIGN_URL = "https://agentrun.ai/unwrapped";
 
@@ -45,8 +49,6 @@ export const UNWRAPPED_COPY = {
   noPersonalDetail: "Not recorded",
   styleSnapshot: "This is a snapshot of observed use. It is not a personality assessment.",
   evidenceTitle: "What this is based on",
-  lowDataName: "The Early Explorer.",
-  lowDataTaglineOne: "There is not enough recorded activity for a work style yet.",
   lowDataTaglineTwo: "This recap still shows what was counted.",
   counted: "Counted",
   observedWindow: "Observed window",
@@ -79,6 +81,7 @@ export const UNWRAPPED_COPY = {
   monthlyFigure: (month: string, value: string | number, unit: string) => `${month} ${value} ${unit}`,
   peakFigure: (month: string, value: string, unit: string) => `Peak month by recorded requests ${month} with ${value} ${unit}`,
   styleName: (shift: string, role: string) => `The ${shift} ${role}.`,
+  lowDataStyleName: (name: string) => `The ${name}.`,
   countedFigure: (days: number, daysUnit: string, sessions: number, sessionsUnit: string) => `${days} ${daysUnit} and ${sessions} ${sessionsUnit}`,
   shareCaption: (name: string, activeDays?: number, sessions?: number) => [
     name,
@@ -91,28 +94,13 @@ export const UNWRAPPED_COPY = {
   cardHarness: (name: string, value: number) => `${name} ${value}`,
 } as const;
 
-export type WorkStyleWords = { shift: string; role: string; tagline: readonly [string, string] };
+export const wrappedStyleWords = (shift: WrappedShiftId, role: WrappedRoleId) => ({
+  shift: WRAPPED_WORK_STYLE_COPY.shifts[shift].name,
+  role: WRAPPED_WORK_STYLE_COPY.roles[role].name,
+  tagline: [WRAPPED_WORK_STYLE_COPY.shifts[shift].tagline, WRAPPED_WORK_STYLE_COPY.roles[role].tagline] as const,
+});
 
-/** Temporary local copy until the package copy table exposes shift and role ids. */
-export const WORK_STYLE_WORDS: Record<WrappedWorkStyleId, WorkStyleWords> = {
-  switch_hitter: {
-    shift: "Flexible",
-    role: "Integrator",
-    tagline: ["You moved between recorded tools as the work changed.", "Your recap shows range across the sources that were available."],
-  },
-  sprinter: {
-    shift: "Focused",
-    role: "Sprinter",
-    tagline: ["Your recorded activity gathered into concentrated working periods.", "Your recap shows bursts of use, not a measure of impact."],
-  },
-  regular: {
-    shift: "Steady",
-    role: "Operator",
-    tagline: ["Your recorded activity appeared across many weeks.", "Your recap shows a recurring practice in the sources that were available."],
-  },
-  all_rounder: {
-    shift: "Adaptive",
-    role: "Builder",
-    tagline: ["Your recorded use did not reduce to one narrow pattern.", "Your recap shows a mixed working rhythm across the observed window."],
-  },
+export const wrappedLowDataWords = {
+  name: UNWRAPPED_COPY.lowDataStyleName(WRAPPED_WORK_STYLE_COPY.low_data.name),
+  tagline: [WRAPPED_WORK_STYLE_COPY.low_data.tagline, UNWRAPPED_COPY.lowDataTaglineTwo] as const,
 };

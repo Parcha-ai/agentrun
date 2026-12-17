@@ -1,5 +1,5 @@
 import type { WrappedSharePayload, WrappedShareVariant } from "@parcha/agentrun-wrapped";
-import { UNWRAPPED_CAMPAIGN_URL, UNWRAPPED_COPY, WORK_STYLE_WORDS } from "@/lib/wrappedCopy";
+import { UNWRAPPED_CAMPAIGN_URL, UNWRAPPED_COPY, wrappedStyleWords } from "@/lib/wrappedCopy";
 
 export type WrappedCardLayout = "portrait" | "square";
 export type RenderedWrappedCard = { src: string; blob: Blob };
@@ -43,7 +43,7 @@ const token = (className: string, property: "color" | "backgroundColor", fallbac
 };
 
 const linesFor = (payload: WrappedSharePayload): string[] => {
-  const words = WORK_STYLE_WORDS[payload.work_style.id];
+  const words = wrappedStyleWords(payload.work_style.shift.id, payload.work_style.role.id);
   const lines = [UNWRAPPED_COPY.cardStyleName(words.shift, words.role), String(payload.year)];
   if (payload.stats?.active_days !== undefined) lines.push(UNWRAPPED_COPY.cardActiveDays(payload.stats.active_days));
   if (payload.stats?.qualifying_sessions !== undefined) lines.push(UNWRAPPED_COPY.cardSessions(payload.stats.qualifying_sessions));

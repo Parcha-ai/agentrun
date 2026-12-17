@@ -59,6 +59,12 @@ const counts: WrappedSummaryCounts = {
     { source: "claude-code", harness: "claude-agent", status: "read", qualifying_sessions: 7, requests: 200, unread_files: 0, first_day: "2025-03-02", last_day: "2025-06-03" },
     { source: "codex", harness: "codex", status: "partial", qualifying_sessions: 5, requests: 100, unread_files: 1, first_day: "2025-03-03", last_day: "2025-05-03" },
   ],
+  requests_by_local_hour: Array.from({ length: 24 }, (_, hour) => hour === 14 ? 300 : 0),
+  requests_by_local_weekday: [0, 200, 100, 0, 0, 0, 0],
+  untimed_requests: 0,
+  total_prompts: 150,
+  session_prompt_buckets: { zero: 0, one: 2, two_to_three: 4, four_to_nine: 6, ten_plus: 0 },
+  session_active_minute_buckets: { under_15: 3, from_15_to_59: 5, from_60_to_239: 4, from_240: 0 },
 };
 
 const year = (summary: Wrapped["summary"] = deriveWrappedSummary(counts) as Wrapped["summary"]): Wrapped => ({
@@ -128,7 +134,7 @@ describe("WrappedPage", () => {
     expect(toolkit).toContain("Not recorded");
     expect(toolkit).not.toContain("impact");
     await act(async () => { button("Next").click(); });
-    expect(document.body.textContent).toContain("The Flexible Integrator.");
+    expect(document.body.textContent).toContain("The Daylight Double Agent.");
     expect(document.body.textContent).toContain("not a personality assessment");
     expect(document.body.textContent).toContain("Mar 2, 2025 to Jun 3, 2025");
   });
@@ -137,7 +143,7 @@ describe("WrappedPage", () => {
     const low = deriveWrappedSummary({ ...counts, qualifying_sessions: 2, requests: 2, tokens: null, days: [{ day: "2025-03-02", requests: 2 }], months: [{ month: "2025-03", qualifying_sessions: 2, requests: 2, active_days: 1 }], harnesses: [{ harness: "unknown", qualifying_sessions: 2 }] });
     await mount(async () => year(low as Wrapped["summary"]));
     await act(async () => { button("Your work style").click(); });
-    expect(document.body.textContent).toContain("The Early Explorer.");
+    expect(document.body.textContent).toContain("The New Recruit.");
     expect(document.body.textContent).toContain("2 sessions");
     expect(document.body.textContent).not.toMatch(/failed|failure/i);
     expect(button("Make it yours").disabled).toBe(true);
@@ -185,7 +191,7 @@ describe("WrappedPage", () => {
     await mount(async () => year(), { cards });
     await act(async () => { button("Skip to share card").click(); });
     await act(async () => {});
-    expect(seen[0]).toMatchObject({ schema: "wrapped-share/1", year: 2025, work_style: { id: "switch_hitter" } });
+    expect(seen[0]).toMatchObject({ schema: "wrapped-share/1", year: 2025, work_style: { shift: { id: "day" }, role: { id: "multi_harness" } } });
     expect(JSON.stringify(seen[0])).not.toMatch(/timezone|cost|tokens|project|path|username|cutoff/);
     expect([...memory.keys()]).toEqual(["agentrun.unwrapped.variant"]);
     const switches = [...document.querySelectorAll<HTMLElement>('[role="switch"]')];

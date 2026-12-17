@@ -4,7 +4,7 @@ import { Button, Chip, Segmented, Switch } from "@/components/ui";
 import { harnessLabel } from "@/lib/agentForm";
 import { compact } from "@/lib/format";
 import type { Wrapped } from "@/lib/v2";
-import { UNWRAPPED_COPY as copy, WORK_STYLE_WORDS } from "@/lib/wrappedCopy";
+import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedStyleWords } from "@/lib/wrappedCopy";
 import {
   downloadWrappedCard,
   renderPlaceholderWrappedCard,
@@ -156,16 +156,16 @@ function Toolkit({ data }: { data: Wrapped }) {
 
 function Style({ data }: { data: Wrapped }) {
   const style = data.summary.work_style;
-  const words = style.id ? WORK_STYLE_WORDS[style.id] : null;
-  const name = words ? copy.styleName(words.shift, words.role) : copy.lowDataName;
-  const tagline = words?.tagline ?? [copy.lowDataTaglineOne, copy.lowDataTaglineTwo];
+  const words = style.shift.id && style.role.id ? wrappedStyleWords(style.shift.id, style.role.id) : null;
+  const name = words ? copy.styleName(words.shift, words.role) : wrappedLowDataWords.name;
+  const tagline = words?.tagline ?? wrappedLowDataWords.tagline;
   return (
     <div className="grid gap-4">
       <div><p className={label}>{copy.styleTitle}</p><h2 className="mt-2 break-words text-display font-semibold">{name}</h2><p className="mt-3 max-w-prose font-sans text-lead">{tagline[0]} {tagline[1]}</p><p className="mt-3 max-w-prose font-sans text-body text-muted-foreground">{copy.styleSnapshot}</p></div>
       <section className={panel} aria-labelledby="unwrapped-evidence">
         <h3 id="unwrapped-evidence" className={label}>{copy.evidenceTitle}</h3>
         <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div><dt className="font-sans text-small text-muted-foreground">{copy.counted}</dt><dd className="mt-1 break-words font-mono text-body">{copy.countedFigure(style.basis.active_days, data.summary.metrics.active_days.unit, style.basis.qualifying_sessions, data.summary.metrics.qualifying_sessions.unit)}</dd></div>
+          <div><dt className="font-sans text-small text-muted-foreground">{copy.counted}</dt><dd className="mt-1 break-words font-mono text-body">{copy.countedFigure(style.shift.basis.active_days, data.summary.metrics.active_days.unit, style.shift.basis.qualifying_sessions, data.summary.metrics.qualifying_sessions.unit)}</dd></div>
           <div><dt className="font-sans text-small text-muted-foreground">{copy.observedWindow}</dt><dd className="mt-1 break-words font-mono text-body">{style.window ? copy.observedRange(day(style.window.first_day, data.summary.timezone), day(style.window.last_day, data.summary.timezone)) : copy.noObservedDates}</dd></div>
         </dl>
       </section>
@@ -216,7 +216,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
       </section>
       <figure className={panel} aria-label={copy.previewLabel}>
         {card ? <img className="mx-auto h-auto max-h-[60vh] max-w-full border object-contain" src={card.src} alt={copy.cardAlt} /> : <div className="h-80 bg-muted" role="status" aria-label={copy.reading} />}
-        <figcaption className="sr-only">{copy.shareCaption(copy.styleName(WORK_STYLE_WORDS[payload.work_style.id].shift, WORK_STYLE_WORDS[payload.work_style.id].role), payload.stats?.active_days, payload.stats?.qualifying_sessions)}</figcaption>
+        <figcaption className="sr-only">{copy.shareCaption(copy.styleName(wrappedStyleWords(payload.work_style.shift.id, payload.work_style.role.id).shift, wrappedStyleWords(payload.work_style.shift.id, payload.work_style.role.id).role), payload.stats?.active_days, payload.stats?.qualifying_sessions)}</figcaption>
       </figure>
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={!card} onClick={() => card && downloadWrappedCard(card, fileName)}>{copy.download}</Button>
