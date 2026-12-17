@@ -2,7 +2,7 @@
 // this server's list (AGENTRUN_BOX_ALLOW, box-settings.ts), where its provider makes an open network. Only a server token
 // sets it (routes/run-create.ts): the host decides who gets it, and this server enforces only who may ask. Open is still
 // the egress proxy's open: private ranges, CGNAT, link-local and cloud metadata, the machine's own addresses and mail's
-// ports stay refused (packages/computer daemon/internal/egress, src/docker/egress-proxy.ts). Kept on the run's launch
+// ports stay refused (the computer package's egress proxies, computerd's and Docker's). Kept on the run's launch
 // (run-launch.ts egress), so every claim and turn of it reads the same answer; a run the server makes from it (an audit's
 // shadow, a replay) carries it, and nothing else a caller sends can set it.
 import type { InputIssue } from "./errors.js";
