@@ -490,6 +490,7 @@ test("a denied gateway uncertainty permits only lookup of its original decision"
   const amended = [];
   f.job.paid.amend = async (key, price) => amended.push([key, await price()]);
   for (const answer of [[], [proof(c)], [{ ...free, billable: true }], [{ ...free, actual_provider_micros: 1 }],
+    [{ ...free, provider_request_id: "x" }], [{ ...free, credit_provider_micros: 1 }], [free, f.event(c, "accepted")],
     [{ ...free, quote_id: "other" }], [{ ...free, input_digest: "other" }], [{ ...free, decision_id: "other" }],
     [{ ...free, claim_epoch: claim_epoch + 1 }], [{ ...free, host_scope: { ...host_scope, id: "other" } }]]) {
     f.adapter.lookup = async () => answer;
