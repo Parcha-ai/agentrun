@@ -1583,8 +1583,15 @@ export class OrgoDesktopClient implements ComputerClient {
 	async #inTurn(actions: unknown, signal: AbortSignal): Promise<Call> {
 		const refused = checkActions(actions, this.profile.groups, { pixelScroll: false });
 		if (refused !== undefined) return ok({ done: 0, failed: refused } satisfies InputActionsResult);
-		// Count before #steps expands any action. Keep the checked type and distance while the batch waits.
-		const list = (actions as InputAction[]).map((action) => ({ ...action }));
+		// Keep the validated input while the batch waits, including each point of a drag.
+		const list = (actions as InputAction[]).map((action) => {
+			const copy = { ...action };
+			if ("keys" in copy && Array.isArray(copy.keys)) copy.keys = [...copy.keys];
+			if ("at" in copy && Array.isArray(copy.at)) copy.at = [...copy.at];
+			if (copy.type === "drag" || copy.type === "swipe") copy.path = copy.path.map(([x, y]) => [x, y]);
+			return copy;
+		});
+		// Count before #steps expands any action.
 		let calls = 0;
 		for (const [index, action] of list.entries()) {
 			if (action.type !== "scroll") continue;

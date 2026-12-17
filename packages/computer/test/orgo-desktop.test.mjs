@@ -333,6 +333,29 @@ test("Orgo Windows input: each action as Orgo's Windows calls take it; a down an
 });
 
 for (const os of ["windows", "macos"]) {
+	test(`Orgo ${os} keeps queued keys, coordinates and drag points as submitted`, async () => {
+		const { provider, fake } = setup(os);
+		const { ref } = seeded({ fake }, os);
+		const { client } = (await provider.connect(ref)).value;
+		const act = (...actions) => client.call("input.actions", { actions });
+		const first = act({ type: "move", at: [1, 1] });
+		const at = [2, 3];
+		const path = [[4, 5], [6, 7]];
+		const keys = ["a"];
+		const queued = act({ type: "move", at }, { type: "drag", path }, { type: "key", keys });
+		at[0] = 8;
+		path[0][0] = 9;
+		path[1] = [10, 11];
+		keys.length = 0;
+		assert.deepEqual((await first).value, { done: 1 });
+		assert.deepEqual((await queued).value, { done: 3 });
+		assert.deepEqual(fake.boxOf(ref.id).inputs.slice(1), [
+			{ path: "mouse-move", body: { x: 2, y: 3 } },
+			{ path: "drag", body: { start_x: 4, start_y: 5, end_x: 6, end_y: 7, ...(os === "windows" ? { button: "left" } : {}) } },
+			{ path: "key", body: { key: "a" } },
+		]);
+	});
+
 	test(`Orgo ${os} checks the whole scroll batch before sending input`, async () => {
 		const { provider, fake } = setup(os);
 		const { ref } = seeded({ fake }, os);
