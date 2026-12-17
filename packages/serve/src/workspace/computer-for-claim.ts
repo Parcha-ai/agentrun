@@ -1135,18 +1135,26 @@ async function providerLaunch(
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.
       if (heal && !healed && creating.image !== undefined) {
         const fresh = await heal(creating.image, signal);
-        // The rebuild's time is not the start's: the try from the new image has the launch's whole budget, and what the
-        // refused create left is cleared within it as a retry's is.
-        began = Date.now();
-        if (fresh !== undefined && !aborted() && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing") {
-          healed = true;
-          creating = { ...creating, image: fresh };
-          continue;
+        // Only a rebuilt image starts the budget over: the rebuild's time is not the start's, so the try from the new image
+        // has the launch's whole budget, and what the refused create left is cleared within it as a retry's is. With no
+        // new image, or a cleanup that kept something, the launch keeps the deadline its first create began under.
+        if (fresh !== undefined) {
+          const first = began;
+          began = Date.now();
+          if (!aborted() && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing") {
+            healed = true;
+            creating = { ...creating, image: fresh };
+            continue;
+          }
+          began = first;
         }
       }
       // A machine its vendor said is gone or refused: one more try, a request of its own, once what the failed one left is
-      // cleared within the budget. A refusal of the spec itself is never tried again (launchMachineGone).
-      if (!machineRetried && launchMachineGone(error) && !aborted() && budgetLeft() - Math.max(1, retry.leastMs) >= 0 && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing" && !aborted()) {
+      // cleared, under the same deadline as the first create (the budget read before the cleanup and again after it, so
+      // the try begins with at least leastMs left, and its create is cut where the budget ends). A refusal of the spec
+      // itself is never tried again (launchMachineGone).
+      const machineRoom = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
+      if (!machineRetried && launchMachineGone(error) && !aborted() && machineRoom(0) >= 0 && (await cleared(machineRoom)) === "nothing" && !aborted() && machineRoom(0) >= 0) {
         machineRetried = true;
         log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1}, was answered that its machine is gone or refused (${error.code}); trying once more on a new one: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
         continue;

@@ -359,6 +359,21 @@ test("a second gone machine ends the start: one more try, never two", async () =
   assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
 });
 
+// The budget at 1/600 of the time: a first create that answers gone 300 of 400 ms in, with 150 ms the least a try
+// begins with. The one more try is owed under the first create's deadline, which has no room for it.
+test("a slow first create answered gone near the start's deadline gets no second create past it, and the run ends with the refusal in words", async () => {
+  const gone = { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 };
+  const startedAt = Date.now();
+  const { made, record, lines } = await claim({ creates: [gone], slowCreates: [300] }, { retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no second create: less than leastMs of the first create's budget was left");
+  assert.equal(lines.filter((line) => line.includes("trying once more on a new one")).length, 0);
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.match(thrown.message, /^computer_unavailable: Docker could not start a sandbox computer: \S/);
+  assert.ok(Date.now() - startedAt < 400 + 1_000, "the start ends near its deadline, never held past it");
+});
+
 test("a create refused for its spec is never tried again, says what to change and invites no retry, and its run's error carries details.spec", async () => {
   const { made, record, lines } = await claim({ creates: [{ code: "refused", message: LABELS_OVER, spec: true }] });
   let thrown;
