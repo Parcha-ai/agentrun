@@ -26,6 +26,8 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { END_PATCH_MS } = await import("../dist/runner/loop.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { listRuns } = await import("../dist/store-reads/runs.js");
+const { usageRoute } = await import("../dist/routes/usage.js");
 const { commitWrites } = await import("@earendil-works/pi-durable/testing");
 const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf } = await import("../dist/runner/metrics.js");
 const { reportedTurns } = await import("@parcha/agentrun-kernel");
@@ -210,7 +212,10 @@ async function readRun(server, row, calls) {
   const rows = await runTimeline(server, "run-1", ctx, { settled: ended, ended });
   const worded = await runTimeline(server, "run-1", ctx, { settled: ended, ended, costWords: false });
   const timeline = { ...rows.findLast((r) => r.kind === "usage"), unworded: worded.findLast((r) => r.kind === "usage") };
-  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, timeline, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
+  // GET /usage by meter over the server's runs (routes/usage.ts), the one run in it.
+  const usageRead = usageRoute({ store: server, ctx, agents: { request: (read) => read(), store: { listRuns: () => listRuns(server, {}, ctx) } } });
+  const metered = await usageRead(new URL("http://agentrun.invalid/usage?group_by=meter&from=2000-01-01T00:00:00Z"));
+  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, timeline, metered, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
 }
 /** A closed run's figures, every reader agreeing: its stored cost, its view, its usage total and its run read. */
 function agreed(run, usd, what) {
@@ -219,6 +224,8 @@ function agreed(run, usd, what) {
     assert.equal(run.view.cost.usd, null, `${what}: the view`);
     assert.equal(run.usage.total.usd, null, `${what}: the usage total`);
     assert.equal(run.runRead.billable_usd, null, `${what}: billable`);
+    assert.equal(run.metered.unpriced_runs, 1, `${what}: GET /usage counts it unpriced: ${JSON.stringify(run.metered)}`);
+    assert.ok(run.metered.lines.some((line) => line.unpriced_runs === 1), `${what}: on a line of its own: ${JSON.stringify(run.metered.lines)}`);
     return;
   }
   near(run.stored, usd, `${what}: the close`);
@@ -226,6 +233,15 @@ function agreed(run, usd, what) {
   near(run.usage.total.usd, usd, `${what}: the usage total`);
   near(run.runRead.usd, usd, `${what}: the run read`);
   near(run.runRead.billable_usd, usd, `${what}: billable`);
+  // GET /usage by meter: its total the stored cost, its lines summing to it, none unpriced; a call the close marked counted on
+  // `tools` as the run's usage lines count it, never read as measured.
+  const { metered } = run;
+  near(metered.total_usd, usd, `${what}: GET /usage's total`);
+  assert.equal(metered.unpriced_runs, 0, `${what}: ${JSON.stringify(metered)}`);
+  near(metered.lines.reduce((sum, line) => sum + line.usd, 0), usd, `${what}: GET /usage's lines sum to its total: ${JSON.stringify(metered.lines)}`);
+  for (const line of metered.lines) assert.equal(line.unpriced_runs, 0, `${what}: ${JSON.stringify(line)}`);
+  const marked = run.lines.reduce((sum, line) => sum + (line.key_metered_unknown_calls ?? 0), 0);
+  assert.equal(metered.lines.find((line) => line.meter === "tools")?.key_metered_unknown_calls, marked || undefined, `${what}: ${JSON.stringify(metered.lines)}`);
 }
 
 /** The run's timeline usage row: `keyed` calls its final end marked are still unresolved, its cost unknown beside the

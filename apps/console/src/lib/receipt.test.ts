@@ -82,6 +82,13 @@ describe("receiptFacts", () => {
     expect(receiptFacts(run(), "A", { ...usage, lines: [...usage.lines!, tools] }, trace)).toBeNull();
     expect(receiptFacts(run(), "A", { ...usage, lines: [...usage.lines!, line({ unmetered_requests: 1 })] }, trace)).toBeNull();
   });
+  it("none where a $0 fal line carries calls the run's close marked key-metered: the run's key may have been charged", () => {
+    // run-usage.ts: a known $0 fal call beside a marked one on one on_model_key line reads $0 with a known basis.
+    const fal = line({ meter: "tools", model: null, provider: "fal", charged_by: "fal", unit: "call", quantity: 2, basis: "estimate", requests: undefined, tokens: undefined, on_model_key: true, key_metered_unknown_calls: 1 });
+    expect(receiptFacts(run(), "A", { ...usage, lines: [...usage.lines!, fal] }, trace)).toBeNull();
+    const { key_metered_unknown_calls: _marked, ...stated } = fal;
+    expect(receiptFacts(run(), "A", { ...usage, lines: [...usage.lines!, stated] }, trace)).not.toBeNull();
+  });
   it("none where browser time cost anything, or any line above $0", () => {
     const browser = line({ meter: "browser_time", model: null, provider: "browserbase", unit: "second", quantity: 60, usd: 0.02, billable: true, requests: undefined, tokens: undefined });
     expect(receiptFacts(run(), "A", { ...usage, lines: [...usage.lines!, browser] }, trace)).toBeNull();

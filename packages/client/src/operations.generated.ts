@@ -1962,6 +1962,7 @@ export type UsageLine = {
   usd: number | null;
   unpriced_runs?: number;
   not_metered_calls?: number;
+  key_metered_unknown_calls?: number;
 };
 
 /** Approve a workflow draft that waits for its owner's OK (POST /agents/{agent_id}/learning/files/{file}/approve). */
@@ -7067,6 +7068,7 @@ export type GetRunUsageResponse = {
     absorbed?: "create_race" | "cut_unpriced";
     held_usd?: number | null;
     on_model_key?: true;
+    key_metered_unknown_calls?: number;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;

@@ -386,8 +386,9 @@ export async function meterFiguresFromYielding(rows: readonly { conversation: nu
   return metersOfUsage(parts, await timelineOfYielding(parts.rest, { settled: true, holdsUnpriced: true }));
 }
 
-/** A run's /usage meters with each meter's known dollars (meterFiguresFrom). */
-export type MeterFigures = Meters & { known: { tokens: number; browser: number; compute: number; others: number } };
+/** A run's /usage meters with each meter's known dollars (meterFiguresFrom), and `keyMetered`: the calls an ended run's
+ *  final end marked key-metered, at $0 in its tools meter (store-reads/cap.ts metersOverStore; absent when none). */
+export type MeterFigures = Meters & { known: { tokens: number; browser: number; compute: number; others: number }; keyMetered?: number };
 
 /** meterFiguresFrom's figures read off the charges alone, and `rest`: the root's entries its tokens meter is rendered from. */
 function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[]) {

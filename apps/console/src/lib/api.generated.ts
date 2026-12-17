@@ -2087,6 +2087,7 @@ export interface components {
     usd: number | null;
     unpriced_runs?: number;
     not_metered_calls?: number;
+    key_metered_unknown_calls?: number;
   };
   Usd: number;
 }
@@ -4615,6 +4616,7 @@ export interface operations {
         absorbed?: "create_race" | "cut_unpriced";
         held_usd?: number | null;
         on_model_key?: true;
+        key_metered_unknown_calls?: number;
         usd: number | null;
         so_far_usd?: number;
         unpriced?: number;

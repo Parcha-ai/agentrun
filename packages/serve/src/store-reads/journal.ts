@@ -128,8 +128,9 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
  *  included, or of an unknown amount when it says none (null), as main's TOOL_COST renders it. Not metered (main's
  *  TOOL_UNMETERED) is a tool with no price set, which books no paid record on the runner, so none is read here. A hold
  *  given back unused shows nothing. Each charge is placed right after its call's result, joined by `call`, as the ledger
- *  wrote it there. A run with no paid-tools session reads unchanged. */
-export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
+ *  wrote it there. A run with no paid-tools session reads unchanged. `keyMetered`: the turns an ended run's final end
+ *  marked (metrics.ts keyMeteredOf), each charge of unknown amount among them read at $0, as the run's close stored it. */
+export function withPaidCosts(entries: readonly EntryLike[], keyMetered?: ReadonlySet<string>): EntryLike[] {
   const session = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
   const conv = session ? (session.data as { conversation?: unknown }).conversation : undefined;
   if (typeof conv !== "number") return [...entries];
@@ -151,7 +152,8 @@ export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
     // that ran is a charge at what it charged, $0 included (main's TOOL_COST of usd 0, a Parallel 4xx); one whose charge
     // is unknown (null) is a charge of an unknown amount (main's TOOL_COST with no usd).
     if (!req || d.givenBack === true) continue;
-    charges.push({ ...req, turn: d.turn as number, usd: typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0 ? d.usd : null });
+    const usd = typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0 ? d.usd : null;
+    charges.push({ ...req, turn: d.turn as number, usd: usd === null && keyMetered?.has(`${conv}:${d.turn}`) ? 0 : usd });
   }
   if (!charges.length) return [...entries];
   // The tool each call ran, by its id, from the model's answers (a CLI run's record shaped as pi's: piShaped).

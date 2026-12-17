@@ -365,6 +365,7 @@
         "Usage.unpriced_runs",
         "UsageLine.unpriced_runs",
         "UsageLine.not_metered_calls",
+        "UsageLine.key_metered_unknown_calls",
         "Run.completed_turn",
         "Run.existing",
         "Run.pane",
@@ -73097,6 +73098,12 @@
             "minimum": 1,
             "description": "On the `tools` meter's line, set when the runs counted made tool calls with no price (an MCP tool its owner set none for): how many. They are outside `usd`.",
             "x-agentrun-serve": "mcpservers/1"
+          },
+          "key_metered_unknown_calls": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "On the `tools` meter's line, set when ended runs counted have calls (built-in `fal` jobs on the model gateway) their close marked under the key-metered rule: how many. Each has no known cost and adds $0 to `usd`, as to its run's stored cost: the gateway billed the run's own key for whatever it took, and that key's meter carries it. Never read as their measured cost.",
+            "x-agentrun-serve": "runusage/13"
           }
         }
       },

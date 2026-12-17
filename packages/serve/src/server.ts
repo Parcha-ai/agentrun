@@ -193,7 +193,7 @@ import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
 import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
-import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
+import { listRuns as listRunsOverStore, readRun as readRunOverStore, runKindAndState, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -3331,7 +3331,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const spend = await spendOverStore(store, runId, ctx);
       const learning = await runLearningEnd(store, runId);
       return {
-        meters: await metersOverStore(store, runId, ctx),
+        // Its final end's key-metered mark read as /usage reads an ended run's (store-reads/cap.ts metersOverStore).
+        meters: await metersOverStore(store, runId, ctx, { ended: ["completed", "failed", "stopped"].includes((await runKindAndState(store, runId))?.state ?? "") }),
         spend: { usd: spend.usd, ...(spend.basis === undefined ? {} : { basis: spend.basis }) },
         learning: learning ? { state: learning.state, reason: learning.reason } : null,
         usage: await keptRunUsage({ serverSecrets, signIns, sealKey }, store, runId),
