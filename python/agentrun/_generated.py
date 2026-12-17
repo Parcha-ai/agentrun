@@ -10594,8 +10594,8 @@ class ResumeRunResponseObject1(TypedDict):
 class ResumeRunResponseObject2(TypedDict):
     run_id: str
     resumed: bool
-    status: Literal["queued", "input_required"]
-    state: Literal["working", "waiting"]
+    status: Literal["queued", "input_required", "completed"]
+    state: Literal["working", "waiting", "idle"]
     host_scope: ResumeRunResponseObject2HostScope
     turn_budget: ResumeRunResponseObject2TurnBudget
 

@@ -1252,7 +1252,7 @@ const balanceBody = (field: "stop_id" | "pause_id") => ({
 const balancePaused = closed({ run_id: { type: "string" }, pause_id: balanceId, paused: { type: "boolean", enum: [true] } });
 const balanceResumed = closed({
   run_id: { type: "string" }, resumed: { type: "boolean" },
-  status: { type: "string", enum: ["queued", "input_required"] }, state: { type: "string", enum: ["working", "waiting"] },
+  status: { type: "string", enum: ["queued", "input_required", "completed"] }, state: { type: "string", enum: ["working", "waiting", "idle"] },
   host_scope: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string" } }),
   turn_budget: closed({ turn_id: balanceId, baseline_sequence: { type: "integer" }, usage_sequence: { type: "integer" },
     turn_spent_micros: { type: "integer" }, guard_remaining_micros: { type: "integer" }, cap_remaining_micros: { type: ["integer", "null"] } }),

@@ -255,6 +255,7 @@ test("the balance controls describe their optional bodies and successful replies
     assert.notEqual(operation.requestBody.required, true);
     const schema = operation.requestBody.content["application/json"].schema;
     assert.deepEqual(schema.required, ["expected_turn_id", field]);
+    for (const name of schema.required) assert.equal(schema.properties[name].maxLength, 512);
     assert.equal(schema.additionalProperties, false);
     assert.ok(operation.responses[200]);
     if (verb === "pause") assert.ok(operation.responses[202]);
@@ -279,4 +280,99 @@ test("the Run schema describes the optional pause ID for trusted reads", async t
   const run = (await api("GET", "/openapi.json")).body.components.schemas.Run;
   assert.equal(run.properties.pause_id?.type, "string");
   assert.ok(!run.required.includes("pause_id"));
+});
+
+test("balance identifiers count Unicode characters and reject unpaired surrogates", async t => {
+  const { pause, store } = await setup(t);
+  const { requiredId } = await import("../dist/balance.js");
+  const face = "\u{1f642}";
+  for (const value of [face.repeat(512), "a".repeat(511) + face]) {
+    assert.equal(requiredId(value, "pause_id"), value);
+  }
+  for (const value of [face.repeat(513), "\ud800", "x\udfff"]) {
+    const invalid = await pause(value);
+    assert.equal(invalid.status, 422);
+    assert.equal(invalid.body.error.code, "input_invalid");
+  }
+  assert.equal((await pause(face.repeat(512))).status, 202);
+  assert.equal((await store.commands(id, 0))[0].body.stop_id, face.repeat(512));
+});
+
+for (const order of ["reopen first", "resume first", "overlap", "queued steer", "no pause"]) test("feedback after a person stops a run: " + order, async t => {
+  const { api, store, host, pause, resume } = await setup(t);
+  const pauseId = order === "no pause" ? undefined : (await pause()).body.pause_id;
+  const take = name => store.claim(id, name, { leaseMs: 30000 });
+  await store.command(id, { kind: "stop" });
+  const stopping = await take("stopping");
+  if (order === "queued steer") await store.command(id, { kind: "steer", body: { text: "Again." } });
+  await store.runs.update(stopping, { state: "stopped", outcome: "stopped", summary: "Stopped." });
+  const { endedAt, epoch } = await store.runs.get(id);
+  const feedback = { round: "correction" };
+  const reopen = () => store.runs.reopen(id, { kind: "steer", body: { text: "Again.", feedback } },
+    { endedAt, feedbackEpoch: epoch });
+  const verifying = Promise.withResolvers();
+  const verdict = Promise.withResolvers();
+  host.verifyFundedResume = async () => { verifying.resolve(); return verdict.promise; };
+  if (order === "resume first") {
+    verdict.resolve({ ok: true, revision: 10 });
+    assert.equal((await resume(pauseId)).status, 409);
+  }
+  const concurrent = order === "overlap" ? resume(pauseId) : undefined;
+  if (concurrent) assert.equal(await Promise.race([verifying.promise, concurrent]), undefined);
+  if (order !== "queued steer") await reopen();
+  const steer = (await store.commands(id, 0)).filter(c => c.kind === "steer");
+  assert.deepEqual(steer.map(c => c.body.text), ["Again."]);
+  if (order !== "queued steer") assert.deepEqual(steer[0].body.feedback, feedback);
+  if (order === "no pause") {
+    assert.equal((await store.runs.get(id)).state, "running");
+  } else {
+    assert.ok(pauseId);
+    assert.equal((await store.runs.get(id)).state, "parked");
+    assert.equal((await api("GET", path)).body.pause_id, pauseId);
+    assert.equal(await take("before-funding"), null);
+    const funded = concurrent ?? resume(pauseId);
+    assert.equal(await Promise.race([verifying.promise, funded]), undefined);
+    verdict.resolve({ ok: true, revision: 10 });
+    assert.equal((await funded).status, 200);
+    assert.equal((await store.commands(id, 0)).filter(c => c.kind === "balance_resume").length, 1);
+  }
+  const attempts = await Promise.all([take("first"), take("second")]);
+  assert.equal(attempts.filter(Boolean).length, 1);
+});
+
+test("a certified follow-up waits for funding without restarting the completed turn", async t => {
+  const { api, store, pause, resume, host } = await setup(t);
+  const pauseId = (await pause()).body.pause_id;
+  await store.command(id, { kind: "stop" });
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  // Completion wins just before the runner takes the stop.
+  await store.runs.update(claim, { state: "ended", summary: "Complete." });
+  const { epoch, endedAt } = await store.runs.get(id);
+  const completed = epoch + "." + endedAt;
+  assert.equal(await store.usageSnapshots.recordSource({ runId: id, turnId: "first", claimEpoch: epoch,
+    source: "journal", revision: 22, observedThrough: "2100-01-01T00:00:00.000Z", complete: true,
+    lines: [], unmatched: [] }), "stored");
+  const follow = () => api("POST", path + "/messages", { ...turn, expect_mode: "follow_up",
+    follow_up_after: completed, content: "Another." }, { "idempotency-key": "another" });
+  const blocked = await follow();
+  assert.equal(blocked.status, 503, JSON.stringify(blocked.body));
+  assert.equal(blocked.body.error.retryable, true);
+  assert.match(blocked.body.error.message, /balance pause/);
+  assert.equal((await api("GET", path)).body.pause_id, pauseId);
+  host.verifyFundedResume = async () => ({ ok: false, reason: "still_empty" });
+  assert.equal((await resume(pauseId)).status, 409);
+  assert.equal((await follow()).status, 503);
+  host.verifyFundedResume = async () => ({ ok: true, revision: 10 });
+  const funded = await resume(pauseId);
+  assert.equal(funded.status, 200, JSON.stringify(funded.body));
+  assert.deepEqual([funded.body.resumed, funded.body.status, funded.body.state], [false, "completed", "idle"]);
+  assert.equal((await store.runs.get(id)).endedAt, endedAt);
+  assert.equal((await api("GET", path)).body.pause_id, undefined);
+  const take = () => store.claim(id, "next", { leaseMs: 30000 });
+  assert.equal(await take(), null);
+  const accepted = await follow();
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+  assert.deepEqual((await follow()).body, accepted.body);
+  assert.ok(await take());
+  assert.equal(await take(), null);
 });

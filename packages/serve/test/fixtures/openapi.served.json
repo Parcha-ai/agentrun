@@ -9890,14 +9890,16 @@
                           "type": "string",
                           "enum": [
                             "queued",
-                            "input_required"
+                            "input_required",
+                            "completed"
                           ]
                         },
                         "state": {
                           "type": "string",
                           "enum": [
                             "working",
-                            "waiting"
+                            "waiting",
+                            "idle"
                           ]
                         },
                         "host_scope": {

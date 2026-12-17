@@ -96,7 +96,7 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
 });
 
-for (const evidence of ["end", "start", "no_session"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
+for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
   const { withEnv } = await import("./support.mjs");
   const { releasePending } = await import("../dist/balance-release.js");
   const { sampleTime } = await import("../dist/usage-sampler.js");
@@ -112,23 +112,28 @@ for (const evidence of ["end", "start", "no_session"]) test("browser time ends a
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
     { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
-      data: { provider: "sample", opened_at: start, tag: "browser" } } }], BACKGROUND_CONTEXT);
+      data: { provider: "sample", opened_at: evidence === "delayed marker" ? start + 1000 : start, tag: "browser" } } }], BACKGROUND_CONTEXT);
   wall += 1000;
   const stop = await pauseForBalance(server, host, request, clock);
   assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "browser");
-  wall += 1000;
-  await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
-    kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString(),
-      ...(evidence === "start" && { started_at: new Date(start + 1000).toISOString() }),
-      ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
-  wall += 3000;
+  const requests = typeof evidence === "number" ? evidence : evidence === "delayed marker" ? 3 : 1;
+  for (let i = 0; i < requests; i++) {
+    wall += 1000;
+    await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
+      kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString(),
+        ...(evidence === "start" && { started_at: new Date(start + 1000).toISOString() }),
+        ...(evidence === "delayed marker" && i === 0 && { started_at: new Date(start).toISOString() }),
+        ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
+  }
+  const repeated = typeof evidence === "number" || evidence === "delayed marker";
+  wall = start + (repeated ? 8000 : 5000);
   await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
   wall += 1000;
   await sampleTime(server, runId, now, env);
   const { cut, missing } = await server.usageSnapshots.latest(runId, wall);
   assert.ok(!missing.includes("browser_time"));
   assert.deepEqual(cut.lines.filter(l => l.meter === "browser_time").map(l => [l.quantity, l.providerMicros]),
-    evidence === "end" ? [["5", 500]] : evidence === "start" ? [["4", 400]] : []);
+    repeated ? [["8", 800]] : evidence === "end" ? [["5", 500]] : evidence === "start" ? [["4", 400]] : []);
 });
 
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {

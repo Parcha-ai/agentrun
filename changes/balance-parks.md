@@ -3,3 +3,5 @@ packages: @parcha/agentrun-serve
 kind: feature
 ---
 On runs pinned to per-turn budgets, a verified host stop interrupts work and shows `pending.kind` as `balance`. Cleanup retries until the provider confirms billing stopped. A funded resume clears only the current balance pause. During cleanup it returns a retryable 409 `release_pending`. A failed verifier returns 503 and a rejected control returns 409. Neither changes the run. The feature stays off by default.
+
+Feedback and queued messages preserve an active balance pause when they reopen a stopped run. If the turn completed, the host must clear the pause before a follow-up can start. A funded resume then reports `resumed: false` and leaves the completed turn idle. Balance identifiers accept up to 512 Unicode characters.

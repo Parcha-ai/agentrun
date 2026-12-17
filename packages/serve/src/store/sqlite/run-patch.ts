@@ -8,6 +8,7 @@ import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import { captureFinalReleases, parkBalance } from "../balance-control.js";
+import { hasActiveBalanceStop } from "../balance-stop.js";
 import type { Tx, SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -352,7 +353,9 @@ export async function refuseLeftovers(tx: Tx, runId: string, state: RunState | u
     );
     if (reopened) {
       // The end released its runner. Take the stop here since it fences the next claim.
-      if (await parkBalance(tx, runId, now, false)) await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
+      if (await parkBalance(tx, runId, now, false) || await hasActiveBalanceStop(tx, runId)) {
+        await tx.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
+      }
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }

@@ -45,14 +45,14 @@ async function lock(tx: Tx, runId: string) {
   await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
 }
 
-async function check(tx: Tx, { runId, turnId, hostScope }: Target) {
+async function check(tx: Tx, { runId, turnId, hostScope }: Target, resume = false) {
   const head = await readUsageHead(tx, runId);
   if (!head?.turnBudgetV1 || head.turnId !== turnId) throw new TurnConflict();
   const { hostScope: scope } = await readUsageCut(tx, runId, head.sequence);
   if (scope.source !== hostScope.source || scope.kind !== hostScope.kind ||
       scope.id !== hostScope.id || scope.version !== hostScope.version) throw new TurnConflict();
   const row = await tx.get<{ state: string; runner: string | null }>(
-    `SELECT state, runner FROM runs WHERE id = ? AND purged_at IS NULL AND state IN ('queued','running','parked')
+    `SELECT state, runner FROM runs WHERE id = ? AND purged_at IS NULL AND state IN ('queued','running','parked'${resume ? ",'ended'" : ""})
        AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = ? AND kind IN ('stop','cancel') AND refused IS NULL AND taken_at IS NULL)`,
     runId, runId);
   if (!row) throw new TurnConflict();
@@ -250,18 +250,21 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         await lock(tx, runId);
         if (key.scope !== turnScope(runId) || key.lifetimeMs !== null) throw new TurnConflict();
         await reserveReceipt(tx, key, now);
-        const run = await check(tx, input);
+        const run = await check(tx, input, true);
         const last = await latest(tx, runId);
         if (!last || last.pause.pause_id !== input.pauseId || last.pause.turn_id !== turnId ||
             !(revision > last.pause.revision) || !await hasActiveBalanceStop(tx, runId)) throw new TurnConflict();
-        if (!last.pause.finished || last.taken_at === null || run.runner || run.state !== "parked") throw new ReleasePending();
+        const ended = run.state === "ended";
+        if (!last.pause.finished || last.taken_at === null || run.runner || (!ended && run.state !== "parked")) throw new ReleasePending();
         const cut = await advanceUsageControl(tx, runId, turnId);
         const body = JSON.stringify({ pause_id: input.pauseId, turn_id: turnId, revision });
         const row = await tx.get<{ id: number }>(
           "INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, 'balance_resume', ?, ?, ?) RETURNING id",
           runId, body, now(), now());
-        await tx.run("UPDATE runs SET state = ? WHERE id = ?", last.pause.prior, runId);
-        const answer = input.answer(cut, last.pause.prior);
+        // Clearing a stop on a completed turn permits a future follow-up.
+        // Only that follow-up can consume the end cut and start work.
+        if (!ended) await tx.run("UPDATE runs SET state = ? WHERE id = ?", last.pause.prior, runId);
+        const answer = input.answer(cut, ended ? "ended" : last.pause.prior);
         await commitReceipt(tx, { ...key, answer }, Number(row!.id), now);
         return answer;
       }, { full: true });

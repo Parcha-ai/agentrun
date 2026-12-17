@@ -8283,8 +8283,8 @@ export interface operations {
     } | {
       run_id: string;
       resumed: boolean;
-      status: "queued" | "input_required";
-      state: "working" | "waiting";
+      status: "queued" | "input_required" | "completed";
+      state: "working" | "waiting" | "idle";
       host_scope: {
         source: string;
         kind: string;

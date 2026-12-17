@@ -133,8 +133,8 @@ export function runReadRoutes({
           const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
           const waiting = (run.pending as { kind?: string } | null)?.kind === "balance";
-          const pause = waiting ? appliedBalancePause(await readSources.store.commands(id, 0)) : undefined;
-          if (waiting && pause?.turn_id !== head.turnId) throw usageUnavailable();
+          const pause = waiting || run.status === "completed" ? appliedBalancePause(await readSources.store.commands(id, 0)) : undefined;
+          if ((waiting || pause) && pause?.turn_id !== head.turnId) throw usageUnavailable();
           const pause_id = pause?.pause_id;
           return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending), pause_id });
         }
