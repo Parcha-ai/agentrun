@@ -481,7 +481,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       const final = deps.journal(claim);
       // Marked by the server's switch (closeCostOf): the mark on the end, its cost on both.
       // A person's stop keeps no mark (endCloseOf).
-      const cost = endCloseOf(closeCostOf(inLogOrder(await journalEntries(final, ctx)), { on: keyMeteredClosing(process.env) }), end);
+      const cost = endCloseOf(closeCostOf(inLogOrder(await journalEntries(final, ctx)), { on: keyMeteredClosing(host.env ?? process.env) }), end);
       const { state, summary, outcome } = end;
       await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...rowCostOf(cost) },
         reason?.kind === "command" ? reason.commandId : undefined);

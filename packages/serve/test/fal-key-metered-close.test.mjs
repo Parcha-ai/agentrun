@@ -52,8 +52,8 @@ let bases = 0;
  *  "lost-503", "lost-thrown", or the cost header the gateway states. `price`: the operator's price for FAL_MODEL (a priced
  *  job), else none (unpriced). `route`: "gateway" (the model gateway, on the run's key) or "direct" (fal's own queue).
  *  `cap`: the run's max_cost_usd. Returns the run's row once it rests, its view, its usage and its tools lines. */
-async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 } }) {
-  setSwitch(t, on);
+async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 }, runEnv }) {
+  setSwitch(t, runEnv === undefined ? on : runEnv !== "on");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-close-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -79,7 +79,12 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
   // A "collect" entry of `turns` collects the job before it by its request id; until one runs, its job is still running.
   let collecting = false;
   let asked = 0;
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => routeOf, computerForClaim: async () => ({ release: async () => {} }) };
+  // The environment the runner gives its runs (runner-beside's `env`), whose switch its closes read: the test's switch
+  // (setSwitch), or with `runEnv` its own setting, the host process's set the other way.
+  const env = {};
+  if (runEnv === undefined) Object.defineProperty(env, KEY_METERED_CLOSE_ENV, { enumerable: true, get: () => process.env[KEY_METERED_CLOSE_ENV] });
+  else if (runEnv === "on") env[KEY_METERED_CLOSE_ENV] = "on";
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => routeOf, computerForClaim: async () => ({ release: async () => {} }) };
   const withFal = (spec, run) => {
     const falDeps = {
       runId: "run-1", base, route, key: () => "fixture", models: [FAL_MODEL], prices: { prices: new Map(price === undefined ? [] : [[FAL_MODEL, price]]) }, lengths: NO_DEFAULT,
@@ -114,7 +119,7 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
     return stall ? stalledEnd(withTool, stall) : withTool;
   };
   runner = startRunner({
-    store, name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
+    store, env, name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => withFal(await adapterRunSpecFromLaunch(given, run, deps, claim), run)) }),
   });
   const rest = async () => {
@@ -257,6 +262,18 @@ for (const [what, submit, price] of [["a priced job's lost answer (503)", "lost-
     assert.equal(run.runRead.absorbed_usd, 0);
   });
 }
+
+for (const runEnv of ["on", "off"]) test(`a runner given its own environment, the switch ${runEnv} there and the other way in the host process: its close reads the runner's`, async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, runEnv });
+  assert.equal(process.env[KEY_METERED_CLOSE_ENV], runEnv === "on" ? undefined : "on", "the host process says the other");
+  if (runEnv === "on") {
+    assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns });
+    agreed(run, 2 * REQUEST_USD, "marked by the runner's switch");
+  } else {
+    assert.equal(run.mark, undefined);
+    agreed(run, null, "unmarked by the runner's switch");
+  }
+});
 
 test("switch off (the default): the same lost answer closes unmarked and its run's cost stays unknown, as before", async (t) => {
   const run = await falRun(t, { submits: ["lost-503"], price: 0.35, on: false });

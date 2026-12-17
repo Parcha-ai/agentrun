@@ -519,7 +519,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         checkRaise: policy.checkRaise,
         park: refusal => policy.park(refusal, effectiveCapUsd ?? policy.capUsd),
       } } : claimed.capUsd !== undefined ? { cap: capRuleOf(() => effectiveCapUsd ?? claimed.capUsd!) } : {}),
-      endPatch: async () => endPatchOf(booking, run?.journal),
+      endPatch: async () => endPatchOf(booking, run?.journal, deps.env ?? process.env),
       trace: specTrace,
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
@@ -1215,12 +1215,12 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
  *  at what it was booked at, never the cap's figure for it (an answer with no price of its own is unknown, never its
  *  hold). Unknown once any one is, written as null, never left out (an end that says nothing leaves the $0 the run read
  *  before a response). With no journal to read, unknown. */
-async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | undefined, journalOf: (() => Journal) | undefined): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "keyMetered" | "metrics">> {
+async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | undefined, journalOf: (() => Journal) | undefined, env: NodeJS.ProcessEnv): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "keyMetered" | "metrics">> {
   if (!booking) return {};
   if (!journalOf) return { costUsd: null };
   // With whether the figure is the most it can have cost (a request cut at its hold counted in it), stored beside it.
   // Marked by the server's switch (closeCostOf), kept on the end with the cost.
-  return closeCostOf((await journalEntries(journalOf(), BACKGROUND_CONTEXT)) as never, { on: keyMeteredClosing(process.env) });
+  return closeCostOf((await journalEntries(journalOf(), BACKGROUND_CONTEXT)) as never, { on: keyMeteredClosing(env) });
 }
 
 /** The run's one cap as a WorkflowCap: model nodes and call nodes pass through (their money is on the proxy), and a

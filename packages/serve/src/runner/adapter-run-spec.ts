@@ -1454,7 +1454,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // booked at no known cost (the provider may bill what it streamed), so the run's cost is unknown, never the $0 its cut
     // answer carries. One cheap read, apart from the metrics below, so metrics that run late never take the cost with them.
     // Marked by the server's switch (closeCostOf), kept on the end with the cost.
-    endCost: async () => closeCostOf((await journalEntries(deps.journal(claim), context)) as never, { on: keyMeteredClosing(process.env) }),
+    endCost: async () => closeCostOf((await journalEntries(deps.journal(claim), context)) as never, { on: keyMeteredClosing(deps.env ?? process.env) }),
     // The end's metrics, from the run's journal, as the old per-run end path read them (metrics.ts runMetrics =
     // runs.ts storedMetrics). A pi run adds its effort, no model (metrics.ts).
     endPatch: async (_end, after) => {

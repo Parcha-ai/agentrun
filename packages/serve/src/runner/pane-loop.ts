@@ -260,7 +260,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
           if (asked) {
             const end = paneEnd(asked.kind === "cancel");
-            const closed = endCloseOf(closeCostOf(previous as never, { on: keyMeteredClosing(process.env) }), end);
+            const closed = endCloseOf(closeCostOf(previous as never, { on: keyMeteredClosing(host.env ?? process.env) }), end);
             await append(KINDS.end, { ...end, ...(closed.keyMetered ? { keyMetered: closed.keyMetered } : {}) }, { ...end, costUsd: closed.costUsd }, asked.id);
             return { state: "stopped" as const };
           }
@@ -279,7 +279,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // The run's whole cost: its model requests and its paid web requests (the paid-tools session's, booked below).
           const spend = () => runCostOf(booked as never).usd;
           // Its cost as its end stores it, the run closed (metrics.ts BookedOptions); a park keeps the live one (spend).
-          const closedCost = () => closeCostOf(booked as never, { on: keyMeteredClosing(process.env) });
+          const closedCost = () => closeCostOf(booked as never, { on: keyMeteredClosing(host.env ?? process.env) });
           // An end's data with its close's mark (EndData.keyMetered), and the cost its row stores by it.
           // A person's stop keeps none, and its row the cost with none (metrics.ts endCloseOf).
           const withMark = <T extends object>(data: T, cost: ReturnType<typeof closedCost>) => {

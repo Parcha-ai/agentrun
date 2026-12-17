@@ -1260,7 +1260,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // spent what no booking read: unknown, never the $0 an empty booking sums to. One cheap read, apart from the metrics.
     endCost: async () => {
       const all = (await journalEntries(deps.journal(claim), context)) as never;
-      return closeCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never), on: keyMeteredClosing(process.env) });
+      return closeCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never), on: keyMeteredClosing(deps.env ?? process.env) });
     },
     endPatch: async (_end, after) => {
       // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.
