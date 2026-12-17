@@ -414,6 +414,13 @@ test("a terminal outcome denial fails closed with the original receipt intact", 
   await assert.rejects(f.run(), error => error === denied);
   await f.reopen();
   await assert.rejects(f.run(), { status: 403, retryable: false, hook: "toolOutcome" });
+  const [sent] = f.sends;
+  const { journal, key } = f.tools;
+  const deniedCall = { ...sent, ...key };
+  await assert.rejects(journal.begin(deniedCall, read), { status: 403 });
+  await assert.rejects(journal.begin(deniedCall, read, sent.decision_id), { status: 403 });
+  await assert.rejects(journal.acceptedForCollection({ ...sent, decision_id: "other" }), /no accepted job/);
+  await assert.rejects(journal.acceptedForCollection({ ...sent, call_id: "other" }), /no accepted job/);
   assert.deepEqual([f.sends.length, posts], [1, 1]);
   assert.deepEqual(await f.tools.journal.pending(f.tools.key), []);
   assert.equal((await f.tools.journal.history(f.sends[0]))[0].provider_request_id, "provider-01");
@@ -431,6 +438,8 @@ test("a denied provisional retirement never becomes evidence of non-execution", 
   const { journal, key } = f.tools;
   assert.deepEqual(await journal.pending(key), []);
   assert.deepEqual(await journal.history(f.sends[0]), []);
+  await assert.rejects(journal.acceptedForCollection(f.sends[0]), /no accepted job/);
+  await assert.rejects(journal.begin({ ...f.sends[0], ...key }, read), { status: 403 });
   await assert.rejects(journal.ack(proposal), /denied/);
   const db = await raw(f.file, { readOnly: true });
   try {

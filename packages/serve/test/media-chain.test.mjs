@@ -1115,20 +1115,20 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
 });
 
 for (const mode of ["sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
-    "rejection", "reject-poll", "cancel-timeout", "cancel-unsent"]) {
+    "rejection", "reject-poll", "reject-403", "reject-crash-403", "reject-crash-422", "cancel-timeout", "cancel-unsent"]) {
   test("protected media recovery after dispatch: " + mode, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const posts = [], logs = [], sent = [];
     let lookups = 0, found = false;
     const conflict = mode === "retirement" || mode === "intent";
-    const denied = mode === "rejection" || mode === "reject-poll";
+    const denied = mode === "rejection" || mode.startsWith("reject-");
     const timeout = mode.startsWith("cancel-");
     let loop, stopped;
     const { toolOutcome } = receiptHost(e => {
       if (mode === "sink-retry" && !found && e.outcome === "metered") return new Response(null, { status: 503 });
       posts.push(e.outcome);
       if (conflict && e.outcome === "unsent") return new Response(null, { status: 409 });
-      if (denied) return new Response(null, { status: 422 });
+      if (denied) return new Response(null, { status: mode.endsWith("403") ? 403 : 422 });
       return Response.json({ call_id: e.call_id, sequence: e.sequence });
     });
     const f = await durable(t, 1, {
@@ -1171,6 +1171,26 @@ for (const mode of ["sink", "sink-retry", "tools", "refusal", "no-route", "cance
         };
       },
     });
+    if (mode.startsWith("reject-crash-")) {
+      const journal = f.store.toolAdmissions;
+      const park = journal.parkOutcome.bind(journal);
+      const saved = t.mock.method(journal, "parkOutcome", async (event, status) => {
+        await park(event, status);
+        f.abort();
+        // Fence the old writer before it can journal the handle and failedCall.
+        f.clock.now += 61000;
+        assert.ok(await f.store.claim("run-1", "replacement", { leaseMs: 60000 }));
+      });
+      assert.equal((await f.start()).state, "interrupted");
+      assert.equal(saved.mock.callCount(), 1);
+      saved.mock.restore();
+      const intent = (await f.entries()).findLast(e => e.data?.type === "job").data;
+      assert.equal(intent.failedCall, undefined);
+      assert.equal(intent.job.request_id, undefined);
+      assert.equal(intent.job.decision_id, sent[0].decision_id);
+      assert.deepEqual(await journal.rejectedCalls(sent[0]), [sent[0].call_id]);
+      f.clock.now += 61000;
+    }
     const first = await f.start(false, value => { loop = value; });
     if (timeout) {
       await stopped;
@@ -1237,6 +1257,7 @@ for (const mode of ["sink", "sink-retry", "tools", "refusal", "no-route", "cance
     assert.equal(f.calls.filter(s => s.endsWith("/provider-01")).length, 1);
     const outcomes = [...(timeout ? ["uncertain"] : []), "accepted", "metered", "credited"];
     assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), ...(denied ? ["accepted"] : outcomes)]);
+    if (mode.endsWith("403")) await assert.rejects(f.store.toolAdmissions.lookup(sent[0]), { status: 403 });
     assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), outcomes);
     assert.deepEqual((await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
   });

@@ -84,10 +84,17 @@ async function receipt(tools: MediaTools, c: MediaCandidate) {
   return { request_id: accepted.provider_request_id!, usd: actual == null ? null : (actual - credits) / 1e6 };
 }
 
-export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal) {
-  const saved = await tools.journal.lookup({ ...tools.key, call_id: "media-" + step });
-  if (!saved || saved.state === "ready" || saved.state === "unsent") throw unknown();
-  const c = saved.candidate;
+export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal, decisionId?: string) {
+  const key = { ...tools.key, call_id: "media-" + step };
+  let c: Candidate;
+  if (tools.rejectedCall) {
+    if (!decisionId) throw Object.assign(new Error("Missing media decision."), { retryable: false });
+    c = await tools.journal.acceptedForCollection({ ...key, decision_id: decisionId });
+  } else {
+    const saved = await tools.journal.lookup(key);
+    if (!saved || saved.state === "ready" || saved.state === "unsent") throw unknown();
+    c = saved.candidate;
+  }
   mediaCandidate(c, model);
   // A failed status read cannot revoke an earlier durable acceptance.
   const events = await tools.adapter.lookup(c, signal).catch(() => {

@@ -256,18 +256,40 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       ...f.params)) throw new Fenced(runId, epoch);
   }
 
+  async function checkDenial(tx: Tx, r: ToolKey, call: string) {
+    if (await tx.get(`SELECT 1 FROM tool_outcomes
+      WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged IN (-2, -3)`, ...key(r), call)) {
+      throw Object.assign(new Error("tool host denied outcome"), { status: 403, retryable: false, hook: "toolOutcome" });
+    }
+  }
+
   return {
     // Resolve an existing intent before asking a pricer or touching live inputs.
     lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
       return locked(r, async tx => {
-        if ("call_id" in r && await tx.get(`SELECT 1 FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged IN (-2, -3)`, ...key(r), r.call_id)) {
-          throw Object.assign(new Error("tool host denied outcome"), { status: 403, retryable: false, hook: "toolOutcome" });
-        }
+        if ("call_id" in r) await checkDenial(tx, r, r.call_id);
         const id = "batch_id" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
           ORDER BY generation DESC LIMIT 1`, ...key(r), id);
         return row && decode(row);
+      }, true);
+    },
+
+    // A denied receipt cannot authorize another send. Return only the identity
+    // needed to collect a job the provider already accepted on this decision.
+    acceptedForCollection(r: ToolKey & { call_id: string; decision_id: string }) {
+      return locked(r, async tx => {
+        const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ?
+          AND group_id = ? AND decision_id = ? AND state IN ('accepted', 'closed')`,
+          ...key(r), "call:" + r.call_id, r.decision_id);
+        requireThat(row, "no accepted job");
+        const events = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged NOT IN (-1, -3, -5)`, ...key(r), r.call_id);
+        requireThat(events.some(({ event }) => {
+          const receipt: Receipt = JSON.parse(event);
+          return receipt.decision_id === r.decision_id && receipt.outcome === "accepted" && receipt.provider_request_id;
+        }), "no accepted job");
+        return decode(row).candidate;
       }, true);
     },
 
@@ -304,6 +326,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         // Read the complete group under the same lock as the replacement.
         const unusedAllows: string[] = [];
         if (saved) {
+          for (const item of items) await checkDenial(tx, r, item.call_id);
           const rows = await tx.all<{ decision_id: string; decision: string }>(
             `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
               AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));

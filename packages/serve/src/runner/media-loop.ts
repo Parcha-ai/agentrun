@@ -229,14 +229,14 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         const key = activeTurn && launch.hostScope
           ? { run_id: claim.runId, turn_id: activeTurn, host_scope: launch.hostScope } : undefined;
         const denied = key ? await host.store.toolAdmissions.rejectedCalls(key) : [];
+        const last = history.findLast(entry => entry.type === "answer" || entry.type === "job");
         let failedCall = delivery ? delivery.failedCall : denied[0];
         let actions: MediaHost | undefined;
         let outcome: MediaOutcome;
-        if (delivery || denied.length) {
+        if (delivery || (denied.length && last?.type !== "job")) {
           // Only the receipt journal and the host sink are needed on a delivery wake.
           outcome = { state: "ended", output: delivery?.output ?? null };
         } else {
-          const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
           const started = history.some(entry => entry.type === "job");
           // A prior intent can already have reached the provider. Its runner
           // can collect and drain through the tool host without a separate sink.
@@ -260,7 +260,9 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           }
           if (actions.tools) {
             const tools = actions.tools;
-            if (last?.type === "job") failedCall = last.failedCall;
+            // A refusal can commit before either the handle or failedCall.
+            // Finish collecting this job without advancing the program.
+            if (last?.type === "job") failedCall = last.failedCall ?? denied.find(id => id === "media-" + last.job.step) ?? denied[0];
             tools.rejectedCall = failedCall;
             tools.onReceiptRejected = call => {
               failedCall = call;

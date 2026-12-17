@@ -596,6 +596,11 @@ for (const status of [400, 401, 409, 422, 403]) test(`a rejected proof parks on 
   assert.equal(history.length, 1);
   assert.equal(history[0].outcome, "unsent");
   await assert.rejects(options.journal.ack(history[0]), /denied/);
+  if (status === 403) {
+    const denial = { status, retryable: false, hook: "toolOutcome" };
+    await assert.rejects(options.journal.begin(call, read), denial);
+    await assert.rejects(options.journal.begin(call, read, candidate.decision_id), denial);
+  }
 });
 
 test("a resolver denial closes the step even after restart", async t => {
