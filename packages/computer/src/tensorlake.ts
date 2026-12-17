@@ -408,8 +408,6 @@ class TensorlakeHost implements MachineHost {
 				return { username: SSH_USER, ...login };
 			},
 			tunnelOf: (id) => this.#tunnel(id),
-			// Require the control plane's key before opening any connection.
-			pinned: true,
 		});
 	}
 
@@ -446,7 +444,7 @@ class TensorlakeHost implements MachineHost {
 		return found;
 	}
 
-	/** A running sandbox's proxy, from its sandbox_url (https, a host name): the SDK's own route to it, never one derived. */
+	/** Only trust a Tensorlake HTTPS origin for the API key used by both the proxy and its SSH tunnel. */
 	#remember(found: TensorlakeSandbox): void {
 		if (found.status !== "running" || this.#proxies.has(found.id) || typeof found.sandbox_url !== "string" || !SANDBOX_ID.test(found.id)) return;
 		let url: URL;
@@ -456,6 +454,7 @@ class TensorlakeHost implements MachineHost {
 			return;
 		}
 		if (url.protocol !== "https:" || !DOMAIN.test(url.hostname) || url.username !== "" || url.password !== "") return;
+		if (url.hostname !== "tensorlake.ai" && !url.hostname.endsWith(".tensorlake.ai")) return;
 		this.#proxies.set(found.id, { api: this.#client(url.origin, { "X-Tensorlake-Sandbox-Id": found.id }), host: url.host });
 	}
 
@@ -467,7 +466,7 @@ class TensorlakeHost implements MachineHost {
 		if (found === undefined || found.status === "terminated") throw new HostError("not_found", `Tensorlake has no sandbox ${id}`);
 		if (found.status !== "running") throw new HostError("vendor", `Tensorlake reads the sandbox ${id} ${found.status}, so nothing runs in it`);
 		const proxy = this.#proxies.get(id);
-		if (proxy === undefined) throw new HostError("vendor", `GET /sandboxes/${id} answered no https sandbox_url to reach it by: ${show(found.sandbox_url)}`);
+		if (proxy === undefined) throw new HostError("vendor", `GET /sandboxes/${id} answered no trusted HTTPS sandbox_url on tensorlake.ai or a subdomain`);
 		return proxy;
 	}
 

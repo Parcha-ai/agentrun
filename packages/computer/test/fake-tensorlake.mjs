@@ -19,7 +19,7 @@ import { withSh } from "./fake-text-host.mjs";
 
 export const KEY = "fake-test-key-tensorlake";
 export const API_URL = "https://api.tensorlake.test";
-export const PROXY_DOMAIN = "sandbox.tensorlake.test";
+export const PROXY_DOMAIN = "sandbox.tensorlake.ai";
 
 /** The fields POST /sandboxes takes (O CreateSandboxRequest), as far as this fake reads them; another is 400. */
 const FIELDS = new Set(["name", "image", "resources", "timeout_secs", "network", "auto_resume", "wait", "max_pending_secs", "entrypoint", "secret_names", "snapshot_id"]);

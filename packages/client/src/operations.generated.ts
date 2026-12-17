@@ -1392,6 +1392,10 @@ export type RunCreate = {
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
   pane_name?: string;
+  mcp_grants?: Array<{
+    server: string;
+    tools?: Array<string>;
+  }>;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1761,6 +1765,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;
     said?: boolean;
@@ -1809,6 +1814,7 @@ export type Features = {
   tool_quota_check?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;
+  run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
   caller_run_id?: boolean;

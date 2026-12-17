@@ -80,6 +80,7 @@ export interface McpForClaimOptions {
   readonly sealKey: Buffer;
   /** The run's granted tools, by catalog name (`mcp:<server>/<tool>` among them), as its revision grants them. */
   readonly grants: readonly string[];
+  readonly paneMcpPin?: McpClaimOptions["paneMcpPin"];
   /** The loop's Harness for this pass (AdapterRun.harness): a call's records (not metered) go on the run's root through it. */
   readonly harness: Pick<Harness, "commit">;
   /** The run's work folder, where an answer too long for the model is filed. */
@@ -257,6 +258,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       store: options.store,
       claim: options.claim,
       grants: options.grants,
+      ...(options.paneMcpPin ? { paneMcpPin: options.paneMcpPin } : {}),
       sealKey: options.sealKey,
       signal: held.signal,
       // A run whose revision has no pin (one made before the upgrade) pins it here, listing as a save does.
