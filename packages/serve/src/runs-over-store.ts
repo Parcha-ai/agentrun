@@ -49,7 +49,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
@@ -283,12 +283,12 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, completed }: { completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, completed, questionMark, beside }: { beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
-  if (steerOnly) await refuseExpectModeWhileEarlierRunner(store.runners);
+  if (steerOnly || questionMark !== undefined) await refuseExpectModeWhileEarlierRunner(store.runners, steerOnly ? undefined : beside);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
@@ -349,7 +349,7 @@ export async function message(
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   if (completed) {
@@ -380,7 +380,7 @@ export async function message(
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  const skipped = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt?.(mode, messageId));
+  const skipped = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt?.(mode, messageId), questionMark);
   return { mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
@@ -393,14 +393,15 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
  *  `firing`: marked sent in the reopen's own write (message `firing`). `queue`: the steer's write to a run that has not
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: CommandReceipt): Promise<string | undefined> {
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: CommandReceipt, questionMark?: number): Promise<string | undefined> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = receipt ? { receipt, ...(launchSealed ? { launchSealed } : {}) } : launchSealed ? { launchSealed } : undefined;
-  const send = async (): Promise<string | undefined> => (queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, sealed)));
+  const send = async (): Promise<string | undefined> => (queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, questionMark === undefined ? sealed : { ...sealed, questionMark })));
   try {
     return await send();
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
+    if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly) throw modeNotExpected("follow_up");
     try {
