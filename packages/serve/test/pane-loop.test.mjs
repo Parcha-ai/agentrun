@@ -2063,6 +2063,24 @@ test("a Codex pane's call of an agent's priced MCP tool is booked on the run's l
   assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - 0.05) < 1e-9, `tools_usd is the tool's price: ${JSON.stringify(parts)}`);
 });
 
+// A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of a pane run's cap, as out of every other run's:
+// a call of its tool priced $6 on a $5 cap is never asked of the cap's rule, so it runs and is booked at its price. The same
+// call from a provider the server does not absorb is refused for room, nothing sent.
+for (const absorbed of [true, false]) test(`a Codex pane's call of an agent's MCP tool priced $6 on a $5 cap, its provider ${absorbed ? "absorbed by the server: kept out of the cap, it runs and is booked at its price" : "not absorbed: refused for room, nothing sent"}`, { timeout: 120_000 }, async (t) => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, absorbed ? { AGENTRUN_ABSORBED_PROVIDERS: "calc" } : {}, absorbed ? [] : ["AGENTRUN_ABSORBED_PROVIDERS"]);
+  const { answer, sent, statuses, booked } = await pricedMcpCall(t, 6);
+  if (absorbed) {
+    assert.equal(answer, "5", "the server's answer, not a refusal");
+    assert.equal(sent, 1);
+    assert.deepEqual(statuses, ["started", "done"]);
+    assert.equal(booked.length, 1, `one paid request booked: ${JSON.stringify(booked.map((e) => e.data))}`);
+  } else {
+    assert.equal(sent, 0, "nothing reached the server");
+    assert.notEqual(answer, "5", "refused");
+  }
+});
+
 /** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
 async function fakeGitHubApp(t) {
   const minted = [];

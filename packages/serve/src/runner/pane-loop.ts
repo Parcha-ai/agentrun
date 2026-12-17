@@ -32,6 +32,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { absorbedProviders } from "../prices.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -758,7 +759,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            // A provider the server absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap, as on every other run:
+            // its step is held at its fee but never asked of the rule, and its admission bounds nothing (Admission.uncapped).
+            const absorbed = absorbedProviders(process.env);
+            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal, absorbs: (provider) => absorbed.has(provider) });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();

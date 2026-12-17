@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -117,7 +117,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     }
     await inner.append(records);
   } };
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined }).tools(writer);
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined, ...(absorbs ? { absorbs } : {}) }).tools(writer);
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
@@ -2867,6 +2867,15 @@ test("MCP, unpriced: a receipt written before receipts kept the job's hold is bo
   await next.call("wait_for_jobs", { request_ids: ["job-1"] });
   assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [undefined]);
   assert.deepEqual(await chargesOf(next), [9999.99], "no hold on its receipt: its units at its rate, unbounded");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, unpriced, on a capped run whose host absorbs fal: no hold bounds its report, 999999 units book at fal's word, as on a run with no cap", async (t) => {
+  const lines = overHoldLines(t);
+  const run = await setup(t, { runId: "jobs", capUsd: 8, absorbs: () => true, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 999999)) });
+  await run.call("submit_job", unknownJob);
+  await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(await run.turns(), [9999.99], "booked at fal's word");
   assert.deepEqual(lines, []);
 });
 
