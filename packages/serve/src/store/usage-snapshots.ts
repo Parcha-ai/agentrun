@@ -1,3 +1,4 @@
+import { UsageCutUnavailable, turnRatesOf, type TurnRates } from "../turn-rates.js";
 import { createHash, randomUUID } from "node:crypto";
 import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
@@ -98,9 +99,10 @@ export interface UsageExposure {
 
 /** Private evidence attached only to the journal replacement that booked it. */
 export type LedgerProof = { count: number; hash: string; after?: string };
-export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
 export interface PinnedUsageCut extends UsageHead {
+  readonly turnRates?: TurnRates;
   readonly openBrowsers?: number;
   readonly falCostUnknown?: true;
   readonly validUntil: string;
@@ -119,12 +121,7 @@ export interface UsageTurnBoundary {
   readonly afterEpoch: number;
 }
 
-export class UsageCutUnavailable extends Error {
-  constructor(readonly runId: string, readonly reason?: "fal_cost_unknown") {
-    super("The run has no usable usage cut at this revision.");
-    this.name = "UsageCutUnavailable";
-  }
-}
+export { UsageCutUnavailable };
 
 const sources = ["journal", "tools", "gateway", "compute_time", "browser_time"] as const;
 type Source = typeof sources[number];
@@ -174,6 +171,7 @@ type Evidence = {
   ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
+  turnRates?: TurnRates;
   /** Agentless journal, tools and gateway are structurally empty through this boundary. */
   heldThrough?: string;
   live?: boolean;
@@ -208,6 +206,7 @@ export async function initializeUsage(tx: Pick<SqliteExecutor, "run">, runId: st
     await startBrowserIndex(tx, runId);
   }
   const value: Saved = {
+    ...(turnBudgetV1 && "turn_rates" in body && { turnRates: turnRatesOf(body.turn_rates) }),
     head: { runId, turnId, initialTurnId: turnId, turnBudgetV1, sequence: 0, baselineSequence: 0 },
     live: !!features && typeof features === "object" && "live_usage_v1" in features && features.live_usage_v1 === true,
     hostScope, turns: [{ turnId, afterEpoch: 0 }], evidence: {},
@@ -263,6 +262,7 @@ function pinned(value: Saved): PinnedUsageCut {
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
   const complete = sources.every(source => nonparticipant(value, source) || value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
   return {
+    ...(value.turnRates && { turnRates: value.turnRates }),
     ...value.head, hostScope: value.hostScope, complete,
     ...(falCostUnknown(value.evidence.journal) && { falCostUnknown: true as const }),
     observedThrough: new Date(through.length ? Math.min(...through) : 0).toISOString(),

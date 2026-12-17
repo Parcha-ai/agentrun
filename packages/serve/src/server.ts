@@ -3832,6 +3832,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
     const body = await bodyOf(req);
+    if (body.turn_rates !== undefined && !byHost(req)) {
+      throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
+    }
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -3887,7 +3890,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, RUN_FIELDS);
+    const issues = unknownFields(body, [...RUN_FIELDS, "turn_rates"]);
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }

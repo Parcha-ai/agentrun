@@ -1,3 +1,4 @@
+import { turnRate } from "../turn-rates.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The claim-time builder for a workflow run on the runner: it turns a claim (plus the run's launch, row and revision) into
 // the WorkflowRunSpec the workflow loop runs (createWorkflowLoop(specOf)). This is where the run's money lives, the same
@@ -175,7 +176,7 @@ export interface WorkflowSpecDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
-  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal">;
+  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal" | "commands">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
    *  the default decision providers and image loader read the run's own stored keys; a test that injects decisionProvidersOf
@@ -582,7 +583,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // room under it (a map's branch, beside its siblings' holds) leaves at the run's stop or park, unsent.
         const absorbed = absorbedProviders(deps.env ?? process.env);
         // Its launch's rates (limits.rates), which a raise never changes: each charge counts at its provider's rate.
-        const rateOf = rateOfLimits(claimed.limits);
+        const rateOf = read.launch?.features?.turn_budget_v1 ? turnRate(read.launch.turnRates, claim.runId) : rateOfLimits(claimed.limits);
         const run = runCap({ ...turnAdmission(read.launch, deps.store, claim), sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), ...(rateOf ? { rateOf, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
           key: SESSION,

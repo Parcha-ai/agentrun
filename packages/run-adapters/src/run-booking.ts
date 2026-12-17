@@ -51,7 +51,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, chargersOf, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, paidMeter, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { PendingCharges } from "./reported-charge.js";
 import type { SessionRecord } from "./types.js";
@@ -219,7 +219,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         admitted.set(idOf(request.key, request.turn), {
           at: Date.now(),
           key: request.key,
-          ...(options.identifyFlights ? { usageId: JSON.stringify([request.key, request.turn]) } : {}),
+          ...(options.identifyFlights ? {
+            usageId: JSON.stringify([request.key, request.turn]),
+            meter: request.paid ? paidMeter(request.paid.tool) : "tokens" as const,
+          } : {}),
           turn: request.turn,
           model: request.model,
           ...(request.inputTokensMax === undefined ? {} : { inputTokensMax: request.inputTokensMax }),

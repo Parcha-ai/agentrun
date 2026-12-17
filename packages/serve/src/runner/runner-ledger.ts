@@ -1,3 +1,4 @@
+import { turnRate, type Meter, type Rate } from "../turn-rates.js";
 // The runner's own ledger of the paid steps it makes for a claimed run's process: an MCP tool's priced call (mcp-gateway.ts)
 // and the claim's computers' time (compute-cost.ts). The run's one ledger (the kernel cap's RunTools) lives in the run's
 // process, which hands it across the channel with each call (paid-calls.ts carriedLedger) and with its ask for a computer
@@ -132,8 +133,21 @@ export async function chargeMismatches(store: Pick<Store, "settings">, runId: st
   return row?.mismatches ?? [];
 }
 
+export interface TurnAsk {
+  meter: Meter;
+  provider?: string;
+  holdUsd: number;
+  ledgerId?: string;
+}
+
+export interface TurnReservations {
+  reserveTurn(ask: TurnAsk): Promise<{ id: string } | { shared: true } | NonNullable<ReturnType<typeof import("../paid-calls.js").roomOf>>>;
+  settleTurn(id: string, usd: number | null, servedBy?: string): Promise<void>;
+}
+
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
+  readonly sharesTurn?: true;
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
    *  first, then on `child`; each settle recorded here, then on `child`. */
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
@@ -187,8 +201,38 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger {
+// A claim object belongs to one run and epoch. Its isolated child calls
+// back to this same owner. A different claim must load and fence anew.
+const protectedLedgers = new WeakMap<Claim, RunnerLedger & TurnReservations>();
+export function protectedLedger(store: Pick<Store, "runs" | "settings" | "commands">, claim: Claim,
+    launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd">, log?: (line: string) => void) {
+  const rate = turnRate(launch.turnRates, claim.runId);
+  let ledger = protectedLedgers.get(claim);
+  if (!ledger) {
+    ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim));
+    protectedLedgers.set(claim, ledger);
+  }
+  return ledger;
+}
+
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
+  // Round each protected hold up. Multiply as decimals so e.g. a 1.1
+  // multiplier on 100 micros reserves exactly 110, not 111.
+  function reservationMicros(usd: number, rate = 1): number {
+    if (!turnBudget) return micro(usd * rate);
+    let coefficient = 1n, power = 6;
+    for (const part of [usd, rate]) {
+      const [mantissa, exponent = "0"] = String(part).split("e");
+      const [whole, fraction = ""] = mantissa!.split(".");
+      coefficient *= BigInt(whole + fraction);
+      power += Number(exponent) - fraction.length;
+    }
+    const divisor = 10n ** BigInt(Math.max(0, -power));
+    const value = Number((coefficient * 10n ** BigInt(Math.max(0, power)) + divisor - 1n) / divisor);
+    if (!Number.isSafeInteger(value)) throw new Error("Unsafe turn reservation.");
+    return value;
+  }
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
   let stored: unknown;
@@ -227,6 +271,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (!landed) {
       // Changed since this claim read it: a write of this claim's that landed though its answer was lost is this claim's
       // to write over; a later claim's is not.
+      // A same-epoch writer can also be a second channel. Never overwrite
+      // a different protected ledger after losing the compare-and-set.
+      if (turnBudget) throw new Error("The turn reservation changed. Read the current ledger before retrying.");
       const now = (await store.settings.get(key)) as Row | undefined;
       if (now === undefined || typeof now.epoch !== "number" || now.epoch !== claim.epoch || !(await store.settings.replaceIf(key, now, value, claim))) throw new Error("the runner's ledger of this run was written by another claim");
     }
@@ -283,7 +330,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
     for (const [id, step] of Object.entries(was?.open ?? {})) {
-      if (step.admittedUsd !== undefined) { open[id] = step; continue; }
+      if (step.admittedUsd !== undefined || (turnBudget && !step.receipt && was?.epoch === claim.epoch)) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       if (step.computeEnd !== undefined) {
@@ -295,7 +342,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const { receipt, ...amount } = step;
       // A receipt kept with the step's charge as its ceiling (its hold: an estimate) may lower it once, never raise it.
       const kept = receipt?.ceilingUsd;
-      const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
+      const ceiling = kept !== undefined && reservationMicros(kept, step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
     const fresh = await replayMcp({ ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
@@ -313,7 +360,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, ratedMicros?: number, computeEnd?: number, meter?: Meter): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -329,11 +376,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     }
     let held = askedUsd;
     // On a run with rates, the host's dollars one of its provider's dollars counts at against the cap.
-    const rate = rateOf?.(request.chargedBy);
+    if (turnBudget && Object.hasOwn(at.open, request.id)) throw new Error("Duplicate turn booking.");
+    const channel = meter ?? (request.tool === "compute" || request.tool === "browser" ? request.tool : "tools");
+    const rate = rateOf?.(request.chargedBy, channel);
     const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
     // A trusted admission supplies its exact incremental rating separately from the
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
-    const bookedMicros = ratedMicros ?? micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
+    const bookedMicros = ratedMicros ?? reservationMicros(Number.isFinite(held) && held >= 0 ? held : 0, rate);
     if (!owed) {
       if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
@@ -383,7 +432,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
         if (bookedMicros > room) {
           const least = request.least?.usd;
-          if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(counted(least)) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
+          if (typeof least === "number" && Number.isFinite(least) && least >= 0 && reservationMicros(least, rate) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
             const { text, figures } = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
             throw new CapRefusal(text, figures);
@@ -391,7 +440,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
         }
       }
     }
-    const usd = Object.is(held, askedUsd) ? bookedMicros : micro(counted(held));
+    const usd = Object.is(held, askedUsd) ? bookedMicros : reservationMicros(held, rate);
     const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(computeEnd !== undefined && { computeEnd }), ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(ratedMicros === undefined ? {} : { admittedUsd: held }), ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
@@ -417,7 +466,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    const next: Row = { ...at, open: { ...at.open, [id]: { ...step, usd: Math.min(step.usd, micro(step.rate === undefined ? usd : usd * step.rate)) } } };
+    const next: Row = { ...at, open: { ...at.open, [id]: { ...step, usd: Math.min(step.usd, reservationMicros(usd, step.rate)) } } };
     row = next;
     void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a hold (${String((error as Error)?.message ?? error).slice(0, 200)})`));
   });
@@ -432,7 +481,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const charge = options?.givenBack ? 0
       : step.admittedUsd !== undefined ? ratedMicros ?? step.usd
       : usd === null || !Number.isFinite(usd) || usd < 0 ? step.usd
-      : micro(step.rate === undefined ? usd : usd * step.rate);
+      : ratedMicros ?? reservationMicros(usd, step.rate);
     const { [id]: _closed, ...open } = at.open;
     // A receipt beside an unknown figure, or beside a known charge it names as its ceiling (lowered once at most).
     const given = options?.givenBack ? undefined : options?.awaitingCharge;
@@ -453,7 +502,43 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a settle (${String((error as Error)?.message ?? error).slice(0, 200)})`));
   });
 
+  // Only reservations minted here can be returned by the kernel. A parent
+  // booking already owns its hold and is settled separately by over().
+  const kernel = new Map<string, Meter>();
+  // Accept the echo once, only during this exact child admission. An id
+  // from another session or an earlier claim grants no spending room.
+  const admitting = new Map<string, TurnAsk>();
   return {
+    ...(turnBudget && { sharesTurn: true as const }),
+    async reserveTurn(ask) {
+      if (!turnBudget || !rateOf || !Number.isFinite(ask.holdUsd) || ask.holdUsd < 0 ||
+          !["tokens", "tools", "compute", "browser"].includes(ask.meter)) throw new Error("Invalid turn reservation.");
+      if (ask.ledgerId !== undefined) {
+        const parent = admitting.get(ask.ledgerId);
+        if (!parent || parent.meter !== ask.meter || parent.provider !== ask.provider || ask.holdUsd > parent.holdUsd)
+          throw new Error("Missing parent booking.");
+        admitting.delete(ask.ledgerId);
+        return { shared: true };
+      }
+      const id = randomUUID();
+      try {
+        await take({ id, ledgerId: id, name: ask.meter, holdUsd: ask.holdUsd, basis: "estimate",
+          ...(ask.provider && { chargedBy: ask.provider }) }, ask.holdUsd, undefined, undefined, ask.meter);
+      } catch (error) {
+        if (!(error instanceof CapRefusal)) throw error;
+        return { refuse: error.message, code: error.code, forGood: false, ...(error.figures && { figures: error.figures }) };
+      }
+      kernel.set(id, ask.meter);
+      return { id };
+    },
+    async settleTurn(id, usd, servedBy) {
+      const meter = kernel.get(id);
+      if (!meter || !rateOf) return;
+      const charge = usd !== null && Number.isFinite(usd) && usd >= 0 && servedBy
+        ? reservationMicros(usd, rateOf(servedBy, meter)) : undefined;
+      await close(id, usd, undefined, charge);
+      kernel.delete(id);
+    },
     over(child, rated) {
       return {
         // Remember the runner's own receipt on the open step. Only a successor
@@ -525,7 +610,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const delta = micro(amount * (held.rate ?? 1)) - held.usd;
+              const delta = reservationMicros(amount, held.rate) - held.usd;
               const next = { ...at, awaiting, settled: at.settled + delta,
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
@@ -566,7 +651,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               // `settled` to that amount, and a redirect carries that same amount (the first record, which the commit read,
               // or `reported` itself), so there is nothing more to count.
               const kept = base.awaiting?.[key];
-              const raise = amount !== undefined && kept && kept.reported === undefined ? Math.max(0, micro(amount * (kept.rate ?? 1)) - kept.usd) : 0;
+              const raise = amount !== undefined && kept && kept.reported === undefined ? Math.max(0, reservationMicros(amount, kept.rate) - kept.usd) : 0;
               const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise,
                 ...(kept.ledgerId && kept.turnId && { charges: { ...base.charges, [kept.ledgerId]: { turnId: kept.turnId, micros: kept.usd + raise } } }),
                 ...(base.turn && base.turn.id === kept.turnId && { turn: { ...base.turn, settled: base.turn.settled + raise } }) } : base;
@@ -612,6 +697,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const end = turnBudget && !child && request.owed && !request.hold
             ? request.ref ? computeStretchOf(request.ref, request.tag ?? "")?.to : 0 : undefined;
           const held = await take(booking, request.holdUsd, rated?.get(request.id), end);
+          const echo = turnBudget && child && !request.owed ? booking.ledgerId : undefined;
+          if (echo) admitting.set(echo, {
+            meter: request.tool === "compute" || request.tool === "browser" ? request.tool : "tools",
+            ...(request.chargedBy !== undefined && { provider: request.chargedBy }), holdUsd: request.holdUsd,
+          });
           let answer: unknown;
           try {
             answer = child ? await child.admit(booking) : undefined;
@@ -619,6 +709,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
             // The run's ledger refused it: the runner's hold is given back, nothing sent.
             await close(request.id, 0, { givenBack: true });
             throw error;
+          } finally {
+            if (echo) admitting.delete(echo);
           }
           const given = (answer ?? {}) as { booked?: unknown; fitUsd?: unknown } & Record<string, unknown>;
           // A replay of a booked ref opens no new step. The earlier claim

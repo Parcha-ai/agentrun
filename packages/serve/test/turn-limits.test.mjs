@@ -15,7 +15,7 @@ function prepare(maxCostUsd, overrides, options = { features: { turn_budget_v1: 
     serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
     mediaReady: async () => true,
   };
-  return prepareLaunch(deps, entry, { host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
+  return prepareLaunch(deps, entry, { ...(options.features?.turn_budget_v1 && { turn_rates: { "*": 1 } }), host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
 }
 
 test("a protected native run cannot bypass the turn guard by omitting the cap", async () => {
@@ -506,4 +506,178 @@ test("a protected pane cannot read a budget at the public rate when its stamp is
   const launch = { pane: true, features: { turn_budget_v1: true }, limits: { rates: { example: 1 } } };
   assert.throws(() => turnAdmission(launch, {}, { runId: "pane" }), { name: "UsageCutUnavailable" });
   assert.deepEqual(turnAdmission({ ...launch, features: {} }, {}, { runId: "pane" }), {});
+});
+
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION, DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { ratedRecords } from "@parcha/agentrun-kernel";
+import { turnAdmission } from "../dist/runner/turn-limits.js";
+
+function sharedRoom(maxCostUsd = 0.1, rates) {
+  let row;
+  const turn = { turnId: "first", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+  const store = { settings: {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => old === row && Boolean(row = value),
+  }, runs: { turnBudget: async () => ({ ...turn }) }, commands: async () => [] };
+  const launch = { features: { turn_budget_v1: true }, maxCostUsd: maxCostUsd ?? undefined,
+    turnRates: rates ?? { "*": 3, "a/tools": 2, "a/tokens": 1, "a/browser": 4, "a/compute": 5 } };
+  const claim = epoch => turnAdmission(launch, store, { runId: "r", runner: "runner", epoch, until: 60_000, from: "queued" });
+  return { turn, claim, read: () => row };
+}
+
+const askModel = { key: "root", label: "example", model: "example", turn: 1, maxTurns: null,
+  spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 1000, outputTokensLeast: 1000 };
+const model = { id: "example", api: "anthropic-messages", chargedBy: "a", outputCeiling: 1000,
+  price: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0 } };
+
+test("shared rated room admits only one last-dollar model or off-key request", async () => {
+  const { claim, read } = sharedRoom();
+  const policy = claim(1);
+  const cap = () => runCap({ ...policy, sessions: memorySessionStore(), modelOf: () => model, capUsd: () => 0.1 });
+  const paid = await cap().tools(await memorySessionStore().open(TOOL_SESSION));
+  const results = await Promise.allSettled([cap().before(askModel),
+    paid.admit({ ...job("off-key", 0.05), chargedBy: "a" })]);
+  const admitted = results.filter(r => r.status === "fulfilled" && !r.value?.refuse);
+  assert.equal(admitted.length, 1);
+  const lost = results.find(r => !admitted.includes(r));
+  assert.equal((lost.reason ?? lost.value).code, "spend_cap_reached");
+  assert.equal(Object.values(read().open).reduce((n, step) => n + step.usd, 0), 100_000);
+});
+
+test("shared rated room spans model, tool, compute and browser and charges the exact booking once", async () => {
+  const { claim, read } = sharedRoom(0.3);
+  const policy = claim(1);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.3, waitStallMs: 10 });
+  const answer = await cap.before(askModel);
+  assert.equal(Math.round(answer.holdUsd * 1e6), 100_000);
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  const ask = (id, usd, tool) => tools.admit({ ...job(id, usd), chargedBy: "a", tool });
+  await ask("off-key", 0.04);
+  await ask("time", 0.016, "compute");
+  await ask("page", 0.01, "browser");
+  assert.equal(Object.values(read().open).reduce((n, step) => n + step.usd, 0), 300_000);
+  await assert.rejects(ask("extra", 0.001), { code: "spend_cap_reached" });
+  await tools.settle("off-key", 0.02);
+  assert.equal(read().settled, 40_000);
+  await ask("freed", 0.02);
+});
+
+test("competing claim ledgers cannot overwrite a concurrent reservation in one epoch", async () => {
+  const { claim, read } = sharedRoom(0.2);
+  const a = claim(1), b = claim(1);
+  const ask = async (policy, name, holdUsd) => {
+    const cap = runCap({ ...policy, sessions: memorySessionStore(), modelOf: () => model, capUsd: () => 0.2 });
+    const tools = await cap.tools(await memorySessionStore().open(TOOL_SESSION));
+    return tools.admit({ ...job(name, holdUsd), chargedBy: "a" });
+  };
+  await ask(a, "initial", 0.01);
+  const results = await Promise.allSettled([ask(a, "second", 0.09), ask(b, "third", 0.09)]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(Object.keys(read().open).length, 2);
+});
+
+test("stamped rates follow the original meter when a session is read back", () => {
+  const policy = sharedRoom().claim(1);
+  const records = ["tokens", "tools", "compute", "browser"].flatMap((meter, i) => [
+    { kind: "runner.request", data: { turn: i + 1, charged_by: "a", ...(i && { paid: true, tool: meter }) } },
+    { kind: "runner.turn", data: { turn: i + 1, usd: 1 } },
+  ]);
+  assert.deepEqual(ratedRecords(records, policy.rateOf).filter(r => r.kind === "runner.turn").map(r => r.data.usd), [1, 2, 5, 4]);
+});
+
+test("shared rated model reservations follow the journal and the logical turn across wakes", async () => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  for (const guard of [false, true]) {
+    const limit = guard ? undefined : 0.15;
+    const { claim, read, turn } = sharedRoom(guard ? null : limit);
+    turn.spentUsd = guard ? 999.85 : 0;
+    const sessions = memorySessionStore();
+    const launch = epoch => runCap({ ...claim(epoch), sessions, capUsd: () => limit, modelOf: () => model });
+    const writer = await sessions.open("root");
+    const port = await modelPortFor(writer, { key: "root", beforeRequest: launch(1).before });
+    const ticket = await port.models.beforeRequest(askModel);
+    const [first] = Object.values(read().open);
+    assert.ok(first.ledgerId);
+    await port.models.afterRequest({ input: 1000, output: 1000, cacheRead: 0, usd: 0.1 }, ticket);
+    assert.equal(read().settled, 100_000);
+    assert.deepEqual(read().charges[first.ledgerId], { turnId: turn.turnId, micros: 100_000 });
+    // The next wake keeps the same spend until a guarded follow-up advances the head.
+    const ask = async epoch => (await launch(epoch).tools(await memorySessionStore().open(TOOL_SESSION)))
+      .admit({ ...job("next", 0.04), chargedBy: "a" });
+    await assert.rejects(ask(2), { code: "spend_cap_reached" });
+    turn.earlierUsd = turn.spentUsd;
+    turn.turnId = "follow-up";
+    turn.baselineSequence = 8;
+    turn.spentUsd = 0;
+    if (guard) await ask(3);
+    else await assert.rejects(ask(3), { code: "spend_cap_reached" });
+  }
+});
+
+test("shared rated parent and child share the exact booking only", async t => {
+  const { setHeld } = await import("../dist/runner/held.js");
+  const { claim, turn, read } = ledgerFixture(undefined, 0.1, () => 2);
+  const parent = claim(1);
+  setHeld({ turnBudget: async () => turn, reserveTurn: parent.reserveTurn, settleTurn: parent.settleTurn });
+  t.after(() => setHeld(undefined));
+  const policy = sharedRoom().claim(1);
+  const sessions = memorySessionStore();
+  const child = await runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 }).tools(await sessions.open(TOOL_SESSION));
+  const { reserve } = await policy.turnBudget();
+  const both = parent.over({ ...child, async admit(request) {
+    const echo = { ledgerId: request.ledgerId, provider: "a", meter: "tools", holdUsd: 0.05 };
+    for (const wrong of [{ provider: "b" }, { meter: "tokens" }, { holdUsd: 0.051 }])
+      await assert.rejects(reserve({ ...echo, ...wrong }), /parent booking/);
+    const result = await child.admit(request);
+    await assert.rejects(reserve(echo), /parent booking/);
+    return result;
+  } });
+  await both.admit({ ...job("together", 0.05), chargedBy: "a" });
+  assert.equal(Object.keys(read().open).length, 1);
+  const [entry] = Object.values(read().open);
+  assert.ok(entry.ledgerId);
+  await assert.rejects((await policy.turnBudget()).reserve({ ledgerId: "unrelated", provider: "a", meter: "tools", holdUsd: 0.05 }));
+  await both.settle("together", 0.04);
+  assert.equal(await parent.spentUsd(), 0.08);
+  assert.deepEqual(read().charges[entry.ledgerId], { turnId: turn.turnId, micros: 80_000 });
+});
+
+test("a paid request in flight retains its tool rate beside the next request", async () => {
+  const { claim, read } = sharedRoom(0.1, { "a/tokens": 5, "a/tools": 1 });
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...claim(1), sessions, modelOf: () => model, capUsd: () => 0.1 });
+  const child = await cap.tools(await sessions.open(TOOL_SESSION));
+  await child.admit({ ...job("pending", 0.02), chargedBy: "a", pending: true });
+  await child.admit({ ...job("next", 0.08), chargedBy: "a" });
+  assert.deepEqual(Object.values(read().open).map(o => o.usd), [20_000, 80_000]);
+});
+
+test("concurrent channels cannot spend a positive fraction of a micro for free", async () => {
+  const { claim, read } = sharedRoom(0.000001, { "*": 0.1 });
+  const { reserve } = await claim(1).turnBudget();
+  const first = await reserve({ holdUsd: 0.000001, meter: "tokens" });
+  assert.equal(Object.values(read().open)[0].usd, 1);
+  await first.settle(0.000001);
+  assert.equal(read().settled, 1);
+  assert.equal((await reserve({ holdUsd: 0.000001, meter: "tools" })).code, "spend_cap_reached");
+});
+
+test("a decision takes the same rated room as a runner-side browser hold", async () => {
+  const { claim, read } = sharedRoom(0.1);
+  const policy = claim(1);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, modelOf: () => model, capUsd: () => 0.1 });
+  const decisions = await cap.decisions(await sessions.open(DECISION_SESSION));
+  const price = { id: "decider", api: "openrouter", chargedBy: "a", price: { input: 1, output: 0 }, outputCeiling: null };
+  await decisions.admit({ kind: "decision", id: "choose", model: price, inputTokens: 80_000 });
+  const { reserve } = await policy.turnBudget();
+  const page = holdUsd => reserve({ meter: "browser", provider: "a", holdUsd });
+  assert.equal((await page(0.006)).code, "spend_cap_reached");
+  await decisions.settle("choose", { usd: 0.06 });
+  await page(0.01);
+  assert.equal(read().settled, 60_000);
+  assert.deepEqual(Object.values(read().open).map(o => o.usd), [40_000]);
 });

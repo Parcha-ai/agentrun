@@ -666,10 +666,10 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
   const { requests, entries } = await paneRun(t, {
-    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, features: { turn_budget_v1: true } },
+    launched: { host_scope: { source: "sample", kind: "session", id: "example", version: "1" }, turn_rates: { "*": 1 }, features: { turn_budget_v1: true } },
     storeOpen: async options => {
       const store = await openSqliteStore(options);
-      store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+      store.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
       return store;
     },
   });

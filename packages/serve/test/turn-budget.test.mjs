@@ -48,7 +48,7 @@ async function launch(store, features = {}) {
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
     body: {
       input: { content: "Start." }, title: "First", place: { mode: "runner" },
-      host_scope: scope, turn_id: "one", max_cost_usd: 8, features: { turn_budget_v1: true, ...features },
+      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features },
     },
   });
   return store.claim(id, "runner", { leaseMs: 30_000 });

@@ -1,3 +1,4 @@
+import { turnRate, type Rate } from "./turn-rates.js";
 import { createHash } from "node:crypto";
 import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine, type UsageSourceSample, type UsageTurnBoundary } from "./store/usage-snapshots.js";
 // A run's cost, line by line (GET /runs/{run_id}/usage): what one run used and what it cost, by the model its requests
@@ -571,11 +572,28 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const part = [...sessionKeys, ...requests];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
     const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
-    if (options.prefixes && (group.meter === "tools" || group.meter === "tokens")) {
+    if ((options.prefixes || options.ledgerCharges) && (group.meter === "tools" || group.meter === "tokens")) {
       const words = costWordsOf(booked.parts);
       const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
       const billed = group.at.billable && !group.absorbed && !words.upper_bound ? words.usd : null;
-      options.prefixes.include(requests, provider ?? undefined, billed);
+      options.prefixes?.include(requests, provider ?? undefined, billed, group.meter);
+      // A request alone proves no overlap. Attribute at most the amount in
+      // this billed line, and only to steps with a matching settled turn.
+      if (options.ledgerCharges && group.at.billable && !group.absorbed && words.usd !== null && !words.upper_bound) {
+        const ids = new Map<string, string>();
+        let left = actualMicros(words.usd) ?? 0;
+        for (const entry of requests) {
+          if (unused.has(turnOf(entry))) continue;
+          const data = entry.data as { ledgerId?: string; usd?: number };
+          if (entry.kind === RUNNER_RECORDS.request && typeof data.ledgerId === "string") ids.set(turnOf(entry), data.ledgerId);
+          const id = ids.get(turnOf(entry));
+          const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
+          if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn || typeof data.usd !== "number") continue;
+          const providerMicros = Math.min(left, actualMicros(data.usd) ?? 0);
+          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: provider ?? null, providerMicros, ...(group.meter === "tokens" && { meter: "tokens" as const }) });
+          left -= providerMicros;
+        }
+      }
     }
     if (group.meter === "compute_time") {
       // A hold for a stretch names no resource (no tag) and books nothing: it is given back.
@@ -607,23 +625,6 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // Its calls' holds beside an absorbed line: the most its cap let them spend, never what they cost.
       const holds = group.absorbed ? turns.map((turn) => heldOf.get(turn)) : [];
       const heldUsd = holds.every((hold) => typeof hold === "number" && Number.isFinite(hold) && hold >= 0) ? Math.round((holds as number[]).reduce((sum, hold) => sum + hold, 0) * 1e12) / 1e12 : null;
-      // A request alone proves no overlap. Attribute at most the amount in
-      // this billed line, and only to steps with a matching settled turn.
-      if (options.ledgerCharges && group.at.billable && !group.absorbed && words.usd !== null && !words.upper_bound) {
-        const ids = new Map<string, string>();
-        let left = actualMicros(words.usd) ?? 0;
-        for (const entry of booking.get(key) ?? []) {
-          if (conv(entry) !== paidConv || unused.has(turnOf(entry))) continue;
-          const data = entry.data as { ledgerId?: string; usd?: number };
-          if (entry.kind === RUNNER_RECORDS.request && typeof data.ledgerId === "string") ids.set(turnOf(entry), data.ledgerId);
-          const id = ids.get(turnOf(entry));
-          const turnId = group.at.turnId ?? options.boundaries?.[0]?.turnId;
-          if (!id || !turnId || entry.kind !== RUNNER_RECORDS.turn || typeof data.usd !== "number") continue;
-          const providerMicros = Math.min(left, actualMicros(data.usd) ?? 0);
-          if (providerMicros > 0) options.ledgerCharges.push({ entry: Number(entry.id), id, turnId, provider: group.name, providerMicros });
-          left -= providerMicros;
-        }
-      }
       lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
@@ -961,7 +962,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
-  const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
+  const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
   const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes });
   if (prefixes) prefixes.write(entries, journalThrough!);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
@@ -1065,11 +1066,11 @@ function actualMicros(usd: number): number | null {
  * hole, in which case later bookings stay unproven until it closes. */
 class JournalPrefixes {
   private readonly figures = new Map<number, Map<number, number>>();
-  constructor(private readonly rateOf: ReturnType<typeof rateOfLimits>) {}
+  constructor(private readonly rateOf: Rate | undefined) {}
 
-  include(records: readonly EntryLike[], provider: string | undefined, billed: number | null) {
+  include(records: readonly EntryLike[], provider: string | undefined, billed: number | null, meter: "tokens" | "tools") {
     // A line is rounded once. Never grant more overlap than the line proves.
-    const rate = this.rateOf?.(provider) ?? 1;
+    const rate = this.rateOf?.(provider, meter) ?? 1;
     let remaining = Math.floor((billed === null ? 0 : actualMicros(billed) ?? 0) * rate);
     const requests = new Set<string>();
     for (const record of records) {

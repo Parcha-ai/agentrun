@@ -227,7 +227,11 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
  *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
  *  pauses at its cap rather than failing. */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
+export type ComputeLedger = {
+  /** In a paired meter one side holds the stretch on both ledgers.
+   *  Elapsed time still goes to each meter independently. */
+  readonly advance?: () => PaidBooking | undefined;
+  readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -290,7 +294,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   /** A hold of `usd` for `provider`'s next stretch: admitted (refused in the cap's words, with its refusal); `owed`, time
    *  its provider is already owed (a computer already made), never refused. */
   const holdOf = async (provider: string, usd: number, basis: string, given: { readonly owed?: true } = {}): Promise<{ hold: Hold } | { refused: string; refusal?: Refusal }> => {
-    const paid = ledger.paid;
+    const paid = ledger.advance ? ledger.advance() : ledger.paid;
     // Nothing to hold: no ledger, or a stretch of resources whose operator set them at $0.
     if (!paid || usd === 0) return { hold: { drop: async () => {} } };
     const id = `compute:${provider}#hold-${(seq += 1)}`;

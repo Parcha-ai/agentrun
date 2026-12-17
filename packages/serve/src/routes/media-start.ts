@@ -26,7 +26,7 @@ export async function startMedia(
   let body: Json = {};
   if (!replay) {
     const given = await bodyOf(req);
-    const issues = unknownFields(given, BODY_FIELDS.createMediaRun);
+    const issues = unknownFields(given, [...BODY_FIELDS.createMediaRun, "turn_rates"]);
     for (const field of MEDIA_REQUIRED) {
       if (field === "max_cost_usd" && turnBudget && given.host_scope !== undefined) continue;
       if (given[field] === undefined) issues.push({ field, reason: "missing", message: `Send ${field} for the media run.` });

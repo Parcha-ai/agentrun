@@ -7,7 +7,7 @@
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
-import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
+import { paidMeter, type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
@@ -231,6 +231,17 @@ export function runCap(options: RunCapOptions): RunCap {
     // check counts it against that provider's allowance.
     const by = !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
+    if (!free && turn?.reserve && !options.absorbs?.(request.paid?.charged_by ?? by ?? "")) {
+      const provider = request.paid?.charged_by ?? by;
+      const reservation = await turn.reserve({
+        holdUsd: answer?.holdUsd ?? request.feeUsd ?? 0,
+        meter: request.paid ? paidMeter(request.paid.tool) : "tokens",
+        ...(provider !== undefined && { provider }),
+        ...(request.paid?.ledgerId && { ledgerId: request.paid.ledgerId }),
+      });
+      if (reservation && "refuse" in reservation) return { ...reservation, limit: "usd" };
+      if (reservation) return { ...charged, reservation };
+    }
     if (!free) return charged;
     return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
   };

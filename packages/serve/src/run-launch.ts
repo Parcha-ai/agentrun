@@ -1,3 +1,4 @@
+import { turnRatesOf, type TurnRates } from "./turn-rates.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -61,6 +62,7 @@ export interface RunLaunch {
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
   readonly hostScope?: HostScope;
+  readonly turnRates?: TurnRates;
   readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
@@ -329,6 +331,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
+    ...(launch.turnRates && { turn_rates: launch.turnRates }),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
@@ -425,6 +428,7 @@ function panePin(value: unknown): value is McpPin {
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
   const hostScope = hostScopeOf(stored.host_scope);
+  const turnRates = turnRatesOf(stored.turn_rates);
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
@@ -454,6 +458,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
     input: stored.input,
+    ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),

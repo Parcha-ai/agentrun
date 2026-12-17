@@ -4,7 +4,7 @@
 // it when that fits); the ledger is the runner's (its runner.request and runner.turn
 // records) until the cutover binds CapMarks to those records and createCap's own ledger goes.
 import type { InputRead } from "../../booking.js";
-import type { BeforeRequest } from "../../runner.js";
+import { paidMeter, type RateMeter, type Reservation, type Refusal, type BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
@@ -22,6 +22,8 @@ const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.c
 /** A single cumulative reading at admission. Earlier turns still draw on
  * an explicit run limit. The guard belongs to the current user turn only. */
 export interface TurnBudget {
+  /** Optional host-owned admission, after the key and allowance checks. */
+  reserve?(ask: { holdUsd: number; meter: RateMeter; provider?: string; ledgerId?: string }): Promise<Reservation | Refusal | undefined>;
   readonly guardUsd: number;
   readonly spentUsd: number;
   readonly heldUsd: number;
@@ -83,7 +85,7 @@ export interface BeforeRequestOptions {
    *  flight's hold by its provider's rate, and the spentUsd and heldUsd hooks' figures at the rate of a charge naming no
    *  provider. What it answers to be held, booked and recorded (`holdUsd`, `stoppedUsd`) is the provider's dollars; its
    *  refusals' words and figures are the host's. Undefined: every figure is the provider's, as ever. */
-  rateOf?(provider: string | undefined): number;
+  rateOf?(provider: string | undefined, meter?: RateMeter): number;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -138,7 +140,7 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
     id,
     model,
     inputTokens: request.inputTokensMax,
-    ...(options.rateOf ? { rate: options.rateOf(model.chargedBy) } : {}),
+    ...(options.rateOf ? { rate: options.rateOf(model.chargedBy, "tokens") } : {}),
     ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
     ...(request.outputTokensLeast === undefined ? {} : { outputTokensLeast: request.outputTokensLeast }),
@@ -179,7 +181,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // On a run with rates, what the step's provider's dollars count at (its model's, as `asked` is priced; a paid call's
     // charged_by), and a figure the host gives that names no provider at the rate of one that names none.
     const rateOf = options.rateOf;
-    const rate = rateOf ? rateOf(provider) : undefined;
+    const rate = rateOf ? rateOf(provider, request.paid ? paidMeter(request.paid.tool) : "tokens") : undefined;
     const unnamed = (usd: number | null): number | null => (rateOf && isFigure(usd) ? usd * rateOf(undefined) : usd);
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
@@ -191,7 +193,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       if (absorbed(flight.chargedBy)) continue;
       const held = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
-      const figure = rateOf ? held * rateOf(flight.chargedBy) : held;
+      const figure = rateOf ? held * rateOf(flight.chargedBy, flight.meter ?? "tokens") : held;
       inFlight += figure;
       if (turn?.heldByFlight && flight.usageId && Object.hasOwn(turn.heldByFlight, flight.usageId)) {
         const covered = turn.heldByFlight[flight.usageId];

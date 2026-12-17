@@ -138,7 +138,7 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
  *  one. `stays`: a hold-only step (ModelRequest.paid.hold, a browser session's reserve), let go only when its holder says,
  *  never by settling on its own, or a pending step (ModelRequest.paid.pending), settled only by a later call: no request
  *  waits for it. `chargedBy`: on a run with allowances, who charges for it, whose allowance its hold counts against. */
-export type InFlight = { turn: number; usageId?: string; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
+export type InFlight = { meter?: RateMeter; turn: number; usageId?: string; model: string; inputTokensMax?: number; outputTokensMax?: number; holdUsd?: number; host?: string; route?: string; freeRequest?: true; localRequest?: true; stays?: true; chargedBy?: string };
 /** A host's admission: what it holds for the request (`holdUsd`), and the most output tokens, thinking included, it may
  *  be sent with (`outputTokensMax`, what is left of a cap can buy), which its ticket carries to the model proxy. A
  *  request its client stops part way (`ModelUsage.stoppedAfterBytes`), its cost unknown, counts at `stoppedUsd` of what
@@ -162,7 +162,11 @@ export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd
  *  runner.turn marked `free` for a reader to say why. `plan`: the request is billed to a person's subscription plan (a
  *  ChatGPT plan's model, CapModel.plan), never in dollars: it costs the run $0 however it ends, its runner.request and
  *  runner.turn marked so (`plan`, `billing: "plan"`), so a later process books it so too when a crash cut it. */
-export type Admitted = Admission & { free?: true; plan?: true };
+export interface Reservation {
+  readonly id: string;
+  settle(usd: number | null, servedBy?: string): Promise<void>;
+}
+export type Admitted = Admission & { reservation?: Reservation; free?: true; plan?: true };
 export interface HarnessRunnerOptions {
   /** The run's store, through whoever owns it. */
   store: SessionStore;
@@ -296,7 +300,12 @@ export function chargersOf(records: readonly SessionRecord[], servedBy: ((host: 
 
 /** The host's dollars one of a provider's dollars counts at against a run's cap (serve's `limits.rates`): by the provider
  *  a charge names, undefined for one that names none. A figure above 0. */
-export type RateOf = (provider: string | undefined) => number;
+export type RateMeter = "tokens" | "tools" | "compute" | "browser";
+export type RateOf = (provider: string | undefined, meter?: RateMeter) => number;
+
+export function paidMeter(tool: string | undefined): RateMeter {
+  return tool === "compute" || tool === "browser" ? tool : "tools";
+}
 
 /** `records` as a run's cap reads them on a run with rates: each figure a turn counts at (its runner.request's
  *  `heldUsd`, its runner.turn's `usd`, `heldUsd` and `bookedUsd`) multiplied by the rate of the provider that charged it
@@ -307,16 +316,19 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
   records = reportedTurns(records);
   const chargers = chargersOf(records, servedBy);
   const numbered = new Map<SessionRecord, number>();
+  const meters = new Map<number, RateMeter>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
-    const turn = (r.data as { turn?: unknown } | undefined)?.turn;
-    numbered.set(r, typeof turn === "number" ? turn : i + 1);
+    const data = r.data as { turn?: unknown; tool?: string; paid?: boolean } | undefined;
+    const n = typeof data?.turn === "number" ? data.turn : i + 1;
+    numbered.set(r, n);
+    meters.set(n, data?.paid ? paidMeter(data.tool) : "tokens");
   });
   const scaled = (value: unknown, rate: number): unknown => (typeof value === "number" ? value * rate : value);
   return records.map((record) => {
     if (record.kind !== RUNNER_RECORDS.request && record.kind !== RUNNER_RECORDS.turn) return record;
     const data = (record.data ?? {}) as { turn?: unknown; usd?: unknown; heldUsd?: unknown; bookedUsd?: unknown };
     const turn = record.kind === RUNNER_RECORDS.request ? numbered.get(record) : typeof data.turn === "number" ? data.turn : undefined;
-    const rate = rateOf(turn === undefined ? undefined : chargers.get(turn));
+    const rate = rateOf(turn === undefined ? undefined : chargers.get(turn), turn === undefined ? undefined : meters.get(turn));
     const figures = record.kind === RUNNER_RECORDS.request ? (["heldUsd"] as const) : (["usd", "heldUsd", "bookedUsd"] as const);
     const out: Record<string, unknown> = { ...data };
     for (const key of figures) if (key in data) out[key] = scaled(data[key], rate);
@@ -619,7 +631,15 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // names), as ratedRecords reads the session's records. Kept only on a run with rates; else it is `spentUsd`.
   const rateOf = options.rateOf;
   const chargers = rateOf ? chargersOf(options.records, options.servedBy) : new Map<number, string>();
-  const rateFor = (turn: number): number => (rateOf ? rateOf(chargers.get(turn)) : 1);
+  const meters = new Map<number, RateMeter>();
+  const reservations = new Map<number, Reservation>();
+  const settleReservation = async (turn: number, usd: number | null, provider?: string) => {
+    const reservation = reservations.get(turn);
+    if (!reservation) return;
+    await reservation.settle(usd, provider);
+    reservations.delete(turn);
+  };
+  const rateFor = (turn: number): number => (rateOf ? rateOf(chargers.get(turn), meters.get(turn)) : 1);
   const capRead = (records: readonly SessionRecord[]): number | null => (rateOf ? sessionSpendOf(ratedRecords(records, rateOf, options.servedBy)).spentUsd : null);
   let capSpentUsd: number | null = capRead(options.records);
   // The ids each request's response gave it, kept as its headers arrived: a request cut off after them reached the provider.
@@ -682,6 +702,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // A late admission and the ending host can both try to withdraw it. Share the original write even if it fails.
     request.withdrawal ??= (async () => {
       await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]);
+      await settleReservation(turn, 0);
       answered.add(turn);
       const at = open.findIndex((flight) => flight.turn === turn);
       if (at >= 0) open.splice(at, 1);
@@ -695,6 +716,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (options.deferRequestReady) return withdrawRequest(turn).catch(() => undefined);
     answered.add(turn);
     await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
+    await settleReservation(turn, 0);
     if (started) await neverLeft(turn, host);
   };
   // Admissions run one at a time (the turn limit, the host's check and the durable write), so two requests asked for at
@@ -752,13 +774,18 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // hold is its fee as admitted, never a bound on what its provider charged (bookCut).
     // `at`: when it left, so a reader shows a request still in flight from its start (a run page's live row), and
     // `inputTokensMax`, the input it was admitted with, beside it.
-    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(paid?.ledgerId && { ledgerId: paid.ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
+    const reservation = verdict?.reservation;
+    const ledgerId = reservation?.id ?? paid?.ledgerId;
+    const meter = paid ? paidMeter(paid.tool) : "tokens";
+    const start: SessionRecord = { kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(ledgerId && { ledgerId }), ...(hold === undefined ? {} : { heldUsd: hold }), ...(noUsageUsd === undefined ? {} : { noUsageUsd }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } };
     // A lost claim may leave only its request. Keep the key in the same
     // append so a later claim can amend that exact pending booking.
     const receipt = paid?.pending && paid.pendingReceiptKey
       ? { key: paid.pendingReceiptKey }
       : undefined;
     await write(receipt ? [start, { kind: "runner.pending", data: { turn, awaitingCharge: receipt } }] : [start]);
+    if (reservation) reservations.set(turn, reservation);
+    if (rateOf) meters.set(turn, meter);
     turns = turn;
     if (host !== undefined) hosts.set(turn, host);
     if (hold !== undefined) held.set(turn, hold);
@@ -801,7 +828,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       await refuseUnsent(turn, host, true);
       throw stoppedLate;
     }
-    open.push({ turn, model, inputTokensMax, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(hold === undefined ? {} : { holdUsd: hold }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }), ...(paid?.hold || paid?.pending ? { stays: true as const } : {}) });
+    open.push({ turn, model, inputTokensMax, ...(rateOf && { meter }), ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(hold === undefined ? {} : { holdUsd: hold }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }), ...(paid?.hold || paid?.pending ? { stays: true as const } : {}) });
     fly(turn);
     // The cap's figures for a cut of its answer, only with the limit they are about.
     const capCut = limited !== undefined && verdict && "capCut" in verdict && verdict.capCut ? verdict.capCut : undefined;
@@ -919,6 +946,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
             await new Promise<void>((resolve) => setTimeout(resolve, TURN_WRITE_RETRY_MS[attempt]));
           }
         }
+        await settleReservation(turn, figure ?? null, servedAs);
         settle?.();
         // Written on an ask again: no booking is left to hand on.
         if (again) {

@@ -1140,7 +1140,7 @@ for (const cap of [0.05, undefined]) test("later computer time remains outside t
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     title: "Cost", input: { content: "Start." }, place: { mode: "runner" }, max_cost_usd: cap,
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
-    features: { live_usage_v1: true, turn_budget_v1: true },
+    turn_rates: { "*": 1 }, features: { live_usage_v1: true, turn_budget_v1: true },
   } });
   const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
   const start = clock.now;

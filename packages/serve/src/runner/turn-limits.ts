@@ -1,16 +1,36 @@
+import { turnRate } from "../turn-rates.js";
 import { checkRaise, parkOf, type CapRefused } from "@parcha/agentrun-kernel/kernel/cap";
-import type { Store } from "../store/store.js";
+import type { Claim, Store } from "../store/store.js";
 import type { RunLaunch } from "../run-launch.js";
 import { GUARD_USD } from "../turn-limits.js";
 import { held } from "./held.js";
 
-export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, "runs">, claim: { runId: string; epoch?: number }) {
+import type { TurnAsk, TurnReservations } from "./runner-ledger.js";
+
+export function turnAdmission(launch: RunLaunch | undefined, store: Pick<Store, "runs" | "settings" | "commands">, claim: Claim | { runId: string; epoch?: number }) {
   if (!launch?.features?.turn_budget_v1) return {};
-  return { turnBudget: () => {
-    const host = held();
-    if (host) return host.turnBudget();
+  const rateOf = turnRate(launch.turnRates, claim.runId);
+  const read = () => {
     if (claim.epoch === undefined) throw new Error("Missing turn claim.");
     return store.runs.turnBudget({ runId: claim.runId, epoch: claim.epoch });
+  };
+  // Isolated calls use the parent ledger alongside the runner's own holds.
+  // An in-process claim owns just one ledger across all its sessions.
+  let local: Promise<TurnReservations> | undefined;
+  return { rateOf, turnBudget: async () => {
+    const host = held();
+    const budget = await (host ? host.turnBudget() : read());
+    const reserve = async (ask: TurnAsk) => {
+      const ledger = host ?? await (local ??= import("./runner-ledger.js").then(({ protectedLedger }) => {
+        if (!("until" in claim)) throw new Error("Missing turn claim.");
+        return protectedLedger(store, claim, launch);
+      }));
+      const answer = await ledger.reserveTurn(ask);
+      if ("shared" in answer) return;
+      if ("refuse" in answer) return answer;
+      return { id: answer.id, settle: (usd: number | null, servedBy?: string) => ledger.settleTurn(answer.id, usd, servedBy) };
+    };
+    return { ...budget, reserve };
   } };
 }
 
