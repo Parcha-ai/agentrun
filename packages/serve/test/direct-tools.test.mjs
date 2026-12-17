@@ -977,3 +977,73 @@ for (const reply of [{}, { billed: false, providerUsd: 0.001 }]) {
     assert.equal(booked.some(b => b.amount !== undefined), false);
   });
 }
+
+// Settlement can be durable on the host before either local write reaches disk.
+for (const price of ["unpriced", "over quote", "in hold", "floor"]) for (const crash of [false, true]) {
+  test(`web charge and runner cap use the same evidence after restart: ${price}, interrupted=${crash}`, async t => {
+    const { direct, store, reclaim, clock, events } = await fixture(t, true);
+    const { pendingToolSteps } = await import("../dist/paid-calls.js");
+    const { recoverDirectCuts } = await import("../dist/direct-tools.js");
+    const turn = { turnId: key.turn_id, baselineSequence: 0, guardUsd: 1, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+    const ledger = epoch => runnerLedger(store, { ...claim, epoch }, 1, undefined, () => 2, async () => turn);
+    const unpriced = price === "unpriced";
+    const raw = unpriced ? 0.10 : price === "in hold" ? 0.04 : 0.07;
+    const local = unpriced ? 0.20 : Math.min(raw, 0.05);
+    const cap = unpriced ? 0.40 : price === "floor" ? 0.18 : price === "in hold" ? 0.05 : 0.14;
+    if (price === "floor") {
+      const assess = direct.host.assessTool;
+      direct.host.assessTool = async c => ({ ...await assess(c), rated_cost_micros: 180000, rated_cash_micros: 180000 });
+    }
+    const first = await openToolSession(store, claim.runId, claim.epoch);
+    direct.runner = ledger(claim.epoch);
+    if (crash) {
+      const over = direct.runner.over;
+      direct.runner.over = (...args) => ({ ...over(...args), settle: async () => undefined });
+    }
+    const web = {};
+    bindDirectWeb(web, direct);
+    let sends = 0;
+    const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000, refuseOn: [],
+      feeOf: () => unpriced ? undefined : { name: "priced", by: "example", usd: 0.05, basis: "catalog" },
+      billedOf: () => raw, chargeOf: () => ({ usd: raw, basis: "reported" }) },
+      async () => { sends++; return Response.json({}); }, webPay(web, false));
+    try {
+      await bookedIn({ call: "search", paid: first.paid }, () => client.post("/search", {}));
+      assert.deepEqual(events.map(e => [e.outcome, e.actual_provider_micros]), [["metered", Math.round(raw * 1e6)]]);
+      assert.equal(Object.hasOwn(events[0], "web_settled_micros"), false);
+      if (!crash) assert.deepEqual([first.paid.spentUsd(), await direct.runner.spentUsd()], [local, cap]);
+    } finally { await first.close(); }
+    for (const pass of [1, 2]) {
+      const epoch = await reclaim();
+      const runner = ledger(epoch);
+      const { paid, sessions, close } = await openToolSession(store, claim.runId, epoch);
+      try {
+        const before = await sessions.read(TOOL_SESSION);
+        const steps = pendingToolSteps(before);
+        assert.equal(steps.length, crash && pass === 1 ? 1 : 0);
+        await recoverDirectCuts({ ...direct, runner, key: { ...key, claim_epoch: epoch } }, paid, steps);
+        assert.equal(paid.spentUsd(), local);
+        assert.equal(await runner.spentUsd(), cap);
+        const saved = await store.settings.get(runnerLedgerKey(claim.runId));
+        const id = before.find(e => e.kind === "runner.request").data.ledgerId;
+        assert.deepEqual([saved.settled, saved.turn.settled, saved.charges[id].micros], Array(3).fill(Math.round(cap * 1e6)));
+        assert.equal((await sessions.read(TOOL_SESSION)).filter(e => e.kind === "runner.charge").length, crash ? 1 : 0);
+        if (pass === 2) {
+          const live = await finishUsage(store, clock, epoch, paid.spentUsd());
+          assert.equal(live.final, true);
+          assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), [Math.round(local * 1e6)]);
+        }
+      } finally { await close(); }
+    }
+    assert.equal(sends, 1);
+  });
+}
+
+test("a protected Monid grant cannot dispatch through a web-only runner", async () => {
+  const { checkProtectedRoutes } = await import("../dist/runner/harness-loops.js");
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const deps = { directTools: assert.fail, sealKey: Buffer.alloc(32) };
+  const revision = tools => ({ kind: "agentic", body: { tools } });
+  await checkProtectedRoutes(deps, launch, revision(["web_search"]));
+  await assert.rejects(checkProtectedRoutes(deps, launch, revision(["web_search", "monid:search/*"])), /direct tool route/);
+});
