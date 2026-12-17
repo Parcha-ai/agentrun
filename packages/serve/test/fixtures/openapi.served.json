@@ -1364,6 +1364,19 @@
               "pattern": "^[ -~]{1,300}$"
             },
             "x-agentrun-serve": "browsersends/1"
+          },
+          {
+            "name": "AgentRun-OnePassword",
+            "in": "header",
+            "required": false,
+            "description": "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "token_in_box"
+              ]
+            },
+            "x-agentrun-serve": "paneonepassword/1"
           }
         ],
         "requestBody": {
@@ -1466,6 +1479,7 @@
           "AgentRun-Fetch-Group": "fetchgroup/1",
           "AgentRun-Browser-Sends": "browsersends/1",
           "AgentRun-Browser-Sends-Note": "browsersends/1",
+          "AgentRun-OnePassword": "paneonepassword/1",
           "requestBody": "examples/1"
         },
         "x-agentrun-audience": "customer"
