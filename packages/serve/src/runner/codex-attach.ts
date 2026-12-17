@@ -190,7 +190,11 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     '  W=$(mktemp -d "$D/fetch.XXXXXX")',
     `  trap 'rm -rf "$W"' EXIT`,
     '  cd "$W"',
-    `  if ! npm pack --silent --json "@openai/codex@${version}-$P" > pack.json; then`,
+    `  S=0; npm pack --silent --json "@openai/codex@${version}-$P" > pack.json || S=$?`,
+    // npm ended by a signal (128 plus its number: a machine's stop's SIGTERM is 143) exits with that status, so its caller
+    // reads the stop (run-death.ts stopSignalled), never npm's own failure.
+    '  if [ "$S" -gt 128 ]; then echo "npm was ended by signal $((S - 128))" >&2; exit "$S"; fi',
+    '  if [ "$S" -ne 0 ]; then',
     `    node -e '${NPM_REASON}' >&2 || echo "npm could not fetch the pinned Codex" >&2`,
     "    exit 5",
     "  fi",
