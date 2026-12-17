@@ -544,6 +544,11 @@ test("a run with a cut attempt: only the request the cut attempt never finished 
     ["tools", "monid", 1, true, undefined, micro(0.003)],
     ["tools", "monid", 2, true, undefined, micro(0.003)],
   ], "the cut attempt's two unfinished requests apart; its answered request with the later turn's first attempt, billable");
+  const { billableUsdOf, paidPartsOverStore } = await import("../dist/store-view.js");
+  const { store } = snapshotStore(ended(), { entries });
+  const parts = await store.snapshot(snapshot => paidPartsOverStore({ ...snapshot, runAttempts: { forRun: async () => attempts } }, "run_1"));
+  assert.equal(parts.absorbed_usd, null, "an unpriced retry without an absorbed tag has unknown infrastructure cost");
+  assert.equal(billableUsdOf(0.123, parts.absorbed_usd), null, "a known total cannot substitute for an unknown split");
   assert.equal(infraUsdOf(lines), null, "the unfinished requests have no known cost: infra_usd is unknown, never a guess");
   assert.equal(total.usd, null, "nor is the total, as before attempts were kept");
   assert.equal(micro(infraUsdOf(lines.map((one) => (one.billable ? one : { ...one, usd: 0.005 })))), micro(0.005), "infra_usd is the non-billable lines' sum when each is known");
@@ -606,6 +611,11 @@ test("a create-race browser's charge committed by one claim and booked by the ne
   assert.deepEqual(browser.map((one) => [one.quantity, one.usd, one.attempt, one.billable, one.absorbed]), [[600, 0.02, 1, false, "create_race"]], "its seconds and its money on one absorbed line, the attempt's that wrote the charge");
   assert.equal(micro(total.usd), micro(0.03), "the total is known");
   assert.equal(micro(infraUsdOf(lines)), micro(0.02), "infra_usd is known: the absorbed time");
+  const { billableUsdOf, paidPartsOverStore } = await import("../dist/store-view.js");
+  const { store } = snapshotStore(ended(), { entries });
+  const parts = await store.snapshot(snapshot => paidPartsOverStore({ ...snapshot, runAttempts: { forRun: async () => attempts } }, "run_1"));
+  assert.equal(parts.absorbed_usd, 0.02);
+  assert.equal(billableUsdOf(total.usd, parts.absorbed_usd), 0.01, "a line with both billable false and create_race is deducted once");
 });
 
 test("a computer kept across a park is billed by the claims that held it: each claim's window of its time sits with that claim's bookings, never a line of unknown quantity (#3351 review)", async () => {

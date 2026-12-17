@@ -134,6 +134,11 @@ const providerTo = (origin) => () => ({
   capModel: PRICED, fetch: origin.fetch,
 });
 
+async function createWorkflowRun(server, workflow) {
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+}
+
 /** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
  *  go to `origin`, its loop made with `loopOptions`, each claim's spec passed through `specWith` (as it is, by default). */
 async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf) {
@@ -148,8 +153,7 @@ async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, spe
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  await createWorkflowRun(server, workflow);
   const providerOf = providerTo(origin);
   runner = startRunner({ store, createLoop: createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions), name: "runner-a", ...TIMING });
   return { server, store };
@@ -259,6 +263,44 @@ test("the control: a run never paused ends with each request sent once, its cost
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a request cut by runner shutdown stays in cost but only its completed retry is billed", { timeout: 90_000 }, async t => {
+  const { serve } = await import("./support.mjs");
+  const { api, store } = await serve(t, { runner: false });
+  await createWorkflowRun(store, twoNodes());
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const start = name => startRunner({ store, name, ...TIMING,
+    createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })) });
+  let runner = start("runner-a");
+  try {
+    await arrived;
+    await runner.close();
+    origin.release("first.1");
+    runner = start("runner-b");
+    const row = await rowWhen(store, endedRow, "the retry ends");
+    assert.equal(row.state, "ended");
+    assert.deepEqual(origin.counts, { "first.1": 2, "first.2": 1, "second.1": 1 });
+    const usage = (await api("GET", "/runs/run-1/usage")).body;
+    const excluded = usage.lines.filter(line => !line.billable);
+    assert.equal(excluded.length, 1);
+    const [cut] = excluded;
+    assert.equal(cut.absorbed, undefined);
+    assert.equal(cut.usd, PRICED.outputCeiling * PRICED.price.output / 1e6);
+    const billed = eight(usage.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0));
+    assert.equal(billed, eight(3 * PER_REQUEST));
+    const { cost } = (await api("GET", "/runs/run-1")).body;
+    assert.equal(cost.upper_bound, true);
+    assert.equal(eight(cost.usd), eight(billed + cut.usd));
+    assert.equal(eight(usage.total.usd), eight(cost.usd));
+    assert.equal(cost.billable_usd, billed);
+    assert.equal(cost.learning_spend.bill_usd, null, "the job still has only a bound");
+  } finally {
+    origin.releaseAll();
+    await runner.close();
+  }
 });
 
 test("a pause between two nodes: the run parks with no claim held before the second node's request is sent, and nothing more is booked", async (t) => {
