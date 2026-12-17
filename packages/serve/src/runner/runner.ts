@@ -539,6 +539,9 @@ interface Held {
   cursor: number;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** The stop or cancel row a close found for it when its process was gone (closesUnder): its end, if its loop writes
+   *  none (finish). */
+  closeStop?: Command;
   /** Its start threw PlatformEnded (the runner killed its processes for its machine's memory, endable) and its end was
    *  written: `failed` in the cause's words, or `stopped`/`cancelled` for a person's stop or cancel that was waiting.
    *  Unset when it ended on its own terms. */
@@ -742,12 +745,23 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Whether `held`'s run, whose process is gone, is handed back for this runner's close: the runner closes, or begins
    *  to within RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor killed nor stopped by any stop but the
-   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). If so it is
-   *  marked stopped for the shutdown, so its release cuts it drain. */
+   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). A stop or
+   *  cancel a person sent that no delivery has handed on yet is one too, read as the close reads it (closingEnds), since
+   *  the close reads none for a run already stopping: it stops the loop as its delivery would, and the run is not handed
+   *  back; a loop whose process is gone writes no end, so its end is that row's (finish). Else it is marked stopped for
+   *  the shutdown, so its release cuts it drain. */
   const closesUnder = async (held: Held): Promise<boolean> => {
     const endsOtherwise = () => shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && held.fence.state.stoppedFor !== "shutdown");
     if (endsOtherwise()) return false;
     if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS)) || endsOtherwise()) return false;
+    const end = (await closingEnds([held])).get(held.claim.runId);
+    if (endsOtherwise()) return false;
+    if (end && !held.fence.state.stopping) {
+      held.cursor = Math.max(held.cursor, end.id);
+      held.closeStop = end;
+      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+      return false;
+    }
     advance(held.fence, { type: "stop", reason: "shutdown" });
     return true;
   };
@@ -1712,6 +1726,15 @@ export function startRunner(options: RunnerOptions): Runner {
           await endRun(claim, { state: "failed", summary: end.error.message, cause: causeOfEnd(end) }, [], "withdrawn", landed);
           if (platform) held.platformEnded = "failed";
         }
+      }
+      // A loop that ended with no end written after a close found a person's stop or cancel for it (closesUnder: its
+      // process was gone, so the stop reached nothing that could write it): the run ends stopped on that row here, as a
+      // failed loop's waiting stop does above. Never handed back: a machine's stop counts no death and cuts no retry. No
+      // next claim books what the process left out, so this end books it and keeps the run's booking as its cost
+      // (bookedOf), as every end with no loop does.
+      if (!threw && end.state === "interrupted" && held.closeStop) {
+        if (!(await endStopped(claim, held.closeStop, landed, await bookedOf(claim)))) return;
+        end = { state: "stopped" };
       }
       if (isFinalRunState(end.state)) {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
