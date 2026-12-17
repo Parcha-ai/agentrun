@@ -202,7 +202,7 @@ const PANE_ONEPASSWORD_PARAMETER: Json = {
   name: "AgentRun-OnePassword", in: "header", required: false,
   description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.",
   schema: { type: "string", enum: ["token_in_box"] },
-  "x-agentrun-serve": "paneonepassword/1",
+  "x-agentrun-serve": "op/1",
 };
 
 /** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */

@@ -1376,7 +1376,7 @@
                 "token_in_box"
               ]
             },
-            "x-agentrun-serve": "paneonepassword/1"
+            "x-agentrun-serve": "op/1"
           }
         ],
         "requestBody": {
@@ -1479,7 +1479,7 @@
           "AgentRun-Fetch-Group": "fetchgroup/1",
           "AgentRun-Browser-Sends": "browsersends/1",
           "AgentRun-Browser-Sends-Note": "browsersends/1",
-          "AgentRun-OnePassword": "paneonepassword/1",
+          "AgentRun-OnePassword": "op/1",
           "requestBody": "examples/1"
         },
         "x-agentrun-audience": "customer"

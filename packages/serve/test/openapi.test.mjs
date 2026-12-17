@@ -338,11 +338,11 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "createRun") {
       // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
       // what its key holds, a header parameter after the contract's own, fetchgroup/1: the run's fetch group, after it, and
-      // browsersends/1: the operator's browser send limits and words, then paneonepassword/1 for saved panes, and
+      // browsersends/1: the operator's browser send limits and words, then op/1 for saved panes, and
       // pane/2 (EXPERIMENTAL): a pane start that finds the agent's live pane answers it, 200 with the Run (Run.existing), a
       // response the contract does not have.
       assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note", "AgentRun-Fetch-Group", "AgentRun-OnePassword", "description", "parameters", "responses"]);
-      assert.equal(changes["AgentRun-OnePassword"], "paneonepassword/1");
+      assert.equal(changes["AgentRun-OnePassword"], "op/1");
       assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"], changes["AgentRun-Browser-Sends"], changes["AgentRun-Browser-Sends-Note"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1", "browsersends/1", "browsersends/1"]);
       assert.equal(original.responses["200"], undefined, "the contract has no 200 here");
       const { "200": existing, ...vendoredAnswers } = op.responses;
@@ -352,7 +352,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(!(doc.components.schemas.Run.required ?? []).includes("existing"), "absent on every other answer");
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"], ["AgentRun-Browser-Sends", "header", "browsersends/1"], ["AgentRun-Browser-Sends-Note", "header", "browsersends/1"], ["AgentRun-OnePassword", "header", "paneonepassword/1"]]);
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"], ["AgentRun-Browser-Sends", "header", "browsersends/1"], ["AgentRun-Browser-Sends-Note", "header", "browsersends/1"], ["AgentRun-OnePassword", "header", "op/1"]]);
       assert.deepEqual(op.parameters.at(-1).schema, { type: "string", enum: ["token_in_box"] });
       assert.equal(op.parameters.at(-1).required, false);
       assert.ok(!doc.paths["/runs"].post.parameters.some((one) => one.name === "AgentRun-OnePassword"));
