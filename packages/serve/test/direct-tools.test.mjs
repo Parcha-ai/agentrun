@@ -827,3 +827,47 @@ for (const route of ["web", "monid", "lookup"]) test("direct settlement survives
   assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), [5000]);
   assert.equal(live.final, false);
 });
+
+for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twice", "failed write", "held"]) {
+  test("direct receipt saved before local settlement: " + carrier + " " + mode, async t => {
+    const { pendingToolSteps } = await import("../dist/paid-calls.js");
+    const { recoverDirectCuts } = await import("../dist/direct-tools.js");
+    const { direct, store, clock, reclaim } = await fixture(t, true);
+    const { journal } = direct, { runId } = claim;
+    const input = { ...call, carrier, route: "direct", provider: carrier === "web" ? "parallel" : "monid",
+      operation: carrier === "web" ? "search" : fixed, call_id: carrier + "-cut" };
+    const { candidate: c } = await journal.begin(input, read);
+    const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+    await journal.decide(c, decision);
+    const first = await openToolSession(store, runId, claim.epoch);
+    await bookToolDecision(direct.runner, first.paid, c, decision);
+    assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
+    await journal.ack(await journal.record({ ...observation(c, "metered"), actual_provider_micros: 384000 }));
+    await first.close();
+    const blocked = mode === "skip" || mode === "failed write";
+    for (let left = mode === "recover twice" ? 2 : 1; left; left--) {
+      const epoch = await reclaim();
+      const runner = runnerLedger(store, { ...claim, epoch }, 1, undefined, () => 2);
+      const tools = { ...direct, runner, key: { ...key, claim_epoch: epoch } };
+      const { sessions, paid, close } = await openToolSession(store, runId, epoch);
+      const records = () => sessions.read(TOOL_SESSION);
+      try {
+        const steps = pendingToolSteps(await records());
+        assert.deepEqual(steps, left === 1 && mode === "recover twice" ? [] : [c.decision_id + ":0"]);
+        if (mode === "failed write") {
+          const broken = { ...paid, amend: async () => { throw new Error("lost amendment"); } };
+          await assert.rejects(recoverDirectCuts(tools, broken, steps), /lost amendment/);
+        } else if (mode === "held") {
+          const { withinCarried, paidLedger } = await import("../dist/paid-calls.js");
+          await withinCarried({ call: "cut", paid }, () => recoverDirectCuts(tools, paidLedger(), steps), runner);
+        } else if (!blocked) await recoverDirectCuts(tools, paid, steps);
+        assert.equal((await records()).filter(r => r.kind === "runner.charge").length, blocked ? 0 : 1);
+        assert.equal(paid.spentUsd(), blocked ? 0.192 : 0.384);
+      } finally { await close(); }
+      if (left > 1) continue;
+      const live = await finishUsage(store, clock, epoch, paid.spentUsd());
+      assert.equal(live.final, !blocked);
+      assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), blocked ? [] : [384000]);
+    }
+  });
+}
