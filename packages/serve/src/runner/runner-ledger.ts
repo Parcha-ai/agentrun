@@ -135,6 +135,27 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     stored = value;
   };
 
+  // The receipt is durable before local settlement. A crash or a failed
+  // settle can leave it ahead of this ledger, even within the same claim.
+  // Only open steps can change, so concurrent or repeated closes are inert.
+  const replayMcp = async (at: Row): Promise<Row> => {
+    if (!store.toolAdmissions || !Object.values(at.open).some(step => step.admittedUsd !== undefined)) return at;
+    const meters = await store.toolAdmissions.mcpMeters(claim.runId);
+    let open: Record<string, Open> | undefined;
+    let settled = at.settled;
+    for (const [id, step] of Object.entries(at.open)) {
+      const meter = meters.get(id);
+      if (step.admittedUsd === undefined || !meter) continue;
+      const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+        ? measuredCharge(step, meter.actual) : step.usd;
+      if (charge === undefined) { unpricedMeter = true; continue; }
+      open ??= { ...at.open };
+      settled += charge;
+      delete open[id];
+    }
+    return open ? { ...at, open, settled } : at;
+  };
+
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
    *  given back), written under this claim. */
   const load = (): Promise<Row> => (loading ??= (async () => {
@@ -149,18 +170,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // A keyed dispatch may still prove nonexecution. Keep it counted and
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
-    const meters = Object.values(was?.open ?? {}).some(step => step.admittedUsd !== undefined)
-      ? await store.toolAdmissions?.mcpMeters(claim.runId) : undefined;
     for (const [id, step] of Object.entries(was?.open ?? {})) {
-      // A crash can leave durable provider evidence ahead of the local
-      // settlement. Fold it exactly once, before checking the next hold.
-      const meter = meters?.get(id);
-      if (step.admittedUsd !== undefined && meter) {
-        const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
-          ? measuredCharge(step, meter.actual) : step.usd;
-        if (charge !== undefined) { settled += charge; continue; }
-        unpricedMeter = true;
-      }
       if (step.admittedUsd !== undefined) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
@@ -170,8 +180,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh: Row = { epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
-      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
+    const fresh = await replayMcp({ epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
@@ -189,7 +199,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const owed = request.owed === true;
     let at: Row;
     try {
-      at = row ?? (await load());
+      at = row ? await replayMcp(row) : await load();
+      if (at !== row) {
+        await persist(at);
+        row = at;
+      }
     } catch (error) {
       if (!owed) throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
       at = row ?? { epoch: claim.epoch, settled: 0, open: {} };

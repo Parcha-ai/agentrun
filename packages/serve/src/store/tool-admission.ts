@@ -2,6 +2,7 @@
 // Serializing on the run row also orders admissions against claims, commands and purge.
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
+import { runnerLedgerKey } from "../runner/runner-ledger.js";
 import type { HostScope } from "../run-launch.js";
 import { claimFence, storeNow } from "./fence.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
@@ -256,6 +257,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       ...f.params)) throw new Fenced(runId, epoch);
   }
 
+  // A call can have several generations. Only the exact decision and
+  // ordinal that booked a step can supply its meter on a later claim.
+  async function mcpMeters(runId: string) {
+    const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
+      FROM tool_outcomes o JOIN tool_decisions d ON d.run_id = o.run_id AND d.turn_id = o.turn_id
+      JOIN tool_intents i ON i.run_id = o.run_id AND i.turn_id = o.turn_id AND i.call_id = o.call_id AND i.group_id = d.group_id
+      WHERE o.run_id = ? AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+      ORDER BY o.sequence`, runId);
+    const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
+    for (const row of rows) {
+      const e: Receipt = JSON.parse(row.event);
+      if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
+      const c: Candidate = JSON.parse(row.candidate);
+      if (c.decision_id !== e.decision_id) continue;
+      const items = itemsOf(c);
+      const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
+        && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+      if (index >= 0) meters.set(c.decision_id + ":" + index, {
+        quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+      });
+    }
+    return meters;
+  }
+
   return {
     // Resolve an existing intent before asking a pricer or touching live inputs.
     lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
@@ -487,34 +512,21 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
-    // A call can have several generations. Only the exact decision and
-    // ordinal that booked a step can supply its meter on a later claim.
-    async mcpMeters(runId: string) {
-      const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
-        FROM tool_outcomes o JOIN tool_decisions d ON d.run_id = o.run_id AND d.turn_id = o.turn_id
-        JOIN tool_intents i ON i.run_id = o.run_id AND i.turn_id = o.turn_id AND i.call_id = o.call_id AND i.group_id = d.group_id
-        WHERE o.run_id = ? AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
-        ORDER BY o.sequence`, runId);
-      const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
-      for (const row of rows) {
-        const e: Receipt = JSON.parse(row.event);
-        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
-        const c: Candidate = JSON.parse(row.candidate);
-        if (c.decision_id !== e.decision_id) continue;
-        const items = itemsOf(c);
-        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
-          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
-        if (index >= 0) meters.set(c.decision_id + ":" + index, {
-          quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
-        });
-      }
-      return meters;
-    },
+    mcpMeters,
 
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
     async hasUnpricedMcp(runId: string) {
+      // A closed decision proves the meter arrived, not that its cost
+      // reached the runner ledger. Do not publish a final cut in that gap.
+      const ledger = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", runnerLedgerKey(runId));
+      if (ledger) {
+        const open = JSON.parse(ledger.value).open;
+        if (open && Object.keys(open).length) {
+          for (const id of (await mcpMeters(runId)).keys()) if (open[id]?.admittedUsd !== undefined) return true;
+        }
+      }
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
         WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
       const unpriced = new Map<string, boolean>();
