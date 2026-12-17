@@ -6,12 +6,11 @@ from http.client import HTTPException
 from typing import Annotated
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import build_opener
 
 from pydantic import Field, field_validator
 
-from . import __version__
-from .network import APIError, Envelope, NoRedirect
+from .network import APIError, Envelope, NoRedirect, http_request
 
 
 Visible = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[\x21-\x7e]+$")]
@@ -73,9 +72,8 @@ def checked_url(value, api_origin, allow_query=False):
 
 
 def provider_request(url, body=None, timeout=10):
-    request = Request(url, data=None if body is None else urlencode(body).encode(),
-                      headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
-                               "User-Agent": "agentrun-cli/" + __version__})
+    request = http_request(url, data=None if body is None else urlencode(body).encode(),
+                           headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
     try:
         with build_opener(NoRedirect).open(request, timeout=timeout) as response:
             try:
@@ -90,18 +88,18 @@ def provider_request(url, body=None, timeout=10):
             except ValueError:
                 raise ValueError("device_invalid_response") from None
             if isinstance(payload, dict) and payload.get("error"):
-                raise APIError(400, payload)
+                raise APIError(400, payload, authenticated=False)
             return payload
     except HTTPError as error:
         try:
             payload = json.loads(error.read(65536))
-        except (ValueError, HTTPException):
+        except (ValueError, HTTPException, OSError):
             payload = {}
         try:
             retry_after = max(0, min(300, int(error.headers.get("Retry-After", ""))))
         except ValueError:
             retry_after = None
-        raise APIError(error.code, payload if isinstance(payload, dict) else {}, retry_after) from None
+        raise APIError(error.code, payload if isinstance(payload, dict) else {}, retry_after, authenticated=False) from None
     except OSError:
         raise
     except HTTPException:
