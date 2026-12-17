@@ -913,29 +913,33 @@ export type StartedRun = RunRow & { existing?: true };
  *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
 const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
 
-/** Live pane `runId`'s computer has open egress (its launch's `egress`, a server token's start alone): a start by any other
- *  caller is refused 409 and joins nothing, as it could not have opened it. A launch that cannot be read now refuses the
- *  join too, retryably: what it holds is unknown. */
-async function refuseOpenPaneJoin(store: Pick<Store, "runs">, runId: string): Promise<void> {
-  const held = await heldEgressOf(store, runId, `The live pane's launch (run ${runId}) could not be read just now, so whether its computer has open egress is unknown: start again.`);
-  if (held === RUN_EGRESS_OPEN) throw new ApiError("agent_not_runnable", openPaneRefusal(runId));
+/** Run `runId`'s computer has open egress (its launch's `egress`, a server token's start alone): a caller other than a server
+ *  token is refused 409 and gets nothing of it, neither a join of the live pane nor a replayed answer naming the run, as it
+ *  could not have opened it. A launch that cannot be read now refuses it too, retryably: what it holds is unknown. */
+export async function refuseOpenRun(runs: Pick<Store["runs"], "launch">, runId: string): Promise<void> {
+  const held = await heldEgressOf(runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`);
+  if (held === RUN_EGRESS_OPEN) throw new ApiError("agent_not_runnable", openRunRefusal(runId));
 }
 
 /** The egress run `runId`'s launch holds: undefined when it holds none, or when the run has no launch kept. A launch that
- *  cannot be read just now is never taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its
- *  message. */
-export async function heldEgressOf(store: Pick<Store, "runs">, runId: string, unreadable: string): Promise<RunEgress | undefined> {
+ *  cannot be read just now, or is kept but does not read as one (a damaged row, or one written by a later server), is never
+ *  taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its message. */
+export async function heldEgressOf(runs: Pick<Store["runs"], "launch">, runId: string, unreadable: string): Promise<RunEgress | undefined> {
+  let kept: { body: unknown };
   try {
-    return readLaunchBody((await store.runs.launch(runId)).body)?.egress;
+    kept = await runs.launch(runId);
   } catch (error) {
     if (error instanceof StoreLaunchMissing) return undefined;
     throw new ApiError("unavailable", unreadable);
   }
+  const launch = readLaunchBody(kept.body);
+  if (!launch) throw new ApiError("unavailable", unreadable);
+  return launch.egress;
 }
 
-/** Why a start by a caller other than a server token joins no pane whose computer has open egress. */
-const openPaneRefusal = (runId: string): string =>
-  `The live pane's computer has open egress (run ${runId}), which only this server's token opens or joins. Ask its host to open the pane, or end it and start one held to this server's list.`;
+/** Why a caller other than a server token gets nothing of a run whose computer has open egress. */
+const openRunRefusal = (runId: string): string =>
+  `Run ${runId}'s computer has open egress, which only this server's token starts, joins or attaches to. Ask its host to open it, or end it and start one held to this server's list.`;
 
 /** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
 async function paneCliOf(store: Store, runId: string): Promise<unknown> {
@@ -982,9 +986,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   if (livePane !== undefined && asked !== undefined) {
     const joined = await liveOfCli(store, livePane, asked);
     // A pane whose computer has open egress is joined by a server token's start alone: a caller that could not open it
-    // drives no open computer (refuseOpenPaneJoin).
+    // drives no open computer (refuseOpenRun).
     if (joined) {
-      if (!serverToken) await refuseOpenPaneJoin(store, livePane);
+      if (!serverToken) await refuseOpenRun(store.runs, livePane);
       return joined;
     }
   }
@@ -1039,11 +1043,13 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         }
         // Its computer's egress is fixed at its start. A start that asks open joins only a pane whose launch recorded open,
         // whatever this server's setting was or is now. A pane that recorded open is joined by a server token's start
-        // alone (refuseOpenPaneJoin): a caller that could not open it drives no open computer.
-        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN) {
+        // alone (refuseOpenRun): a caller that could not open it drives no open computer.
+        // Read again through heldEgressOf, not the read above, which takes a failed read for no launch: a pane that cannot
+        // be read now is a retryable 503, never told it recorded no open egress.
+        if (launch.egress === RUN_EGRESS_OPEN && (await heldEgressOf(store.runs, error.runId, `The live pane's launch (run ${error.runId}) could not be read just now to check its egress: start again.`)) !== RUN_EGRESS_OPEN) {
           throw new ApiError("agent_not_runnable", `The live pane's computer did not record open egress, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "open".`);
         }
-        if (!serverToken) await refuseOpenPaneJoin(store, error.runId);
+        if (!serverToken) await refuseOpenRun(store.runs, error.runId);
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
         const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));

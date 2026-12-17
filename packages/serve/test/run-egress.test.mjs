@@ -5,11 +5,13 @@
 // and the proxy's refusals under open in the computer package's egress tests.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { request } from "node:http";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { heldEgressOf, prepareLaunch } from "../dist/runs-over-store.js";
+import { raw } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
 import { agent, call, client, cookieOf, scratch, serve, whenFree, withEnv } from "./support.mjs";
@@ -124,12 +126,19 @@ test("a trigger's run has open egress only when the launch hook's host sends it 
 });
 
 test("a launch that cannot be read just now is never taken for one without egress: the firing's replay check and a pane's join check get a retryable 503", async () => {
-  const runsWith = (launch) => ({ runs: { launch } });
-  const held = (store) => heldEgressOf(store, "run-1", "could not be read just now");
+  const runsWith = (launch) => ({ launch });
+  const held = (runs) => heldEgressOf(runs, "run-1", "could not be read just now");
   const kept = (extra) => async () => ({ body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, ...extra }) });
   assert.equal(await held(runsWith(kept({ egress: "open" }))), "open");
   assert.equal(await held(runsWith(kept({}))), undefined, "a launch without egress");
   assert.equal(await held(runsWith(async () => { throw new StoreLaunchMissing("run-1"); })), undefined, "a run with no launch kept");
+  // A launch kept but not readable as one (a damaged row, or one a later server wrote) is no launch without egress either.
+  for (const body of [{ ...launchBody({ input: {}, title: "t", place: { mode: "runner" }, egress: "open" }), host_scope: 5 }, "not a launch"]) {
+    await assert.rejects(held(runsWith(async () => ({ body }))), (error) => {
+      assert.deepEqual([error.code, error.status], ["unavailable", 503]);
+      return true;
+    }, JSON.stringify(body).slice(0, 60));
+  }
   await assert.rejects(held(runsWith(async () => { throw new Error("the store is away for a moment"); })), (error) => {
     assert.deepEqual([error.code, error.status, error.message], ["unavailable", 503, "could not be read just now"]);
     return true;
@@ -158,7 +167,8 @@ test("a native job and a workflow run take no egress (422 not_allowed): neither 
 
 test("capabilities.features.egress_open is true only where open can be honoured: a list, not none, and a provider set up here that makes open through its proxy", async (t) => {
   const providers = [{ id: "docker", network: ["none", "open", "allow"] }, { id: "orgo", network: ["none"] }, { id: "browserbase", network: ["open"] }];
-  const viewOf = (...ready) => ({ kinds: [{ providers: providers.map((one) => ({ id: one.id, ready: ready.includes(one.id) })) }] });
+  const viewOf = (...ready) => ({ kinds: [{ providers: providers.map((one) => ({ id: one.id, ready: ready.includes(one.id), runs_refused: null })) }] });
+  const refused = { kinds: [{ providers: [{ id: "docker", ready: true, runs_refused: "this server's runner runs apart, and no relay reaches it" }] }] };
   for (const [boxAllow, view, want, row] of [
     [["pypi.org"], viewOf("docker"), true, "a list, and Docker set up"],
     ["none", viewOf("docker"), false, "AGENTRUN_BOX_ALLOW=none"],
@@ -166,6 +176,7 @@ test("capabilities.features.egress_open is true only where open can be honoured:
     [["pypi.org"], viewOf(), false, "a list, and no provider set up"],
     [["pypi.org"], viewOf("orgo"), false, "a list, and only a provider with no open network"],
     [["pypi.org"], viewOf("browserbase"), false, "a list, and only a vendor whose own network is open with or without the field"],
+    [["pypi.org"], refused, false, "a list, and the one provider that makes open set up but refused every run here"],
   ]) assert.equal(egressOpenHere(boxAllow, view, providers), want, row);
   // A server: under none it says false; with a list and Docker set up (a fake docker on PATH) it says true.
   const dir = await scratch(t);
@@ -188,17 +199,18 @@ async function paneServer(t, { env = {}, accounts = false } = {}) {
   await mkdir(join(dir, "state"));
   await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker", ...(accounts ? { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") } : {}), ...env }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
-  const server = await serve(t, { runner: false, ...(accounts ? { accounts: true, openSetup: true } : {}) });
+  const data = join(dir, "agents");
+  const server = await serve(t, { runner: false, data, ...(accounts ? { accounts: true, openSetup: true } : {}) });
   const made = (id) => whenFree(() => server.api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })));
   const runsOf = async (id) => (await server.api("GET", `/runs?agent=${id}`)).body.runs.length;
-  if (!accounts) return { ...server, made, runsOf };
+  if (!accounts) return { ...server, made, runsOf, data };
   const origin = `http://127.0.0.1:${server.port}`;
   const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
   const sessionHeaders = { origin, cookie: cookieOf(setup) };
   const session = client(server.baseUrl, null);
   const key = await session("POST", "/settings/api-keys", { name: "member" }, sessionHeaders);
   assert.equal(key.status, 201);
-  return { ...server, made, runsOf, session, sessionHeaders, keyHeaders: { authorization: `Bearer ${key.body.api_key}` } };
+  return { ...server, made, runsOf, data, session, sessionHeaders, keyHeaders: { authorization: `Bearer ${key.body.api_key}` } };
 }
 
 test("a pane start that asks open joins only a live pane whose launch recorded open: 409 and nothing made on a listed one; the same egress joins, and a server token's plain start joins the pane as it is", { timeout: 120_000 }, async (t) => {
@@ -248,12 +260,12 @@ test("a caller that could not open egress drives no open computer: a console key
       const refused = await byMember("open-pane", headers, extra);
       assert.equal(refused.status, 409, `${who} ${JSON.stringify(extra)}: ${JSON.stringify(refused.body)}`);
       assert.equal(refused.body.error.code, "agent_not_runnable");
-      assert.match(refused.body.error.message, /open egress .*only this server's token opens or joins/);
+      assert.match(refused.body.error.message, /open egress, which only this server's token starts, joins or attaches to/);
       assert.equal(refused.body.existing, undefined, "no join");
     }
   }
   assert.equal(await runsOf("open-pane"), 1, "no run was made");
-  // The server token (as the hosted product's joins come, naming its person) joins it.
+  // The server token (as a host's joins come, naming its person or not) joins it.
   for (const headers of [{}, { "AgentRun-Caller": "reader" }]) {
     const joined = await api("POST", "/agents/open-pane/runs", { input: { content: "" }, pane: "codex" }, headers);
     assert.equal(joined.status, 200, JSON.stringify(joined.body));
@@ -274,4 +286,75 @@ test("a caller that could not open egress drives no open computer: a console key
   assert.equal(tokenOpen.status, 409, JSON.stringify(tokenOpen.body));
   assert.equal((await launchOf(store, listed.body.run_id)).egress, undefined, "its launch still records no egress");
   assert.equal(await runsOf("listed-pane"), 1, "nothing more was made");
+});
+
+/** An attach upgrade to `path`: its HTTP status when refused, or "waiting" when it was taken and still waits for the pane's
+ *  session after `ms` (no runner here hands one over), as an admitted attach does. */
+function attachOf(port, path, headers, ms = 3_000) {
+  return new Promise((resolve) => {
+    const req = request({ host: "127.0.0.1", port, path, headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": randomBytes(16).toString("base64"), ...headers } });
+    const timer = setTimeout(() => {
+      req.destroy();
+      resolve("waiting");
+    }, ms);
+    req.on("upgrade", (_res, socket) => (clearTimeout(timer), socket.destroy(), resolve("upgraded")));
+    req.on("response", (res) => (clearTimeout(timer), res.resume(), resolve(res.statusCode)));
+    req.on("error", (error) => (clearTimeout(timer), resolve(`error ${error.message}`)));
+    req.end();
+  });
+}
+
+test("nor by another way in: attaching to an open pane's session, replaying a server token's start or join under its idempotency key, or a launch that does not read is refused a console key (409, or 503 while unreadable); the server token is let in, and a listed pane is attached and replayed as before", { timeout: 180_000 }, async (t) => {
+  const { api, port, token, data, made, runsOf, session, keyHeaders } = await paneServer(t, { accounts: true });
+  for (const id of ["open-pane", "listed-pane"]) assert.equal((await made(id)).status, 201);
+  const paneBody = { input: { content: "" }, pane: "codex" };
+  const open = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" }, { "idempotency-key": "open-start" });
+  assert.equal(open.status, 202, JSON.stringify(open.body));
+  const listed = await session("POST", "/agents/listed-pane/runs", paneBody, { ...keyHeaders, "idempotency-key": "listed-start" });
+  assert.equal(listed.status, 202, JSON.stringify(listed.body));
+
+  // Attach: every attach CLI's route, refused the console key on the open pane before any wait; the server token and a
+  // listed pane wait for the session as ever.
+  for (const cli of ["codex", "claude", "pi", "agy"]) {
+    assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/${cli}`, keyHeaders), 409, `console key, open pane, ${cli}`);
+  }
+  assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/codex`, { authorization: `Bearer ${token}` }), "waiting", "server token, open pane");
+  assert.equal(await attachOf(port, `/v2/runs/${listed.body.run_id}/attach/codex`, keyHeaders), "waiting", "console key, listed pane");
+
+  // Replay: the server token's join and start under a key; the console key sending the same key and body gets 409, not
+  // the open pane's run. The server token's replay, and the key's own on its listed pane, are answered as ever.
+  const joined = await api("POST", "/agents/open-pane/runs", paneBody, { "idempotency-key": "open-join" });
+  assert.deepEqual([joined.status, joined.body.run_id, joined.body.existing], [200, open.body.run_id, true]);
+  for (const [key, body] of [["open-join", paneBody], ["open-start", { ...paneBody, egress: "open" }]]) {
+    const replay = await session("POST", "/agents/open-pane/runs", body, { ...keyHeaders, "idempotency-key": key });
+    if (key === "open-start") {
+      // The body asks open, so the gate refuses it first: 403, as any console key's start with it.
+      assert.equal(replay.status, 403, JSON.stringify(replay.body));
+      continue;
+    }
+    assert.equal(replay.status, 409, `${key}: ${JSON.stringify(replay.body)}`);
+    assert.equal(replay.body.error.code, "agent_not_runnable");
+    assert.equal(replay.body.run_id, undefined, "the open pane's run is not given");
+  }
+  const tokenReplay = await api("POST", "/agents/open-pane/runs", paneBody, { "idempotency-key": "open-join" });
+  assert.deepEqual([tokenReplay.status, tokenReplay.body.run_id, tokenReplay.headers.get("idempotent-replayed")], [200, open.body.run_id, "true"]);
+  const listedReplay = await session("POST", "/agents/listed-pane/runs", paneBody, { ...keyHeaders, "idempotency-key": "listed-start" });
+  assert.deepEqual([listedReplay.status, listedReplay.body.run_id, listedReplay.headers.get("idempotent-replayed")], [202, listed.body.run_id, "true"]);
+
+  // A launch row this server cannot read as one (here a host_scope it refuses; a damaged row, or a later server's): its
+  // egress is unknown, so the console key's join and attach are 503, retryable, never a join; the server token joins.
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), host_scope: 5 }), open.body.run_id);
+  await db.close();
+  const unreadable = await session("POST", "/agents/open-pane/runs", paneBody, keyHeaders);
+  assert.equal(unreadable.status, 503, JSON.stringify(unreadable.body));
+  assert.deepEqual([unreadable.body.error.code, unreadable.body.error.retryable, unreadable.body.existing], ["unavailable", true, undefined]);
+  assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/codex`, keyHeaders), 503, "console key, unreadable launch");
+  // A server token's start that asks open is told so too, never that the pane recorded no open egress.
+  const tokenOpen = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
+  assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
+  const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
+  assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
+  assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane")], [1, 1], "nothing more was made");
 });

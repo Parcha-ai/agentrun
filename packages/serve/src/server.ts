@@ -5059,7 +5059,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const workspaceRequired = (req: IncomingMessage) =>
     workspaceTokens.size > 0 && workspaceTokens.has(tokenUsed.get(req) ?? bearerOf(req.headers.authorization) ?? "");
   const upgrades = attachUpgradeRoutes({
-    attach, viewers, stopping, bearer, authFailed, runs: store.runs,
+    attach, viewers, stopping, bearer, authFailed, runs: store.runs, serverToken: (req) => byServerToken(req),
     get closing() { return closing; },
     workspaceRequired,
     canNameWorkspace: (req) => options.apiOnly === true && byServerToken(req),

@@ -2279,14 +2279,16 @@ whatever the list says. Under
 
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
-`AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it (a paid plan, say), and any other
+`AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other
 credential is refused 403 (`details.reason: "server_token_only"`). The proxy still refuses private, CGNAT, link-local and
 metadata addresses and the machine's own, and refuses mail's ports 25, 465, 587 and 2525 under any network. An open
 computer's proxy allows 100,000 connections over its life, where a list's allows 20,000. A trigger's run is open only when the
 launch hook's host sends the field on the firing's start. A pane start that asks for open joins only a live pane whose
-launch recorded open (409 otherwise), and a pane that is open is joined by a server token alone: a console key or session
-gets 409, and nothing is made or joined. `capabilities.features.egress_open` is true only where the list is not `none` and
-a provider set up here makes an open network through its proxy.
+launch recorded open (409 otherwise), and a pane that is open is joined, attached to (`/v2/runs/{id}/attach/{cli}`, every
+CLI) and replayed under an idempotency key by a server token alone: a console key or session gets 409, and nothing is
+made or joined. A launch that does not read just now, or does not read as one, is a retryable 503 for it, never taken for
+a launch without egress. `capabilities.features.egress_open` is true only where the list is not `none` and a provider
+set up here, with no run refused it, makes an open network through its proxy.
 
 **Docker.** A Docker computer runs where this server's Docker answers. With `AGENTRUN_BOXES` not set at all (a plain
 `npx @parcha/agentrun`), the server probes `docker` at its start (within 5 s) and offers it when Docker answers

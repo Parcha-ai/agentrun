@@ -25,15 +25,15 @@ export function runEgressIssues(value: unknown): InputIssue[] {
 
 /** Whether a run's `egress: "open"` can open its computer on this server (capabilities.features.egress_open): its list
  *  (`boxAllow`, box-settings.ts) is a list, since under none the computer keeps no network (computer-deps.ts networkOf),
- *  and a provider set up here (`view`, the computers' view: ready) makes an open network through its own egress proxy
+ *  and a provider set up here (`view`, the computers' view: ready, and no run here refused it, `runs_refused`) makes an open network through its own egress proxy
  *  (`providers`, the registry: "open" among its networks, and not the vendor's own network alone, which is open with or
  *  without the field). */
 export function egressOpenHere(
   boxAllow: readonly string[] | "none" | undefined,
-  view: { readonly kinds: readonly { readonly providers: readonly { readonly id: string; readonly ready: boolean }[] }[] },
+  view: { readonly kinds: readonly { readonly providers: readonly { readonly id: string; readonly ready: boolean; readonly runs_refused?: string | null }[] }[] },
   providers: readonly { readonly id: string; readonly network?: readonly string[] }[],
 ): boolean {
   if (boxAllow === undefined || boxAllow === "none") return false;
   const opens = new Set(providers.filter((one) => one.network?.includes("open") && !one.network.every((form) => form === "open")).map((one) => one.id));
-  return view.kinds.some((kind) => kind.providers.some((one) => one.ready && opens.has(one.id)));
+  return view.kinds.some((kind) => kind.providers.some((one) => one.ready && !one.runs_refused && opens.has(one.id)));
 }
