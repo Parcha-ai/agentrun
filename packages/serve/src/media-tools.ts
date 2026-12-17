@@ -84,10 +84,58 @@ async function receipt(tools: MediaTools, c: MediaCandidate) {
   return { request_id: accepted.provider_request_id!, usd: actual == null ? null : (actual - credits) / 1e6 };
 }
 
-export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal) {
-  const saved = await tools.journal.lookup({ ...tools.key, call_id: "media-" + step });
-  if (!saved || saved.state === "ready" || saved.state === "unsent") throw unknown();
-  const c = saved.candidate;
+/** A rejected receipt stops delivery and new work. Resolve an outstanding
+ * submit by its original identity before deciding whether there is a job. */
+export async function recoverRejectedMedia(tools: MediaTools, model: string, step: string, decisionId: string,
+  paid: PaidBooking, signal: AbortSignal) {
+  const key = { ...tools.key, call_id: "media-" + step, decision_id: decisionId };
+  const pending = await tools.journal.mediaForLookup(key);
+  let absent: MediaCandidate | undefined;
+  if (pending) {
+    const c = pending.candidate;
+    mediaCandidate(c, model);
+    if (pending.noJob) absent = c;
+    else {
+      try {
+        const events = await tools.adapter.lookup(c, signal);
+        if (events.length === 1 && events[0]!.outcome === "not_charged") {
+          const { sequence: _, ...event } = events[0]!;
+          await tools.journal.confirmNoMediaJob(c, key.claim_epoch, event);
+          absent = c;
+        } else {
+          if (events[0]?.outcome !== "accepted") throw unknown();
+          await observe(tools, c, events);
+        }
+      } catch {
+        signal.throwIfAborted();
+        throw unknown();
+      }
+    }
+  }
+  const confirmed = absent ?? await tools.journal.acceptedForCollection(key);
+  mediaCandidate(confirmed, model);
+  try {
+    await recoverToolBooking({ ...tools, paid }, confirmed, key.claim_epoch, false);
+    if (absent) await tools.runner.releaseUnusedTool?.(confirmed.decision_id + ":0");
+  } catch {
+    signal.throwIfAborted();
+    throw new MediaLookupWait("Media booking recovery pending.");
+  }
+  if (absent) throw new Error("Gateway confirmed no media job.");
+  return receipt(tools, confirmed);
+}
+
+export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal, decisionId?: string) {
+  const key = { ...tools.key, call_id: "media-" + step };
+  let c: Candidate;
+  if (tools.rejectedCall) {
+    if (!decisionId) throw Object.assign(new Error("Missing media decision."), { retryable: false });
+    c = await tools.journal.acceptedForCollection({ ...key, decision_id: decisionId });
+  } else {
+    const saved = await tools.journal.lookup(key);
+    if (!saved || saved.state === "ready" || saved.state === "unsent") throw unknown();
+    c = saved.candidate;
+  }
   mediaCandidate(c, model);
   // A failed status read cannot revoke an earlier durable acceptance.
   const events = await tools.adapter.lookup(c, signal).catch(() => {

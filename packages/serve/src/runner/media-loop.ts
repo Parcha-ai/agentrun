@@ -312,14 +312,19 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         if (pause && !stop.snapshot.reason) return { state: "parked", again: true };
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const delivery = history.findLast(entry => entry.type === "delivery");
-        let failedCall = delivery?.failedCall;
+        // A host refusal commits before the next wait or end. A reclaimed
+        // run must drain its other receipts even if that entry was lost.
+        const key = activeTurn && launch.hostScope
+          ? { run_id: claim.runId, turn_id: activeTurn, host_scope: launch.hostScope } : undefined;
+        const denied = key ? await host.store.toolAdmissions.rejectedCalls(key) : [];
+        const last = history.findLast(entry => entry.type === "answer" || entry.type === "job");
+        let failedCall = delivery ? delivery.failedCall : denied[0];
         let actions: MediaHost | undefined;
         let outcome: MediaOutcome;
-        if (delivery?.type === "delivery") {
+        if (delivery || (denied.length && last?.type !== "job")) {
           // Only the receipt journal and the host sink are needed on a delivery wake.
-          outcome = { state: "ended", output: delivery.output };
+          outcome = { state: "ended", output: delivery?.output ?? null };
         } else {
-          const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
           const started = history.some(entry => entry.type === "job");
           // A prior intent can already have reached the provider. Its runner
           // can collect and drain through the tool host without a separate sink.
@@ -343,7 +348,9 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           }
           if (actions.tools) {
             const tools = actions.tools;
-            if (last?.type === "job") failedCall = last.failedCall;
+            // A refusal can commit before either the handle or failedCall.
+            // Finish collecting this job without advancing the program.
+            if (last?.type === "job") failedCall = last.failedCall ?? denied.find(id => id === "media-" + last.job.step) ?? denied[0];
             tools.rejectedCall = failedCall;
             tools.onReceiptRejected = call => {
               failedCall = call;
@@ -353,6 +360,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           try {
             outcome = await mediaEffects(program, actions, history);
           } catch (error) {
+            if (error instanceof MediaLookupWait) throw error;
             // A terminal receipt stops the program, but earlier calls can
             // still have a meter or credit waiting for the host.
             if (!failedCall) {
@@ -376,13 +384,12 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         end = { state: "ended", summary: "Media program completed.", output: outcome.output };
         // A result read may have published the last meter or credit. Keep the
         // finished output across retries, without running the program again.
-        if (actions?.tools || delivery) {
-          if (!activeTurn || !launch.hostScope) throw new Error("Media turn binding changed.");
-          const key = { run_id: claim.runId, turn_id: activeTurn, host_scope: launch.hostScope };
+        if (actions?.tools || delivery || denied.length) {
+          if (!key) throw new Error("Media turn binding changed.");
           const prior = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_DELIVERY)?.data as
             { receiptDelayMs?: number; turn_id: string; rejected?: string[] } | undefined;
           const previousWait = prior?.turn_id === activeTurn ? prior : undefined;
-          const rejected = new Set(previousWait?.rejected ?? delivery?.rejected);
+          const rejected = new Set([...denied, ...(previousWait?.rejected ?? delivery?.rejected ?? [])]);
           if (failedCall) rejected.add(failedCall);
           const sink = actions?.tools?.host ?? host.mediaOutcomeHost;
           if (!sink) host.log?.(`media run ${claim.runId}: receipt sink unavailable`);

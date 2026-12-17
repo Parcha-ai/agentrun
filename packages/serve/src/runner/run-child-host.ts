@@ -13,8 +13,8 @@
 // killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
 // next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, readlink, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -71,6 +71,7 @@ import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../wor
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
+import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
@@ -349,13 +350,16 @@ export class SlotHold {
     this.#helper = helper;
     this.#log = log;
   }
-  async kill(): Promise<void> {
+  async kill(requireSuccess = false): Promise<void> {
     if (this.#settled) return;
     const reaping = execText(this.#helper, ["reap", String(this.slot)], 120_000);
     this.#kills.add(reaping);
     try {
       const reaped = await reaping;
-      if (reaped.code !== 0) this.#log(`slot ${this.slot}'s kill said: ${reaped.stderr.trim()}`);
+      if (reaped.code !== 0) {
+        this.#log(`slot ${this.slot}'s kill said: ${reaped.stderr.trim()}`);
+        if (requireSuccess) throw new Error("the runner could not stop the pane's account");
+      }
     } finally {
       this.#kills.delete(reaping);
     }
@@ -429,15 +433,18 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
   return reaped.code === 0 && back;
 }
 
-/** A Codex app-server has one process tree per claim. The runner keeps the journal and the
- *  workspace, and gives only the freshly restored session and its working folder to the CLI. */
-export type CodexSlot = {
+/** One account per pane claim. The runner keeps the journal and workspace and gives
+ *  only the freshly restored session and its working folder to the CLI. */
+export type PaneSlot = {
   readonly root: string;
+  readonly uid: number;
   prepare(): Promise<PaneAccount>;
+  share(path: string): Promise<boolean>;
+  stopProcesses(): Promise<void>;
   release(): Promise<void>;
 };
 
-export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<CodexSlot | undefined> {
+export async function takePaneSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<PaneSlot | undefined> {
   const slot = await slots.take();
   if (slot === undefined) return undefined;
   if (!(await reapSlot(isolation, slot, [], log))) {
@@ -464,6 +471,35 @@ export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "ui
   };
   return {
     root,
+    uid: slotId(slot),
+    // A CLI can create a state file with 0600 even under the setgid home. Only
+    // that slot can add runner-group read permission. Pass the checked inode,
+    // never a path for chmod to look up again while a terminal is writing.
+    async share(path) {
+      if (!given || releasing || !path.startsWith(root + "/")) return false;
+      const O_PATH = 0o10000000;
+      const file = await open(path, O_PATH | constants.O_NOFOLLOW).catch(() => undefined);
+      if (!file) return false;
+      try {
+        const st = await file.stat();
+        if (!st.isFile() || st.nlink !== 1 || st.uid !== slotId(slot) || st.gid !== process.getgid?.() || !(st.mode & 0o400)) return false;
+        if (await readlink(`/proc/self/fd/${file.fd}`) !== path) return false;
+        if (releasing) return false;
+        if (st.mode & 0o040) return true;
+        return await new Promise<boolean>((resolve) => {
+          const child = spawn(isolation.helper, ["run", String(slot), "--keep-fd", "3", "--", "/bin/chmod", "g+r", "/proc/self/fd/3"], {
+            stdio: ["ignore", "ignore", "ignore", file.fd], env: {}, timeout: 5000,
+          });
+          child.on("error", () => resolve(false));
+          child.on("exit", (code) => resolve(code === 0));
+        });
+      } finally {
+        await file.close();
+      }
+    },
+    // Keep the root owned by the slot through the final mirror. Even if the runner
+    // exits during that write, the next holder's initial sweep still removes it.
+    stopProcesses: () => hold.kill(true),
     async prepare() {
       if (releasing || given) throw new Error("the pane's slot is no longer awaiting its home");
       const owned = await execText(isolation.helper, ["own", String(slot), root], 120_000);
@@ -745,8 +781,11 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
   let staged: unknown;
+  /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
+   *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
+  let ending = false;
   /** The stage being cut (off the event loop, run-cut-pool.ts): a commit after it waits for it, so it lands in order. */
   let staging: Promise<void> = Promise.resolve();
   return async (method: string, args: unknown[]): Promise<unknown> => {
@@ -758,6 +797,9 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
           staged = undefined;
           throw error;
         }
+        // The runner's ledger writes land before the run's end commit can fence them (`beforeFinal`: its flush). Every
+        // commit while the final patch waits flushes, a no-op once nothing is pending.
+        if (ending) await beforeFinal?.();
         const seqs: [number, unknown][] = [];
         const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
         return { result: dataOnly(result), seqs };
@@ -767,6 +809,8 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // journal writes it as it comes (markCarriedCut). A cut refused (RunCutUnserved) is the stage's failure: nothing of
         // it is written, and the next commit fails with it.
         const given = args[0];
+        const patch = given as { run?: { state?: unknown }; also?: unknown } | undefined;
+        if (patch?.run !== undefined || patch?.also !== undefined) ending = isFinalRunState(patch.run?.state);
         const run = carried();
         const answers = answersCutOf(cut);
         staging = staging.then(async () => {
@@ -935,6 +979,9 @@ interface ClaimReads {
   /** Mode 2's Archil claim of the run (archilClaimFor), begun by the runner with the claim's other steps: the one the
    *  claim's inputs, its process and its computer use. None: begun at its first use. */
   readonly archil?: EarlyArchilClaim;
+  /** How long the claim's release waits for its ledger's writes (RunnerLedger.flush): the release's margin for booking
+   *  what it could not let go (LoopDeps.releaseMarginMs). None: RELEASE_MARGIN_MS. */
+  readonly ledgerFlushMs?: number;
 }
 
 interface EarlyArchilClaim {
@@ -1628,11 +1675,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
-      projectReleased = true; projectGate?.close();
-      await projectSettled();
-      let failed = false;
-      for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
-      if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
+      try {
+        projectReleased = true; projectGate?.close();
+        await projectSettled();
+        let failed = false;
+        for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
+        if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
+      } finally {
+        // The ledger's writes land before the run is given back (the claim's end awaits this release on every path: a
+        // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
+        // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
+        // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
+        await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
+      }
     })(),
     ...(projectGate ? { projectEnd: async () => {
       if (projectCapture && !projectCaptureDone) projectStop.abort(new Error("The project host is ending."));
@@ -1870,7 +1925,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   const deaths = new RunDeaths(options.deathResumes);
   const { isolation } = options;
   const host: PaneHost = isolation.kind === "uid" && slots
-    ? { ...options.deps, takeCodexSlot: () => takeCodexSlot(isolation, slots, options.log) }
+    ? { ...options.deps, takePaneSlot: () => takePaneSlot(isolation, slots, options.log) }
     : options.deps;
   const here = resolveRunnerLoop(host);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
@@ -2338,7 +2393,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ledgerFlushMs: loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2459,7 +2514,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS)));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
