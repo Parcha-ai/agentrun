@@ -6738,6 +6738,7 @@ stays in every total.
     the recorded decision. Only a record with `purgedAt` confirms completion. Retry interrupted cleanup with
     the same digest if the evidence is unchanged. Purging this way neither certifies a final price nor releases
     a host reservation. The host remains responsible for settling known charges and reconciling the difference.
+    Deleting the external agent removes the run and its audit, so the host must keep its own acknowledgement record.
 - A live run (queued, working, waiting on a person or an approval, or held by a runner), or a live run made from it,
   is `409 run_not_final` (`details.runs`), nothing purged: cancel it first. A run that ended and takes a follow-up
   (idle), or that a person stopped, is not live. Such a run reads idle a moment before its runner writes it ended: a
