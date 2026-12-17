@@ -302,10 +302,11 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
 // Passing null asks the model to choose the duration from the prompt.
 const KLING_PREVIEW = "kling/v4.5-preview/image-to-video";
 const KLING_PREVIEW_BASE = 0.197;
+const MUSIC_V25 = "elevenlabs/music/v2.5";
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
  *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan (sections on Music, chunks on Music v2.5). Only
  *  these are read by hand: on another endpoint a length its input names may be a field fal ignores, or none it has, while
  *  fal bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. Another
  *  endpoint billed per second is read only where fal's OpenAPI for it leaves one reading of its length
@@ -316,6 +317,7 @@ const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Ma
   [KLING_PREVIEW, "duration"],
   ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
+  [MUSIC_V25, "music_length_ms"],
 ]);
 
 /** The endpoints whose input may also split the video into shots (`multi_prompt`, each shot with its own duration), from
@@ -346,6 +348,28 @@ function planSeconds(input: Record<string, unknown>): { seconds: number; from: s
   if (!Array.isArray(sections) || !sections.length) return undefined;
   const each = sections.map((section) => (isObject(section) ? section.duration_ms : undefined));
   return each.every(positive) ? { seconds: each.reduce((sum, ms) => sum + ms, 0) / 1000, from: "its composition plan's sections" } : "bad";
+}
+
+/** https://fal.ai/models/elevenlabs/music/v2.5/api (2026-12-17). A prompt can leave the length to the model.
+ *  A plan gives each chunk a duration. BILLING_STEP rounds the sum once for the whole song. */
+function musicV25Minutes(input: Record<string, unknown>): Units {
+  const valid = (ms: unknown, max: number): ms is number => typeof ms === "number" && Number.isInteger(ms) && ms >= 3000 && ms <= max;
+  const plan = input.composition_plan;
+  if (plan === undefined || plan === null) {
+    const ms = input.music_length_ms;
+    return typeof input.prompt === "string" && input.prompt.trim() && valid(ms, 600_000)
+      ? { units: ms / 60_000, from: "music_length_ms" }
+      : { unknown: "a Music v2.5 prompt needs music_length_ms from 3000 to 600000 to quote the song" };
+  }
+  if (input.prompt != null || input.music_length_ms != null) return { unknown: "a Music v2.5 composition plan cannot also specify a prompt or music_length_ms" };
+  const chunks = isObject(plan) ? plan.chunks : undefined;
+  if (!Array.isArray(chunks) || !chunks.length || chunks.length > 30) return { unknown: "a Music v2.5 composition plan needs 1 to 30 chunks" };
+  let total = 0;
+  for (const chunk of chunks) {
+    if (!isObject(chunk) || !valid(chunk.duration_ms, 120_000)) return { unknown: "each Music v2.5 chunk needs an integer duration_ms from 3000 to 120000" };
+    total += chunk.duration_ms;
+  }
+  return total <= 600_000 ? { units: total / 60_000, from: "its composition plan's chunks" } : { unknown: "a Music v2.5 plan exceeds 600000 ms" };
 }
 
 /** The endpoints fal bills per minute of media whose length the input's media bound (fal's model pages, read 2026-11-21):
@@ -2658,6 +2682,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
   if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
+  if (endpoint === MUSIC_V25) return unit === "minutes" ? musicV25Minutes(input) : { unknown: `${bills}, but Music v2.5 is priced in whole minutes` };
   const tokens = TOKEN_BILLED.get(endpoint);
   if (tokens && unit === TOKEN_UNIT) {
     const refused = (why: string): Units => ({ unknown: `fal bills ${endpoint} by its token usage, and this job ${why}` });
@@ -2861,7 +2886,7 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
  *  its length rounded up to that step. */
 const BILLING_STEP: ReadonlyMap<string, number> = new Map([
   ...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const),
-  ...["fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
+  ...[MUSIC_V25, "fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
 ]);
 
 /** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
