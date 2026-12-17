@@ -74,7 +74,7 @@ export interface WasmRunParams {
 }
 
 export interface WasmEffect {
-	kind: "display" | "led" | "pan" | "clip";
+	kind: "display" | "led" | "pan" | "clip" | "frame" | "wait";
 	value: number;
 }
 
@@ -225,6 +225,9 @@ export const FEATURES = {
 	"wasm.named": "wasm.run accepts a guest tool name and the device confirms the name, call sequence and module size in its receipt",
 	"wasm.mic_event": "wasm.run can bind microphone input to one device event id",
 	"wasm.simulated": "wasm.run simulates device effects and always reports effectsApplied as false",
+	"wasm.frame_mono": "wasm.run accepts one 128 by 64 one-bit image in the module and displays it on a frame effect",
+	"wasm.wait_ms": "wasm.run can pause between effects for 1 to 1000 ms each, up to 2000 ms total",
+	"wasm.mic_once_75s": "one call may use the event's microphone snapshot within 75 seconds",
 	"wasm.voice_ulaw8": "wasm.run can play clip 3 from a final board.voice.ulaw8 section in the hashed module",
 	"screen.capture": "screen.shot and screen.watch capture the whole screen; a computer of the screen group that does not list it captures it, and one that lists it off refuses both with its reason (a Mac whose owner has not granted the server it is paired with the screen)",
 	"screen.ahead": "screen.watch takes an after one past the newest frame, an ask ahead that waits for the frame after the one the ask before it answers: a caller keeps two asks in flight, and frames come at the computer's pace, not one each round trip",
