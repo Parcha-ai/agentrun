@@ -100,7 +100,7 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
 });
 
-test("browser time ends at provider confirmation after journal deletion", async t => {
+for (const evidence of ["end", "start", "no_session"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
   const { withEnv } = await import("./support.mjs");
   const { releasePending } = await import("../dist/balance-release.js");
   const { sampleTime } = await import("../dist/usage-sampler.js");
@@ -122,14 +122,17 @@ test("browser time ends at provider confirmation after journal deletion", async 
   assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "browser");
   wall += 1000;
   await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
-    kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString() } } }], BACKGROUND_CONTEXT);
+    kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString(),
+      ...(evidence === "start" && { started_at: new Date(start + 1000).toISOString() }),
+      ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
   wall += 3000;
   await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
   wall += 1000;
   await sampleTime(server, runId, now, env);
   const { cut, missing } = await server.usageSnapshots.latest(runId, wall);
   assert.ok(!missing.includes("browser_time"));
-  assert.deepEqual(cut.lines.filter(l => l.meter === "browser_time").map(l => [l.quantity, l.providerMicros]), [["5", 500]]);
+  assert.deepEqual(cut.lines.filter(l => l.meter === "browser_time").map(l => [l.quantity, l.providerMicros]),
+    evidence === "end" ? [["5", 500]] : evidence === "start" ? [["4", 400]] : []);
 });
 
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {
@@ -224,4 +227,15 @@ test("a legacy browser hint without a journal handle warns and leaves the stop a
   const warn = t.mock.method(console, "warn", () => {});
   assert.ok((await pauseForBalance(server, host, request)).pause_id);
   assert.ok(warn.mock.calls.some(c => String(c.arguments[0]).includes("browser handle")));
+});
+
+test("provider confirmation replaces duplicate browser deletion requests with one billing end", async () => {
+  const { browserEntries } = await import("../dist/usage-sampler.js");
+  const kind = "agentrun.browser_session_ended";
+  const ends = [5000, 6000].map(at => ({ kind, data: { tag: "one", ended_at: new Date(at).toISOString() } }));
+  const entries = await browserEntries({
+    usageSnapshots: { browserEntries: async () => ends },
+    commands: async () => [{ kind: "balance_pause", body: { resources: [{ kind: "browser", id: "one", closedAt: 8000 }] } }],
+  }, runId);
+  assert.deepEqual(entries, [{ kind, data: { tag: "one", ended_at: new Date(8000).toISOString() } }]);
 });

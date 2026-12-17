@@ -170,9 +170,6 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // any paid step, so every refusable step after it sees it. Only a figure is money: one that is not goes to the rule.
     if (request.paid?.owed && isFigure(request.feeUsd ?? 0)) return { holdUsd: request.feeUsd ?? 0 };
     const asked = capRequestOf(`turn-${request.turn}`, request, options);
-    // A missing model price has no known amount to compare. The read above
-    // still enforces active stops. Never exempt a separate fee or paid call.
-    if (turn && !request.paid && asked.model.price === null && (request.feeUsd ?? 0) === 0) return undefined;
     const absorbed = (by: string | undefined): boolean => by !== undefined && options.absorbs?.(by) === true;
     // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
     const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
@@ -221,6 +218,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       spentUsd = Math.max(journal, measured);
       // Equal figures do not prove two holds identify the same request.
       heldUsd += Math.max(0, turn.heldUsd - overlap) + (guard ? 0 : turn.earlierHeldUsd);
+      // A missing price alone need not stop a model. It cannot restore room
+      // that known spend or outstanding holds have already exhausted.
+      if (!request.paid && asked.model.price === null && (request.feeUsd ?? 0) === 0 && spentUsd + heldUsd < capUsd) return undefined;
     }
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.

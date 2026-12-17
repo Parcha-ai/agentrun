@@ -1887,13 +1887,15 @@ class SqliteStore implements Store, LeaseStore {
     this.balance = balanceControls(db, now, (runId, what) => wakeCommands(this.where, { runId, what }),
       runId => this.#sampleReleased(runId));
     this.runs = {
-      timeSources: async () => (await db.all<{ id: string; epoch: string | number }>(
-        `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
-          WHERE r.runner IS NULL AND r.purged_at IS NULL AND r.id IN (
-            SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
-            UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
-          ) AND ${d.jsonText("l.body", ["features", "live_usage_v1"])} IS NOT NULL`
-      )).map(r => ({ runId: r.id, epoch: Number(r.epoch) })),
+      timeSources: async () => {
+        const at = clock();
+        return (await db.all<{ id: string; epoch: string | number }>(
+          `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
+            WHERE (r.runner IS NULL OR r.claimed_until < ${at.sql}) AND r.purged_at IS NULL AND r.id IN (
+              SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
+              UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
+            ) AND ${d.jsonText(readableJson(d, "l.body"), ["features", "live_usage_v1"])} IS NOT NULL`, ...at.params)).map(r => ({ runId: r.id, epoch: Number(r.epoch) }));
+      },
       turnBudget: async (claim) => {
         // Rating loads the model catalog, which itself uses the store.
         const { readClaimBudget } = await import("../turn-limits.js");
@@ -3223,7 +3225,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.computerIntervals = {
-      custody: (claim, provider, id, from, to) => recordCustody(db, now, claim, provider, id, from, to),
+      custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
         const sql = `INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus,
           memory_mb, disk_gb, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

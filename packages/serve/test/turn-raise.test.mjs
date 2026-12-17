@@ -23,6 +23,24 @@ async function setup(t) {
   return { api, store, claim, first, send };
 }
 
+test("only sampled computer time covers a booked meter stretch", async t => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store, claim } = await setup(t);
+  const read = () => store.runs.turnBudget(claim);
+  const { compute } = await read();
+  assert.deepEqual([compute.turn, compute.run], [5000000, 5000000]);
+  const paid = runnerLedger(store, claim, 10, undefined, undefined, read).over();
+  const book = async (id, from, to) => {
+    await paid.admit({ id, name: "time", holdUsd: 2, basis: "actual", owed: true, tag: "vcpu", ref: `compute:example:one:vcpu@${from}-${to}` });
+    await paid.settle(id, 2);
+  };
+  await book("a", compute.through - 1000, compute.through);
+  await paid.admit({ id: "fits", name: "job", holdUsd: 5, basis: "quote" });
+  await paid.settle("fits", 0);
+  await book("b", compute.through, compute.through + 1000);
+  await assert.rejects(paid.admit({ id: "over", name: "job", holdUsd: 4, basis: "quote" }), e => e.figures?.spentUsd === 7);
+});
+
 test("a raise keeps spend, changes the head once and replays across concurrent requests", async (t) => {
   const { api, store, claim, first, send } = await setup(t);
   const [a, b] = await Promise.all([send(), send()]);

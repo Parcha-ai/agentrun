@@ -66,7 +66,9 @@ export async function fundedResume(store: Store, host: BalanceHost, runId: strin
   const run = await needRun(runId);
   return store.balance.resume({ ...input, pauseId, revision, key, answer(cut, prior) {
     const waiting = prior === "parked";
-    return { status: 200, body: { run_id: runId, ...turnBudget(cut, run.maxCostUsd, run.limits),
+    // Funding can resume the turn, but cannot make an expired observation fresh.
+    const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+    return { status: 200, body: { run_id: runId, ...turnBudget(current, run.maxCostUsd, run.limits),
       resumed: !waiting, status: waiting ? "input_required" : "queued", state: waiting ? "waiting" : "working" } };
   } });
 }

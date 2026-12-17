@@ -396,6 +396,7 @@ export type RunViewMeta = {
 export interface RunView {
   balance?: boolean;
   protectedBudget?: boolean;
+  raisingBudget?: boolean;
   /** A media program takes no user or model turns, including while waiting on a receipt. */
   mediaProgram?: boolean;
   id: string;
@@ -584,6 +585,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.raisingBudget && !run.balance) return { status: run.working ? "working" : "queued", state: "working" };
   if (run.balance || run.protectedBudget || (run.mediaProgram && facts.budgetWaiting())) return { status: "input_required", state: "waiting" };
   if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:

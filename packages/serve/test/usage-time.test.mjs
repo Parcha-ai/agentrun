@@ -53,7 +53,7 @@ test("claims and logical turns have independent identities across restart", () =
 });
 
 test("zero work is complete, a missing figure stays unknown, and fractions round only at the group", () => {
-  assert.deepEqual(computeTime(history, []), { complete: true, lines: [] });
+  assert.deepEqual(computeTime({ ...history, holds: [] }, []), { complete: true, lines: [] });
   const gap = computeTime(history, [{ ...open, cpus: null }]);
   assert.equal(gap.complete, false);
   assert.equal(gap.lines[0].providerMicros, null);
@@ -207,14 +207,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
-test("a parked browser and computer stay discoverable through restart, until each closes", async t => {
+test("a parked browser and computer stay discoverable with escaped launch text, until each closes", async t => {
   const { withEnv } = await import("./support.mjs");
   withEnv(t, env);
   const { store, file, clock } = await storeOn(t);
   const runId = "example";
   await agentWithRevision(store);
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
-    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    title: "Measure", input: { content: "Start.\u0000\ud800" }, place: { mode: "runner" },
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
     features: { live_usage_v1: true },
   } });
@@ -793,4 +793,211 @@ test("a paid three-second browser minimum stays open through run end and settles
     assert.equal(sample.openBrowsers ?? 0, openCount);
     assert.deepEqual(sample.lines.map(l => [l.quantity, l.providerMicros]), [[quantity, providerMicros]]);
   }
+});
+
+import { ratedTurn } from "../dist/turn-budget.js";
+
+function cpuSpend(lines) {
+  return ratedTurn({ turnId: "a", unmatched: [], lines: lines.filter(l => l.resource === "vcpu") }).runMicros;
+}
+
+test("the cap covers a run-created computer even while all its time is unheld", () => {
+  const holds = [{ ...history.holds[0], to: 0 }];
+  const sample = computeTime({ ...history, holds, through: 10000 }, [open]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "20", 2000, "20", 1]);
+  assert.equal(cpuSpend(sample.lines), 2000);
+});
+
+test("free local computers remain priced at zero without size evidence", () => {
+  const unknown = { ...open, cpus: null, memoryMb: null, gpuType: null, gpuCount: null };
+  const free = computeTime({ ...history, holds: [] }, [{ ...unknown, provider: "docker" }]);
+  assert.equal(free.complete, true);
+  assert.deepEqual(free.lines.map(line => [line.quantity, line.providerMicros, line.openComputers]),
+    [[null, 0, 1], [null, 0, 1]]);
+  assert.equal(cpuSpend(free.lines), 0);
+  assert.equal(computeTime(history, [unknown]).complete, false);
+});
+
+test("a custody record without its interval cannot certify zero spend", async t => {
+  const { store, clock, runId, claim } = await measuring(t);
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now);
+  clock.now += 5000;
+  await sampleTime(store, runId, () => clock.now, env);
+  const { missing } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.ok(missing.includes("compute_time"));
+  assert.equal(computeTime(history, [{ ...open, providerId: "other" }]).complete, false);
+});
+
+test("each meter attachment keeps its prices through the park and on later reads", async t => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { store, runId, claim, clock } = await measuring(t);
+  const now = () => clock.now;
+  const figures = { cpus: 2, memoryMb: 1024, diskGb: null, gpuType: null, gpuCount: null };
+  const attach = async (owner, prices) => {
+    const writes = intervalWrites(store, assert.fail, now, owner);
+    const ledger = { paid: { admit: async () => {}, settle: async () => {} } };
+    const meter = computeMeter({ env: prices, runId, now, ledger, booked: writes.booked, custody: writes.custody,
+      every: () => () => {} });
+    await meter.start("sample", "test", figures);
+    clock.now += 5000;
+    await meter.stopAll();
+  };
+  const writes = intervalWrites(store, assert.fail, now, claim);
+  await writes.opened("sample", "test", runId, "sandbox", figures);
+  await attach(claim, env);
+  await writes.kept("sample", "test");
+  await store.release(claim, { state: "parked" });
+  clock.now += 5000;
+  await store.command(runId, { kind: "approve", body: { approval: "resume" } });
+  const next = await store.claim(runId, "next", { leaseMs: 30000 });
+  await attach(next, { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0002" });
+  await writes.ended("sample", "test");
+  for (const rate of ["0.001", "0.00001"]) {
+    await sampleTime(store, runId, now, { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate });
+    const { cut, missing } = await store.usageSnapshots.latest(runId, now());
+    assert.ok(!missing.includes("compute_time"));
+    const cpu = cut.lines.filter(l => l.resource === "vcpu");
+    assert.equal(cpu.reduce((n, l) => n + Number(l.unheldQuantity), 0), 10);
+    // 20 vCPU seconds at the original rate, then 10 at the second rate.
+    assert.equal(cpuSpend(cpu), 4000);
+  }
+});
+
+test("a stalled first sample cannot block the final journal commit", async t => {
+  const { until } = await import("./runner-support.mjs");
+  const clock = fakeClock(1_800_000_000_000);
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  const id = "slow-sample";
+  await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const blocked = Promise.withResolvers();
+  const head = store.usageSnapshots.head;
+  let waiting = false;
+  store.usageSnapshots.head = async run => {
+    waiting = true;
+    await blocked.promise;
+    return head(run);
+  };
+  const { createLoop } = fauxLoops({ turns: 0 });
+  const runner = startRunner({ store, createLoop, clock, ...STEADY_LEASE, name: "sampler" });
+  t.after(async () => { blocked.resolve(); await runner.close(); });
+  await until(async () => waiting && (await server.runs.get(id)).state === "ended", "end while sample is outstanding");
+});
+
+for (const kept of [false, true]) test("queued cancellation samples " + (kept ? "the kept computer" : "an empty run before purge"), async t => {
+  const { until } = await import("./runner-support.mjs");
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const clock = fakeClock(1_800_000_000_000);
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  const runId = open.runId;
+  await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  if (kept) {
+    const claim = await server.claim(runId, "first", { leaseMs: 30000 });
+    const from = clock.now();
+    await server.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
+    await server.computerIntervals.custody(claim, "sample", "test", from);
+    clock.advance(5000);
+    await server.computerIntervals.custody(claim, "sample", "test", from, clock.now());
+    await server.computerIntervals.kept("sample", "test");
+    await server.runs.update(claim, { state: "ended", summary: "Done." });
+    await server.runs.reopen(runId, { kind: "steer", body: { text: "Again." } });
+  }
+  await server.command(runId, { kind: "cancel" });
+  const samples = [];
+  const record = store.usageSnapshots.recordTimeSample;
+  store.usageSnapshots.recordTimeSample = async (sample, token) => {
+    const result = await record(sample, token);
+    if (result === "stored") samples.push(sample);
+    return result;
+  };
+  const runner = startRunner({ store, createLoop: assert.fail, clock, now: clock.now, ...STEADY_LEASE, name: "end-only", usageEnv: env });
+  t.after(() => runner.close());
+  const ended = await until(async () => {
+    const row = await server.runs.get(runId);
+    return row.endedAt !== null && row;
+  }, "queued cancellation");
+  await runner.close();
+  assert.deepEqual(samples.slice(0, 2).map(s => s.source), ["compute_time", "browser_time"]);
+  assert.ok(samples[0].claimEpoch < ended.epoch);
+  if (kept) {
+    assert.equal(cpuSpend(samples[0].lines), 1000);
+    assert.equal(samples[0].lines[0].openComputers, 1);
+    return;
+  }
+  assert.ok(samples.every(s => s.complete && !s.lines.length));
+  const usage = server.usageSnapshots;
+  for (const source of ["tools", "gateway", "journal"]) {
+    const { turnId, sequence } = await usage.head(runId);
+    await usage.recordSource({ runId, turnId, source, claimEpoch: ended.epoch, revision: sequence + 1, complete: true,
+      observedThrough: new Date(clock.now()).toISOString(), unmatched: [], lines: [] });
+  }
+  assert.equal((await liveUsageOverStore(server, runId, clock.now())).final, true);
+  await server.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+});
+
+test("the watcher samples an open browser after a parked lease expires", async t => {
+  const { watchReleasedTime } = await import("../dist/usage-sampler.js");
+  const { store, clock, runId, claim, journal, entry } = await measuring(t, 3000);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    await entry(BROWSER_SESSION_OPEN, { ...browser.data, opened_at: clock.now }),
+  ], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "parked" });
+  assert.deepEqual(await store.runs.timeSources(), []);
+  clock.now += 5000;
+  assert.deepEqual(await store.runs.timeSources(), [{ runId, epoch: claim.epoch }]);
+  const timer = fakeClock();
+  const stop = watchReleasedTime(store, { ...timer, now: () => clock.now }, env, assert.fail);
+  t.after(stop);
+  timer.advance(5000);
+  const { until } = await import("./runner-support.mjs");
+  await until(async () => (await store.usageSnapshots.head(runId)).sequence >= 2, "browser observation");
+  const { cut } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.equal(cut.openBrowsers, 1);
+  assert.equal(cut.lines.find(l => l.meter === "browser_time").providerMicros, 500);
+  await store.command(runId, { kind: "steer", body: { content: "Continue." } });
+  const next = await store.claim(runId, "next", { leaseMs: 30000 });
+  const writer = store.journal(next);
+  await commitWrites(writer, [{ type: "entry", value: { id: await writer.mintId(), conversationId: 1,
+    kind: BROWSER_SESSION_ENDED, data: { tag: "session", provider: "sample", ended_at: new Date(clock.now).toISOString() } } }], BACKGROUND_CONTEXT);
+  await sampleTime(store, runId, () => clock.now, env, next.epoch);
+  const head = await store.usageSnapshots.head(runId);
+  await sampleTime(store, runId, () => clock.now, env, claim.epoch);
+  assert.equal((await store.usageSnapshots.head(runId)).sequence, head.sequence);
+  assert.ok(!(await store.usageSnapshots.cut(runId, head.sequence)).openBrowsers);
+});
+
+
+test("the claim sampler uses the meter pricing environment", async t => {
+  const { withEnv } = await import("./support.mjs");
+  const { until } = await import("./runner-support.mjs");
+  withEnv(t, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0" });
+  const clock = fakeClock(1_800_000_000_000);
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  const runId = open.runId;
+  await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Meter", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const claim = await server.claim(runId, "first", { leaseMs: 30000 });
+  const from = clock.now();
+  await server.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
+  await server.computerIntervals.custody(claim, "sample", "test", from);
+  clock.advance(5000);
+  await server.computerIntervals.custody(claim, "sample", "test", from, clock.now());
+  await server.release(claim, { state: "parked", wakeAt: clock.now() });
+  const { createLoop } = fauxLoops({ turns: 0 });
+  const runner = startRunner({ store, createLoop, clock, now: clock.now, ...STEADY_LEASE, name: "worker", usageEnv: env });
+  t.after(() => runner.close());
+  const usage = server.usageSnapshots;
+  await until(async () => (await usage.head(runId)).sequence >= 2, "meter sample");
+  const { cut } = await usage.latest(runId, clock.now());
+  assert.equal(cpuSpend(cut.lines), 1000);
 });

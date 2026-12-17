@@ -748,7 +748,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const balance = appliedBalancePause(commands);
   const view: RunView = {
     ...(balance ? { balance: true } : {}),
-    ...(budget?.kind === "budget" && budget.limit ? { protectedBudget: true } : {}),
+    ...(budget?.kind === "budget" && budget.limit ? {
+      protectedBudget: true,
+      raisingBudget: commands.some(command => command.kind === "raise" && pending(command)),
+    } : {}),
     ...(launch?.mediaProgram ? { mediaProgram: true } : {}),
     id: row.id,
     agentId: row.agent,

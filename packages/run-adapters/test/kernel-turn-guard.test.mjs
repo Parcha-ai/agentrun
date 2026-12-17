@@ -104,6 +104,15 @@ test("a local flight and an unrelated bound of the same amount consume separate 
   await tools.admit(step("fits", 1));
 });
 
+test("unpriced requests cannot spend past an exhausted guard or cap", async () => {
+  for (const capUsd of [undefined, 1000]) {
+    const cap = runCap({ sessions: memorySessionStore(), capUsd: () => capUsd, modelOf: () => undefined,
+      turnBudget: async () => ({ ...first, spentUsd: 999, heldUsd: 1 }) });
+    const answer = await cap.before({ key: "main", turn: 1, model: "unknown", inputTokensMax: 100, outputTokensAsked: 10 });
+    assert.ok(answer?.refuse);
+  }
+});
+
 test("a missing model price alone never refuses a protected request, but a stop still blocks it", async () => {
   const sessions = memorySessionStore();
   let stopped = false;

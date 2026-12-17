@@ -7647,6 +7647,7 @@ class Run(_RunRequired, total=False):
     workflow_calls: list[RunWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
     host_scope: RunHostScope
+    pause_id: str
 
 
 class _RunResultRequired(TypedDict):

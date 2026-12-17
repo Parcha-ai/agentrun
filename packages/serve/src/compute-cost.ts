@@ -260,7 +260,7 @@ export type ComputeMeterOptions = {
   readonly env: NodeJS.ProcessEnv;
   readonly ledger: ComputeLedger;
   /** Claim custody is continuous across ledger ticks and ends before any park gap. */
-  readonly custody?: (provider: string, providerId: string, from: number, to?: number) => Promise<void>;
+  readonly custody?: (provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]) => Promise<void>;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
   /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
@@ -378,7 +378,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // steps waiting for it, and never waited for here, where the build may be what lets it go (a computer deleted
       // because the build failed). A spec never built books none: book says so on the log.
       const to = now();
-      await options.custody?.(provider, providerId, one.since, to);
+      await options.custody?.(provider, providerId, one.since, to, one.priced.map(owedPriceOf));
       if (judging()) await book(one, to);
       else void book(one, to);
       const last = one.hold;
@@ -433,7 +433,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         one.cancel = () => {};
       };
       if (endingNow) one.cancel();
-      return options.custody?.(provider, providerId, since);
+      return options.custody?.(provider, providerId, since, undefined, priced.map(owedPriceOf));
     },
     stop,
     async stopAll() {
