@@ -111,7 +111,7 @@ function decisionTurn({ store, env }, claim, cap) {
   const ledger = runnerLedger(store, claim, cap, undefined, undefined, () => store.runs.turnBudget(claim));
   const held = heldJev(hostedJev(env), store, claim, env, ledger, () => {}, async () => true);
   return {
-    ledger,
+    ledger, held,
     async decide() {
       await held.child.provider.decide(ask, { decisionId: "ask", signal: new AbortController().signal, deadlineMs: 5000 });
       await ledger.flush(5000);
@@ -577,23 +577,38 @@ test("a browser claim can still check a page with the operator guard enabled", a
   assert.equal(f.gw.requests.length, 1);
 });
 
-for (const [priced, absorbed] of [[false, false], [false, true], [true, false]]) test(`operator ranking separates the admission hold from usage (priced=${priced}, absorbed=${absorbed})`, async t => {
-  const f = await fixture(t, { tools: ["web_search"], absorbed, gateway: priced ? { cost: 0.000005 } : { omitUsage: true } });
+for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
+  const priced = kind === "priced", lost = kind === "thrown";
+  const gateway = lost ? { unknown: true } : priced ? { cost: 0.000005 } : { omitUsage: true };
+  const f = await fixture(t, { tools: ["web_search"], absorbed, gateway, turnRoom: 1_000_000_000 });
   const claim = await f.firstClaim();
   const { sessions, paid, close } = await openToolSession(f.store, "run", claim.epoch);
   t.after(close);
-  const ledger = runnerLedger(f.store, claim, 1);
-  const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
+  const turn = decisionTurn(f, claim);
+  const { ledger, held } = turn;
   const env = bindJev({ [FAUX_ENV]: "1", PARALLEL_API_KEY: CANARY,
     AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
     [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) }, held.child);
   const found = await bookedIn({ call: "rank", paid }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
-  assert.equal(found.error, undefined);
-  assert.match(found.sift, /^jev ordered/);
+  if (lost) assert.match(found.error, /ranking/i);
+  else {
+    assert.equal(found.error, undefined);
+    assert.match(found.sift, /^jev ordered/);
+  }
   const calls = f.gw.requests.length;
   assert.ok(calls > 0);
   const records = await sessions.read(TOOL_SESSION);
-  assert.ok(records.some(r => r.data?.charged_by === "typesafe" && r.data.heldUsd > 0));
+  const rankHold = records.filter(r => r.data?.charged_by === "typesafe").reduce((sum, r) => sum + r.data.heldUsd, 0);
+  assert.ok(rankHold > 0);
+  if (lost) {
+    await ledger.flush(5000);
+    assert.equal(calls, 1);
+    const micros = Math.round(rankHold * 1e6);
+    assert.equal(await turn.spent(), micros, "the turn still counts the operator hold");
+    const search = records.find(r => r.data?.charged_by === "parallel").data.heldUsd;
+    assert.equal(Math.round(paid.capSpentUsd() * 1e6), Math.round(search * 1e6) + micros, "the cap keeps both charges");
+    await assert.rejects(paid.admit(toolStep("fits without ranking", 1 - search)), CapRefused);
+  }
   assert.ok((await f.operator()).spent > 0);
   await f.store.runs.update(claim, { state: "ended" });
   const usage = await runUsageOverStore(f.store, "run");
