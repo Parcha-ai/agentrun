@@ -114,7 +114,7 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { runEgressIssues } from "./run-egress.js";
+import { egressOpenHere, runEgressIssues } from "./run-egress.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
@@ -327,7 +327,7 @@ import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.
 import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
-import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
+import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
 import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
@@ -1071,10 +1071,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       operator_system: true as boolean,
-      /** POST /agents/{agent_id}/runs and POST /runs take `egress: "open"` from a server token (runegress/1, run-egress.ts):
-       *  the run's computer reaches the public internet in place of this server's list, where its provider makes an open
-       *  network. A runner from before it ignores the field and holds the run to the list, which reaches less. */
-      egress_open: true,
+      /** Whether a run's `egress: "open"` from a server token (runegress/1, run-egress.ts) can open its computer here: this
+       *  server's list is a list, not none, and a provider set up here makes an open network through its egress proxy. The
+       *  capabilities route answers it (egressOpenHere); false here, where no server's options are read. A runner from before
+       *  it ignores the field and holds the run to the list, which reaches less. */
+      egress_open: false as boolean,
       media_program: false,
       inline_media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
@@ -4174,12 +4175,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // first (learning-judge.ts learningKeptOf).
       // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // features.github_operator: whether a run's `github: "operator"` has a host to ask for its token (the launch hook).
+      // features.egress_open: whether a run's `egress: "open"` can open its computer here (egressOpenHere).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
       // learning_model: narrowed to the kinds of agent this server serves (servesConnectedLearning): on an API-only server,
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      // One read of the computers' view: the kinds offered (computers.ts computerCapabilities) and the providers ready here.
+      const computerView = await computersOf().view({ scoped: workspaceNow() !== undefined });
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

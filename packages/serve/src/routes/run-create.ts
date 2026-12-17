@@ -12,7 +12,7 @@ import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressOf } from "../run-egress.js";
-import { idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -172,7 +172,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");
       }
       // Its egress is its first start's: a second start that asks another is told so, never answered the run as if it held it.
-      if (run.replayed && runEgressOf(body.egress) !== (await launchOf(store, run.run_id))?.egress) {
+      // A launch that cannot be read now is no mismatch: the start is answered retryably, to be sent again.
+      if (run.replayed && runEgressOf(body.egress) !== (await heldEgressOf(store, run.run_id, `This firing's run (${run.run_id}) could not be read just now to check its egress: send the start again.`))) {
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different egress.");
       }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
@@ -190,7 +191,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };

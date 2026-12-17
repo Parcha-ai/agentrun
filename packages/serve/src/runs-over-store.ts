@@ -1,7 +1,7 @@
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
-import { RUN_EGRESS_OPEN, runEgressOf } from "./run-egress.js";
+import { RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -753,6 +753,10 @@ export interface StartOptions {
   /** An ordinary inline start creates its agent in this workspace. For a server-built media run
    *  or held computer only the run belongs to the workspace. */
   readonly workspace?: string;
+  /** A server token sent the start (routes/run-create.ts byServerToken): only such a start joins a live pane whose computer
+   *  has open egress (RunCreate `egress`), as only it can open one. Absent: any other caller, and every start of the
+   *  server's own. */
+  readonly serverToken?: true;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -909,6 +913,30 @@ export type StartedRun = RunRow & { existing?: true };
  *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
 const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
 
+/** Live pane `runId`'s computer has open egress (its launch's `egress`, a server token's start alone): a start by any other
+ *  caller is refused 409 and joins nothing, as it could not have opened it. A launch that cannot be read now refuses the
+ *  join too, retryably: what it holds is unknown. */
+async function refuseOpenPaneJoin(store: Pick<Store, "runs">, runId: string): Promise<void> {
+  const held = await heldEgressOf(store, runId, `The live pane's launch (run ${runId}) could not be read just now, so whether its computer has open egress is unknown: start again.`);
+  if (held === RUN_EGRESS_OPEN) throw new ApiError("agent_not_runnable", openPaneRefusal(runId));
+}
+
+/** The egress run `runId`'s launch holds: undefined when it holds none, or when the run has no launch kept. A launch that
+ *  cannot be read just now is never taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its
+ *  message. */
+export async function heldEgressOf(store: Pick<Store, "runs">, runId: string, unreadable: string): Promise<RunEgress | undefined> {
+  try {
+    return readLaunchBody((await store.runs.launch(runId)).body)?.egress;
+  } catch (error) {
+    if (error instanceof StoreLaunchMissing) return undefined;
+    throw new ApiError("unavailable", unreadable);
+  }
+}
+
+/** Why a start by a caller other than a server token joins no pane whose computer has open egress. */
+const openPaneRefusal = (runId: string): string =>
+  `The live pane's computer has open egress (run ${runId}), which only this server's token opens or joins. Ask its host to open the pane, or end it and start one held to this server's list.`;
+
 /** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
 async function paneCliOf(store: Store, runId: string): Promise<unknown> {
   return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
@@ -922,7 +950,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends, serverToken }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -953,7 +981,12 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
   if (livePane !== undefined && asked !== undefined) {
     const joined = await liveOfCli(store, livePane, asked);
-    if (joined) return joined;
+    // A pane whose computer has open egress is joined by a server token's start alone: a caller that could not open it
+    // drives no open computer (refuseOpenPaneJoin).
+    if (joined) {
+      if (!serverToken) await refuseOpenPaneJoin(store, livePane);
+      return joined;
+    }
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
@@ -1004,12 +1037,13 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
-        // Its computer's egress is fixed at its start: a start that asks open joins no pane held to the list, which would
-        // answer it a computer that reaches less than it asked. A start that asks nothing joins the live pane as it is, and
-        // under the operator's none, where open is no network either (computer-deps.ts networkOf), any start joins.
-        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN && heldLaunch?.boxAllow !== "none") {
-          throw new ApiError("agent_not_runnable", `The live pane's computer has this server's list, and this start asks for open egress. End it (run ${error.runId}) before starting a pane with egress "open".`);
+        // Its computer's egress is fixed at its start. A start that asks open joins only a pane whose launch recorded open,
+        // whatever this server's setting was or is now. A pane that recorded open is joined by a server token's start
+        // alone (refuseOpenPaneJoin): a caller that could not open it drives no open computer.
+        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN) {
+          throw new ApiError("agent_not_runnable", `The live pane's computer did not record open egress, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "open".`);
         }
+        if (!serverToken) await refuseOpenPaneJoin(store, error.runId);
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
         const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
@@ -1277,9 +1311,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
   // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
   if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
-  // Nor its own denies: they would be kept by nothing.
-  // Its source's own session runs it, on its own machine: no computer of this server's, so no network to open.
+  // Its source's own session runs it, on its own machine: no computer of this server's, so no network to open. Nor has a
+  // workflow run a computer (runner/workflow-spec.ts).
   if (native && body.egress !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: "A native job runs in its source's own session, on its machine, with no computer of this server's, so it takes no egress.", fix: "Remove egress." }]);
+  if (revision.kind === "workflow" && body.egress !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: "A workflow run has no computer, so it takes no egress: egress opens an agent's run's computer.", fix: "Remove egress." }]);
+  // Nor its own denies: they would be kept by nothing.
   if (native && runToolSettingsOf(body.tool_settings) !== undefined) throw invalid([{ field: "tool_settings", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_settings.", fix: "Remove tool_settings." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;

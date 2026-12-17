@@ -14,7 +14,7 @@ package egress
 //   - connections open at once have a cap and connections in all a budget (larger when open: MaxOpenConnections), each
 //     refused by name; the clients answered at once have a cap too, one past it closed unread, and a request's head a
 //     size, past which it is refused 431;
-//   - mail submission and relay (SMTPPorts: 25, 465 and 587) is refused before any lookup, open or a list, so an open
+//   - mail submission and relay (SMTPPorts: 25, 465, 587 and 2525) is refused before any lookup, open or a list, so an open
 //     computer sends no mail of its own;
 //   - an upload that waits for 100 Continue is told to go on, and the upstream's interim replies are dropped, so the
 //     client gets the final reply (Node's server does both for Docker's proxy);
@@ -54,9 +54,10 @@ import (
 // ListedPorts are the ports a host list opens: plain HTTP and HTTPS.
 var ListedPorts = []int{80, 443}
 
-// SMTPPorts are mail's ports, relay (25), submission over TLS (465) and submission (587): refused under every form, so a
-// computer whose network is open sends no mail. A list opens neither anyway.
-var SMTPPorts = []int{25, 465, 587}
+// SMTPPorts are mail's ports, relay (25), submission over TLS (465), submission (587) and the alternate submission port
+// mail services offer (2525): refused under every form, so a computer whose network is open sends no mail. A list opens
+// none of them anyway.
+var SMTPPorts = []int{25, 465, 587, 2525}
 
 // Options are a proxy's policy and its seams.
 type Options struct {

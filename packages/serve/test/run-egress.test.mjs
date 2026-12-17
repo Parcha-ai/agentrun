@@ -8,8 +8,10 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readLaunchBody } from "../dist/run-launch.js";
-import { prepareLaunch } from "../dist/runs-over-store.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { heldEgressOf, prepareLaunch } from "../dist/runs-over-store.js";
+import { StoreLaunchMissing } from "../dist/store/index.js";
+import { egressOpenHere } from "../dist/run-egress.js";
 import { agent, call, client, cookieOf, scratch, serve, whenFree, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
@@ -27,7 +29,6 @@ const launchOf = async (store, runId) => readLaunchBody((await store.runs.launch
 test("a server token opens one run's egress on either create route, kept on its launch and its read; without it the run keeps the server's list", async (t) => {
   const { api, store } = await serve(t, { runner: false });
   assert.equal((await api("POST", "/agents", agent("writer"))).status, 201);
-  assert.equal((await api("GET", "/capabilities")).body.features.egress_open, true);
   for (const [path, extra] of [[saved, {}], ["/runs", inline]]) {
     // Named for a caller or not, a server token is the host.
     for (const headers of [{}, { "AgentRun-Caller": "reader" }]) {
@@ -122,35 +123,87 @@ test("a trigger's run has open egress only when the launch hook's host sends it 
   }
 });
 
-test("a native job takes no egress (422 not_allowed): its source's own session runs it, with no computer of this server's", async () => {
-  const native = { runtime: "codex", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
-  const revision = { id: "rev-native", kind: "agentic", body: { instructions: "Answer.", native, tools: [] } };
-  const entry = { agent: { id: "native", name: "native" }, revision, version: 1 };
-  // Past the field checks, the start stops at the first dep these fakes leave out: any refusal but egress's will do.
-  const deps = { runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error, readyFiles: async () => {} };
-  const refusalOf = async (body) => {
-    try {
-      await prepareLaunch(deps, entry, { input: { content: "hi" }, ...body });
-      return undefined;
-    } catch (error) {
-      return error;
-    }
-  };
-  const refused = await refusalOf({ egress: "open" });
-  assert.deepEqual(refused?.extra?.fields?.map((one) => [one.field, one.reason]), [["egress", "not_allowed"]], refused?.message);
-  assert.doesNotMatch((await refusalOf({}))?.message ?? "", /takes no egress/);
+test("a launch that cannot be read just now is never taken for one without egress: the firing's replay check and a pane's join check get a retryable 503", async () => {
+  const runsWith = (launch) => ({ runs: { launch } });
+  const held = (store) => heldEgressOf(store, "run-1", "could not be read just now");
+  const kept = (extra) => async () => ({ body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, ...extra }) });
+  assert.equal(await held(runsWith(kept({ egress: "open" }))), "open");
+  assert.equal(await held(runsWith(kept({}))), undefined, "a launch without egress");
+  assert.equal(await held(runsWith(async () => { throw new StoreLaunchMissing("run-1"); })), undefined, "a run with no launch kept");
+  await assert.rejects(held(runsWith(async () => { throw new Error("the store is away for a moment"); })), (error) => {
+    assert.deepEqual([error.code, error.status, error.message], ["unavailable", 503, "could not be read just now"]);
+    return true;
+  });
 });
 
-test("a pane start that asks open joins no live pane held to the list, 409 and nothing made; the same egress joins, and a start that asks nothing joins the pane as it is", { timeout: 120_000 }, async (t) => {
-  // A fake docker first on PATH and Docker's box listed (run-tool-deny.test.mjs's): a pane's agent has a sandbox computer,
-  // and with no runner here none is ever started.
+test("a native job and a workflow run take no egress (422 not_allowed): neither has a computer of this server's", async () => {
+  const native = { runtime: "codex", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  for (const revision of [{ id: "rev-native", kind: "agentic", body: { instructions: "Answer.", native, tools: [] } }, { id: "rev-flow", kind: "workflow", body: { v: 2, name: "flow" } }]) {
+    const entry = { agent: { id: revision.id, name: revision.id }, revision, version: 1 };
+    // Past the field checks, the start stops at the first dep these fakes leave out: any refusal but egress's will do.
+    const deps = { runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error, readyFiles: async () => {} };
+    const refusalOf = async (body) => {
+      try {
+        await prepareLaunch(deps, entry, { input: { content: "hi" }, ...body });
+        return undefined;
+      } catch (error) {
+        return error;
+      }
+    };
+    const refused = await refusalOf({ egress: "open" });
+    assert.deepEqual(refused?.extra?.fields?.map((one) => [one.field, one.reason]), [["egress", "not_allowed"]], `${revision.kind}: ${refused?.message}`);
+    assert.doesNotMatch((await refusalOf({}))?.message ?? "", /takes no egress/, revision.kind);
+  }
+});
+
+test("capabilities.features.egress_open is true only where open can be honoured: a list, not none, and a provider set up here that makes open through its proxy", async (t) => {
+  const providers = [{ id: "docker", network: ["none", "open", "allow"] }, { id: "orgo", network: ["none"] }, { id: "browserbase", network: ["open"] }];
+  const viewOf = (...ready) => ({ kinds: [{ providers: providers.map((one) => ({ id: one.id, ready: ready.includes(one.id) })) }] });
+  for (const [boxAllow, view, want, row] of [
+    [["pypi.org"], viewOf("docker"), true, "a list, and Docker set up"],
+    ["none", viewOf("docker"), false, "AGENTRUN_BOX_ALLOW=none"],
+    [undefined, viewOf("docker"), false, "no setting read"],
+    [["pypi.org"], viewOf(), false, "a list, and no provider set up"],
+    [["pypi.org"], viewOf("orgo"), false, "a list, and only a provider with no open network"],
+    [["pypi.org"], viewOf("browserbase"), false, "a list, and only a vendor whose own network is open with or without the field"],
+  ]) assert.equal(egressOpenHere(boxAllow, view, providers), want, row);
+  // A server: under none it says false; with a list and Docker set up (a fake docker on PATH) it says true.
   const dir = await scratch(t);
   await mkdir(join(dir, "bin"));
   await mkdir(join(dir, "state"));
   await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
-  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
-  const { api } = await serve(t, { runner: false });
-  for (const id of ["listed-pane", "open-pane"]) assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+  for (const [allow, want] of [["none", false], ["pypi.org,registry.npmjs.org", true]]) {
+    withEnv(t, { PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker", AGENTRUN_BOX_ALLOW: allow }, ["AGENTRUN_DOCKER_IMAGE", "DAYTONA_API_KEY"]);
+    // Not --faux: its stand-in providers replace the real ones, and none of them makes open.
+    const { api } = await serve(t, { runner: false, faux: undefined });
+    assert.equal((await api("GET", "/capabilities")).body.features.egress_open, want, `AGENTRUN_BOX_ALLOW=${allow}`);
+  }
+});
+
+/** A server with a fake docker first on PATH and Docker's box listed (run-tool-deny.test.mjs's): a pane's agent has a
+ *  sandbox computer, and with no runner here none is ever started. `accounts`: with a console key made, and its session. */
+async function paneServer(t, { env = {}, accounts = false } = {}) {
+  const dir = await scratch(t);
+  await mkdir(join(dir, "bin"));
+  await mkdir(join(dir, "state"));
+  await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker", ...(accounts ? { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") } : {}), ...env }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
+  const server = await serve(t, { runner: false, ...(accounts ? { accounts: true, openSetup: true } : {}) });
+  const made = (id) => whenFree(() => server.api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })));
+  const runsOf = async (id) => (await server.api("GET", `/runs?agent=${id}`)).body.runs.length;
+  if (!accounts) return { ...server, made, runsOf };
+  const origin = `http://127.0.0.1:${server.port}`;
+  const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
+  const sessionHeaders = { origin, cookie: cookieOf(setup) };
+  const session = client(server.baseUrl, null);
+  const key = await session("POST", "/settings/api-keys", { name: "member" }, sessionHeaders);
+  assert.equal(key.status, 201);
+  return { ...server, made, runsOf, session, sessionHeaders, keyHeaders: { authorization: `Bearer ${key.body.api_key}` } };
+}
+
+test("a pane start that asks open joins only a live pane whose launch recorded open: 409 and nothing made on a listed one; the same egress joins, and a server token's plain start joins the pane as it is", { timeout: 120_000 }, async (t) => {
+  const { api, made, runsOf } = await paneServer(t);
+  for (const id of ["listed-pane", "open-pane"]) assert.equal((await made(id)).status, 201);
   const pane = (agentId, extra = {}) => api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, pane: "codex", ...extra });
   const listed = await pane("listed-pane");
   assert.equal(listed.status, 202, JSON.stringify(listed.body));
@@ -159,8 +212,8 @@ test("a pane start that asks open joins no live pane held to the list, 409 and n
   const refused = await pane("listed-pane", { egress: "open" });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.equal(refused.body.error.code, "agent_not_runnable");
-  assert.match(refused.body.error.message, /this server's list, and this start asks for open egress/);
-  assert.equal((await api("GET", "/runs?agent=listed-pane")).body.runs.length, 1, "nothing more was made");
+  assert.match(refused.body.error.message, /did not record open egress, and this start asks for it/);
+  assert.equal(await runsOf("listed-pane"), 1, "nothing more was made");
   for (const extra of [{ egress: "open" }, {}]) {
     const joined = await pane("open-pane", extra);
     assert.equal(joined.status, 200, JSON.stringify(joined.body));
@@ -168,18 +221,57 @@ test("a pane start that asks open joins no live pane held to the list, 409 and n
   }
 });
 
-test("under AGENTRUN_BOX_ALLOW=none, where open is no network either, a pane start that asks open joins the live pane started without it", { timeout: 120_000 }, async (t) => {
-  const dir = await scratch(t);
-  await mkdir(join(dir, "bin"));
-  await mkdir(join(dir, "state"));
-  await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
-  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker", AGENTRUN_BOX_ALLOW: "none" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "DAYTONA_API_KEY"]);
-  const { api } = await serve(t, { runner: false });
-  assert.equal((await whenFree(() => api("POST", "/agents", agent("offline-pane", { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+test("under AGENTRUN_BOX_ALLOW=none a pane start that asks open still joins no pane whose launch did not record it: 409, never a join", { timeout: 120_000 }, async (t) => {
+  const { api, made, runsOf } = await paneServer(t, { env: { AGENTRUN_BOX_ALLOW: "none" } });
+  assert.equal((await made("offline-pane")).status, 201);
   const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
   const first = await pane();
   assert.equal(first.status, 202, JSON.stringify(first.body));
-  const joined = await pane({ egress: "open" });
-  assert.equal(joined.status, 200, JSON.stringify(joined.body));
-  assert.deepEqual([joined.body.run_id, joined.body.existing], [first.body.run_id, true]);
+  const refused = await pane({ egress: "open" });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "agent_not_runnable");
+  assert.equal(await runsOf("offline-pane"), 1, "nothing more was made");
+});
+
+test("a caller that could not open egress drives no open computer: a console key or session joins no pane whose launch recorded open (409, nothing made or joined); the server token does; a listed pane is joined as before, by either", { timeout: 120_000 }, async (t) => {
+  const { api, store, made, runsOf, session, sessionHeaders, keyHeaders } = await paneServer(t, { accounts: true });
+  for (const id of ["open-pane", "listed-pane"]) assert.equal((await made(id)).status, 201);
+  const byToken = (id, extra = {}) => api("POST", `/agents/${id}/runs`, { input: { content: "" }, pane: "codex", ...extra });
+  const byMember = (id, headers, extra = {}) => session("POST", `/agents/${id}/runs`, { input: { content: "" }, pane: "codex", ...extra }, headers);
+
+  // The server token opens a pane; a console key and the console's session are refused it, on the plain join and on a
+  // start with more fields (labels), and nothing is made or joined.
+  const open = await byToken("open-pane", { egress: "open" });
+  assert.equal(open.status, 202, JSON.stringify(open.body));
+  for (const [who, headers] of [["console key", keyHeaders], ["console session", sessionHeaders]]) {
+    for (const extra of [{}, { labels: { team: "member" } }]) {
+      const refused = await byMember("open-pane", headers, extra);
+      assert.equal(refused.status, 409, `${who} ${JSON.stringify(extra)}: ${JSON.stringify(refused.body)}`);
+      assert.equal(refused.body.error.code, "agent_not_runnable");
+      assert.match(refused.body.error.message, /open egress .*only this server's token opens or joins/);
+      assert.equal(refused.body.existing, undefined, "no join");
+    }
+  }
+  assert.equal(await runsOf("open-pane"), 1, "no run was made");
+  // The server token (as the hosted product's joins come, naming its person) joins it.
+  for (const headers of [{}, { "AgentRun-Caller": "reader" }]) {
+    const joined = await api("POST", "/agents/open-pane/runs", { input: { content: "" }, pane: "codex" }, headers);
+    assert.equal(joined.status, 200, JSON.stringify(joined.body));
+    assert.deepEqual([joined.body.run_id, joined.body.existing, joined.body.egress], [open.body.run_id, true, "open"]);
+  }
+
+  // A listed pane a console key started: the key joins it as before; the server token joins it without asking open and
+  // it stays on the list; a server token's start that asks open is refused it, as ever.
+  const listed = await byMember("listed-pane", keyHeaders);
+  assert.equal(listed.status, 202, JSON.stringify(listed.body));
+  const again = await byMember("listed-pane", keyHeaders);
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.deepEqual([again.body.run_id, again.body.existing], [listed.body.run_id, true]);
+  const tokenJoin = await byToken("listed-pane");
+  assert.equal(tokenJoin.status, 200, JSON.stringify(tokenJoin.body));
+  assert.deepEqual([tokenJoin.body.run_id, tokenJoin.body.existing, tokenJoin.body.egress], [listed.body.run_id, true, undefined], "the pane stays on the list");
+  const tokenOpen = await byToken("listed-pane", { egress: "open" });
+  assert.equal(tokenOpen.status, 409, JSON.stringify(tokenOpen.body));
+  assert.equal((await launchOf(store, listed.body.run_id)).egress, undefined, "its launch still records no egress");
+  assert.equal(await runsOf("listed-pane"), 1, "nothing more was made");
 });

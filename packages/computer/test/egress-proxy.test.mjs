@@ -290,7 +290,7 @@ test('CONNECT to a private or local target is refused with its class, before any
 	}
 });
 
-test('mail ports (25, 465, 587) are refused before any lookup or dial, open or a list, over CONNECT, plain HTTP and SOCKS5; 443 on the same host still tunnels', async () => {
+test('mail ports (25, 465, 587, 2525) are refused before any lookup or dial, open or a list, over CONNECT, plain HTTP and SOCKS5; 443 on the same host still tunnels', async () => {
 	for (const options of [{}, { allow: ['origin.test'] }]) {
 		const t = await proxy({ options });
 		try {
@@ -304,6 +304,9 @@ test('mail ports (25, 465, 587) are refused before any lookup or dial, open or a
 				assert.equal(plain.status, 403, plain.line);
 				assert.match(plain.text, /x-egress-refused: smtp\r\n/);
 				assert.equal((await socks(t.path, 1, 3, 'origin.test', 465)).reply, 2, 'SOCKS5 to 465');
+				assert.equal((await socks(t.path, 1, 3, 'origin.test', 2525)).reply, 2, 'SOCKS5 to 2525');
+				const alternate = head((await talk(t.path, 'GET http://origin.test:2525/ HTTP/1.1\r\nHost: origin.test:2525\r\n\r\n', ended)).got);
+				assert.match(alternate.text, /x-egress-refused: smtp\r\n/, 'plain HTTP to 2525');
 				assert.deepEqual(t.lookups, [], 'a mail port is refused before its lookup');
 				assert.ok(t.lines.some((line) => line === 'egress connect host="origin.test" port=25 ip=- class=smtp'), t.lines.join('\n'));
 				const ok = await talk(t.path, CONNECT('origin.test:443'), ended);
@@ -315,7 +318,7 @@ test('mail ports (25, 465, 587) are refused before any lookup or dial, open or a
 			await t.close();
 		}
 	}
-	assert.deepEqual([...SMTP_PORTS], [25, 465, 587]);
+	assert.deepEqual([...SMTP_PORTS], [25, 465, 587, 2525], 'the Go proxy\'s SMTPPorts, kept in step');
 	assert.ok(OPEN_MAX_CONNECTIONS > MAX_CONNECTIONS, 'an open box has the larger budget');
 });
 

@@ -257,7 +257,7 @@ func TestMailPortsAreRefusedBeforeAnyLookupOpenOrAList(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := newHarness(t, nil, names)
-	for _, target := range []string{"smtp.example.com:25", "smtp.example.com:465", "smtp.example.com:587", "93.184.215.14:25"} {
+	for _, target := range []string{"smtp.example.com:25", "smtp.example.com:465", "smtp.example.com:587", "smtp.example.com:2525", "93.184.215.14:25", "93.184.215.14:2525"} {
 		status, refused, _ := open.connect(t, target)
 		if !strings.HasPrefix(status, "403") || refused != "smtp" {
 			t.Errorf("open: CONNECT %s: %q refused %q; want 403 smtp", target, status, refused)
@@ -276,8 +276,13 @@ func TestMailPortsAreRefusedBeforeAnyLookupOpenOrAList(t *testing.T) {
 	if answer.StatusCode != 403 || answer.Header.Get("x-egress-refused") != "smtp" {
 		t.Errorf("open: GET smtp.example.com:587: %d refused %q; want 403 smtp", answer.StatusCode, answer.Header.Get("x-egress-refused"))
 	}
-	if code, _ := open.socksConnect(t, "smtp.example.com", 25); code != 2 {
-		t.Errorf("open: socks CONNECT smtp.example.com:25: reply %d; want 2, not allowed", code)
+	for _, port := range []int{25, 2525} {
+		if code, _ := open.socksConnect(t, "smtp.example.com", port); code != 2 {
+			t.Errorf("open: socks CONNECT smtp.example.com:%d: reply %d; want 2, not allowed", port, code)
+		}
+	}
+	if !slices.Equal(SMTPPorts, []int{25, 465, 587, 2525}) {
+		t.Errorf("SMTPPorts %v; want 25, 465, 587 and 2525, as the Docker proxy's SMTP_PORTS", SMTPPorts)
 	}
 	if got := open.lookups(); len(got) != 0 {
 		t.Fatalf("open: looked up %q; want no lookup for a mail port", got)
@@ -289,8 +294,10 @@ func TestMailPortsAreRefusedBeforeAnyLookupOpenOrAList(t *testing.T) {
 		t.Fatalf("open: CONNECT smtp.example.com:443: %q refused %q; want 200", status, refused)
 	}
 	listed := newHarness(t, &allow, names)
-	if status, refused, _ := listed.connect(t, "smtp.example.com:587"); !strings.HasPrefix(status, "403") || refused == "" {
-		t.Errorf("list: CONNECT smtp.example.com:587: %q refused %q; want 403", status, refused)
+	for _, target := range []string{"smtp.example.com:587", "smtp.example.com:2525"} {
+		if status, refused, _ := listed.connect(t, target); !strings.HasPrefix(status, "403") || refused == "" {
+			t.Errorf("list: CONNECT %s: %q refused %q; want 403", target, status, refused)
+		}
 	}
 	if got := listed.dials(); len(got) != 0 {
 		t.Fatalf("list: dialled %q; want none", got)
