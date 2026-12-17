@@ -179,7 +179,7 @@ const directToolsOf = (deps: AdapterSpecDeps) =>
 export async function checkProtectedRoutes(deps: AdapterSpecDeps, launch: RunLaunch, revision: Revision) {
   const required = requiredCarriers(launch, await toolingOf(revision));
   const isolated = deps.sealKey === undefined && held() !== undefined;
-  if (required.some(c => c === "web" || c === "monid") && !directToolsOf(deps) && !isolated) {
+  if (required.includes("monid") || (required.includes("web") && !directToolsOf(deps) && !isolated)) {
     throw new Error("Protected direct tool route is unavailable.");
   }
 }

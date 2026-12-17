@@ -298,10 +298,6 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   return landed ? outcome : { ...outcome, unsettled: true as const };
 }
 
-export function decisionLedger(runner: RunnerLedger, paid: PaidBooking) {
-  return carriedBookings.get(paid)?.runner === runner ? paid : runner.over(paid);
-}
-
 export const toolReceiptKey = (step: string) => "tool-booking:" + step;
 
 /** One paid session, with its charge reports folded. The pending key survives
@@ -358,22 +354,14 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
   }
   if (!paid.amend) return;
   for (const [i, item] of itemsOf(c).entries()) {
-    const history = await journal.history({ ...c, call_id: item.call_id });
-    const receipt = history.find(e =>
+    const receipt = (await journal.history({ ...c, call_id: item.call_id })).find(e =>
       e.decision_id === c.decision_id && e.quote_id === item.quote_id && e.input_digest === item.input_digest &&
       ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
         (item.route === "gateway" && e.outcome === "accepted")));
     if (!receipt) continue;
     const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0
       : (receipt.web_settled_micros ?? receipt.actual_provider_micros!) / 1e6;
-    const amended = await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
-    // A remembered Monid acceptance replaces the original pending key.
-    // Only the provider id confirmed on this exact generation can name it.
-    if (amended === undefined && item.carrier === "monid" && receipt.provider_request_id &&
-        history.some(e => e.outcome === "accepted" && e.decision_id === c.decision_id && e.quote_id === item.quote_id &&
-          e.input_digest === item.input_digest && e.provider_request_id === receipt.provider_request_id)) {
-      await paid.amend("monid:run:" + receipt.provider_request_id, () => amount);
-    }
+    await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
   }
 }
 
@@ -400,7 +388,7 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const holdUsd = (part.reserved_provider_micros ?? 0) / 1e6;
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
-        holdUsd, pending: true, ...(item.carrier === "monid" ? { reported: true } : {}), ...(item.route === "gateway" ? { onModelKey: true } : {}),
+        holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
         // A price bounds admission. Only a receipt can turn a cut into a charge.
         pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),
       }) as { fitUsd?: number } | undefined;
@@ -413,16 +401,6 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   }
   return {
     release,
-    async remember(call: string, receipt: AwaitingCharge) {
-      const id = open.get(call);
-      if (id) await paid.rememberCharge?.(id, receipt);
-    },
-    async awaiting(call: string, receipt: AwaitingCharge) {
-      const id = open.get(call);
-      if (!id) throw new Error("missing tool booking");
-      await paid.settle(id, null, { awaitingCharge: receipt });
-      open.delete(call);
-    },
     measuredMicros(call: string, actualMicros: number) {
       const id = open.get(call);
       return id === undefined ? undefined : runner.measuredToolMicros?.(id, actualMicros);

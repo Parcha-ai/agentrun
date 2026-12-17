@@ -3,14 +3,11 @@ import { test } from "node:test";
 import { reportedTurns } from "@parcha/agentrun-kernel";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { usageLinesOf } from "../dist/run-usage.js";
-import { paidBookings, scratch, toolLedger, withEnv } from "./support.mjs";
+import { scratch, toolLedger, withEnv } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { call, cases, finishUsage, openToolSession, read, request, response, scenario } from "./tool-admission-support.mjs";
-import { calls, KEY } from "./fixtures/faux-monid.mjs";
-import { FAUX_MONID_ENV } from "../dist/monid.js";
 import { FAUX_ENV } from "../dist/model.js";
 import { bookToolDecision, bookedIn, carriedLedger, recoverMcpCuts } from "../dist/paid-calls.js";
-import { monidCaller, monidWhereHeld, readMonidReceipts } from "../dist/runner/monid-run.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { duplexPair } from "node:stream";
 import { heldFor, runChannel } from "../dist/runner/run-child-host.js";
@@ -21,19 +18,14 @@ import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { FAUX_FIRECRAWL_ENV, bindDirectWeb, webOf, webPay, withWebApproval } from "../dist/web-run.js";
 import { TOOLS } from "../dist/tools.js";
-import { dispatchTool, flushDirect, observation } from "../dist/direct-tools.js";
+import { dispatchTool, observation } from "../dist/direct-tools.js";
 import { keyedClient } from "../../web/dist/providers/keyed.js";
 import { PARALLEL_EXTRACT_URL, PARALLEL_SEARCH_URL, parallelExtract } from "../../web/dist/providers/parallel.js";
-import { directMonid, receipts } from "../dist/runner/monid-direct.js";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 
-const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname, MONID_API_KEY: KEY };
-const operation = "monid:metered/rows";
-const fixed = "monid:faux/person/enrich";
 const key = { run_id: call.run_id, turn_id: call.turn_id, host_scope: call.host_scope, claim_epoch: 3 };
 const valid_until = "2026-01-01T00:00:30Z";
 const claim = { runId: call.run_id, epoch: 3, runner: "runner" };
-const sent = () => calls.filter(c => c.path === "/v1/run").map(c => c.body.maxCost);
 async function fixture(t, live = false) {
   const { store, journal, clock, file, reclaim } = await scenario(t, true, live);
   const restart = async () => (await storeOn(t, { file, clock, role: "runner" })).store.toolAdmissions;
@@ -57,115 +49,8 @@ async function fixture(t, live = false) {
       async toolOutcome(event) { events.push(event); return event; },
     },
   };
-  const pin = { [operation]: { usd: null }, [fixed]: { usd: 0.003 } };
-  const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
-  const run = (limit = 2, name = operation) => bookedIn({ call: "slot", paid }, () =>
-    tool(name, { body: { limit, name: "sample" } }, { callId: "slot" }));
-  calls.length = 0;
-  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim, clock, file };
+  return { direct, assessed, events, booked, paid, store, stops, restart, reclaim, clock, file };
 }
-
-test("an executing probe consumes the slot, including concurrent copies and replay", async t => {
-  const { run, assessed, events } = await fixture(t);
-  await Promise.all([run(0), run(0)]);
-  await run(0);
-  assert.deepEqual(sent(), [0]);
-  assert.equal(new Set(assessed.map(c => c.decision_id)).size, 1);
-  assert.equal(assessed[0].provider_micros, 0);
-  assert.equal(events.at(-1).outcome, "metered");
-});
-
-test("a priced send follows only an acknowledged, unexecuted probe with the same immutable input", async t => {
-  const { run, assessed, events, booked } = await fixture(t);
-  await run();
-  assert.deepEqual(sent(), [0, 0.004]);
-  assert.deepEqual(assessed.map(c => c.provider_micros), [0, 4000]);
-  const [probe, send] = assessed;
-  assert.equal(probe.call_id, send.call_id);
-  assert.equal(probe.input_digest, send.input_digest);
-  assert.notEqual(probe.decision_id, send.decision_id);
-  assert.notEqual(probe.quote_id, send.quote_id);
-  assert.deepEqual(events.map(e => e.outcome), ["unsent", "metered"]);
-  assert.equal(booked[1].givenBack, true);
-  assert.equal(booked.at(-1).id, send.decision_id + ":0");
-  assert.ok(!JSON.stringify(assessed).includes("sample"));
-  await run();
-  await assert.rejects(run(3), /conflict/);
-  assert.deepEqual(sent(), [0, 0.004]);
-});
-
-test("missing proof acknowledgement strands no second send", async t => {
-  const { run, direct } = await fixture(t);
-  direct.host.toolOutcome = async () => { throw new Error("offline"); };
-  await assert.rejects(run(), /offline/);
-  await assert.rejects(run(), /offline/);
-  assert.deepEqual(sent(), [0]);
-});
-
-test("fixed price is inspected before assessment and rechecked after booking", async t => {
-  const { run, assessed, direct, stops } = await fixture(t);
-  const assess = direct.host.assessTool;
-  direct.host.assessTool = async c => ({ ...await assess(c), coverage_status: "empty", reserved_provider_micros: 0 });
-  await run(2, fixed);
-  assert.equal(assessed.length, 1);
-  assert.equal(stops[0].decision, "pause_balance");
-  assert.deepEqual(sent(), []);
-  direct.host.assessTool = assess;
-  await run(2, fixed);
-  assert.deepEqual(sent(), [0.003]);
-  assert.equal(calls.filter(c => c.path === "/v1/inspect").length, 3);
-});
-
-test("a held CLI call reads back the original Monid receipt after a missing lookup without another POST", async t => {
-  const { attempts } = await import("./fixtures/faux-monid-receipt.mjs");
-  const { store, direct, events, assessed } = await fixture(t);
-  const pin = { [fixed]: { usd: 0.003, description: "Read.", input: { type: "object" } } };
-  await store.agents.create({ id: "held", name: "held" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [fixed] }, monidPin: pin });
-  const plane = { web_search: "parallel", web_fetch: "direct" };
-  const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null },
-    launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
-    revision: { kind: "agentic", body: { tools: [fixed], toolSettings: { [fixed]: { permission: "allow" } } } },
-    claimed: { ...env, PARALLEL_API_KEY: CANARY,
-      AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname, [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid-receipt.mjs", import.meta.url).pathname } };
-  let heldTools;
-  const side = heldFor({ store, sealKey: Buffer.alloc(32), env: {}, directTools: (_, runner) => (heldTools = { ...direct, runner }) },
-    reads, heldRedactor(text => text), () => {});
-  const [left, right] = duplexPair();
-  const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
-  const child = new Channel(right, { context: carriedLedger });
-  runner.expose("held", (method, args) => side.held[method](...args));
-  setHeld(child.remote("held"));
-  t.after(() => { setHeld(undefined); runner.close(); child.close(); });
-  const { tools: [tool] } = monidWhereHeld(pin, {}, () => ({}), { runId: claim.runId });
-  const paid = await toolLedger(1);
-  const run = () => bookedIn({ call: "slot", paid }, () => tool.call({}, { callId: "slot", signal: new AbortController().signal }));
-  await run();
-  assert.deepEqual(attempts, ["/v1/run", "/v1/runs/example-run"]);
-  assert.deepEqual(events.map(e => e.outcome), ["accepted"]);
-  heldTools.key = { ...key, turn_id: "next" };
-  await readMonidReceipts({}, undefined, false, paid);
-  heldTools.key = key;
-  assert.equal(events.at(-1).turn_id, key.turn_id);
-  assert.equal(events.at(-1).actual_provider_micros, 2000);
-  await run();
-  assert.deepEqual(attempts, ["/v1/run", "/v1/runs/example-run", "/v1/runs/example-run"]);
-  assert.equal(assessed.length, 1);
-  assert.equal(events.at(-1).actual_provider_micros, 2000);
-  const rows = await paid.records();
-  assert.equal(paidBookings(rows).filter(b => b.heldUsd !== undefined).length, 1);
-  assert.ok(rows.some(r => r.data?.usd === 0.002));
-  assert.equal(await side.ledger.spentUsd(), 0.003);
-  const childEnv = { [TOOL_PLANE_ENV]: JSON.stringify(plane), [FAUX_ENV]: "1" };
-  bindDirectWeb(childEnv, false);
-  const search = () => bookedIn({ call: "search", paid }, () => webOf(childEnv).search({ objective: "sample search" }, { n: 3 }));
-  globalThis.fauxParallelBodies = [];
-  await search();
-  assert.equal(globalThis.fauxParallelBodies.length, 1);
-  assert.equal(assessed.at(-1).carrier, "web");
-  assert.equal(globalThis.fauxParallelBodies[0].body.advanced_settings.max_results, 3);
-  await search().catch(() => {});
-  assert.equal(globalThis.fauxParallelBodies.length, 1);
-});
 
 for (const path of ["tool", "workflow"]) test(`paid ${path} search dispatches once for an immutable slot`, async t => {
   const { direct, assessed, paid, events, booked } = await fixture(t);
@@ -187,53 +72,6 @@ for (const path of ["tool", "workflow"]) test(`paid ${path} search dispatches on
   await run("example objective").catch(() => {});
   await run("changed").catch(() => {});
   assert.equal(globalThis.fauxParallelBodies.length, 1);
-});
-
-test("a stop during final permission verification fences the fixed-price send", async t => {
-  const { direct, paid, pin, booked } = await fixture(t);
-  let stopped = false, returns = 0;
-  direct.read = async () => ({ ...await read(), stopped });
-  const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
-  await bookedIn({ call: "gated", paid }, () => tool(fixed, {}, { callId: "gated",
-    sending: async () => { stopped = true; }, unsent: async () => { returns++; } }));
-  assert.deepEqual(sent(), []);
-  assert.equal(returns, 1);
-  assert.equal(booked.at(-1).givenBack, true);
-});
-
-for (const hook of ["assessTool", "toolOutcome"]) test(`a 403 from ${hook} stays terminal after restart`, async t => {
-  const { direct, run, restart } = await fixture(t);
-  let requests = 0;
-  const denial = { status: 403, retryable: false, hook };
-  direct.host[hook] = async () => { requests++; throw Object.assign(new Error("denied"), denial); };
-  await assert.rejects(run(), denial);
-  direct.journal = await restart();
-  await assert.rejects(run(), denial);
-  assert.equal(requests, 1);
-  assert.deepEqual(sent(), hook === "assessTool" ? [] : [0]);
-});
-
-
-test("outcome denial keeps the original evidence, blocks its successors and leaves other calls deliverable", async t => {
-  const { direct, run, paid, pin } = await fixture(t);
-  const host = direct.host;
-  const delivered = [];
-  host.toolOutcome = async e => {
-    if (e.call_id === "slot") throw Object.assign(new Error("denied"), { status: 403, hook: "toolOutcome" });
-    delivered.push(e.call_id);
-    return e;
-  };
-  assert.ok((await run(2, fixed)).runId);
-  const id = { ...key, call_id: "slot" };
-  const [event] = await direct.journal.history(id);
-  assert.equal(event.outcome, "metered");
-  const { sequence, ...binding } = event;
-  await direct.journal.record({ ...binding, record_id: "later", outcome: "credited", credit_provider_micros: 1 });
-  assert.deepEqual(await direct.journal.pending(key), []);
-  await assert.rejects(direct.journal.ack(event), /denied/);
-  const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
-  await bookedIn({ call: "other", paid }, () => tool(fixed, {}, { callId: "other" }));
-  assert.deepEqual(delivered, ["other"]);
 });
 
 for (const reported of [false, true]) test(`pane search and ranking use separate slots, workflow fetch binds the extract, reported ranking cost ${reported}`, async t => {
@@ -289,40 +127,6 @@ test("native search cannot be advertised as a protected direct web sender", asyn
     assert.throws(() => requiredCarriers(launch, { workflow, tools: ["web_search"] }), /unsupported/i);
   }
   assert.deepEqual(requiredCarriers(launch, { tools: ["web_fetch"] }), ["web"]);
-});
-
-test("the last call posts the proof when either approval refuses", async t => {
-  const { direct, run, events } = await fixture(t);
-  direct.beforeClaim = async () => { throw new Error("refused by factory"); };
-  await assert.rejects(run(2, fixed), /refused by factory/);
-  assert.deepEqual(sent(), []);
-  assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
-});
-
-test("a paid result survives a failed delivery and release retries the receipt", async t => {
-  const { run, direct, events } = await fixture(t);
-  const post = direct.host.toolOutcome;
-  direct.host.toolOutcome = async () => { throw new Error("offline"); };
-  assert.ok((await run(2, fixed)).runId);
-  assert.equal((await direct.journal.pending(key)).length, 1);
-  direct.host.toolOutcome = post;
-  await flushDirect(direct);
-  assert.deepEqual(events.map(e => e.outcome), ["metered"]);
-});
-
-for (const status of [409, 422]) test(`a ${status} is parked without starving the next call`, async t => {
-  const { run, direct, pin, paid } = await fixture(t);
-  const posts = [];
-  direct.host.toolOutcome = async e => {
-    posts.push(e.call_id);
-    if (e.call_id === "slot") throw Object.assign(new Error("conflict"), { status, hook: "toolOutcome", retryable: false });
-    return e;
-  };
-  assert.ok((await run(2, fixed)).runId);
-  const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
-  await bookedIn({ call: "z", paid }, () => tool(fixed, {}, { callId: "z" }));
-  await flushDirect(direct);
-  assert.deepEqual(posts, ["slot", "z"]);
 });
 
 test("protected unpriced web requests need a billing source before dispatch", async t => {
@@ -459,17 +263,6 @@ test("unverified relays cannot send and changed web prices invalidate the claim"
   assert.equal(sends, 0);
 });
 
-test("a changed inspection below the pin releases the booking and posts the last proof", async t => {
-  const { direct, paid, events, booked } = await fixture(t);
-  let inspected = 0, sends = 0;
-  const client = { run: async () => { sends++; return {}; } };
-  await directMonid(direct, paid, new AbortController().signal, fixed, "price", { provider: "faux", endpoint: "/price", input: {} },
-    client, 0.003, async () => ({ usd: ++inspected * 0.001 }), async () => undefined);
-  assert.deepEqual([inspected, sends], [2, 0]);
-  assert.equal(booked.at(-1).givenBack, true);
-  assert.deepEqual(events.map(e => e.outcome), ["unsent"]);
-});
-
 test("workflow hold calculation leaves protected web pricing to the direct sender", async () => {
   const { callHoldOf } = await import("../dist/runner/workflow-spec.js");
   const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }) };
@@ -549,41 +342,6 @@ test("an estimate cannot authorize a partial reservation on the direct route", a
   await assert.rejects(dispatchTool(direct, paid, new AbortController().signal, { call_id, carrier, provider, operation, input_digest },
     async () => ({ provider_micros, estimated, quote_basis }), assert.fail, assert.fail), /invalid tool assessment/);
   assert.deepEqual(booked, []);
-});
-
-test("reclaimed Monid receipts wait for both ledgers after a crash between remember and awaiting", async t => {
-  const { direct, store, reclaim, restart, events } = await fixture(t);
-  const paid = await toolLedger(1);
-  const action = { ...request("equality"), carrier: "monid", provider: "monid", route: "direct", provider_micros: 3000 };
-  const { candidate: c } = await direct.journal.begin(action, read);
-  const decision = { ...await direct.host.assessTool(c), call_id: c.call_id, decision: "allow", dispatch_state: "ready" };
-  await direct.journal.decide(c, decision);
-  const booking = await bookToolDecision(direct.runner, paid, c, decision);
-  assert.ok((await direct.journal.claim(c, read, direct.roomRevision)).won);
-  const id = "example-run";
-  await direct.journal.record(observation(c, "accepted", id));
-  await booking.remember(c.call_id, { key: "monid:run:" + id });
-
-  const epoch = await reclaim();
-  direct.key = { ...key, claim_epoch: epoch };
-  direct.runner = runnerLedger(store, { ...claim, epoch }, undefined);
-  direct.journal = await restart();
-  const { paid: child } = await reclaimTools(paid);
-  const client = { async lookup(runId) { assert.equal(runId, id); return { runId, cost: { value: 0.002 } }; } };
-  const recover = ledger => receipts(direct, ledger, client, new AbortController().signal).replay(c);
-  await recover({ ...child, amend: async () => undefined });
-  assert.equal((await direct.journal.accepted(direct.key)).length, 1, "missing acknowledgement must keep the receipt discoverable");
-  await recover({ ...child, amend: async (key, price) => { await price(undefined, key); return 0.001; } });
-  assert.equal((await direct.journal.accepted(direct.key)).length, 1, "a different acknowledgement is not confirmation");
-  await recover(child);
-  assert.deepEqual(await direct.journal.accepted(direct.key), []);
-  assert.equal(events.at(-1).actual_provider_micros, 2000);
-  assert.equal(await direct.runner.spentUsd(), 0.003);
-  const row = await store.settings.get(runnerLedgerKey(claim.runId));
-  assert.deepEqual(row.open, {});
-  assert.deepEqual(row.awaiting, {});
-  const charges = (await paid.store.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge");
-  assert.deepEqual(charges.map(r => r.data.usd), [0.002]);
 });
 
 for (const outcome of ["unsent", "uncertain", "not_charged"]) test(`web approval after a provider reports ${outcome}`, async t => {
@@ -712,7 +470,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null, labels: { batch: "blue" } },
       launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
       revision: { kind: "agentic", body: { tools: [tool], toolSettings: { [tool]: { permission: "ask" } } } },
-      claimed: { ...env, PARALLEL_API_KEY: CANARY, AGENTRUN_WEB_RESULT_GUARD: "gate",
+      claimed: { [FAUX_ENV]: "1", PARALLEL_API_KEY: CANARY, AGENTRUN_WEB_RESULT_GUARD: "gate",
         ...fakes,
         AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
         AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname } };
@@ -794,11 +552,10 @@ test("a single Parallel search unit confirms the base rate but no extra results"
   assert.deepEqual(booked.filter(b => b.amount !== undefined).map(b => b.amount), [0.005]);
 });
 
-for (const route of ["web", "monid", "lookup"]) test("direct settlement survives a lost meter: " + route, async t => {
+test("direct settlement survives a lost meter: web", async t => {
   const { direct, store, clock, reclaim, assessed } = await fixture(t, true);
   const { runId } = claim;
   const first = await openToolSession(store, runId, claim.epoch);
-  const result = { cost: { value: 0.005, currency: "USD" } };
   const record = direct.journal.record;
   const attempts = [];
   direct.journal = { ...direct.journal, async record(event) {
@@ -808,12 +565,9 @@ for (const route of ["web", "monid", "lookup"]) test("direct settlement survives
   } };
   const web = {};
   bindDirectWeb(web, direct);
-  const client = { run: async () => route === "lookup" ? { runId: "job" } : result, lookup: async () => result };
-  const send = () => route === "web" ? bookedIn({ call: "search", paid: first.paid }, () =>
+  const send = () => bookedIn({ call: "search", paid: first.paid }, () =>
     webPay(web, false)({ by: "parallel", name: "search", usd: 0.005, basis: "catalog" },
-      async () => ({ billed: true, providerUsd: 0.005 }), { path: "/v1/search", body: {} })) :
-    directMonid(direct, first.paid, new AbortController().signal, fixed, "price",
-      { provider: "faux", endpoint: "/price", input: {} }, client, 0.005, async () => ({ usd: 0.005 }), async () => undefined);
+      async () => ({ billed: true, providerUsd: 0.005 }), { path: "/v1/search", body: {} }));
   try { await assert.rejects(send()); } finally { await first.close(); }
   assert.equal(attempts[0], "metered");
   const epoch = await reclaim();
@@ -828,15 +582,14 @@ for (const route of ["web", "monid", "lookup"]) test("direct settlement survives
   assert.equal(live.final, false);
 });
 
-for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twice", "failed write", "held", "wrong quote", "late response", "remembered"]) {
-  if (mode === "remembered" && carrier !== "monid") continue;
-  test("direct receipt saved before local settlement: " + carrier + " " + mode, async t => {
+for (const mode of ["skip", "recover twice", "failed write", "held", "wrong quote", "late response"]) {
+  test("direct receipt saved before local settlement: web " + mode, async t => {
     const { pendingToolSteps } = await import("../dist/paid-calls.js");
     const { recoverDirectCuts } = await import("../dist/direct-tools.js");
     const { direct, store, clock, reclaim, file } = await fixture(t, true);
     const { journal } = direct, { runId } = claim;
-    const input = { ...call, carrier, route: "direct", provider: carrier === "web" ? "parallel" : "monid",
-      operation: carrier === "web" ? "search" : fixed, call_id: carrier + "-cut" };
+    const input = { ...call, carrier: "web", route: "direct", provider: "parallel",
+      operation: "search", call_id: "web-cut" };
     const { candidate: c } = await journal.begin(input, read);
     const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
     await journal.decide(c, decision);
@@ -846,12 +599,7 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
     const first = await openToolSession(previous, runId, claim.epoch);
     const old = await bookToolDecision(runnerLedger(store, claim, 1, undefined, () => 2), first.paid, c, decision);
     assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
-    const job = mode === "remembered" ? "job" : undefined;
-    if (job) {
-      await journal.ack(await journal.record(observation(c, "accepted", job)));
-      await old.remember(c.call_id, { key: "monid:run:" + job });
-    }
-    const meter = await journal.record({ ...observation(c, "metered", job), actual_provider_micros: 384000 });
+    const meter = await journal.record({ ...observation(c, "metered"), actual_provider_micros: 384000 });
     await journal.ack(meter);
     if (mode === "late response") {
       await store.flush();
@@ -901,49 +649,6 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
       assert.equal(live.final, !blocked);
       assert.deepEqual(live.lines.filter(l => l.billable).map(l => l.provider_micros), blocked ? [] : [384000]);
     }
-  });
-}
-
-test("only a protected probe needs an unambiguous no-run estimate", async () => {
-  const { estimateOf, monidClient } = await import("../dist/monid.js");
-  const body = { errorCode: "MAX_COST_EXCEEDED", message: "Raise maxCost to at least 0.04", status: "unknown" };
-  const client = monidClient({ key: KEY, fetch: async () => Response.json(body, { status: 400 }) });
-  const args = { provider: "faux", endpoint: "/price", maxCost: 0 };
-  assert.equal(estimateOf(await client.run(args)), 0.04);
-  assert.equal(estimateOf(await client.run(args, undefined, assert.fail)), undefined);
-});
-
-for (const mode of ["one micro over", "at bound", "mismatch"]) {
-  test("admitted Monid receipt: " + mode, async t => {
-    const { direct, store, clock } = await fixture(t, true);
-    const log = [], { journal } = direct;
-    direct.runner = runnerLedger(store, claim, 1, line => log.push(line), () => 2);
-    const { candidate: c } = await journal.begin({ ...call, carrier: "monid", provider: "monid", route: "direct" }, read);
-    const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
-    await journal.decide(c, decision);
-    const { sessions, paid, close } = await openToolSession(store, claim.runId, claim.epoch);
-    t.after(close);
-    const booking = await bookToolDecision(direct.runner, paid, c, decision);
-    assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
-    await journal.ack(await journal.record(observation(c, "accepted", "job")));
-    await booking.awaiting(c.call_id, { key: "monid:run:job" });
-    const amount = mode === "one micro over" ? 0.192001 : 0.192;
-    let reads = 0;
-    const client = { async lookup(runId) { reads++; return { runId, cost: { value: amount } }; } };
-    const child = mode !== "mismatch" ? paid : { ...paid, async amend(key, price) { await price(undefined, key); return 0.1; } };
-    const replay = receipts(direct, child, client, new AbortController().signal).replay;
-    for (let pass = 1; pass <= (mode === "mismatch" ? 2 : 1); pass++) {
-      await replay(c);
-      assert.equal(reads, pass);
-      if (mode === "mismatch") assert.equal(log.filter(line => line.includes("event=charge_mismatch")).length, pass);
-    }
-    const confirmed = mode === "at bound";
-    assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, confirmed ? 1 : 0);
-    assert.equal(paid.spentUsd(), 0.192);
-    assert.equal(await direct.runner.spentUsd(), paid.spentUsd() * 2);
-    assert.equal((await journal.accepted(key)).length, confirmed ? 0 : 1);
-    assert.equal((await finishUsage(store, clock, claim.epoch, paid.spentUsd())).final, confirmed,
-      "a persistent mismatch stays non-final until operator resolution");
   });
 }
 
@@ -1038,3 +743,12 @@ for (const price of ["unpriced", "over quote", "in hold", "floor"]) for (const c
     assert.equal(sends, 1);
   });
 }
+
+test("a protected Monid grant cannot dispatch through a web-only runner", async () => {
+  const { checkProtectedRoutes } = await import("../dist/runner/harness-loops.js");
+  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
+  const deps = { directTools: assert.fail, sealKey: Buffer.alloc(32) };
+  const revision = tools => ({ kind: "agentic", body: { tools } });
+  await checkProtectedRoutes(deps, launch, revision(["web_search"]));
+  await assert.rejects(checkProtectedRoutes(deps, launch, revision(["web_search", "monid:search/*"])), /direct tool route/);
+});

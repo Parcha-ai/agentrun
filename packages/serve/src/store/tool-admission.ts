@@ -330,7 +330,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const index = items.findIndex(i => i.call_id === e.call_id && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
         const item = items[index];
         if (!item) continue;
-        const direct = !("items" in c) && item.route === "direct" && (item.carrier === "web" || item.carrier === "monid");
+        const direct = !("items" in c) && item.route === "direct" && item.carrier === "web";
         if (direct) {
           if (scope === "mcp" || e.claim_epoch !== c.claim_epoch || !same(c.host_scope, e.host_scope) ||
               e.run_id !== runId || e.turn_id !== c.turn_id || e.batch_id !== undefined) continue;
@@ -485,14 +485,6 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
-    accepted(r: ToolKey) {
-      return locked(r, async tx => {
-        const rows = await tx.all<Row>(`SELECT * FROM tool_decisions
-          WHERE run_id = ? AND state = 'accepted'`, r.run_id);
-        return rows.map(row => decode(row).candidate);
-      }, true);
-    },
-
     unanswered(r: ToolRequest) {
       return locked(r, async (tx) => {
         const saved = await latest(tx, r);
@@ -591,7 +583,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
         if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
           e.provider_request_id === event.provider_request_id), "tool receipt conflict");
-        if (item.route === "direct" && (item.carrier === "monid" || item.carrier === "web") && event.outcome === "not_charged") {
+        if (item.route === "direct" && item.carrier === "web" && event.outcome === "not_charged") {
           requireThat(event.billable === false && event.actual_provider_micros === 0 && event.credit_provider_micros == null &&
             !history.some(e => e.outcome === "metered"), "invalid direct receipt");
         }

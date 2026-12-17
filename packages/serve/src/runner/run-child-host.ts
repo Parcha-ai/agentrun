@@ -27,7 +27,7 @@ import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
-import { readMonidReceipts, monidCaller, type MonidCall } from "./monid-run.js";
+import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
@@ -1400,15 +1400,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     recoverDirectCuts: steps => recoverDirectCuts(direct, paidLedger(), steps),
-    monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
-      undefined, deps.evalFakes?.(run.agentId)?.monid),
     monidCall: async (name, input, context) => {
+      if (direct !== undefined) throw new ClaimRefused("Protected direct tool route is unavailable.");
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid, direct))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an

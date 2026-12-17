@@ -42,7 +42,7 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
-type Pending = { ledgerId?: string; turnId?: string; admittedUsd?: number; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
+type Pending = { ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
 type Open = { readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
@@ -262,26 +262,22 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
    *  given back), written under this claim. */
   const load = (): Promise<Row> => (loading ??= (async () => {
-    let was = (await store.settings.get(key)) as Row | undefined;
+    const was = (await store.settings.get(key)) as Row | undefined;
     if (was !== undefined && (typeof was !== "object" || was === null || typeof was.epoch !== "number" || typeof was.settled !== "number" || typeof was.open !== "object" || was.open === null)) throw new Error("the runner's ledger of this run does not read");
     // On the store, Settings.replaceIf already refuses a superseded claim's write inside its transaction (the claim
     // fence). This guard is what refuses it on settings with no such fence.
     if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
     stored = was;
-    // An accepted job can acquire its meter before the claim closes its
-    // booking. Fold that evidence before converting remembered jobs to awaiting.
-    if (was && Object.values(was.open).some(s => s.receipt && s.admittedUsd !== undefined)) was = await replayMeters(was);
     let settled = was?.settled ?? 0;
     let compute = was?.compute;
     const turn = was?.turn && { ...was.turn };
     const awaiting = { ...was?.awaiting };
     const charges = { ...was?.charges };
     // A keyed dispatch may still prove nonexecution. Keep it counted and
-    // addressable until that generation is retired, unless a provider receipt
-    // already identifies the send. A successor can amend that receipt.
+    // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
     for (const [id, step] of Object.entries(was?.open ?? {})) {
-      if (step.admittedUsd !== undefined && !step.receipt) { open[id] = step; continue; }
+      if (step.admittedUsd !== undefined) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       if (step.computeEnd !== undefined) {
@@ -298,7 +294,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     }
     const fresh = await replayMeters({ ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
       ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
-    if (was === undefined || was !== stored || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
+    if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
     loading = undefined;
@@ -443,7 +439,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
         ...(step.computeEnd !== undefined && { compute: metered(at.turn.compute, step.computeEnd, charge) }) } }),
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.admittedUsd !== undefined ? { admittedUsd: step.admittedUsd } : {}), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -496,19 +492,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
-              if (held.reported !== undefined) {
-                if (held.admittedUsd !== undefined && held.reported > held.admittedUsd) return;
-                return (usd = held.reported);
-              }
+              if (held.reported !== undefined) return (usd = held.reported);
               const amount = await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
-              // The admitted rating stays fixed. Never let an amendment
-              // move the child beyond the provider amount that rating covered.
-              if (held.admittedUsd !== undefined && amount > held.admittedUsd) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const delta = held.admittedUsd !== undefined ? 0 : micro(amount * (held.rate ?? 1)) - held.usd;
+              const delta = micro(amount * (held.rate ?? 1)) - held.usd;
               const next = { ...at, awaiting, settled: at.settled + delta,
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
@@ -540,13 +530,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            // An admitted tool still needs the exact acknowledgement to close its journal.
-            const retry = mismatch && held.admittedUsd !== undefined;
-            const next = { ...row, ...(retry ? {} : { awaiting }), ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
             await persist(next);
             row = next;
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
-            return retry ? undefined : usd;
+            return usd;
           } finally {
             if (waiting) {
               waiting = false;
