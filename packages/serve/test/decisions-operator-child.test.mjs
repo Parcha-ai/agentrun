@@ -395,6 +395,18 @@ for (const [name, gateway] of [["lost response", { unknown: true }], ["answer wi
   });
 }
 
+test("operator decision usage: mixed prices keep the known subtotal and each unpriced call", async t => {
+  const gateway = { cost: 0.000005, observe() { gateway.omitUsage = !gateway.omitUsage; } };
+  const f = await fixture(t, { gateway });
+  await f.start(async ({ decide }) => { await decide(); await decide(); await decide(); });
+  await f.store.runs.update(await f.store.claim("run", "runner"), { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  assert.deepEqual(usage.total, { usd: null, so_far_usd: 0.000005, unpriced: 2 });
+  assert.equal(usage.lines.length, 1);
+  assert.equal(usage.lines[0].quantity, 3);
+  assert.equal((await f.operator()).spent, hold * 2 + 5);
+});
+
 for (const absorbed of [false, true]) test(`three direct decisions have one usage line, guards have none (absorbed=${absorbed})`, async t => {
   const f = await fixture(t, { absorbed, gateway: { cost: 0.01 } });
   await f.start(async ({ decide, page }) => { await decide(); await page("bounded"); });

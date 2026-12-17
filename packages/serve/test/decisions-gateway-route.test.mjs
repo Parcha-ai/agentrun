@@ -592,6 +592,18 @@ test("an operator ranking refusal returns no unsifted hits", async t => {
   assert.equal(found.results, undefined);
 });
 
+test("operator decision usage: a workflow's unpriced receipt counts only once", async t => {
+  const gw = await gatewayFor(t, { omitUsage: true });
+  const env = { PATH: process.env.PATH, ...hosted(gw), TYPESAFE_BASE_URL: undefined };
+  const { store } = await workflowRuns(t, { gw, env, isolated: [], runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.equal(gw.requests.length, 1);
+  assert.deepEqual(usage.total, { usd: null, so_far_usd: 0, unpriced: 1 });
+  assert.equal(usage.lines.length, 1);
+  assert.equal(usage.lines[0].requests, 1);
+});
+
 for (const absorbed of ["", "typesafe"]) test(`three workflow decisions still appear once in usage (absorbed=${absorbed})`, async t => {
   const gw = await gatewayFor(t, { cost: 0.01 });
   const env = { PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed, ...hosted(gw), TYPESAFE_BASE_URL: undefined };
