@@ -57,6 +57,7 @@ import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
+import { decodedArguments, unshapedFields } from "./unshaped-input.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -1271,7 +1272,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const pinned = Object.hasOwn((await pinOf()) ?? {}, String(name));
       const checked = !pinned ? {} : await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({ catalog: String(name), args: dataOnly(input) ?? {}, ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
       if ("refused" in checked) return { json: JSON.stringify({ error: cut(checked.refused) }) };
-      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
+      // Its shapeless fields came as the model wrote them, which is what the approval was checked against: JSON text read
+      // back only now (unshaped-input.ts withUnshapedInput asGiven).
+      const given = dataOnly(input);
+      const fields = pinned ? unshapedFields((await pinOf())![String(name)]!.input) : [];
+      const sent = fields.length ? decodedArguments(isObject(given) ? given : {}, fields) : { args: given };
+      if ("refused" in sent) return { json: JSON.stringify({ error: cut(sent.refused) }) };
+      const answer = await call(String(name), sent.args, { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
       let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
