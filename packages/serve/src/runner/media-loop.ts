@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID as root, type StorageWrite } from "@earendil-works/pi-durable";
 import { ratedRecords, sessionSpendOf, type RunSessions } from "@parcha/agentrun-kernel";
-import { CAP_TOLERANCE, checkRaise, overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, checkRaise, overCapEnd, paidRefusal, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import type { AgenticBody } from "../agent-rows.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { runRevision } from "../default-tools.js";
@@ -17,7 +17,12 @@ import { hasActiveBalanceStop } from "../store/balance-stop.js";
 import { readUsageHead } from "../store/usage-snapshots.js";
 import { MediaLookupWait, MediaWait } from "../media-tools.js";
 import { flushToolOutcomes, permanentDeliveryFailure } from "../tool-admission.js";
-import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
+import { ratedTurn } from "../turn-budget.js";
+import { roomOf } from "../paid-calls.js";
+import { GUARD_USD } from "../turn-limits.js";
+import { turnAdmission, turnPolicy } from "./turn-limits.js";
+import { MediaBudget, MediaUsageWait, recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
 import { servedProviderOfHost } from "../model-charger.js";
@@ -34,7 +39,7 @@ import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-r
 import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
 import { KINDS, type EndData, type RaiseData } from "./journal-kinds.js";
 import { capOf } from "./runner-ledger.js";
-import { journalEntries } from "./journal-reader.js";
+import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
 import { mediaEffects, type MediaEntry, type MediaHost, type MediaOutcome } from "./media-effects.js";
@@ -103,6 +108,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const allowances = launch.limits?.allowances;
   const absorbed = absorbedProviders(env);
   const cap = runCap({
+    ...turnAdmission(launch, host.store, claim),
     sessions: sessions as unknown as RunSessions, capUsd: () => launch.maxCostUsd, modelOf: () => undefined,
     stopped: signal, ...(rateOf ? { rateOf } : {}), servedBy: servedProviderOfHost,
     ...(allowances?.length ? { allowances: () => allowances } : {}), absorbs: (provider) => absorbed.has(provider),
@@ -142,7 +148,10 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   // Both normal and recovered settlements go through the same rated cap check. This
   // loop owns only the tool session. Even after an overrun, collect its accepted job.
   async function overrun() {
-    if (launch.maxCostUsd === undefined) throw new Error("Missing media cap.");
+    if (launch.maxCostUsd === undefined) {
+      if (launch.features?.turn_budget_v1) return false;
+      throw new Error("Missing media cap.");
+    }
     const records = await writer.read();
     const rated = rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records;
     const charged = sessionSpendOf(withoutAbsorbed(rated, absorbed)).chargedUsd;
@@ -151,7 +160,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const paid = await cap.tools(writer, { flush: () => deps.flush() });
   return {
     runId, signal, paid, gateway, cancelled, overrun, ...(tools ? { tools } : {}), ...(recovered ? { recovered } : {}),
-    ...(launch.maxCostUsd !== undefined ? { capUsd: launch.maxCostUsd } : {}),
+    ...(launch.maxCostUsd !== undefined || launch.features?.turn_budget_v1 ? { capUsd: launch.maxCostUsd ?? GUARD_USD } : {}),
     async allow(call) {
       const current = await storeSettings(host.store);
       const gate = runGate({ root: "/workspace", work: "/workspace", facts: undefined }, runId,
@@ -163,6 +172,41 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
       await deps.flush();
     },
   };
+}
+
+/** A payer ceiling can recover without a raise. Only a refusal at this run's
+ * own limit parks it for a raise. Use the exact cut named by the decision,
+ * even if another sample arrived while the host was answering. */
+async function keyedBudget(error: unknown, tools: NonNullable<MediaHost["tools"]>, journal: Journal,
+  host: AdapterSpecDeps, launch: RunLaunch) {
+  const refusal = roomOf(error);
+  if (!refusal && !(error instanceof MediaWait && error.reason === "pause_budget")) return;
+  const entry = (await newestRootEntryOf(journal, [MEDIA], ctx))?.data as MediaEntry | undefined;
+  if (entry?.type !== "job" || "request_id" in entry.job || entry.job.turn_id !== tools.key.turn_id) throw error;
+  const { step, decision_id } = entry.job;
+  const saved = await tools.journal.lookup({ ...tools.key, call_id: "media-" + step });
+  if (!saved || saved.candidate.decision_id !== decision_id || saved.candidate.claim_epoch !== tools.key.claim_epoch) throw error;
+  const { candidate, decision } = saved;
+  const cap = launch.maxCostUsd ?? GUARD_USD;
+  // A failed paid admission surrenders the unused approval before returning the refusal.
+  if (saved.state !== "unsent") throw error;
+  if (refusal?.figures && decision?.decision === "allow") {
+    const { spentUsd, heldUsd = 0, needsUsd } = refusal.figures;
+    return new MediaBudget(step, refusal, needsUsd, Math.max(0, cap - spentUsd - heldUsd));
+  }
+  if (decision?.decision !== "pause_budget" || "items" in decision ||
+      decision.rated_cost_micros === null) throw error;
+  const room = Math.min(candidate.cap_remaining_micros ?? Infinity, candidate.guard_remaining_micros ?? Infinity);
+  if (decision.rated_cost_micros <= room) return;
+  const cut = await host.store.usageSnapshots.cut(candidate.run_id, candidate.usage_sequence);
+  if (!cut.complete || cut.turnId !== candidate.turn_id) throw new Error("Media turn binding changed.");
+  const rated = ratedTurn(cut, launch.limits);
+  const guard = launch.maxCostUsd === undefined;
+  const spent = rated.spentMicros + (guard ? 0 : rated.earlierMicros);
+  const held = (guard ? rated.turnMicros : rated.runMicros) - spent;
+  const needs = decision.rated_cost_micros / 1e6;
+  const { text, figures } = paidRefusal(cap, spent / 1e6, held / 1e6, "media", needs, "quote");
+  return new MediaBudget(step, { refuse: text, figures }, needs, room / 1e6);
 }
 
 const LINE_WORDS = 300;
@@ -190,6 +234,12 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
     // under the fresh claim, before either ledger or the host reads the cap.
     const raises: RaiseData[] = [];
     let collecting = true;
+    const protectedTurn = launch.features?.turn_budget_v1;
+    async function policyFor(runId: string) {
+      const { revision } = await runAndRevision(host, runId);
+      if (!revision) throw new Error("Missing media definition.");
+      return turnPolicy(launch, revision.body);
+    }
     async function start(claim: Claim): Promise<LoopEnd> {
       const holds = new SpecHolds();
       const journal = deps.journal(claim);
@@ -199,6 +249,8 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       let wait: { reason?: string; budgetDelayMs?: number; receiptDelayMs?: number; delayMs?: number; turn_id?: string } | undefined;
       let receiptRejected = false;
       let activeTurn: string | undefined;
+      let policy: ReturnType<typeof turnPolicy> | undefined;
+      let effective = launch;
       async function takeCancel(summary: string) {
         const reason = stop.snapshot.reason;
         if (reason?.kind === "command") {
@@ -210,11 +262,25 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         collecting = false;
         signal.throwIfAborted();
         if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
-        for (const raise of raises) await append(journal, KINDS.raise, raise, {}, raise.takes[0]);
         const entries = await journalEntries(journal, ctx);
+        if (protectedTurn) policy = await policyFor(claim.runId);
         activeTurn = launch.features?.tool_admission_v1 ? (await host.store.usageSnapshots.head(claim.runId))?.turnId : undefined;
-        const all = entries.filter(entry => entry.kind === MEDIA && entry.conversationId === root)
-          .map(entry => entry.data as MediaEntry & { turn_id?: string });
+        if (policy && launch.features?.tool_admission_v1 && !activeTurn) throw new Error("Media turn binding changed.");
+        const all: (MediaEntry & { turn_id?: string })[] = [];
+        for (const entry of entries) {
+          if (entry.conversationId !== root) continue;
+          if (entry.kind === MEDIA) all.push(entry.data as MediaEntry);
+          // Keyed pauses retain the exact decision for replacement on raise.
+          // A local refusal retries its unsubmitted intent from the program.
+          if (!policy || launch.features?.tool_admission_v1) continue;
+          const unsent = (entry.data as { unsent?: string } | null)?.unsent;
+          if (entry.kind !== KINDS.budget && !(entry.kind === MEDIA_WAIT && unsent)) continue;
+          const intent = all.at(-1);
+          if (intent?.type !== "job" || "request_id" in intent.job || intent.job.step !== unsent) {
+            throw new Error("Media pause does not match the unsent intent.");
+          }
+          all.pop();
+        }
         // A new turn starts a new program history. Never skip an unresolved
         // intent from a previous turn and interpret its step as a fresh call.
         const previous = all.findLast(entry => entry.type === "answer" || entry.type === "job");
@@ -222,6 +288,28 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           throw new Error("Media turn binding changed.");
         }
         const history = all.filter(entry => !activeTurn || (entry.turn_id ?? launch.initialTurnId) === activeTurn);
+        const state = foldCapRaiseState(entries);
+        if (activeTurn && policy && state.budget) {
+          const intent = history.at(-1);
+          if (intent?.type !== "job" || intent.job.step !== (state.budget.data as { unsent?: string }).unsent ||
+              intent.job.turn_id !== activeTurn || "request_id" in intent.job || !intent.job.decision_id) {
+            throw new Error("Media pause does not match the unsent intent.");
+          }
+        }
+        let lastRaise = state.lastRaise;
+        let pause = policy && state.budget?.id;
+        let capUsd = lastRaise?.to ?? launch.maxCostUsd;
+        for (const raise of raises) {
+          const check = policy?.checkRaise({ capUsd, pause, lastRaise }, raise.capUsd);
+          if (check?.refused) throw new Error("Invalid media cap raise.");
+          const resumes = check?.raised && check.resumes;
+          await append(journal, KINDS.raise, resumes ? { ...raise, pause } : raise,
+            resumes ? { summary: "Media budget raised." } : {}, raise.takes[0]);
+          capUsd = raise.capUsd;
+          if (check?.raised) lastRaise = { to: capUsd, pause };
+          if (resumes) pause = undefined;
+        }
+        if (pause && !stop.snapshot.reason) return { state: "parked", again: true };
         cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
         const delivery = history.findLast(entry => entry.type === "delivery");
         // A host refusal commits before the next wait or end. A reclaimed
@@ -248,8 +336,8 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
             if (wait?.turn_id !== activeTurn) wait = undefined;
             if (started && !host.mediaTools) throw new MediaWait("route", "Protected media route unavailable.");
           }
-          const commands = launch.features?.tool_admission_v1 ? await host.store.commands(claim.runId, 0) : [];
-          const effective = { ...launch, maxCostUsd: capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
+          const commands = launch.features?.tool_admission_v1 || (policy && launch.limits) ? await host.store.commands(claim.runId, 0) : [];
+          effective = { ...launch, maxCostUsd: policy ? capUsd : capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
           harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
           actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
             () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, started, last?.type === "job" ? last.job : undefined);
@@ -274,7 +362,13 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           } catch (error) {
             // A terminal receipt stops the program, but earlier calls can
             // still have a meter or credit waiting for the host.
-            if (!failedCall) throw error;
+            if (!failedCall) {
+              if (policy && actions.tools) {
+                const budget = await keyedBudget(error, actions.tools, journal, host, effective);
+                if (budget) throw budget;
+              }
+              throw error;
+            }
             outcome = { state: "ended", output: null };
           }
         }
@@ -331,6 +425,15 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
       } catch (error) {
         if (signal.aborted) return { state: "interrupted" };
+        if (error instanceof MediaBudget && policy && !stop.snapshot.reason && cancelled === undefined) {
+          const park = policy.park({ message: error.refusal.refuse, forGood: false, figures: error.refusal.figures },
+            effective.maxCostUsd ?? GUARD_USD);
+          if (park.outcome === "parked") {
+            await append(journal, KINDS.budget, { pending: park.pending, words: park.words, unsent: error.step },
+              { state: "parked", summary: park.words });
+            return { state: "parked" };
+          }
+        }
         if (error instanceof MediaWait) {
           const reason = error instanceof MediaLookupWait ? "lookup" : error.reason;
           const budget = reason === "pause_budget";
@@ -346,6 +449,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
               : recovery && wait?.reason === reason ? wait.delayMs : undefined);
             const wake = reason === "pause_balance" ? {} : { wakeAt: Date.now() + delay };
             await append(journal, MEDIA_WAIT, { ...wake, reason, turn_id: activeTurn,
+              ...(error instanceof MediaUsageWait && { unsent: error.unsent }),
               ...(budget ? { budgetDelayMs: delay } : receipt ? { receiptDelayMs: delay } : recovery ? { delayMs: delay } : {}) }, { summary });
             return { state: "parked", again: true, ...wake };
           }
@@ -394,14 +498,24 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         return settled;
       },
       async command(command) {
-        if (!launch.features?.tool_admission_v1) return { refused: "A media program accepts cancellation only." };
+        if (!launch.features?.tool_admission_v1) {
+          if (command.kind !== "raise" || !protectedTurn) return { refused: "A media program accepts cancellation only." };
+          if (collecting && !raises.some(raise => raise.takes.includes(command.id))) raises.push({ capUsd: (command.body as { capUsd: number }).capUsd, takes: [command.id] });
+          return { later: "A media raise applies at a claim boundary." };
+        }
         if (command.kind !== "raise") return { refused: "A media program accepts only cancellation and budget raises." };
         if (!collecting) return { later: "The next media claim will take the raise." };
         const body = command.body as { capUsd?: unknown; limits?: unknown; ceilingUsd?: unknown } | null;
         const usd = typeof body?.capUsd === "number" ? body.capUsd : NaN;
-        const capUsd = raises.at(-1)?.capUsd ?? capOf(launch.maxCostUsd, await host.store.commands(command.runId, 0));
+        if (protectedTurn && raises.some(raise => raise.takes.includes(command.id))) return { taken: true };
+        const entries = protectedTurn ? await journalEntries(host.store.readJournal(command.runId), ctx) : undefined;
+        if (entries?.some(e => e.kind === KINDS.raise && (e.data as { takes?: number[] })?.takes?.includes(command.id))) return { taken: true };
+        const capUsd = raises.at(-1)?.capUsd ?? (entries
+          ? foldCapRaiseState(entries).lastRaise?.to ?? launch.maxCostUsd
+          : capOf(launch.maxCostUsd, await host.store.commands(command.runId, 0)));
         const lastRaise = capUsd !== undefined && capUsd !== launch.maxCostUsd ? { to: capUsd } : undefined;
-        const check = checkRaise({ capUsd, lastRaise }, usd);
+        const validate = protectedTurn ? (await policyFor(command.runId)).checkRaise : checkRaise;
+        const check = validate({ capUsd, lastRaise }, usd);
         if (check.refused !== undefined) return { refused: check.refused };
         const limits = runLimitsOf(body?.limits);
         if ((launch.limits || body?.limits !== undefined) && (!limits || !launch.limits ||

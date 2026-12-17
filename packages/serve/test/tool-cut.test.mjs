@@ -64,3 +64,32 @@ for (const carrier of ["web", "mcp"]) {
     });
   }
 }
+
+test("a metered MCP overage counts against the turn guard after a crash without a run cap", async t => {
+  const { store, journal, reclaim } = await scenario(t, true, true);
+  const { run_id: runId, turn_id: turnId } = call;
+  const input = { ...call, carrier: "mcp", call_id: "mcp-overage", route: "mcp" };
+  const { candidate: c } = await journal.begin(input, read);
+  const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+  await journal.decide(c, decision);
+  const turn = { turnId, baselineSequence: 0, guardUsd: 0.8, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
+  const ledger = epoch => runnerLedger(store, { runId, epoch, runner: "runner" }, undefined, undefined, () => 2, async () => turn);
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  await bookToolDecision(ledger(3), paid, c, decision);
+  const [request, pending] = await sessions.read(TOOL_SESSION);
+  const id = request.data.ledgerId;
+  assert.ok(id);
+  assert.equal(pending.data.awaitingCharge.key, "tool-booking:" + c.decision_id + ":0");
+  assert.equal((await journal.claim(c, read, () => decision.room_revision)).won, true);
+  await journal.record({ ...c, record_id: "actual", outcome: "metered", actual_provider_micros: 384000 });
+
+  // No local settlement. The original hold was 0.384 rated, the meter costs
+  // 0.768, and the next step needs 0.04 of a 0.80 turn guard.
+  const next = ledger(await reclaim());
+  await assert.rejects(next.over(undefined).admit({ id: "next", name: "next", basis: "catalog", holdUsd: 0.02 }), /spend_cap_reached/);
+  const saved = await store.settings.get("runner-ledger." + runId);
+  assert.deepEqual([saved.settled, saved.turn.settled], [768000, 768000]);
+  assert.deepEqual(saved.charges[id], { turnId, micros: 768000 });
+  assert.equal(await ledger(await reclaim()).spentUsd(), 0.768);
+});
