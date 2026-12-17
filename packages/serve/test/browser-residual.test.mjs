@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browserResiduals, residualLines, residualWords } from "../dist/browser-residual.js";
+
+const price = { usdPerHour: 0.36, minimumS: 0 };
+function read({ rate = price, seconds = 2, end = 5000, session = {} } = {}) {
+  const entries = [{ kind: "agentrun.browser_session_open", data: { tag: "a", opened_at: 0, price: rate } }];
+  const sessions = [{ tag: "a", provider: "sample", charged_seconds: seconds, ended_at: new Date(2000).toISOString(), ...session }];
+  return browserResiduals(entries, sessions, new Map([["a", end ?? undefined]]));
+}
+
+test("only time beyond the recorded charges is due, even after a repeated read", () => {
+  const before = read();
+  assert.deepEqual(before.parts.map(p => [p.quantity, p.usd]), [[3, 0.0003]]);
+  assert.equal(before.usd, 0.0003);
+  assert.deepEqual(read(), before);
+  assert.equal(read({ seconds: 4 }).usd, 0.0001);
+  for (const seconds of [5, 6]) assert.deepEqual(read({ seconds }), { parts: [], usd: 0 });
+});
+
+test("a missing close stays open and an unknown price leaves the duration unpriced", () => {
+  assert.deepEqual(read({ end: null }).parts.map(p => [p.quantity, p.usd]), [[null, null]]);
+  assert.equal(read({ end: null }).usd, null);
+  for (const rate of [null, { ...price, usdPerHour: null }, { ...price, minimumS: NaN }]) {
+    assert.equal(read({ rate }).usd, null);
+  }
+  assert.equal(read({ rate: { ...price, usdPerHour: null } }).parts[0].quantity, 3);
+  assert.equal(read({ rate: { ...price, usdPerHour: 0 } }).usd, 0);
+  assert.equal(read({ end: -1 }).usd, null);
+});
+
+test("the provider start and minimum apply once and a provider reporting no session owes nothing", () => {
+  assert.equal(read({ session: { started_at: new Date(1000).toISOString() } }).usd, 0.0002);
+  assert.equal(read({ rate: { ...price, minimumS: 10 } }).usd, 0.0008);
+  assert.equal(read({ session: { provider_record_status: "no_session" } }).usd, 0);
+  assert.equal(read({ session: { tag: "other" } }).usd, 0);
+});
+
+test("a different session on the same provider cannot cover the missing time", () => {
+  const entries = ["a", "b"].map(tag => ({ kind: "agentrun.browser_session_open", data: { tag, opened_at: 0, price } }));
+  const sessions = [{ tag: "a", charged_seconds: 8 }, { tag: "b", charged_seconds: 2 }].map(s => Object.freeze({ ...s, provider: "sample" }));
+  const ends = new Map([["a", 5000], ["b", 5000]]);
+  assert.equal(browserResiduals(entries, sessions, ends).usd, 0.0003);
+  ends.set("a", undefined);
+  assert.equal(browserResiduals(entries, sessions, ends).usd, null);
+});
+
+test("an unpriced residual keeps the known portion open on every read", () => {
+  const known = { usd: 0.0002 };
+  assert.deepEqual(residualWords(known, read().usd), { usd: 0.0005 });
+  const unknown = residualWords(known, read({ end: null }).usd);
+  assert.deepEqual(unknown, { usd: null, so_far_usd: 0.0002, unpriced: 1 });
+  assert.deepEqual(residualWords(unknown, 0.0003), { ...unknown, so_far_usd: 0.0005 });
+});
+
+test("the remainder joins only the matching billable line and never mutates the input", () => {
+  const line = Object.freeze({ meter: "browser_time", provider: "sample", attempt: 1, quantity: 2, usd: 0.0002, billable: true });
+  const original = [{ ...line, billable: false }, { ...line, attempt: 2 }, line];
+  const { parts } = read({ session: { attempt: 1 } });
+  const adjusted = residualLines(original, parts);
+  assert.equal(original[2], line);
+  assert.deepEqual(adjusted.slice(0, 2), original.slice(0, 2));
+  assert.deepEqual([adjusted[2].quantity, adjusted[2].usd], [5, 0.0005]);
+  assert.deepEqual(residualLines(original, parts), adjusted);
+  assert.equal(residualLines([], read({ end: null }).parts)[0].usd, null);
+});
