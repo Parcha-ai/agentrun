@@ -2,7 +2,6 @@
 // Serializing on the run row also orders admissions against claims, commands and purge.
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
-import { runnerLedgerKey } from "../runner/runner-ledger.js";
 import type { HostScope } from "../run-launch.js";
 import { claimFence, storeNow } from "./fence.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
@@ -551,6 +550,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }
       // A closed decision proves the meter arrived, not that its cost
       // reached the runner ledger. Do not publish a final cut in that gap.
+      const { runnerLedgerKey } = await import("../runner/runner-ledger.js");
       const ledger = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", runnerLedgerKey(runId));
       if (ledger) {
         const open = JSON.parse(ledger.value).open;
