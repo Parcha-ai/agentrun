@@ -518,7 +518,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; wholeUnits?: number; retryAfterS?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -541,7 +541,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
     throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
 /** `read`'s answer, or none once `signal` stops: the read itself is not stopped. */
@@ -995,17 +995,18 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
 
 /** What an unknown charge on the model gateway is booked at when its completed result states no price evidence: $0, as
  *  the gateway bills the run's key for the job and this line is no second charge. Only a 200 that is the result itself:
- *  any other success (a 202), or an answer that names a queue state other than COMPLETED (`{"status": "IN_PROGRESS"}`, a
- *  result read before it is ready), is no result, and leaves it unknown for the result a later collection reads. None on
- *  fal's own queue, and none for a result that states a cost (usage.cost, read or not) or billed units: those are priced
- *  by its receipt as before, and units it can't price, or priced above the hold it had, leave it unknown. The only
- *  unknown with a receipt on the gateway is an unpriced job whose submit stated no charge (takenAt). */
-function unstatedOnGateway(deps: FalJobDeps, httpStatus: number, result: unknown, billableUnits: number | null): number | undefined {
-  if (deps.route === "direct" || httpStatus !== 200 || billableUnits !== null) return undefined;
+ *  any other success (a 202), or an answer with a `status` other than "COMPLETED" (`{"status": "IN_PROGRESS"}`, a
+ *  result read before it is ready; a status of any other type), is no result, and leaves it unknown for the result a
+ *  later collection reads. Any sign of price evidence, read or not, leaves it to its receipt as before: a billed-units
+ *  header (one that doesn't read too, `unitsSaid`, as `billableUnits` is null for it), or a `usage` other than an object
+ *  with no `cost`. None on fal's own queue. The only unknown with a receipt on the gateway is an unpriced job whose
+ *  submit stated no charge (takenAt). */
+function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
+  if (deps.route === "direct" || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
   if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
   const { usage, status } = result as { usage?: unknown; status?: unknown };
-  if (typeof status === "string" && status !== "COMPLETED") return undefined;
-  if (usage !== null && typeof usage === "object" && "cost" in usage) return undefined;
+  if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
+  if (Object.hasOwn(result, "usage") && (usage === null || typeof usage !== "object" || Array.isArray(usage) || "cost" in usage)) return undefined;
   return 0;
 }
 
@@ -1102,7 +1103,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
     }
   }
-  let answered: { status: number; text: string; over?: true; billableUnits: number | null; wholeUnits?: number; fractionUnits?: string };
+  let answered: { status: number; text: string; over?: true; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; fractionUnits?: string };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
@@ -1160,7 +1161,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // An unknown charge on the model gateway whose result states no price evidence at all is booked at $0 (unstatedOnGateway);
   // its receipt is still the one that takes it, and a collection that matches no unknown receipt books nothing.
   const booked: typeof report = (unitUsd, receipt, ceilingUsd, evidence, limits) =>
-    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered.status, result, billable_units) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
+    (ceilingUsd === undefined && limits?.unitLimit === undefined ? unstatedOnGateway(deps, answered, result) : undefined) ?? report(unitUsd, receipt, ceilingUsd, evidence, limits);
   if (usd === undefined ? billable_units !== null || lengthSaid || booked() !== undefined : billed || estimated || (fraction !== undefined && model === FAL_FRACTION_ENDPOINT)) {
     const amended = await paidLedger()?.amend?.(falChargeKey(model, id, deps.receiptStep), booked);
     if (usd === undefined || amended !== undefined) usd = amended;

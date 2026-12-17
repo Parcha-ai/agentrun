@@ -293,6 +293,48 @@ test("a result read still in progress (a 202, or a queue status envelope) is no 
   }
 });
 
+// A read that is not a completed result, or one with any sign of price evidence, read or not: no $0. The job stays
+// unknown at its $3 hold until a later valid result's 90 units book $0.90, once.
+const NOT_EVIDENCE_FREE = [
+  ["a pending envelope (202, a $0 read-cost header, Retry-After)", json({ status: "IN_PROGRESS", request_id: REQ, response_url: `/fal-requests/fal-ai/whisper/requests/${REQ}`, status_url: `/fal-requests/fal-ai/whisper/requests/${REQ}/status` }, 202, { [FAL_COST_HEADER]: "0", "Retry-After": "2" })],
+  ["a partial response (206)", json({ text: "partial" }, 206)],
+  ["an empty 202", () => new Response(null, { status: 202 })],
+  ["a 200 that is not JSON", () => new Response("not JSON", { status: 200 })],
+  ["a 200 of null", json(null)],
+  ["a 200 array", json([])],
+  ["a 200 string", json("ok")],
+  ["a 200 number", json(1)],
+  ["an unknown queue state", json({ status: "RETRYING" })],
+  ["a status of null", json({ status: null })],
+  ["a status that is an object", json({ status: { state: "IN_PROGRESS" } })],
+  ["a billed-units header that does not read", json({ text: "done" }, 200, { "x-fal-billable-units": "invalid" })],
+  ["an empty billed-units header", json({ text: "done" }, 200, { "x-fal-billable-units": "" })],
+  ["a usage that is a string", json({ text: "done", usage: "0.2" })],
+  ["a usage of null", json({ text: "done", usage: null })],
+  ["a usage that is an array", json({ text: "done", usage: [0.2] })],
+];
+for (const [what, first] of NOT_EVIDENCE_FREE) {
+  test(`no $0 for ${what}: unknown at its hold until a later result's units book it once, replays included`, async () => {
+    const job = await ratedJob(first);
+    assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [], "no charge");
+    assert.equal(job.cap.paid.spentUsd(), 3, "unknown, counted at its hold");
+    await job.later(90);
+    await job.later(300);
+    assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0.9]);
+    near(job.cap.paid.spentUsd(), 0.9, "90 units at $0.01");
+  });
+}
+
+for (const payload of [{ text: "done" }, { status: "COMPLETED", text: "done" }, { text: "done", usage: { tokens: 12 } }]) {
+  test(`a completed 200 with no price evidence (${JSON.stringify(payload)}, a $0 read-cost header) is $0, final`, async () => {
+    const job = await ratedJob(json(payload, 200, { [FAL_COST_HEADER]: "0" }));
+    assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0]);
+    await job.later(90);
+    assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0]);
+    assert.equal(job.cap.paid.spentUsd(), 0);
+  });
+}
+
 /** One run whose model calls fal once for MODEL on the gateway, through the adapter loop, the runner, the store and the
  *  fal tool. `submit`: the submit's headers; `result`: its result's body; `collects`: collects by request id after it. */
 async function falRun(t, { submit = {}, result = { seed: 7 }, collects = 0 }) {
