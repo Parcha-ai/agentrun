@@ -299,3 +299,85 @@ test("9. a run handed its first model key after its web tools were made has its 
   assert.match(after.sift ?? "", /^jev ordered \d+ results by relevance/, `ranked once the key came: sift ${JSON.stringify(after.sift)}`);
   assert.deepEqual([...new Set(gw.requests.map((r) => `${r.path} ${r.bearer}`))], [`${SYSTEMONE_PATH} ${RUN_KEY}`], "on the run's own key");
 });
+
+const OPERATOR = "operator-test-credential";
+const hosted = (gw, route = "operator_gateway") => ({
+  AGENTRUN_JEV_ROUTE: route, AGENTRUN_JEV_OPERATOR_KEY: OPERATOR, AGENT_MODEL_BASE_URL: gw.url + "/v1", AGENT_MODEL: MODEL,
+  TYPESAFE_BASE_URL: gw.url, AGENT_MODEL_API_KEY: SERVER_KEY,
+});
+
+for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${route} selects the configured payer even with saved provider keys`, async t => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [RUN_KEY, OPERATOR] });
+  const env = hosted(gw, route);
+  const sealed = { TYPESAFE_API_KEY: TYPESAFE_KEY, OPENROUTER_API_KEY: OPENROUTER_KEY };
+  const { rows, journal } = await workflowRuns(t, { gw, env, sealed, runs: [
+    { id: "run-1", doc: "first", key: RUN_KEY }, { id: "run-2", doc: "second" },
+  ] });
+  const operator = route === "operator_gateway";
+  assert.equal(rows["run-1"].state, "ended");
+  assert.equal(rows["run-2"].state === "ended", operator);
+  assert.deepEqual(gw.requests.map(r => [r.path, r.bearer]), operator
+    ? [[SYSTEMONE_PATH, OPERATOR], [SYSTEMONE_PATH, OPERATOR]] : [[SYSTEMONE_PATH, RUN_KEY]]);
+  assert.ok(!JSON.stringify(journal).includes(OPERATOR));
+  assert.match(decisionsOf(env)[0].note, operator ? /operator/i : /run's own/);
+});
+
+test("hosted Jev: missing or invalid operator settings cannot select a saved vendor or run key", async t => {
+  const { pageGuardStatus, decisionKeysFor } = await import("../dist/decisions.js");
+  const { withSavedGateway } = await import("../dist/model-gateway.js");
+  const gw = await gatewayFor(t);
+  const env = { ...hosted(gw), TYPESAFE_API_KEY: TYPESAFE_KEY, OPENROUTER_API_KEY: OPENROUTER_KEY };
+  for (const bad of [
+    { AGENTRUN_JEV_OPERATOR_KEY: " " }, { AGENTRUN_JEV_ROUTE: "typo" },
+    { AGENT_MODEL_BASE_URL: "https://openrouter.ai" }, { AGENT_MODEL_BASE_URL: "http://remote.example" },
+    { AGENT_MODEL_BASE_URL: undefined },
+  ]) {
+    const config = withSavedGateway({ ...env, ...bad }, { base_url: gw.url, models: {} });
+    assert.equal(pageGuardStatus(config).route, "unavailable");
+    assert.equal(decisionsOf(config)[0].available, false);
+    assert.ok(providerMissing(config, "jev"));
+    assert.deepEqual(decisionKeysFor(config, { providers: ["jev"], parallelWeb: false, jevWeb: true }), {});
+    assert.equal((await decisionProvidersIn(config))?.providers.jev, undefined);
+  }
+  const { checkKey } = await import("../dist/key-check.js");
+  const status = await checkKey({ id: "typesafe", label: "Jev" }, TYPESAFE_KEY, env, () => assert.fail("vendor probe"));
+  assert.equal(status.state, "not_checked");
+  assert.deepEqual(gw.requests, []);
+});
+
+test("hosted Jev: operator calls ignore a run key and ambient bases, never follow redirects or retry another payer", async t => {
+  const target = await gatewayFor(t);
+  const { JEV_MODEL } = await import("@parcha/agentrun-web");
+  for (const options of [{ redirectTo: target.url }, { exhausted: [OPERATOR] }, { keys: [RUN_KEY] }, {}]) {
+    const gw = await gatewayFor(t, options);
+    const env = withJevRunKey({ ...hosted(gw), TYPESAFE_BASE_URL: target.url, OPENROUTER_API_KEY: OPENROUTER_KEY,
+      [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, () => RUN_KEY);
+    const { providers } = await decisionProvidersIn(env);
+    const request = { label: "x", kind: "judge", state: {}, questions: QUESTION };
+    const result = providers.jev.decide(request, CTX());
+    if (Object.keys(options).length) await assert.rejects(result);
+    else assert.equal((await result).model, JEV_MODEL);
+    assert.deepEqual(gw.requests.map(r => [r.path, r.bearer]), [[SYSTEMONE_PATH, OPERATOR]]);
+    await assert.rejects(providers.openrouter.decide({ ...request, model: "typesafe/jev-latest" }, CTX()),
+      e => e.code === "configuration" && e.unsent);
+  }
+  assert.deepEqual(target.requests, []);
+});
+
+test("hosted Jev: only the runner holds the operator key and a child can use its bound judge", async t => {
+  const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
+  const { SECRET_NAMES } = await import("../dist/secrets.js");
+  const { runEnv } = await import("../dist/runner/run-env.js");
+  const gw = await gatewayFor(t, { keys: [OPERATOR] });
+  const env = runEnv(hosted(gw));
+  assert.ok(SECRET_NAMES.includes("AGENTRUN_JEV_OPERATOR_KEY"));
+  const claim = await claimSecrets({ env, store: {} }, { kind: "agentic", body: { tools: ["web_fetch"] } }, { plane: { web_fetch: "kernel" } });
+  for (const view of [env, claim]) {
+    assert.equal(view.AGENTRUN_JEV_OPERATOR_KEY, undefined);
+    assert.ok(!JSON.stringify(view).includes(OPERATOR));
+  }
+  const registry = await decisionProvidersIn({ ...claim, AGENT_MODEL_BASE_URL: "http://127.0.0.1:1" });
+  await registry.providers.jev.decide({ label: "x", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  assert.deepEqual(gw.requests.map(r => r.bearer), [OPERATOR]);
+});

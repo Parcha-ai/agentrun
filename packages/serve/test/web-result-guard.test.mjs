@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { bookedIn } from "../dist/paid-calls.js";
-import { toolLedger } from "./support.mjs";
+import { paidBookings, toolLedger } from "./support.mjs";
 import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { paneFetch } from "../dist/runner/pane-web.js";
@@ -547,4 +547,27 @@ test("a long browser location keeps its host and a bounded path on both runner r
   assert.ok(JSON.stringify(local.arguments).length <= 4000);
   assert.deepEqual(checkedResultOf(local, who, "run-a"), local);
   assert.throws(() => checkedResultOf({ ...local, arguments: { host: "public.example", path } }, who, "run-a"), /web result/);
+});
+
+for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use the operator with or without a run key on ${route}`, async t => {
+  const { startTypesafeGateway, SYSTEMONE_PATH } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey, pageGuardStatus, jevWebWhy } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const mode of ["gate", "shadow", "warn", "off"]) {
+    const env = { ...await claimed(mode), AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url,
+      AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+    delete env.TYPESAFE_API_KEY;
+    const ledger = await toolLedger();
+    const before = gw.requests.length;
+    const fetch = await bookedIn({ call: "fetch", paid: ledger }, () => fetchPage(env));
+    withJevRunKey(env, () => "run-test");
+    const browser = await bookedIn({ call: "read", paid: ledger }, () => browserPage(env, { form: "snapshot" }));
+    assert.equal(gw.requests.length - before, mode === "off" ? 0 : 2);
+    assert.ok(!fetch.page.withheld && !browser.page.withheld);
+    assert.equal(pageGuardStatus(env).route, "operator_gateway");
+    if (mode !== "off") assert.match(jevWebWhy(env, "browser"), /operator/);
+    assert.deepEqual(paidBookings(await ledger.records()), []);
+  }
+  assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test"));
 });
