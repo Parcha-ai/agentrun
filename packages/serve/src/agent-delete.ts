@@ -22,6 +22,8 @@ import { type AgentEntry, ownedElsewhere } from "./agents-store.js";
 import { unnameRun } from "./agent-run-learning.js";
 import { logLine } from "./print.js";
 import { UsageNotFinal } from "./store/usage-snapshots.js";
+import type { DriftApproval } from "./store/usage-drift.js";
+import type { UsageDrift } from "./store/usage-snapshots.js";
 import { ApiError } from "./errors.js";
 import { LearningInFlight } from "./learn/delete.js";
 import { purgedRun, purgingRun } from "./purged-workflow.js";
@@ -248,6 +250,56 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   await host.forgetCopies(run.agentId, runId);
 }
 
+export interface UsageOperatorHost {
+  /** Authenticate the operator and durably accept the exact missing evidence.
+   * Deduplicate by digest if the acknowledgement is lost. */
+  acknowledge(item: UsageDrift): Promise<DriftApproval> | DriftApproval;
+}
+
+/** An explicit capability of the embedding host. No HTTP caller, bulk delete or
+ * background task can opt into this exception. Each descendant needs its own decision. */
+export function usageOperator(host: AgentDeleteHost, authority: UsageOperatorHost,
+  inTurn: ReturnType<typeof agentWriteTurns>["deleteInTurn"]) {
+  const { runs, usageSnapshots: usage } = host.store;
+  return {
+    list: (after = "") => usage.driftPage(after),
+    inspect: usage.inspectDrift,
+    audit: usage.driftAudit,
+    async purge(id: string, digest: string) {
+      const run = await runs.get(id);
+      if (!run) throw new Error("Unknown run.");
+      return inTurn(run.agentId, async () => {
+        const prior = await usage.driftAudit(id, digest);
+        if (prior?.purgedAt !== undefined) {
+          // Retry cleanup after a lost commit response.
+          await unnameRun(host.store.settings, run.agentId, id);
+          await host.forgetCopies(run.agentId, id);
+          return prior;
+        }
+        const item = await usage.inspectDrift(id);
+        if (!item || item.digest !== digest) throw new Error("Usage evidence changed. Inspect the run again.");
+        const checkChildren = async () => {
+          const left = await madeFromAll(host, id);
+          if (left.length) throw notFinal(id, left.map(child => child.id));
+          for (const child of await learningChildrenOf(host.store.settings, id)) {
+            if (child.run && (await runs.get(child.run))?.purgedAt === null) throw notFinal(id, [child.run]);
+          }
+        };
+        await checkChildren();
+        const approval = prior?.approval ?? await authority.acknowledge(item);
+        await checkChildren();
+        await usage.recordDrift(id, digest, approval);
+        await host.forgetCopies(run.agentId, id);
+        await purgeOneOrRefuse(host, run.agentId, id, id, true, digest);
+        await host.forgetCopies(run.agentId, id);
+        const audit = await usage.driftAudit(id, digest);
+        if (audit?.purgedAt === undefined) throw new Error("Run was not purged by this operation.");
+        return audit;
+      });
+    },
+  };
+}
+
 function usageRefusal(host: AgentDeleteHost, error: UsageNotFinal): ApiError {
   const { runs, missingSources } = error;
   (host.log ?? console.warn)(logLine("usage_not_final", {
@@ -274,12 +326,12 @@ async function checkUsage(host: AgentDeleteHost, runs: string[]): Promise<void> 
  *  store's refusal of a run gone live again since it was read (a follow-up opened
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
-async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
+async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean, driftDigest?: string): Promise<void> {
   const kept = await host.kept(runId);
   await host.forgetRun(agentId, runId, alone);
   await host.at?.("run_forgotten", runId);
   try {
-    await host.store.runs.purge(runId, kept, host.apiOnly);
+    await host.store.runs.purge(runId, kept, host.apiOnly, driftDigest);
   } catch (error) {
     // A replay or shadow made from it after the runs made from it were read: named, for the next DELETE to purge first.
     if (error instanceof UsageNotFinal) throw usageRefusal(host, error);

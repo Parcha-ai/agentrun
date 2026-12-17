@@ -332,7 +332,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
+import { usageOperator, type UsageOperatorHost, type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
@@ -377,6 +377,8 @@ const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void
   }
 };
 export type ServeOptions = {
+  /** Optional, in-process only. Authorizes a specific incomplete cut before cleanup. */
+  usageOperator?: UsageOperatorHost;
   /** Trusted coverage adapters for previously negotiated live usage, also during a switch rollback. */
   usageAdapters?: UsageAdapters;
   /** The data directory: the agent store (`store.sqlite`) and its runs (`runs/<id>/`). */
@@ -735,6 +737,7 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
 export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+  usageOperator?: ReturnType<typeof usageOperator>;
   /** The live sockets of the computers paired with this server (computer-attach.ts): a runner beside the server in this
    *  process takes it (runner/beside.ts), so its runs can use them. */
   attachHub: AttachHub;
@@ -5271,6 +5274,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   return {
     url,
     baseUrl: `${url}/v2`,
+    ...(options.usageOperator && !options.shareHost && { usageOperator: usageOperator(agentDeleteHost, options.usageOperator, deleteInTurn) }),
     port: (server.address() as AddressInfo).port,
     token,
     tokenIds: tokens.map((entry) => entry.id),

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
 import type { StoreNow } from "./fence.js";
+import { usageDrift } from "./usage-drift.js";
 import { FINAL_SQL } from "./run-states.js";
 import { canonical, sha256 } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
@@ -609,6 +610,12 @@ async function driftCandidate(tx: Tx, run: End) {
 
 export type UsageDrift = NonNullable<Awaited<ReturnType<typeof driftCandidate>>>;
 
+export async function inspectDrift(tx: Tx, id: string) {
+  const run = await tx.get<End>(`SELECT id, epoch, ended_at FROM runs WHERE id = ? AND state IN (${FINAL_SQL})
+    AND ended_at IS NOT NULL AND runner IS NULL AND purged_at IS NULL`, id);
+  return run && driftCandidate(tx, run);
+}
+
 async function driftPage(tx: Tx, after: string, clock: StoreNow) {
   // This age is for the operator alert only. It never closes or prices a cut.
   const rows = await tx.all<End>(`SELECT id, epoch, ended_at FROM runs
@@ -635,6 +642,7 @@ export function usageSnapshots(db: StoreConnection, clock: () => StoreNow) {
   }, { full: true });
   return {
     ...timeEvidence(db),
+    ...usageDrift(db, clock, inspectDrift),
     driftPage: (after: string) => db.transaction(tx => driftPage(tx, after, clock()), { read: true }),
     checkPurge: (ids: readonly string[], apiOnly = false) =>
       db.transaction(tx => requireFinalUsage(tx, ids, apiOnly), { read: true }),

@@ -1546,7 +1546,7 @@ export interface Runs {
    *  connection holds back keeps the marker for the next start's scrub. Postgres keeps old row versions until its
    *  VACUUM. The run's learning rows go in the same transaction (Learning.purgeRun): its saves' words, its notes and
    *  workflow files, its records. */
-  purge(runId: string, kept: PurgeKept, apiOnly?: boolean): Promise<void>;
+  purge(runId: string, kept: PurgeKept, apiOnly?: boolean, driftDigest?: string): Promise<void>;
   /** The run's rows gone, in one transaction: its journal, commands, origin, launch, live view and viewers, its channel
    *  posts with their tries and what each channel was told of it, its kept learning, its changes in the run-change feed,
    *  a trigger's conversation that names it, and the run (a firing or trigger that names it keeps no run: ON DELETE SET
