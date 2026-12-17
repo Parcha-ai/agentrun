@@ -540,6 +540,11 @@ export interface EndData {
    *  of its built-in fal jobs on the model gateway that cost was read with at $0. Every reader of the closed run reads
    *  them so (keyMeteredOf). Absent: none, every such job unknown (an end before the rule, or its switch off). */
   readonly keyMetered?: KeyMeteredMark;
+  /** Its cost read gave no answer within its bound, or failed (END_PATCH_UNKNOWN, or a booking that could not be read):
+   *  its cost is unknown for want of a read, not decided, and its runner reads it again (end-repair.ts). A close's carry
+   *  of an earlier end's mark looks past such an end (metrics.ts closeCostOf); nothing else reads it. Absent: its cost
+   *  was read (a null cost then is a decision: unknown). */
+  readonly costUnread?: true;
   /** The run's metrics (the old StoredMetrics JSON). */
   readonly metrics?: unknown;
   /** A completed workflow run's output: the value at its workflow's output path (readWorkflowRun's `output`, null when it

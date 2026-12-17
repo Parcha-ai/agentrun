@@ -421,16 +421,21 @@ export function keyMeteredOf(entries: readonly EntryLike[]): ReadonlySet<string>
 }
 
 /** A run's cost as its close stores it (endCostOf), with what it marked (KeyMeteredMark) when it marked any. `on`: the
- *  server's switch (keyMeteredClosing). The turns it marks: those an earlier end of the run marked, and, with the switch
- *  on, each built-in fal job on the model gateway admitted since the run's newest earlier end (every one, with none) and
- *  each still booked with no known cost. A turn an earlier end left unmarked stays so: a run a follow-up opened again is
+ *  server's switch (keyMeteredClosing). The turns it marks: those the run's newest earlier end that read its cost marked
+ *  (one whose cost read failed, EndData.costUnread, is looked past), and, with the switch on, each built-in fal job on the
+ *  model gateway admitted since the run's newest earlier end (every one, with none); of those, each still booked with no
+ *  known cost. A turn an earlier end left unmarked stays so: a run a follow-up opened again is
  *  never marked back. `unbooked`: runCostOf's. A writer that keeps the cost with no end to keep the mark on stores
  *  unmarkedCostOf's instead: the cost and its mark are one decision, written in one commit or not at all. */
 export type CloseCost = EndCost & { readonly keyMetered?: KeyMeteredMark; readonly unmarked?: EndCost };
 export function closeCostOf(entries: readonly EntryLike[], { unbooked = false, on }: { readonly unbooked?: boolean; readonly on: boolean }): CloseCost {
-  // The final close before this one: a person's stop's end is none (personStopEnd), and kept no mark.
+  // The final close before this one: a person's stop's end is none (personStopEnd), and kept no mark. New jobs are only
+  // those admitted since it, an end whose cost read failed included, so no later close decides a job of a turn it ended.
   const prior = newestEnd(entries, (e) => !personStopEnd(e.data));
-  const carried = markOf((prior?.data as { keyMetered?: unknown } | undefined)?.keyMetered)?.turns ?? [];
+  // What it carries: the newest final end that read its cost. An end whose read failed (EndData.costUnread) decided
+  // nothing, so the decision before it carries past it; any other end's own mark, or none, is what carries.
+  const decided = newestEnd(entries, (e) => !personStopEnd(e.data) && (e.data as { costUnread?: unknown } | undefined)?.costUnread !== true);
+  const carried = markOf((decided?.data as { keyMetered?: unknown } | undefined)?.keyMetered)?.turns ?? [];
   const since = prior === undefined ? -Infinity : placeOf(prior);
   const keyed = sessionConversations(entries).get(TOOL_SESSION);
   const paid = (e: EntryLike) => Number(e.conversationId) === keyed;

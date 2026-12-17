@@ -636,7 +636,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       ? endCloseOf({ costUsd: patch.costUsd, costUpperBound: patch.costUpperBound === true, keyMetered: patch.keyMetered, unmarked: (patch as { readonly unmarked?: EndCost }).unmarked }, base)
       : undefined;
     const cost = kept ?? { costUsd: patch.costUsd, costUpperBound: patch.costUpperBound };
-    const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: cost.costUsd, ...(cost.costUpperBound ? { costUpperBound: true } : {}), ...(kept?.keyMetered ? { keyMetered: kept.keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
+    const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: cost.costUsd, ...(cost.costUpperBound ? { costUpperBound: true } : {}), ...(kept?.keyMetered ? { keyMetered: kept.keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(patch.repair?.cost === true && patch.costUsd === null ? { costUnread: true as const } : {}) };
     // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts), its repair's
     // mark pending in the end's own commit (RunPatch.endRepair).
     const repair = patch.repair && data.costUsd === null ? patch.repair : undefined;

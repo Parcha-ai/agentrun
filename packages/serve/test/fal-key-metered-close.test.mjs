@@ -28,6 +28,7 @@ const { END_PATCH_MS } = await import("../dist/runner/loop.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { commitWrites } = await import("@earendil-works/pi-durable/testing");
 const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf } = await import("../dist/runner/metrics.js");
+const { reportedTurns } = await import("@parcha/agentrun-kernel");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { FAL_COST_HEADER, FAL_PRICING_PATH, falTool } = await import("../dist/fal-gateway.js");
@@ -174,6 +175,9 @@ const stalledEnd = (spec, stall) => ({
   ...spec,
   endPatchTimer: stall.clock,
   endCost: async () => {
+    // `only`: the one read it holds, by its place (every other reads as ever, a repair's too); every one, with none.
+    stall.calls = (stall.calls ?? 0) + 1;
+    if (stall.only !== undefined && stall.calls !== stall.only) return spec.endCost();
     setImmediate(() => stall.clock.runOut());
     await stall.promise;
     return spec.endCost();
@@ -434,6 +438,36 @@ for (const [what, submit, usd] of [["a lost job, unmarked at an end written unkn
   });
 }
 
+for (const on of [true, false]) test(`marked X, reopened, the follow-up's end timed out with a new unknown Y, repaired, then closed again with the switch ${on ? "on" : "off"}: only X carries; repair writes no mark; every reader agrees on what is unresolved`, async (t) => {
+  const stall = endStall();
+  stall.only = 2;
+  const run = await falRun(t, { turns: [["lost-503"], ["lost-503"], []], price: 0.35, stall });
+  assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns }, "X marked at its close");
+  const [x] = run.paidTurns;
+  const timed = await run.reopen();
+  assert.equal(timed.stored, null, "the follow-up's end is written with its cost unknown");
+  assert.equal(timed.mark, undefined, "and no mark");
+  agreed(timed, null, "the timed-out end");
+  stall.release();
+  for (const from = Date.now(); ; ) {
+    const left = await run.server.settings.get("end_repair:run-1");
+    if (left === undefined || left === null) break;
+    if (Date.now() - from > 20_000) assert.fail(`the repair never finished: ${JSON.stringify(left)}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const repaired = await run.read();
+  assert.equal(repaired.mark, undefined, "the repair writes no mark");
+  agreed(repaired, null, "after the repair: X and Y unresolved");
+  timelineSays(repaired, { known: repaired.view.cost.so_far_usd, unpriced: 2 }, "after the repair");
+  setSwitch(t, on);
+  const again = await run.reopen("Once more.");
+  assert.deepEqual(again.mark, { rule: KEY_METERED_RULE, turns: [x] }, "X alone, by the earlier close's decision");
+  agreed(again, null, "Y still unresolved");
+  assert.equal(again.lines[0].usd, null, JSON.stringify(again.lines));
+  assert.equal(again.lines[0].key_metered_unknown_calls, 1, "X on the key");
+  timelineSays(again, { known: again.view.cost.so_far_usd, keyed: 1, unpriced: 1 }, "the next close");
+});
+
 test("near the cap, switch on: the lost job still holds the cap while live, so the next job is never sent; the close reads it at $0", async (t) => {
   const run = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.65 });
   assert.equal(run.posts, 1, "the second job was refused: the first one's $0.35 still held");
@@ -552,6 +586,54 @@ test("rule: the switch off marks nothing new, and keeps what an earlier end mark
   assert.deepEqual(closeCostOf(entries, { on: true }).keyMetered, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`, `${PAID}:2`] });
   const legacy = journal(falRequest(2, 1), unknownTurn(3, 1), end(4), falRequest(5, 2), unknownTurn(6, 2));
   assert.deepEqual(closeCostOf(legacy, { on: true }).keyMetered, { rule: KEY_METERED_RULE, turns: [`${PAID}:2`] }, "an older unmarked turn is never marked back");
+});
+
+// A close's carry looks past an end whose cost read failed (EndData.costUnread), and only that: its new jobs are still
+// only those admitted since the newest final end, the failed one included. X: a job an earlier close marked; Y: a job
+// of the turn whose end's read failed.
+const marks = (...turns) => ({ rule: KEY_METERED_RULE, turns: turns.map((turn) => `${PAID}:${turn}`) });
+const endWith = (id, data) => ({ id, kind: "agentrun.end", conversationId: 1, data: { state: "ended", ...data } });
+const unreadEnd = (id) => endWith(id, { costUsd: null, costUnread: true });
+const awaited = (id, turn, key) => ({ id, kind: "runner.turn", conversationId: PAID, data: { turn, usd: null, awaitingCharge: { key, ceilingUsd: 1 } } });
+const charged = (id, turn, key, usd) => ({ id, kind: "runner.charge", conversationId: PAID, data: { turn, key, usd } });
+const timedOut = (...after) => journal(falRequest(2, 1), unknownTurn(3, 1), end(4, marks(1)), falRequest(5, 2), unknownTurn(6, 2), unreadEnd(7), ...after);
+
+for (const on of [true, false]) test(`rule: marked X, then a follow-up with a new unknown Y whose end's cost read timed out: the next close carries X alone, the switch ${on ? "on" : "off"}`, () => {
+  const closed = closeCostOf(timedOut(), { on });
+  assert.deepEqual(closed.keyMetered, marks(1), "X, by the earlier close's decision; Y is never decided by a close after its turn's end");
+  assert.equal(closed.costUsd, null, "Y unknown");
+  assert.equal(keyMeteredOf(timedOut()), undefined, "until that close, every reader reads the newest end: no mark");
+});
+
+test("rule: a real amendment of X since its mark removes it from the carry", () => {
+  const entries = reportedTurns(journal(falRequest(2, 1), awaited(3, 1, "k1"), end(4, marks(1)), falRequest(5, 2), unknownTurn(6, 2), unreadEnd(7), charged(8, 1, "k1", 0.3)));
+  assert.equal(closeCostOf(entries, { on: true }).keyMetered, undefined, "X is known now: nothing to carry");
+});
+
+test("rule: no earlier mark: nothing carries past a timed-out end, and its turn's job is not decided", () => {
+  const entries = journal(falRequest(2, 1), unknownTurn(3, 1), end(4), falRequest(5, 2), unknownTurn(6, 2), unreadEnd(7));
+  assert.equal(closeCostOf(entries, { on: true }).keyMetered, undefined);
+});
+
+for (const [what, between] of [
+  ["an ordinary unmarked end (its cost unknown, read)", endWith(7, { costUsd: null })],
+  ["an ordinary unmarked end (its cost known)", endWith(7, { costUsd: 0.1 })],
+  ["an end whose mark is of another rule", endWith(7, { costUsd: null, keyMetered: { rule: "key-metered/2", turns: [`${PAID}:1`] } })],
+]) test(`rule: ${what} between: an older mark is never resurrected past it`, () => {
+  const entries = journal(falRequest(2, 1), unknownTurn(3, 1), end(4, marks(1)), falRequest(5, 2), unknownTurn(6, 2), between, falRequest(8, 3), unknownTurn(9, 3), unreadEnd(10));
+  assert.equal(closeCostOf(entries, { on: true }).keyMetered, undefined);
+  assert.equal(closeCostOf(entries, { on: false }).keyMetered, undefined);
+});
+
+test("rule: a valid mark beside another unknown (its total null) is a decision: it carries past a timed-out end", () => {
+  const other = [{ id: 4, kind: "runner.request", conversationId: PAID, data: { turn: 2, model: "paid:x", paid: true } }, unknownTurn(5, 2)];
+  const entries = journal(falRequest(2, 1), unknownTurn(3, 1), ...other, endWith(6, { costUsd: null, keyMetered: marks(1) }), falRequest(7, 3), unknownTurn(8, 3), unreadEnd(9));
+  assert.deepEqual(closeCostOf(entries, { on: true }).keyMetered, marks(1));
+});
+
+test("rule: a person's stop after a timed-out end is still no close: the decision before both carries", () => {
+  const entries = timedOut(endWith(8, { state: "stopped", outcome: "stopped", costUsd: null }));
+  assert.deepEqual(closeCostOf(entries, { on: true }).keyMetered, marks(1));
 });
 
 /** A claude-agent run (a CLI run: its cost is its booking's) whose journal books one model request at $0.01 and one
