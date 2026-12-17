@@ -17,6 +17,13 @@ function requested(c: Candidate): Resource {
 
 const unpriced = (r: Resource) => !r.gpuType?.trim() || !Number.isSafeInteger(r.gpuCount) || r.gpuCount! < 1;
 
+function matchesModel(resource: Resource, requested: string) {
+  const model = resource.gpuType?.trim().toLowerCase();
+  const wanted = requested.trim().toLowerCase();
+  return model === wanted || (resource.provider === "lambda" && wanted === "h100" &&
+    (model === "h100-sxm" || model === "h100-pcie"));
+}
+
 function devices(r: Resource, state: "starting" | "open"): GpuRoomRequest["resources"] {
   if (unpriced(r)) return [];
   return Array.from({ length: r.gpuCount! }, (_, index) => ({
@@ -31,7 +38,7 @@ type Saved = Alarm & {
   turnId: string; claimEpoch: number; sequence: number; revision: number;
   resources: Resource[]; candidate?: Candidate & { admissionId: string; providerId?: string; startedAt?: number }; state: "pending" | "armed" | "released" | "ready";
 };
-type Result = { alarm?: Alarm; request?: GpuRoomRequest; released?: true; allowed?: boolean; legacy?: true };
+type Result = { refreshAfter?: number; alarm?: Alarm; request?: GpuRoomRequest; released?: true; allowed?: boolean; legacy?: true };
 type Update = { request: GpuRoomRequest; room: GpuRoomReading };
 type Start = ReturnType<typeof releaseStart>;
 
@@ -89,10 +96,18 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const known = new Set(saved?.resources.map(canonical));
   const added = resources.filter(r => !known.has(canonical(r)));
   const sameSet = !added.length && resources.length === saved?.resources.length;
+  // A short-lived start can open and close between two scans. Only a
+  // recorded end for this provider handle proves it is no longer pending.
+  const made = saved?.candidate;
+  if (saved && made?.providerId && await tx.get(
+    "SELECT 1 FROM computer_intervals WHERE run_id = ? AND provider = ? AND provider_id = ? AND ended_at IS NOT NULL",
+    runId, made.provider, made.providerId)) {
+    saved = await write({ ...saved, candidate: undefined });
+  }
   const starting = saved?.candidate;
   const arrived = starting?.providerId && sameOwner && added.length === 1 &&
     added.some(r => r.provider === starting.provider && r.providerId === starting.providerId &&
-      r.gpuCount === starting.count && r.gpuType?.trim().toLowerCase() === starting.type.trim().toLowerCase());
+      r.gpuCount === starting.count && matchesModel(r, starting.type));
   if (expected && (!sameOwner || (added.length && !arrived))) return {};
   if (candidate && (candidate.epoch !== claimEpoch || at >= Number(row.claimed_until) ||
       saved?.state === "released")) return {};
@@ -160,7 +175,16 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   if (!request.resources.length) return retained;
   if (!update) return { ...retained, request };
   const { room } = update;
-  if (canonical(request) !== canonical(update.request) || room.status !== "ok") return retained;
+  const { refresh_after_revision: after, ...quoted } = update.request;
+  if (canonical(request) !== canonical(quoted) || room.status !== "ok") return retained;
+  // An equal revision describes the original room. Without its observation
+  // time we cannot deduct all intervening spend. Ask once for net room and
+  // verify the combined set and the revision again under this same run lock.
+  if (after !== undefined) {
+    if (!candidate || saved?.revision !== after || room.room_revision <= after) return retained;
+  } else if (candidate && saved && saved.revision >= 0 && room.room_revision === saved.revision) {
+    return { ...retained, refreshAfter: saved.revision };
+  }
   const { readTurnLimits } = await import("./turn-limits.js");
   const limits = await readTurnLimits(tx, runId);
   if (limits.turnId !== turnId || (candidate && limits.stopped)) return retained;

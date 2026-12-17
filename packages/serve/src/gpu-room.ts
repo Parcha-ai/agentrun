@@ -1,6 +1,8 @@
 import type { HostScope } from "./host-scope.js";
 
 export type GpuRoomRequest = {
+  /** Recompute net room for this set. Return a strictly newer revision or unavailable. */
+  refresh_after_revision?: number;
   host_scope: HostScope; run_id: string; turn_id: string; claim_epoch: number; usage_sequence: number;
   resources: { resource_id: string; generation: number; class: string; provider: string; state: "starting" | "open" }[];
 };

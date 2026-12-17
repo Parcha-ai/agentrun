@@ -27,7 +27,7 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
     if (!admission || admission.ms <= 0 || context.signal?.aborted || admission.signal.aborted) {
       admission?.done();
       if (admission) await deadlines!.settleCreate(claim.runId, admission.id, null);
-      return { ok: false, error: { code: "refused", message: "The GPU start has no current room within its deadline." } };
+      return { ok: false, error: { code: "refused", message: "The GPU start has no current room within its deadline. Retry after room is refreshed." } };
     }
     const bound = AbortSignal.timeout(Math.min(admission.ms, 2147483647));
     const signals = [bound, admission.signal];
@@ -76,7 +76,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
   const time = clock ?? timers;
   const deadlines = store.gpuDeadlines;
   const tasks = new Set<Promise<void>>();
-  const creating = new Map<string, AbortController>();
+  const creating = new Map<string, Set<AbortController>>();
   let poll: unknown;
 
   function run(fn: () => Promise<void>) {
@@ -103,7 +103,7 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
   async function inspect(runId: string, expected?: string, update?: { request: GpuRoomRequest; room: GpuRoomReading }, candidate?: Candidate) {
     const result = await deadlines.reconcile(runId, releaseStart(clock), expected, update, candidate);
     if (result.released) {
-      creating.get(runId)?.abort();
+      for (const controller of creating.get(runId) ?? []) controller.abort();
       signalRelease(store, runId);
     }
     if (result.alarm) schedule(runId, result.alarm.id, result.alarm.at);
@@ -115,19 +115,43 @@ export async function watchGpuDeadlines(store: Store, host: GpuHost | undefined,
     const { request } = await inspect(runId, undefined, undefined, candidate);
     if (!request || !host || signal.aborted) return;
     const bound = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
-    const room = await new Promise<GpuRoomReading>((resolve, reject) => {
+    const read = (query: GpuRoomRequest) => new Promise<GpuRoomReading>((resolve, reject) => {
+      bound.throwIfAborted();
       const cancel = () => reject(bound.reason);
       bound.addEventListener("abort", cancel, { once: true });
-      host.readRoom(structuredClone(request), bound).then(resolve, reject)
+      host.readRoom(structuredClone(query), bound).then(resolve, reject)
         .finally(() => bound.removeEventListener("abort", cancel));
     });
+    const room = await read(request);
     if (bound.aborted) return;
-    const result = await inspect(runId, undefined, { request, room }, candidate);
-    if (candidate && result.allowed && result.alarm) {
-      const controller = new AbortController();
-      creating.set(runId, controller);
-      return { id: result.alarm.id, ms: result.alarm.at - time.now(), signal: AbortSignal.any([controller.signal, signal]),
-        done() { if (creating.get(runId) === controller) creating.delete(runId); } };
+    if (!candidate) {
+      await inspect(runId, undefined, { request, room });
+      return;
+    }
+    // Release can commit between the store granting admission and its caller
+    // getting the result. Every concurrent start must already be cancellable.
+    const controller = new AbortController();
+    const pending = creating.get(runId) ?? new Set<AbortController>();
+    pending.add(controller);
+    creating.set(runId, pending);
+    function done() {
+      pending.delete(controller);
+      if (!pending.size) creating.delete(runId);
+    }
+    let admitted = false;
+    try {
+      let result = await inspect(runId, undefined, { request, room }, candidate);
+      if (result.refreshAfter !== undefined && !controller.signal.aborted) {
+        const query = { ...request, refresh_after_revision: result.refreshAfter };
+        const fresh = await read(query);
+        if (bound.aborted || controller.signal.aborted) return;
+        result = await inspect(runId, undefined, { request: query, room: fresh }, candidate);
+      }
+      if (!result.allowed || !result.alarm) return;
+      admitted = true;
+      return { id: result.alarm.id, ms: result.alarm.at - time.now(), signal: AbortSignal.any([controller.signal, signal]), done };
+    } finally {
+      if (!admitted) done();
     }
   }
 
