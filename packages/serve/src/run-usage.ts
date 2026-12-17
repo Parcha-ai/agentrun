@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { LedgerCharge, UsageCutLine, UsageSourceSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
+import { isUsageFinal, type LedgerCharge, type UsageCutLine, type UsageSourceSample, type UsageTurnBoundary } from "./store/usage-snapshots.js";
 // A run's cost, line by line (GET /runs/{run_id}/usage): what one run used and what it cost, by the model its requests
 // went to, by who charged for its paid tool calls, and by the browser provider whose session time it ran up. For the
 // person who runs AgentRun and wants to know what a run cost and whose invoice each part lands on; anyone who accounts
@@ -1069,9 +1069,7 @@ export async function liveUsageOverStore(store: Store, runId: string, now = Date
     const { cut, missing, coverage, completedTurn, live, calls, gateway } = await snapshot.usageSnapshots.latest(runId, now);
     if (negotiatedOnly && !live) return undefined;
     const ended = run.endedAt !== null;
-    const final = ended && completedTurn === run.epoch + "." + run.endedAt && cut.complete &&
-      Date.parse(cut.observedThrough) >= run.endedAt! && !cut.openBrowsers && !cut.unmatched.length &&
-      !cut.lines.some(line => line.open_computers || (line.billable && line.providerMicros === null));
+    const final = isUsageFinal(run, cut, completedTurn);
     const complete = final || (cut.complete && !missing.length);
     return {
       ...(run.epoch > 0 ? { claim_epoch: run.epoch } : {}),

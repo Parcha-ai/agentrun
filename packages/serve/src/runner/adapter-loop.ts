@@ -339,7 +339,7 @@ export interface AdapterRunSpec {
   /** The park's keep written before the loop says it (computer-for-claim.ts ClaimComputer.keepRow), only once
    *  `keptWords` read at the park say it keeps: true when the park will keep the computer, so `keptWords` are said only
    *  then. Absent: they are said as the park begins. */
-  readonly keep?: () => Promise<boolean>;
+  readonly keep?: (deadline?: number) => Promise<boolean>;
   /** The run waits on no one (an audit's shadow run, runner/audit.ts AUDIT_PARKED): where it would park (an approval, a
    *  raise of its cap, a person's answer) it ends failed at once in these words, saying what it would wait on, every call
    *  still waiting withdrawn in the end's commit (parkClaim). Absent: it parks. */
@@ -408,6 +408,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   cap: "a raise of its cap",
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
+  delivery: "a fal job's output",
 };
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -3581,19 +3582,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
         // The turn is complete. Leave its answer in place while this run collects outstanding files.
         if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
-          const wakeAt = await falDelivery.finish(paidUnder);
+          const wakeAt = await falDelivery.finish(paidUnder, undefined, keepsAtPark());
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
           if (wakeAt !== undefined) {
             await releaseHost(harness);
             await drainParkAdmissions(bookingPass);
+            const keeping = await keepsThroughDelivery(falDelivery.deadline);
             const summary = "Collecting fal output";
             // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
             const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
             parked.catch(() => undefined);
             await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now() } }), context);
             await parked;
+            // Kept only once the run reads parked: a commit or an expect that failed threw above, and the release lets the
+            // computer go as at the run's end, its row with it.
+            if (keeping) parkedNow = "delivery";
             gate.seal(new Parked());
             return { state: "parked", wakeAt, again: true };
           }
@@ -3995,6 +4000,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const keep = specNow?.keep;
     if (keep && !(await keep().catch(() => false))) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);
+  }
+
+  /** At a park to collect a fal job's output (FalDelivery.finish answered a wake): whether the run's computer is kept for
+   *  that wake, as a park for a person keeps it (keepAtPark), so each wake takes the same one back instead of making it
+   *  again. Only a computer the pass keeps (`keptWords`: a desktop, a phone or a sandbox already made; a lazy sandbox not
+   *  made yet keeps nothing, and none is made for it), its row written under the claim's fence (`keep`: a lost claim's
+   *  write is refused, another runner's row is never written over). No words of its own on the timeline: the run's
+   *  "Collecting fal output" stands, every wake. The kept time between claims is metered as FAL_KEPT_GAPS says. Kept no
+   *  later than the delivery's `deadline` (its first pending answer's wait): a re-park near the end never keeps it past
+   *  that, whenever the last wake comes, or if it never does. */
+  async function keepsThroughDelivery(deadline: number | undefined): Promise<boolean> {
+    if (!keepsAtPark()) return false;
+    const keep = specNow?.keep;
+    // The deadline as it stands, on this host's clock (FalDelivery's `now`): what is left of it is reckoned where the row
+    // is written, after its own awaits (computer-for-claim.ts keepRow), never a span taken here and added there later.
+    return !keep || (await keep(deadline).catch(() => false));
+  }
+
+  /** Whether a park keeps the run's computer (`keptWords`), for FalDelivery.finish's `lastEnds`. */
+  function keepsAtPark(): boolean {
+    return Boolean(specNow?.keptWords?.());
   }
 
   /** The run's pause at its cap: its agentrun.budget entry, in one commit with the run parked in the cap's words. */
