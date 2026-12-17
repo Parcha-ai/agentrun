@@ -7,6 +7,7 @@
 // Which harnesses honour it is said in capabilities (`features.subagents`, subagentsCapability): a harness not listed
 // there starts no sub-agent whatever the setting says, as before. Every child runs on the session's one model proxy, so
 // its requests are booked on the run's ledger and held under the run's cap like its parent's.
+import { CLAUDE_CLI, CODEX_CLI } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -40,7 +41,7 @@ export const SUBAGENTS_DEFAULT: Required<SubagentsSetting> = Object.freeze({ ena
 export const SUBAGENTS_DEFAULT_ENV = "AGENTRUN_SUBAGENTS_DEFAULT";
 
 /** The pane CLIs whose sub-agents follow the setting (runner/codex-attach.ts, runner/claude-attach.ts). */
-export const SUBAGENTS_PANES = ["codex", "claude"] as const;
+export const SUBAGENTS_PANES: readonly string[] = [CODEX_CLI, CLAUDE_CLI];
 /** The headless harnesses whose sub-agents follow it: none yet (each keeps its sub-agents off, or pi's grant). */
 export const SUBAGENTS_HARNESSES: readonly string[] = [];
 

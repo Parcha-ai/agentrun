@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, codexPanePolicy, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 import { wellFormed } from "@parcha/agentrun-harness-codex";
@@ -683,10 +683,11 @@ test("the attach policy keeps Codex's collaboration tools only when the session'
   ] };
   const body = { model: "gpt-6.1-sol", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }, carrier], tools: [{ type: "function", name: "spawn_agent", parameters: {} }], stream: true };
   const namespaces = (collaboration) => {
-    const out = attachPolicy((tools) => codexPolicy({ model: "gpt-6.1-sol", tools: [...tools], ...(collaboration ? { collaboration } : {}) })).apply(body, { method: "POST", path: "/v1/responses" }, undefined);
+    const out = attachPolicy(codexPanePolicy(codexPolicy, { model: "gpt-6.1-sol" }, { enabled: collaboration, maxDepth: 1, maxThreads: 4 })).apply(body, { method: "POST", path: "/v1/responses" }, undefined);
     return out.input.find((item) => item.type === "additional_tools").tools.map((namespace) => [namespace.name, namespace.tools.map((tool) => tool.name)]);
   };
   assert.deepEqual(namespaces(false), [["functions", ["exec", "wait"]]], "off: as before, exec and wait alone");
+  assert.deepEqual(attachPolicy(codexPanePolicy(codexPolicy, { model: "gpt-6.1-sol" })).apply(body, { method: "POST", path: "/v1/responses" }, undefined).input.find((item) => item.type === "additional_tools").tools.map((namespace) => namespace.name), ["functions"], "no setting: as before");
   assert.deepEqual(namespaces(true), [["functions", ["exec", "wait"]], ["collaboration", ["spawn_agent", "wait_agent", "send_message", "followup_task", "interrupt_agent", "list_agents"]]]);
 });
 

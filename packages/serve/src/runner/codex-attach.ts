@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
+import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
@@ -538,6 +539,13 @@ export function offeredToolNames(body: unknown): string[] {
  *  goes at the default tier its price is for). */
 const CLIENT_DROPPED = ["service_tier"];
 
+/** The pane's own policy for the tools a request offers: Codex's, keeping the collaboration tools of a code-mode request
+ *  only when the session's sub-agents are on (codexPolicy's `collaboration`). */
+export function codexPanePolicy(codexPolicy: typeof CodexPolicy, model: { readonly model: string; readonly plan?: boolean }, subagents?: SubagentPolicy): (tools: readonly string[]) => ProviderPolicy {
+  const collaboration = subagents?.enabled === true;
+  return (tools) => codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
+}
+
 /** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
  *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
 export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
@@ -684,8 +692,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const collaboration = opts.subagents?.enabled === true;
-    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) }));
+    const make = opts.policy ?? codexPanePolicy(codex.codexPolicy, opts.model, opts.subagents);
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
