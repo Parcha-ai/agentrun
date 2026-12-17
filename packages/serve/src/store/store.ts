@@ -1982,6 +1982,8 @@ export interface ComputerIntervalRow {
 /** Each computer a run made, from its create to its proven delete: how long it lived for its run, and one left running
  *  after its run (no `endedAt`). Every write is idempotent. */
 export interface ComputerIntervals {
+  /** The meter started or stopped holding this computer, independently of its bookings. */
+  custody?(claim: Claim, provider: string, providerId: string, from: number, to?: number): Promise<void>;
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs">): Promise<void>;

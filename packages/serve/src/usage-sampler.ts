@@ -60,7 +60,9 @@ async function publish(store: Reader, runId: string, source: TimeSource, now: ()
       const attempts = await snapshot.runAttempts.forRun(runId);
       const history = { attempts, turns, through, env };
       const evidence = source === "compute_time"
-        ? computeTime(history, await snapshot.computerIntervals.forRun(runId))
+        ? computeTime({ ...history, holds: await snapshot.usageSnapshots.computeHolds(runId),
+          activeEpoch: run.claimedUntil != null && run.claimedUntil >= through ? run.epoch : null },
+          await snapshot.computerIntervals.forRun(runId))
         : browserTime(history, await browserEntries(snapshot, runId));
       return { observation: { ...evidence, observedThrough: new Date(through).toISOString() }, pending };
     });

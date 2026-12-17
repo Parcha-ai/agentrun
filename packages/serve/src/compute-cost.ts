@@ -244,7 +244,7 @@ export interface ComputeMeter {
   before(provider: string, figures: ComputeFigures): Promise<Hold | undefined>;
   /** The claim holds computer `providerId` of `provider` from now, with `figures` (its provider's where it said them):
    *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. */
-  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void;
+  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void | Promise<void>;
   /** The claim lets the computer go (its delete answered ok, or its run's park kept it): the time since its last
    *  booking booked, its hold let go. Once; one the meter never started is nothing. */
   stop(provider: string, providerId: string): Promise<void>;
@@ -259,6 +259,8 @@ export interface ComputeMeter {
 export type ComputeMeterOptions = {
   readonly env: NodeJS.ProcessEnv;
   readonly ledger: ComputeLedger;
+  /** Claim custody is continuous across ledger ticks and ends before any park gap. */
+  readonly custody?: (provider: string, providerId: string, from: number, to?: number) => Promise<void>;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
   /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
@@ -311,7 +313,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
    *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { provider: string; providerId: string; priced: Priced[]; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+  type Held = { provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
   /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
@@ -375,8 +377,10 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // Let go while the run's spec is built (its cap can't judge yet): its time is booked once the cap can, the ledger's
       // steps waiting for it, and never waited for here, where the build may be what lets it go (a computer deleted
       // because the build failed). A spec never built books none: book says so on the log.
-      if (judging()) await book(one, now());
-      else void book(one, now());
+      const to = now();
+      await options.custody?.(provider, providerId, one.since, to);
+      if (judging()) await book(one, to);
+      else void book(one, to);
       const last = one.hold;
       one.hold = undefined;
       await last?.drop();
@@ -405,7 +409,8 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         void ahead?.drop();
         return;
       }
-      const one: Held = { provider, providerId, priced, from: now(), hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
+      const since = now();
+      const one: Held = { provider, providerId, priced, since, from: since, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
       held.set(k, one);
       // Its first stretch held at what it was made with (owed: it is made, so never refused), then the hold taken before
       // its create let go. The stretch's ticks wait for it, so a tick never drops a hold this has not set yet. Made
@@ -428,6 +433,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         one.cancel = () => {};
       };
       if (endingNow) one.cancel();
+      return options.custody?.(provider, providerId, since);
     },
     stop,
     async stopAll() {
@@ -464,8 +470,9 @@ export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
     },
     start(provider, providerId, figures, ahead) {
       const held = ahead ? parts.get(ahead) : undefined;
-      own.start(provider, providerId, figures, held?.own);
-      run.start(provider, providerId, figures, held?.run);
+      const mine = own.start(provider, providerId, figures, held?.own);
+      const theirs = run.start(provider, providerId, figures, held?.run);
+      if (mine || theirs) return Promise.all([mine, theirs]).then(() => {});
     },
     stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
     stopAll: async () => void (await Promise.all([own.stopAll(), run.stopAll()])),

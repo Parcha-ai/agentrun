@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EntryLike } from "../timeline/index.js";
+import { claimFence, storeNow } from "./fence.js";
+import type { Claim } from "./store.js";
 import type { Dialect } from "./dialect.js";
 import type { SqliteExecutor, StoreConnection } from "./sqlite/connection.js";
 import type { TimeSource } from "./usage-snapshots.js";
@@ -7,6 +9,41 @@ import type { TimeSource } from "./usage-snapshots.js";
 const runKey = (runId: string) => createHash("sha256").update(runId).digest("hex");
 const pending = (runId: string, source: TimeSource) => `usage-release.${runKey(runId)}.${source}`;
 const prefix = (runId: string) => `usage-entry.${runKey(runId)}.`;
+// Bound the whole hexadecimal suffix for both reads and purge.
+function custodyRange(runId: string) {
+  const prefix = `usage-custody.${runKey(runId)}.`;
+  return [prefix, prefix + "g"] as const;
+}
+export interface ComputeHold {
+  provider: string;
+  providerId: string;
+  epoch: number;
+  from: number;
+  to?: number;
+}
+
+// One immutable start per meter attachment, including reattachment to a kept
+// computer. A late stop may only close its own start, never a new claim's.
+export async function recordCustody(db: StoreConnection, now: () => number, claim: Claim,
+  provider: string, providerId: string, from: number, to?: number) {
+  const { runId, epoch } = claim;
+  const start = JSON.stringify({ provider, providerId, epoch, from });
+  const key = custodyRange(runId)[0] + runKey(start);
+  if (to !== undefined) {
+    await db.write([{ sql: "UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+      params: [JSON.stringify({ provider, providerId, epoch, from, to }), to, key, start] }], { full: true });
+    return;
+  }
+  await db.transaction(async tx => {
+    await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+    const fence = claimFence(claim, storeNow(tx.dialect, now));
+    await tx.run(`INSERT INTO settings (key, value, updated_at)
+      SELECT ?, ?, ? FROM runs WHERE ${fence.where} AND EXISTS
+      (SELECT 1 FROM run_launch WHERE run_id = ? AND ${tx.dialect.jsonText("body", ["features", "live_usage_v1"])} IS NOT NULL)
+      ON CONFLICT (key) DO NOTHING`, key, start, from, ...fence.params, runId);
+  }, { full: true });
+}
+
 type Writer = Pick<SqliteExecutor, "run">;
 
 // This write commits with the resource close. A newer close replaces the
@@ -35,6 +72,10 @@ export function startBrowserIndex(tx: Writer, runId: string) {
 
 export function timeEvidence(db: StoreConnection) {
   return {
+    async computeHolds(runId: string): Promise<ComputeHold[]> {
+      const rows = await db.all<{ value: string }>("SELECT value FROM settings WHERE key > ? AND key < ?", ...custodyRange(runId));
+      return rows.map(row => JSON.parse(row.value));
+    },
     pendingTime: async (runId: string, source: TimeSource) =>
       (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", pending(runId, source)))?.value,
     // Runs already in progress at upgrade may predate the index. Cover them once.
@@ -62,6 +103,7 @@ export function timeEvidence(db: StoreConnection) {
 
 export async function dropTimeEvidence(tx: Writer, runId: string) {
   const key = prefix(runId);
+  await tx.run("DELETE FROM settings WHERE key > ? AND key < ?", ...custodyRange(runId));
   await tx.run("DELETE FROM settings WHERE (key >= ? AND key < ?) OR key IN (?, ?)",
     key, key + ":", pending(runId, "compute_time"), pending(runId, "browser_time"));
 }

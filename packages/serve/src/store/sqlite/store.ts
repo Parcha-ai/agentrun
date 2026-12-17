@@ -22,7 +22,7 @@ import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, 
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
+import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { balanceControls, parkBalance, priorGpuRelease, unfinished, type ReleaseRecord } from "../balance-control.js";
 import { gpuDeadlines, gpuClaimGate, unrecordedGpu } from "../gpu-deadlines.js";
 import { usageSnapshots } from "../usage-snapshots.js";
@@ -3222,6 +3222,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.computerIntervals = {
+      custody: (claim, provider, id, from, to) => recordCustody(db, now, claim, provider, id, from, to),
       opened: async (row) => {
         const sql = `INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus,
           memory_mb, disk_gb, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
