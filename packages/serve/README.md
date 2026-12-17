@@ -2518,8 +2518,9 @@ ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_P
 Guard checks never draw on the run's budget.
 
 `AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per isolated run. It defaults to
-USD 0.50 when unset. Set it to a non-negative decimal amount in USD. `0` turns off operator Jev, including
-in-process calls. An empty or malformed value prevents the server and runner from starting. Both routes count operator
+USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+`0` turns off operator Jev calls; with guards in gate mode, guarded pages are then withheld (fail closed); set the guard mode to off to skip guards instead.
+An empty or malformed value prevents the server and runner from starting. Both routes count operator
 guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
 The runner reserves the input bound before sending, rounds spend up to a microdollar and retains the hold
 for an unknown outcome across restarts. Raising the run budget cannot raise the operator ceiling.
