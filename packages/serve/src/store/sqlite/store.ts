@@ -408,6 +408,11 @@ async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly
   return rows.filter(row => filter?.connectorId === undefined || nativeCommandOwner(row.key, row.value) === filter.connectorId).map(settingOf);
 }
 
+async function readSealedKey(db: Pick<Tx, "get">, name: string, lock = ""): Promise<Uint8Array | undefined> {
+  const row = await db.get<{ sealed: Uint8Array }>(`SELECT sealed FROM sealed_keys WHERE name = ?${lock}`, name);
+  return row === undefined ? undefined : Uint8Array.from(row.sealed);
+}
+
 type SealedKeyRecord = { name: string; sealed: Uint8Array; updated_at: number };
 const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, sealed: Uint8Array.from(r.sealed), updatedAt: r.updated_at });
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
@@ -2473,7 +2478,7 @@ class SqliteStore implements Store, LeaseStore {
           if (!held) throw new Fenced(claim.runId, claim.epoch);
         };
         await check();
-        const result = await operation();
+        const result = await operation((name) => readSealedKey(tx, name, d.shareValueLock), check);
         // The lock excludes reassignment but time still passes while awaiting the computer.
         await check();
         return result;
@@ -3109,10 +3114,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.sealedKeys = {
-      get: async (name) => {
-        const row = await db.get<{ sealed: Uint8Array }>("SELECT sealed FROM sealed_keys WHERE name = ?", name);
-        return row === undefined ? undefined : Uint8Array.from(row.sealed);
-      },
+      get: (name) => readSealedKey(db, name),
       getMany: async (names) => {
         const asked = [...new Set(names)];
         if (asked.length === 0) return new Map();

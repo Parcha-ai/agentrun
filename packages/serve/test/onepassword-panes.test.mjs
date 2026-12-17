@@ -66,7 +66,7 @@ test("grants: each {agent, name, reference} checked in words; an agent's own gra
 });
 
 /** A bridge over a sandbox of real processes, with `secrets`. */
-async function bridged(t, secrets, wrap = (client) => client) {
+async function bridged(t, secrets, wrap = (client) => client, github) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-private-"));
   t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
@@ -74,7 +74,7 @@ async function bridged(t, secrets, wrap = (client) => client) {
   let made = 0;
   const clock = activityClock();
   const box = sharedBox(async () => ((made += 1), { client: wrap(computer.client), release: async () => undefined }), 60_000, clock);
-  const bridge = await startPaneBridge({ box, dir, clock, ...(secrets ? { secrets } : {}) });
+  const bridge = await startPaneBridge({ box, dir, clock, secrets, github });
   t.after(async () => (await bridge.close(), await box.drop("the test's end")));
   const sh = async (command) => {
     const out = [];
@@ -123,6 +123,66 @@ test("the connection stays out of a default pane, including commands that reques
   }
   assert.ok(!carried.includes(fx.token));
   assert.ok(!secrets.shown().includes(fx.token));
+});
+
+test("a bridge grant survives failed sandbox acquisition without auditing an undispatched command", async (t) => {
+  const { fx, secrets, audit } = await paneKeys(t, GRANTS, [], { tokenInBox: new AbortController().signal });
+  let attempts = 0;
+  const starts = [];
+  const { call } = await bridged(t, secrets, (client) => {
+    if (++attempts === 1) throw new Error("box unavailable");
+    return {
+      ...client,
+      call(method, params) {
+        if (method === "process.start") starts.push({ env: params.env, audited: audit.length });
+        return client.call(method, params);
+      },
+    };
+  });
+  const body = { command: "agentrun-secret exec --keys GH_TOKEN -- true" };
+  await assert.rejects(call("/exec", body), /box unavailable/);
+  assert.deepEqual(starts, []);
+  assert.deepEqual(audit, []);
+  assert.equal((await call("/exec", body)).done.exitCode, 0);
+  assert.deepEqual(starts, [{ env: { GH_TOKEN: fx.values.github, OP_SERVICE_ACCOUNT_TOKEN: fx.token }, audited: 0 }]);
+  assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), [["GH_TOKEN", "granted"], ["OP_SERVICE_ACCOUNT_TOKEN", "granted"]]);
+});
+
+test("the bridge audits only values in the dispatched environment after preparation succeeds", async (t) => {
+  const { secrets, audit } = await paneKeys(t, GRANTS, [], { tokenInBox: new AbortController().signal });
+  const replacement = randomBytes(16).toString("hex");
+  let preparations = 0;
+  const { call, made } = await bridged(t, secrets, undefined, {
+    shown: () => [replacement],
+    commandEnv: async (env) => {
+      if (++preparations === 1) throw new Error("environment unavailable");
+      return preparations === 2 ? { ...env, GH_TOKEN: replacement } : env;
+    },
+  });
+  const body = { command: "agentrun-secret exec --keys GH_TOKEN -- true" };
+  await assert.rejects(call("/exec", body), /environment unavailable/);
+  assert.equal(made(), 0);
+  assert.deepEqual(audit, []);
+  assert.equal((await call("/exec", body)).done.exitCode, 0);
+  assert.deepEqual(audit.map((line) => line.name), ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  assert.equal((await call("/exec", body)).done.exitCode, 0);
+  assert.deepEqual(audit.map((line) => line.name), ["OP_SERVICE_ACCOUNT_TOKEN", "GH_TOKEN"]);
+});
+
+test("the bridge drops a grant cancelled during sandbox acquisition before process start", async (t) => {
+  const end = new AbortController();
+  const { secrets, audit } = await paneKeys(t, [], [], { tokenInBox: end.signal });
+  let starts = 0;
+  const { call } = await bridged(t, secrets, (client) => {
+    end.abort(new Error("pane closed"));
+    return { ...client, call(method, params) {
+      if (method === "process.start") starts++;
+      return client.call(method, params);
+    } };
+  });
+  await assert.rejects(call("/exec", { command: "true" }), /pane closed/);
+  assert.equal(starts, 0);
+  assert.deepEqual(audit, []);
 });
 
 test("opted-in pi, Claude and bash commands get the connection only in env, masked before dispatch and through split output", async (t) => {
@@ -565,15 +625,17 @@ test("a new claim cuts every value granted to the agent from the start: a key an
 
 test("a grant taken back while the claim runs reads as refused on the timeline, once; given back, granted again; a name never granted here stays off it", async (t) => {
   const { secrets, audit, rows } = await paneKeys(t, GRANTS);
+  const { sh } = await bridged(t, secrets);
+  const command = "agentrun-secret exec --keys GH_TOKEN -- true";
   const lines = () => audit.map((line) => [line.name, line.outcome, line.reason ?? ""]);
-  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  assert.equal((await sh(command)).code, 0);
   rows.set(SECRET_GRANTS_KEY, { grants: GRANTS.filter((grant) => grant.name !== "GH_TOKEN") });
   const refused = await secrets.grant(["GH_TOKEN"]);
   assert.match(refused.refused, /^GH_TOKEN is not granted to this agent/);
   await secrets.grant(["GH_TOKEN"]);
   assert.deepEqual(lines(), [["GH_TOKEN", "granted", ""], ["GH_TOKEN", "refused", "its grant was taken back"]], "the refusal once, not at each ask");
   rows.set(SECRET_GRANTS_KEY, { grants: GRANTS });
-  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  assert.equal((await sh(command)).code, 0);
   assert.deepEqual(lines().at(-1), ["GH_TOKEN", "granted", ""], "given back, it shows as granted again");
   await secrets.grant(["OPS_KEY"]);
   assert.equal(audit.length, 3, "another agent's name, never granted here, writes nothing");

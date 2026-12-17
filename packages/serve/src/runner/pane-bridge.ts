@@ -123,7 +123,7 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
       const mask = commandMask(values);
       const emit = (data: Buffer, stream: "stdout" | "stderr") => output(mask(data, stream));
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, emit, active, env) }));
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, emit, active, env, () => asked?.audit?.(env)) }));
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

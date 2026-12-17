@@ -4080,14 +4080,16 @@ For Codex `command/exec` and `!command`, the timeout includes the lookup. If tim
 the command never starts in the box and `command/exec` reports exit code 124. Interrupting a `!command`
 during lookup ends the turn immediately, even if the connection answers later.
 For model commands, the Codex relay's 30-second grant deadline includes waiting for an earlier sandbox write.
-If the deadline passes, the relay sends a refusal that exits with code 2. The timeline records a Codex grant
-when the runner hands the command to the sandbox.
+The relay checks the connection again at dispatch. If the deadline passes or the connection changes, the
+command is refused with exit code 2. A disconnect or a replacement while queued keeps the command out of
+the sandbox. The timeline records a grant when the runner hands the value to the sandbox.
 
 Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
 Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
 directly to its consumer. Never print a secret or persist the service account token. The runner masks the token and
-named grants in command output, live views and the journal, including base64, base64url and hex forms. It checks
-stdout and stderr separately and together across chunks. Masking cannot protect arbitrary transformations or
+named grants in command output, live views and the journal, including base64, base64url and hex forms. In pi
+RPC messages it also masks JSON-escaped values inside strings. It checks stdout and stderr separately and
+together across chunks. Masking cannot protect arbitrary transformations or
 other secrets a command retrieves directly with `op`.
 
 ## MCP servers

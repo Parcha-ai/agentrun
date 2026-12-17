@@ -38,6 +38,7 @@ export interface LeaseDeps {
 
 /** The connection a lease read with: its token and which version of it (the sealed row's digest, or the environment's). */
 type Connection = { token: string; version: string; reader: VaultReader };
+const sealedVersion = (row: Uint8Array) => createHash("sha256").update(row).digest("hex");
 
 /** Why no value is granted while no token is set. */
 export const NOT_CONNECTED = "this server has no 1Password connected (Settings → API Keys → 1Password)";
@@ -64,6 +65,18 @@ export class VaultLease {
    *  again closes a lookup for sharing but leaves its values valid. */
   get connectionGeneration(): number {
     return this.changes;
+  }
+
+  /** A queued command must still belong to this connection. Compare the sealed revision under the bridge's
+   *  claim lock, without joining a pending lookup or opening a replacement credential. Check the lease
+   *  and environment synchronously at handoff, after the last wait for the claim or another frame. */
+  async connectionCheck(generation: number, token: string | undefined, readKey?: SealedKeys["get"]): Promise<() => boolean> {
+    const connection = this.connection;
+    if (!connection || generation !== this.changes || (token !== undefined && connection.token !== token)) return () => false;
+    if (connection.version === "env") return () => this.connection === connection && this.deps.env[TOKEN_ENV] === connection.token;
+    const row = await (readKey ? readKey(TOKEN_ENV) : this.deps.store.sealedKeys.get(TOKEN_ENV));
+    const same = row !== undefined && sealedVersion(row) === connection.version;
+    return () => same && this.connection === connection && !this.deps.env[TOKEN_ENV];
   }
 
   /** Every reference this claim was asked for so far: the only ones it reads, and an Environment's variables kept are
@@ -249,7 +262,7 @@ export class VaultLease {
       token = opened && "value" in opened ? opened.value : undefined;
       // Which saved token: a hash of its sealed bytes, which a save makes new (a fresh IV), so a token saved again or
       // replaced is a new version. The hash is of the ciphertext alone.
-      version = row ? createHash("sha256").update(row).digest("hex") : "none";
+      version = row ? sealedVersion(row) : "none";
     }
     if (!token) {
       this.purge(undefined, NOT_CONNECTED);

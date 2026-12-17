@@ -2,14 +2,18 @@
 // the claim's lease (lease.ts, shared with the claim's MCP servers), carried into the run's redactor before the command
 // starts, and each grant or refusal on the run's timeline (audit.ts) by name. What the pane's tool bridge asks
 // (pane-bridge.ts `secrets`).
-import type { Settings } from "../store/index.js";
+import type { SealedKeys, Settings } from "../store/index.js";
 import { grantedTo, readGrants } from "./grants.js";
 import type { Granted, VaultLease } from "./lease.js";
 import { resolveSlots, type SecretAudit } from "./resolve.js";
 import { TOKEN_ENV } from "./vault.js";
 
-/** A caller with a deadline confirms whether it handed these keys to the command. Masking starts before handoff. */
-export type PaneGrant = { readonly env: Record<string, string>; readonly audit?: (delivered: boolean) => void };
+/** The caller confirms whether it handed these keys to the command. Masking starts before handoff. */
+export type PaneGrant = {
+  readonly env: Record<string, string>;
+  readonly audit: (delivered: Readonly<Record<string, string>> | undefined, reason?: string) => void;
+  readonly recheck: (readKey?: SealedKeys["get"]) => Promise<() => boolean>;
+};
 
 export interface PaneSecrets {
   /** Present only for a host-authorized pane. Its commands ask even with no named grants. Aborted at pane end. */
@@ -161,16 +165,28 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const late = stopped();
       const refused = Object.entries(got.refused);
       const reason = late ? LATE
-        : tokenInBox && refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
+        : refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
         : undefined;
       // Only a delivered grant can suppress a later grant of the same name.
-      if (late || refused.length || deadline === undefined) record(audit, reason);
+      if (late || refused.length) record(audit, reason);
       if (late) return { refused: `1Password answered after the command was refused: ${audit.map((line) => line.name).join(", ")} given to no command` };
       if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
       // Each value is cut from what the pane is shown before the command that gets it runs.
       for (const value of Object.values(got.values)) given.add(value);
-      if (deadline === undefined) return { env: got.values };
-      return { env: got.values, audit: (delivered) => record(audit, delivered ? undefined : LATE) };
+      const issued = lease.connectionGeneration;
+      const token = tokenInBox ? got.values[TOKEN_ENV] : undefined;
+      return {
+        env: got.values,
+        audit: (delivered, why) => {
+          if (!delivered) return record(audit, why ?? LATE);
+          // Environment preparation can replace a named value before the sandbox receives it.
+          record(audit.filter(({ name }) => delivered[name] === got.values[name]));
+        },
+        async recheck(readKey) {
+          const current = await lease.connectionCheck(issued, token, readKey);
+          return () => !tokenInBox?.aborted && deps.lease() === lease && current();
+        },
+      };
     },
   };
 }

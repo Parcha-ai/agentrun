@@ -31,6 +31,29 @@ async function expectLocked(file) {
   }
 }
 
+test("the bridge reads a saved revision inside the claim and holds it against replacement through dispatch", { timeout: 10_000 }, async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  await queued(store);
+  const { store: owner } = await storeOn(t, { file, clock, role: "runner" });
+  const claim = await owner.claim("run-1", "first", { leaseMs: 30_000 });
+  const name = "EXAMPLE_KEY";
+  const first = Uint8Array.of(1, 2, 3);
+  await store.sealedKeys.put(name, first);
+  await owner.runs.withBridgeClaim(claim, async (readKey) => {
+    assert.deepEqual(await readKey(name), first);
+    if (!onPostgres) return expectLocked(file);
+    const other = await pgClient(schemaOf(file));
+    try {
+      // Updating just the sealed bytes takes this lock, even when the key's name stays the same.
+      await assert.rejects(other.query("SELECT sealed FROM sealed_keys WHERE name = $1 FOR NO KEY UPDATE NOWAIT", [name]), { code: "55P03" });
+    } finally {
+      await other.end();
+    }
+  });
+  await store.sealedKeys.remove(name);
+  assert.equal(await owner.runs.withBridgeClaim(claim, (readKey) => readKey(name)), undefined);
+});
+
 for (const edge of ["start", "write acknowledgement", "write", "read"]) {
   test(`Codex bridge checks the live lease at the ${edge} boundary before the runner sees cancellation`, { timeout: 10_000 }, async (t) => {
     const { store, file, clock } = await storeOn(t);

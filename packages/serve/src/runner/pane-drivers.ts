@@ -6,6 +6,7 @@
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import type { BridgeOperation } from "../store/store.js";
 import type { PaneGithub } from "./pane-bridge.js";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
@@ -67,7 +68,7 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
   /** The runner's claim, checked on the store's clock. The signal ends access even while the session drains. */
-  readonly claim: { readonly signal: AbortSignal; underClaim<T>(operation: () => Promise<T>): Promise<T> };
+  readonly claim: { readonly signal: AbortSignal; underClaim<T>(operation: BridgeOperation<T>): Promise<T> };
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;

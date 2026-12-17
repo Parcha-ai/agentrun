@@ -21,13 +21,14 @@ type Forms = { exact: string[]; hex: string[] };
 
 /** Use the journal's base64 alignments for values in longer blobs. Match standalone encodings too, including
  *  their final partial sextet and padding. Only hex ignores case, and only ASCII so byte indexes stay put. */
-function formsOf(values: readonly string[], encode?: (form: string) => string): Forms {
+function formsOf(values: readonly string[], encode: (form: string) => string = (form) => form): Forms {
   const exact = new Set<string>();
   const hex: string[] = [];
   for (const value of values) {
     if (value.length < MIN_SECRET) continue;
-    exact.add(encode ? encode(value) : value);
-    if (encode) exact.add(encode(JSON.stringify(value).slice(1, -1)));
+    exact.add(encode(value));
+    // A decoded RPC string can itself contain JSON, for example a tool's output.
+    exact.add(encode(JSON.stringify(value).slice(1, -1)));
     const bytes = Buffer.from(value);
     exact.add(bytes.toString("base64"));
     exact.add(bytes.toString("base64url"));
@@ -292,14 +293,13 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
   // the walk below masks as any string.
   const blocks = new Map<string, (chunk: string) => string>();
   return (line) => {
-    const held = values();
-    const given = formsOf(held);
+    const given = formsOf(values());
     if (!given.exact.length) return line;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      return masked(line, formsOf(held, (form) => form));
+      return masked(line, given);
     }
     let changed = false;
     const event = parsed as { type?: unknown; assistantMessageEvent?: { type?: unknown; contentIndex?: unknown; delta?: unknown } } | null;

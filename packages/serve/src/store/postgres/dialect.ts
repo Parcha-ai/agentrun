@@ -47,6 +47,7 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
     claimOneLock: " FOR UPDATE",
     // FOR KEY SHARE can coexist with a lease renew's FOR NO KEY UPDATE. A journal commit can also update the run row.
     shareLock: " FOR KEY SHARE",
+    shareValueLock: " FOR SHARE",
     // `table` and `column` are the store's own names, never input. FOR NO KEY UPDATE: as an UPDATE of the row's other
     // columns locks it, so a row hanging off it (a command, a firing) is still written meanwhile. FOR UPDATE ("update"): a
     // write that moves a run's epoch, which waits for every write under the claim holding the row shared.

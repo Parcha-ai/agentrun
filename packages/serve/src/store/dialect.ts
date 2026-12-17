@@ -69,6 +69,8 @@ export interface Dialect {
    *  a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits for this one, and this waits for
    *  one in flight, then reads its outcome. A lease-only renew can take its lock alongside this shared lock. */
   readonly shareLock: string;
+  /** A reader that also excludes replacement of a non-key column, such as the bytes of a sealed key. */
+  readonly shareValueLock: string;
   /** Holds the row `table`.`column` = `value` until the transaction ends: a read-modify-write of what hangs off it (a
    *  trigger's firings, an agent's current revision) is not interleaved with another. `"update"`: the run row of a write
    *  that moves its epoch (a release, a run's end), held against every write under the claim (`shareLock`) as well. */
@@ -114,6 +116,7 @@ export const SQLITE: Dialect = {
   claimLock: "",
   claimOneLock: "",
   shareLock: "",
+  shareValueLock: "",
   lockRow: async () => undefined,
   lockRows: async () => undefined,
   lockKey: async () => undefined,

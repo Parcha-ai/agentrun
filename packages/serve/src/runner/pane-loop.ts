@@ -41,7 +41,7 @@ import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import { paneRaiseIssue } from "../run-limits.js";
 import type { RunLaunch } from "../run-launch.js";
-import type { RunPatch } from "../store/store.js";
+import type { BridgeOperation, RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
@@ -968,7 +968,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
-                underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
+                underClaim: <T>(operation: BridgeOperation<T>) => host.store.runs.withBridgeClaim(claim, operation),
               },
               ...(secrets ? { secrets } : {}),
               makeBox,

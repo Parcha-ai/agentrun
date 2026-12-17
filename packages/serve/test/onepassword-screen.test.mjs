@@ -112,6 +112,18 @@ test("pi's RPC lines: a value as is and inside a JSON string, each masked", () =
   assert.equal(lineMask(() => [])(line), line);
 });
 
+test("pi masks the JSON-escaped spelling of a held value inside a decoded RPC string", () => {
+  const value = made() + '"\\\nend';
+  const escaped = JSON.stringify(value).slice(1, -1);
+  const mask = lineMask(() => [value]);
+  const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: "out " + escaped + "\n" }] } });
+  assert.equal(JSON.parse(mask(line)).result.content[0].text, "out " + stars(escaped) + "\n");
+  const request = JSON.stringify({ type: "extension_ui_request", method: "editor", prefill: escaped });
+  const shown = JSON.parse(mask(request)).prefill;
+  assert.equal(shown, stars(escaped));
+  assert.equal(dialogAnswer(request, { value: shown }, [value]).value, escaped);
+});
+
 test("a value of many lines (a private key) is found as it is printed or read back, across chunks, its line breaks kept", () => {
   const lines = [made(), made(), made()];
   const key = `-----BEGIN KEY-----\n${lines.join("\n")}\n-----END KEY-----`;

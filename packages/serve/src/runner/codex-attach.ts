@@ -34,8 +34,9 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
-import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
+import { codexRelay, type QueuedFrame, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import type { BridgeOperation } from "../store/store.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
@@ -321,7 +322,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const stopped = new AbortController();
   let started = false;
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
-  const queued: (() => string)[] = [];
+  const queued: QueuedFrame[] = [];
   let writing = false;
   // Codex's requests still unanswered, by id.
   const waiting = new Set<string>();
@@ -352,10 +353,14 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const stop = () => end("session stopped");
   live.add(stop);
   // A close or a lost sandbox can arrive while waiting for the row. Never dispatch after it.
-  const guarded = <T>(operation: () => Promise<T>) => opts.underClaim(async () => {
+  const guarded = <T>(operation: BridgeOperation<T>) => opts.underClaim(async (...args) => {
     stopped.signal.throwIfAborted();
-    return operation();
+    return operation(...args);
   });
+  const reply = (frame: string) => {
+    answered(frame);
+    if (ws.readyState === ws.OPEN) ws.send(relay.outbound(frame));
+  };
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
   // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
   // each.
@@ -366,13 +371,20 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       while (queued.length && !stopped.signal.aborted) {
         const batch = queued.splice(0);
         const target = client;
-        await guarded(async () => {
+        await guarded(async (readKey, checkClaim) => {
           // The pane may have ended while this write waited for the claim or an earlier frame.
           opts.secrets?.tokenInBox?.throwIfAborted();
-          const data = batch.map((deliver) => {
-            const frame = deliver();
+          const checks = await Promise.all(batch.map((frame) => frame.check?.(readKey)));
+          // A key lock can wait behind an update until the claim expires on the store clock.
+          if (checks.some(Boolean)) await checkClaim?.();
+          stopped.signal.throwIfAborted();
+          opts.secrets?.tokenInBox?.throwIfAborted();
+          const data = batch.map((pending, i) => {
+            const frame = pending.deliver(checks[i]?.() ?? true, reply);
+            if (!frame) return "";
             return frame.endsWith("\n") ? frame : `${frame}\n`;
           }).join("");
+          if (!data) return;
           await call(target, "process.write", { id, data: b64(data) }, { signal: stopped.signal });
         });
       }
@@ -421,8 +433,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
             const line = pending.slice(0, at).replace(/\r$/, "");
             pending = pending.slice(at + 1);
             if (!line.trim()) continue;
-            answered(line);
-            if (ws.readyState === ws.OPEN) ws.send(relay.outbound(line));
+            reply(line);
           }
         });
         if (r.exited) return void (await end("exec-server exited"));
@@ -592,9 +603,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const binary = opts.binary ?? (await runnerCodex(join(homedir(), ".cache", "agentrun", "codex")));
     log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
 
-    const underClaim = <T>(operation: () => Promise<T>) => opts.claim.underClaim(async () => {
+    const underClaim = <T>(operation: BridgeOperation<T>) => opts.claim.underClaim(async (...args) => {
       endingBridge.throwIfAborted();
-      return operation();
+      return operation(...args);
     });
     // A computer may take minutes to arrive or finish a command. Serialize dispatch and
     // acceptance of the answer with ownership changes, leaving the database free in between.

@@ -1345,6 +1345,8 @@ export interface Triggers {
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 
+export type BridgeOperation<T> = (readKey: SealedKeys["get"], checkClaim: () => Promise<void>) => Promise<T>;
+
 export interface Runs {
   turnBudget(claim: Pick<Claim, "runId" | "epoch">): ReturnType<typeof import("./turn-limits.js").readClaimBudget>;
   /** A queued run of `revisionId`, its row's only writer until a runner claims it. With `origin`, the origin row is written
@@ -1598,8 +1600,9 @@ export interface Runs {
   heldAt(runId: string): Promise<number | undefined>;
   /** Admit a short Codex bridge operation under the run's lock. Wait for start/write acknowledgements,
    *  never for provisioning, command execution or a long poll. No retries, even on an uncertain commit.
+   *  Read any queued grant's sealed key through this transaction so its revision stays locked through dispatch.
    *  A lost connection or deadline can release the lock without undoing a request already sent. */
-  withBridgeClaim<T>(claim: Claim, operation: () => Promise<T>): Promise<T>;
+  withBridgeClaim<T>(claim: Claim, operation: BridgeOperation<T>): Promise<T>;
   /** The claims `runner` holds now (its name on the run's row, its lease not run out on the store's clock), each with the
    *  epoch it holds at: what a runner reads back when a claim or release commit was answered Unanswered, to learn
    *  whether it landed. `from` is "running" (the claim's own `from` is not kept). */

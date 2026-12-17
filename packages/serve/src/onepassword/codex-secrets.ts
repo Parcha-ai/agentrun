@@ -64,6 +64,13 @@ async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefi
   return { argv: run, ...grant };
 }
 
+/** Check queued grants under the claim, then decide the whole batch synchronously at the write. An empty
+ *  frame means the relay answered Codex directly, without starting a process in the sandbox. */
+export type QueuedFrame = {
+  readonly check?: PaneGrant["recheck"];
+  deliver(current: boolean, reply?: (line: string) => void): string;
+};
+
 /** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
 export type CodexRelay = {
   /** A frame from Codex, as it goes on to exec-server: a `process/start` whose command uses `agentrun-secret` is granted
@@ -71,7 +78,7 @@ export type CodexRelay = {
    *  2; nothing it asked runs). The caller sends frames on in the order they came, each after the one before. */
   inbound(frame: string): Promise<string>;
   /** Resolve the keys now. For a queued frame, make the delivery decision only at the guarded sandbox write. */
-  prepare(frame: string): Promise<() => string>;
+  prepare(frame: string): Promise<QueuedFrame>;
   /** A frame from exec-server, as it goes on to Codex: each chunk of a process's output, in a `process/output` or a
    *  `process/read` answer, cut of every value granted to the agent. */
   outbound(frame: string): string;
@@ -87,6 +94,8 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
   const history = () => ({ last: -Infinity, cut: new Map<number, string>() });
   const output = () => ({ mask: commandMask(values), stdout: history(), stderr: history() });
   const processes = new Map<string, ReturnType<typeof output>>();
+  // A locally refused process can be read again just like a process that exited in the sandbox.
+  const refusals = new Map<string, { seq: number; stream: string; chunk: string }>();
   const cut = (processId: string, stream: unknown, seq: unknown, chunk: string): string => {
     let process = processes.get(processId);
     if (!process) processes.set(processId, (process = output()));
@@ -107,19 +116,36 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
     return out;
   };
   const closed = (processId: string) => {
-    setTimeout(() => processes.delete(processId), KEPT_MS).unref();
+    setTimeout(() => {
+      processes.delete(processId);
+      refusals.delete(processId);
+    }, KEPT_MS).unref();
   };
   return {
     async inbound(frame) {
-      return (await this.prepare(frame))();
+      const prepared = await this.prepare(frame);
+      const current = await prepared.check?.();
+      return prepared.deliver(current?.() ?? true);
     },
     async prepare(frame) {
-      const asSent = () => frame;
+      const asSent = { deliver: () => frame };
       if (!secrets?.tokenInBox && !frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return asSent;
       const message = parse(frame);
       const params = objectOf(message?.params);
       if (!message || !params) return asSent;
-      if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
+      if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") {
+        const processId = params.processId;
+        return { deliver(_current, reply) {
+          const chunk = refusals.get(processId);
+          if (chunk && reply) {
+            const chunks = typeof params.afterSeq === "number" && params.afterSeq >= chunk.seq ? [] : [chunk];
+            reply(JSON.stringify({ id: message.id, result: { chunks, nextSeq: 4, exited: true, exitCode: 2, closed: true, failure: null, sandboxDenied: false } }));
+            return "";
+          }
+          reads.set(JSON.stringify(message.id), processId);
+          return frame;
+        } };
+      }
       const argv = params.argv;
       if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return asSent;
       // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
@@ -141,14 +167,35 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       };
       if ("refused" in got) {
         const reason = performance.now() >= deadline ? expired.refused : got.refused;
-        return () => refuse(reason);
+        return { deliver: () => refuse(reason) };
       }
       const started = JSON.stringify({ ...message, params: { ...params, argv: got.argv, env: { ...objectOf(params.env), ...got.env } } });
-      // The timer may still be queued, or a prior write may have held this frame past the deadline.
-      return () => {
-        const inTime = performance.now() < deadline;
-        got.audit?.(inTime);
-        return inTime ? started : refuse(expired.refused);
+      return {
+        async check(readKey) {
+          const remaining = Math.ceil(deadline - performance.now());
+          if (!got.recheck || remaining <= 0) return () => true; // deliver checks the clock again.
+          return until(got.recheck(readKey), AbortSignal.timeout(remaining)).catch(() => () => false);
+        },
+        deliver(current, reply) {
+          // The timer may still be queued, or a prior write may have held this frame past the deadline.
+          const inTime = performance.now() < deadline;
+          got.audit?.(current && inTime ? got.env : undefined, current ? undefined : "the 1Password connection could not be confirmed at dispatch");
+          if (current && inTime) return started;
+          const processId = params.processId;
+          if (current || !reply) return refuse(expired.refused);
+          if (typeof processId !== "string") {
+            reply(JSON.stringify({ id: message.id, error: { code: -32602, message: expired.refused } }));
+            return "";
+          }
+          // Match exec-server's exit-2 refusal locally. No part of the stale request goes to the sandbox.
+          const chunk = { seq: 1, stream: "stdout", chunk: Buffer.from(streamMask(values)(expired.refused) + "\n").toString("base64") };
+          refusals.set(processId, chunk);
+          reply(JSON.stringify({ id: message.id, result: { processId, sandboxType: "none" } }));
+          reply(JSON.stringify({ method: "process/output", params: { processId, ...chunk } }));
+          reply(JSON.stringify({ method: "process/exited", params: { processId, seq: 2, exitCode: 2, sandboxDenied: false } }));
+          reply(JSON.stringify({ method: "process/closed", params: { processId, seq: 3 } }));
+          return "";
+        },
       };
     },
     outbound(frame) {
@@ -188,7 +235,7 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
 
 /** Only the lookup races the command's clock. Once dispatched the box owns the remaining timeout and
  *  an interrupted call can have an unknown outcome. Undefined means time ran out before dispatch. */
-async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined): Promise<(FrontCommand & Pick<PaneGrant, "audit">) | { refused: string } | undefined> {
+async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined): Promise<(FrontCommand & { audit?: PaneGrant["audit"] }) | { refused: string } | undefined> {
   if (!secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return command;
   const { signal, timeoutMs = GRANT_MS } = command;
   if (timeoutMs <= 0) return undefined;
@@ -205,7 +252,7 @@ async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefi
     const got = await until(secretArgv(command.argv, secrets, active, deadline), active);
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) {
-      if (got && !("refused" in got)) got.audit?.(false);
+      if (got && !("refused" in got)) got.audit?.(undefined);
       return undefined;
     }
     if (!got) return command;
@@ -241,7 +288,7 @@ export function secretRun(run: (command: FrontCommand, dispatched: () => void) =
       const { audit, ...ready } = got;
       let pending = audit;
       const dispatched = () => {
-        pending?.(true);
+        pending?.(ready.env);
         pending = undefined;
       };
       const ran = await run(ready, dispatched);
