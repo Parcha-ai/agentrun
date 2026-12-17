@@ -192,6 +192,29 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "delete-pane"
+    ],
+    "operationId": "deleteAgentPane",
+    "method": "DELETE",
+    "path": "/agents/{agent_id}/panes/{name}",
+    "pathParams": [
+      "agent_id",
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete a named pane's folder"
+  },
+  {
+    "command": [
+      "agents",
       "disconnect-native"
     ],
     "operationId": "disconnectNative",

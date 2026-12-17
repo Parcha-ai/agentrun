@@ -42,6 +42,7 @@
         "GET /runs/{run_id}/graph",
         "GET /runs/{run_id}/trace",
         "GET /agents/{agent_id}/panes",
+        "DELETE /agents/{agent_id}/panes/{name}",
         "GET /rollouts",
         "GET /runs/{run_id}/rollouts",
         "GET /runs/{run_id}/usage/live",
@@ -670,6 +671,8 @@
         "ErrorCode.too_many_scripts",
         "ErrorCode.script_call_unasked",
         "ErrorCode.pane_limit",
+        "ErrorCode.pane_not_deletable",
+        "ErrorCode.pane_not_found",
         "RunErrorCode.computer_unavailable",
         "RunErrorCode.runner_refused",
         "RunErrorCode.harness_not_allowed",
@@ -6916,7 +6919,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: the agent's panes that have not ended",
-        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
+        "description": "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Where `max_panes` is 1 every pane mounts the agent's one workspace folder; above 1 (or null) each pane started since mounts a folder of its own name, `wt/<agent>/<name>` (`main` the agent's workspace), kept after the pane ends until DELETE /agents/{agent_id}/panes/{name} or the server's janitor removes it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -7003,6 +7006,65 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/agents/{agent_id}/panes/{name}": {
+      "delete": {
+        "x-agentrun-serve": "panes/2",
+        "operationId": "deleteAgentPane",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: delete a named pane's folder",
+        "description": "On a server that gives each pane name a folder of its own (`AGENTRUN_PANES_PER_AGENT` above 1, or no maximum), a pane other than `main` works in `wt/<agent>/<name>` on its workspace's disk (under the server's data directory in Mode 1), which outlives the pane: a start of the name later finds its checkout and branch. This removes that folder and the name's record, so the next start of the name begins in a fresh checkout. Refused `409 pane_not_deletable` while the pane is live (`details.reason` `live`) or stopping (`stopping`, retryable once it has ended), each with `details.run_id`, and for `main` (`main`: its folder is the agent's own workspace); nothing is removed. `404 pane_not_found` for a name with neither a pane nor a folder, and on a server whose panes all share the agent's one folder (an unknown agent is `404 not_found`). Folders whose pane has ended and that went unused for `AGENTRUN_PANE_FOLDER_DAYS` (default 14) are removed by the server on its own.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AgentId"
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The pane's name (`pane_name` at its start).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The folder and the name's record are removed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "424": {
+            "description": "`upstream_failed`: the disk did not remove the folder. The name's record is gone by then: delete it again to remove what is left.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         },
         "x-agentrun-audience": "customer"
@@ -60414,6 +60476,27 @@
                   }
                 }
               },
+              "pane_not_deletable": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "live",
+                      "stopping",
+                      "main"
+                    ],
+                    "description": "`live`: the pane works in the folder; `stopping`: it has not ended yet (retryable); `main`: its folder is the agent's own workspace."
+                  },
+                  "run_id": {
+                    "type": "string",
+                    "description": "The pane's run, for `live` and `stopping`."
+                  }
+                }
+              },
               "external_body_conflict": {
                 "type": "object",
                 "additionalProperties": false,
@@ -61081,7 +61164,9 @@
           "script_jail_off",
           "too_many_scripts",
           "script_call_unasked",
-          "pane_limit"
+          "pane_limit",
+          "pane_not_deletable",
+          "pane_not_found"
         ],
         "x-agentrun-serve": "harnesses/1"
       },

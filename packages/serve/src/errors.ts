@@ -157,6 +157,12 @@ export const ERROR_STATUS = {
   // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
   // each live pane, which a start with its pane_name joins.
   pane_limit: 409,
+  // EXPERIMENTAL: DELETE /agents/{agent_id}/panes/{name} of main (its folder is the agent's workspace), or of a pane that has
+  // not ended (pane-folders.ts): nothing removed. details.reason says which; details.run_id names the pane's run.
+  pane_not_deletable: 409,
+  // EXPERIMENTAL: DELETE /agents/{agent_id}/panes/{name} of a name with neither a pane nor a folder, or on a server that
+  // gives pane names no folders (pane-folders.ts). Its own code, so a client tells it from a server with no such route.
+  pane_not_found: 404,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

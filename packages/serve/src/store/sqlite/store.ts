@@ -2032,6 +2032,22 @@ class SqliteStore implements Store, LeaseStore {
       launch: (runId) => readLaunch(db, runId),
       livePane: async (agentId) => (await panesOf(db, agentId)).find((one) => !one.stopping)?.runId,
       livePanes: async (agentId) => (await panesOf(db, agentId)).map(({ legacy: _, ...one }) => one),
+      paneNameOf: async (runId) => (await db.get<{ name: string }>("SELECT name FROM agent_named_panes WHERE run_id = ?", runId))?.name,
+      keptPanes: async (agentId) => {
+        type Row = { name: string; run_id: string; state: string; stopping: unknown; ended_at: number | string | null };
+        const rows = await db.all<Row>(`SELECT p.name, p.run_id, r.state, ${PANE_STOPPING} AS stopping, r.ended_at FROM agent_named_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? ORDER BY p.name`, agentId);
+        return rows.map((row) => ({ name: row.name, runId: row.run_id, state: row.state, stopping: Boolean(row.stopping), endedAt: row.ended_at === null ? null : Number(row.ended_at) }));
+      },
+      // Under the agent's pane lock, as create's take of a name is: a start of the name either made its pane before this
+      // read (kept, `live`) or makes it after the drop.
+      forgetPane: (agentId, name) => db.transaction(async (tx) => {
+        await d.lockKey(tx, `pane:${agentId}`);
+        const row = await tx.get<{ state: string }>("SELECT r.state FROM agent_named_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND p.name = ?", agentId, name);
+        if (!row) return "none" as const;
+        if (!isFinalRunState(row.state)) return "live" as const;
+        await tx.run("DELETE FROM agent_named_panes WHERE agent_id = ? AND name = ?", agentId, name);
+        return "forgotten" as const;
+      }),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds, liveUsage) => {

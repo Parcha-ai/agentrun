@@ -516,11 +516,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const layersRead = paneDisk !== undefined && archil !== undefined
               ? instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
               : undefined;
-            // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
-            // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
+            // The agent's workspace, not the run's folder, so its work (its repository's checkout) outlives each run. Where its
+            // start gave each pane name a folder of its own (pane-names.ts paneFoldersOn, launch `pane_folders`), its name's:
+            // wt/<agent>/<name>, main the agent's workspace (paths.ts paneFolderKey), found again by the next pane of the name.
+            // Else every pane of the agent mounts the one folder, and one is live at once (the start's rule, Runs.create `pane`).
+            const paneName = launch.paneFolders ? await host.store.runs.paneNameOf(claim.runId) : undefined;
+            const paneFolder = { folder: "agent" as const, ...(paneName !== undefined ? { pane: paneName } : {}) };
             const ws = archil === undefined
-              ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
+              ? await openRunWorkspace({ mode: 1, ...paneFolder, agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
+              : await openRunWorkspace({ mode: 2, ...paneFolder, ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
             // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
             const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });

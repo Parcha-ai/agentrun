@@ -1,7 +1,10 @@
 // EXPERIMENTAL (attach-clis.ts, runner/pane-loop.ts): an agent's panes by name. A start's `pane_name` joins that live pane
 // or makes it (Runs.create `pane`); a start with none joins the agent's newest live pane, else makes `main`. How many of an
-// agent's panes may be live at once is the operator's (AGENTRUN_PANES_PER_AGENT, 1 when unset), held at 1 until each pane
-// mounts a folder of its own (NAMED_PANE_FOLDERS).
+// agent's panes may be live at once is the operator's (AGENTRUN_PANES_PER_AGENT, 1 when unset). Set above 1 (or to no
+// maximum), each pane mounts a folder of its own name (paneFoldersOn: wt/<agent>/<name>, main the agent's workspace), which
+// outlives the pane: DELETE /agents/{agent_id}/panes/{name} removes it once the pane has ended, and the janitor
+// (jobs/pane-folder-janitor.ts) removes one idle for AGENTRUN_PANE_FOLDER_DAYS. Unset or 1, every pane mounts the agent's
+// one workspace folder, as before names had folders.
 import type { InputIssue } from "./errors.js";
 import { PANE_MAIN } from "./store/store.js";
 
@@ -10,14 +13,28 @@ export { PANE_MAIN };
 /** The operator's maximum of an agent's live panes: a whole number from 1, or 0 or `unlimited` for no maximum. Unset, 1. */
 export const PANES_PER_AGENT_ENV = "AGENTRUN_PANES_PER_AGENT";
 
-/** Whether this build mounts each pane on a folder of its own name. Off: every pane of an agent mounts the agent's one
- *  workspace folder (runner/pane-loop.ts, workspace/pane-folder.ts), held by one box at a time, so two live panes of one
- *  agent would fight over it and the second's box would be refused at its mount. While it is off the maximum is 1, whatever
- *  PANES_PER_AGENT_ENV says. The build that gives each name its own folder turns it on. */
-export const NAMED_PANE_FOLDERS: boolean = false;
+/** Whether each pane mounts a folder of its own name (paths.ts paneFolderKey): where the operator lets an agent have more
+ *  than one live pane (PANES_PER_AGENT_ENV above 1, or no maximum). Off (unset or 1), every pane of an agent mounts the
+ *  agent's one workspace folder (workspace/pane-folder.ts), held by one box at a time, as before panes had names. Read at a
+ *  pane's start and kept in its launch (`pane_folders`), so its runner mounts what its start chose. */
+export function paneFoldersOn(env: NodeJS.ProcessEnv): boolean {
+  return panesPerAgentOf(env) !== 1;
+}
+
+/** How many days a named pane's folder is kept with no live pane and no use before the janitor removes it. Unset, 14. */
+export const PANE_FOLDER_DAYS_ENV = "AGENTRUN_PANE_FOLDER_DAYS";
+
+/** `env`'s PANE_FOLDER_DAYS_ENV in milliseconds: a whole number of days from 1, 14 when unset or empty. Any other value
+ *  throws, naming it: the server's start checks it. */
+export function paneFolderKeepMsOf(env: NodeJS.ProcessEnv): number {
+  const value = env[PANE_FOLDER_DAYS_ENV]?.trim();
+  if (value === undefined || value === "") return 14 * 86_400_000;
+  if (/^[1-9]\d{0,3}$/.test(value)) return Number(value) * 86_400_000;
+  throw new Error(`${PANE_FOLDER_DAYS_ENV} ${JSON.stringify(value)} is not a whole number of days from 1: it is how long a named pane's folder is kept with no live pane and no use (unset, 14)`);
+}
 
 /** A pane's name: lowercase letters, digits and dashes, from 1 to 32, starting with a letter or a digit. It names a folder
- *  once panes have their own (NAMED_PANE_FOLDERS), so it is one path segment that any filesystem keeps as it is. */
+ *  where panes have their own (paneFoldersOn), so it is one path segment that any filesystem keeps as it is. */
 export const PANE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** `env`'s PANES_PER_AGENT_ENV as the operator set it: a whole number from 1, Infinity for no maximum (0 or `unlimited`),
@@ -32,7 +49,7 @@ export function panesPerAgentOf(env: NodeJS.ProcessEnv): number {
 
 /** The maximum a start holds an agent's live panes to: the operator's (panesPerAgentOf) where each pane has its own folder
  *  (`namedFolders`), else 1. */
-export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = NAMED_PANE_FOLDERS): number {
+export function paneMaxOf(env: NodeJS.ProcessEnv, namedFolders: boolean = paneFoldersOn(env)): number {
   const max = panesPerAgentOf(env);
   return namedFolders ? max : Math.min(max, 1);
 }

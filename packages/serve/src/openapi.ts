@@ -3310,7 +3310,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}/panes": {
     get: {
       operationId: "listAgentPanes", tags: ["agents"], summary: "EXPERIMENTAL: the agent's panes that have not ended",
-      description: "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Until each pane mounts a folder of its own, every pane mounts the agent's one workspace folder and `max_panes` is 1.",
+      description: "The agent's panes that have not ended, newest first: each one's name (`pane_name` at its start; `main` for one started with none while no other was live), its run, its CLI, its run's state, whether a stop or a cancel was asked of it (`stopping`: no start joins it; a start of its name ends it when no runner ever claimed it, and is otherwise 409 `agent_not_runnable` with `details.reason` `pane_stopping` until it has ended), and the folder it mounts, from the workspace disk's root. `max_panes` is how many of the agent's panes may be live at once (POST /agents/{agent_id}/runs `pane_name`), null for no maximum. Where `max_panes` is 1 every pane mounts the agent's one workspace folder; above 1 (or null) each pane started since mounts a folder of its own name, `wt/<agent>/<name>` (`main` the agent's workspace), kept after the pane ends until DELETE /agents/{agent_id}/panes/{name} or the server's janitor removes it.",
       parameters: [ref("parameters/AgentId")],
       responses: {
         "200": json(closed({
@@ -3320,6 +3320,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 404, 429, 500),
       },
       "x-agentrun-serve": "panes/1",
+    },
+  },
+  "/agents/{agent_id}/panes/{name}": {
+    delete: {
+      operationId: "deleteAgentPane", tags: ["agents"], summary: "EXPERIMENTAL: delete a named pane's folder",
+      description: "On a server that gives each pane name a folder of its own (`AGENTRUN_PANES_PER_AGENT` above 1, or no maximum), a pane other than `main` works in `wt/<agent>/<name>` on its workspace's disk (under the server's data directory in Mode 1), which outlives the pane: a start of the name later finds its checkout and branch. This removes that folder and the name's record, so the next start of the name begins in a fresh checkout. Refused `409 pane_not_deletable` while the pane is live (`details.reason` `live`) or stopping (`stopping`, retryable once it has ended), each with `details.run_id`, and for `main` (`main`: its folder is the agent's own workspace); nothing is removed. `404 pane_not_found` for a name with neither a pane nor a folder, and on a server whose panes all share the agent's one folder (an unknown agent is `404 not_found`). Folders whose pane has ended and that went unused for `AGENTRUN_PANE_FOLDER_DAYS` (default 14) are removed by the server on its own.",
+      parameters: [ref("parameters/AgentId"), { name: "name", in: "path", required: true, description: "The pane's name (`pane_name` at its start).", schema: { type: "string" } }],
+      responses: { "204": { description: "The folder and the name's record are removed." }, ...errors(401, 404, 409, 429, 500), "424": { description: "`upstream_failed`: the disk did not remove the folder. The name's record is gone by then: delete it again to remove what is left.", content: { "application/json": { schema: ref("schemas/Error") } } } },
+      "x-agentrun-serve": "panes/2",
     },
   },
   "/rollouts": {
@@ -6456,6 +6465,14 @@ const PANE_LIMIT_DETAILS = {
     panes: { type: "array", items: { type: "object", additionalProperties: false, required: ["name", "run_id"], properties: { name: { type: "string" }, run_id: { type: "string" } } }, description: "Each of the agent's panes that has not ended: a start with its `pane_name` joins it." },
   },
 };
+/** EXPERIMENTAL: what DELETE /agents/{agent_id}/panes/{name} refused `409 pane_not_deletable` holds in `error.details`. */
+const PANE_NOT_DELETABLE_DETAILS = {
+  type: "object", additionalProperties: false, required: ["reason"],
+  properties: {
+    reason: { enum: ["live", "stopping", "main"], description: "`live`: the pane works in the folder; `stopping`: it has not ended yet (retryable); `main`: its folder is the agent's own workspace." },
+    run_id: { type: "string", description: "The pane's run, for `live` and `stopping`." },
+  },
+};
 /** What a file refused `403 system_file_forbidden` holds in `error.details` here, when it holds any (a dot-name holds none). */
 const FORBIDDEN_DETAILS = {
   type: "object", additionalProperties: false, required: ["reason"],
@@ -7061,7 +7078,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;
   details["x-agentrun-serve-details"] = {
-    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS, pane_limit: PANE_LIMIT_DETAILS,
+    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS, pane_limit: PANE_LIMIT_DETAILS, pane_not_deletable: PANE_NOT_DELETABLE_DETAILS,
     external_body_conflict: closed({ external: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string", description: "The version already run with another definition, as text." } }, "The reference and version POST /runs named.") }),
     auth_required: closedWith({
       auth: { enum: ["bearer", "oauth"], description: "What the MCP server asks for: `oauth` when it names protected-resource metadata, else `bearer`." },

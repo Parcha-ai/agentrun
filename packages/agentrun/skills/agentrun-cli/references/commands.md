@@ -57,6 +57,12 @@ Remove an agent's own Archil disk, and everything on it.
 
 Route: `DELETE /agents/{agent_id}/archil`.
 
+### `agentrun agents delete-pane AGENT_ID NAME`
+
+EXPERIMENTAL: delete a named pane's folder.
+
+Route: `DELETE /agents/{agent_id}/panes/{name}`.
+
 ### `agentrun agents disconnect-native AGENT_ID`
 
 Disconnect future native jobs while retaining source configuration and history.

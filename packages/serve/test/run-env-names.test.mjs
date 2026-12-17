@@ -226,6 +226,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_MIGRATE: "whether the server migrates its Postgres store at its start (migrate.ts migrateMode), read where a store is opened: a run's process opens none",
   AGENTRUN_EXPERIMENTAL_CODEX_TUI: "the server opt-in to a terminal attach, read by attach-clis.ts",
   AGENTRUN_PANES_PER_AGENT: "how many of an agent's panes may be live at once, read by the server at its start and at a pane's start (pane-names.ts), never by a run's process",
+  AGENTRUN_PANE_FOLDER_DAYS: "how long a named pane's idle folder is kept, read by the server's start and its janitor (pane-names.ts, jobs/pane-folder-janitor.ts), never by a run's process",
   AGENTRUN_SERVE_HARNESS_RECIPES: "the host's recipe file list, read at bootstrap before a run starts",
   AGENTRUN_SERVE_HARNESS_MODULES: "the host's module file list, read at bootstrap before a run starts",
   AGENTRUN_OTLP_LOGS_ENDPOINT: "the runner's second collector address, withheld by RUNNER_ONLY",

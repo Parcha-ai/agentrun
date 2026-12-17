@@ -65,7 +65,7 @@ import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
-import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
+import { paneFoldersOn, paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 
@@ -1530,6 +1530,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...runToolsGiven,
     ...(pane ? { pane } : {}),
     ...(pane && typeof body.pane_name === "string" ? { paneName: body.pane_name } : {}),
+    // Where each pane name has a folder of its own (pane-names.ts), said in the launch: its runner mounts what this chose.
+    ...(pane && paneFoldersOn(deps.planeEnv()) ? { paneFolders: true as const } : {}),
   };
   return { launch, revision };
 }

@@ -154,6 +154,7 @@ const TABLE = {
   getAgent: { method: "GET", path: "/v2/agents/{agent}", row: "agent" },
   listRevisions: { method: "GET", path: "/v2/agents/{agent}/revisions", row: "agent" },
   listAgentPanes: { method: "GET", path: "/v2/agents/{agent}/panes", row: "agent" },
+  deleteAgentPane: { method: "DELETE", path: "/v2/agents/{agent}/panes/feat-x", row: "agent" },
   listRuns: { method: "GET", path: "/v2/agents/{agent}/runs", row: "agent" },
   createInlineRun: { made: true },
   createRun: { method: "POST", path: "/v2/agents/{agent}/runs", row: "agent", body: { input: { content: "Hello." } } },

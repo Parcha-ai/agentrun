@@ -1416,6 +1416,17 @@ export interface Runs {
   /** EXPERIMENTAL: each of agent `agentId`'s panes that has not ended (create's `pane`), newest first, a pane asked to stop
    *  or cancel among them (`stopping`). Read under no lock, as livePane is. */
   livePanes(agentId: string): Promise<LivePane[]>;
+  /** EXPERIMENTAL: the name of the pane run `runId` is (create's `pane`), or undefined when it is none, or one an earlier
+   *  build made (its agent's pane `main`). A pane's runner reads it to mount its name's folder (paths.ts paneFolderKey). */
+  paneNameOf(runId: string): Promise<string | undefined>;
+  /** EXPERIMENTAL: each of agent `agentId`'s panes the store keeps by name, ended or not (a name's row stays after its pane
+   *  ends, until a start of the name takes its place or forgetPane drops it): its name, run and state, whether it is
+   *  stopping, and when its run ended (null while it has not). Read under no lock. */
+  keptPanes(agentId: string): Promise<KeptPane[]>;
+  /** EXPERIMENTAL: agent `agentId`'s pane `name` forgotten, under the agent's pane lock: its row dropped when its run has
+   *  ended (`forgotten`), kept when it has not (`live`: a stopping one too), `none` when there is no row. A start of the name
+   *  after it makes a new pane. */
+  forgetPane(agentId: string, name: string): Promise<"forgotten" | "live" | "none">;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
@@ -2954,6 +2965,9 @@ export const PANE_MAIN = "main";
 /** One of an agent's panes that has not ended (Runs.livePanes): its name, its run, the run's state, and whether a stop or
  *  a cancel was asked of it. */
 export type LivePane = { readonly name: string; readonly runId: string; readonly state: string; readonly stopping: boolean };
+/** One of an agent's panes the store keeps by name (Runs.keptPanes), as LivePane, ended or not: `endedAt` is when its run
+ *  ended, null while it has not. */
+export type KeptPane = LivePane & { readonly endedAt: number | null };
 
 export class RunPurged extends Error {
   constructor(readonly runId: string, readonly made: string) {

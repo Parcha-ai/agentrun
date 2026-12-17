@@ -13,14 +13,16 @@
 // value refused, and so is a path that holds one. A run's own process's Workspace crosses to its runner's, which cuts.
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
 // A pane's claim (runner/pane-loop.ts, EXPERIMENTAL) opens its agent's workspace instead (`folder: "agent"`:
-// agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it.
+// agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it. A named pane where
+// each name has a folder of its own (`pane`, pane-names.ts paneFoldersOn) opens wt/<agent>/<name> (paths.ts paneFolderKey).
+import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace } from "./local.js";
-import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
+import { DISK_DIR, paneFolderKey, runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
 
@@ -53,6 +55,8 @@ export type RunWorkspaceOptions = {
   /** Which folder the Workspace is over: the run's own (`run`, the default), or its agent's workspace (`agent`), which
    *  a pane mounts. */
   readonly folder?: "run" | "agent";
+  /** EXPERIMENTAL. With `agent`: the pane whose folder it is (paths.ts paneFolderKey); absent or main, the agent's workspace. */
+  readonly pane?: string;
   /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the whole
    *  disk read-only at /ws beside it. Mode 2 and `agent` alone. */
   readonly view?: boolean;
@@ -116,7 +120,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
     // none yet, and its Workspace, its tools and its first turn all open over it. Recursive and private, left as it is when
     // it is already there (a resumed claim).
-    const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
+    const folder = options.folder === "agent" ? join(options.data, DISK_DIR, paneFolderKey(agentId, options.pane)) : runFolder(options.data, agentId, runId);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     return { workspace: localWorkspace(folder), end: async () => {} };
   }
@@ -132,7 +136,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     try { log(message); } catch { /* the caller's log */ }
   };
   if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
-  const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
+  const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? paneFolderKey(agentId, options.pane) : runKey(agentId, runId), {
     ...(options.view ? { view: true } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
