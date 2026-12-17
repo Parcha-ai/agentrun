@@ -5676,7 +5676,7 @@
     },
     "/wrapped": {
       "get": {
-        "x-agentrun-serve": "wrapped/1",
+        "x-agentrun-serve": "wrapped/2",
         "operationId": "getWrapped",
         "tags": [
           "runs"
@@ -5724,7 +5724,8 @@
                     "imported",
                     "unread_files",
                     "cache",
-                    "secrets"
+                    "secrets",
+                    "summary"
                   ],
                   "properties": {
                     "year": {
@@ -6140,6 +6141,640 @@
                         }
                       ],
                       "description": "The keys and tokens the import cut from the runs imported here in the year, as counts only (no key, shape or place); null when none was counted."
+                    },
+                    "summary": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "schema",
+                        "surface",
+                        "year",
+                        "timezone",
+                        "cutoff",
+                        "observed_window",
+                        "coverage",
+                        "metrics",
+                        "work_style",
+                        "cards"
+                      ],
+                      "properties": {
+                        "schema": {
+                          "const": "wrapped-summary/1"
+                        },
+                        "surface": {
+                          "enum": [
+                            "local",
+                            "hosted"
+                          ]
+                        },
+                        "year": {
+                          "type": "integer",
+                          "minimum": 1000,
+                          "maximum": 9999
+                        },
+                        "timezone": {
+                          "type": "string"
+                        },
+                        "cutoff": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "observed_window": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "first_day",
+                                "last_day"
+                              ],
+                              "properties": {
+                                "first_day": {
+                                  "type": "string",
+                                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                },
+                                "last_day": {
+                                  "type": "string",
+                                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                }
+                              }
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "coverage": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "sources"
+                          ],
+                          "properties": {
+                            "sources": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "source",
+                                  "harness",
+                                  "status",
+                                  "qualifying_sessions",
+                                  "requests",
+                                  "unread_files",
+                                  "observed_window"
+                                ],
+                                "properties": {
+                                  "source": {
+                                    "type": "string"
+                                  },
+                                  "harness": {
+                                    "type": "string"
+                                  },
+                                  "status": {
+                                    "enum": [
+                                      "read",
+                                      "partial",
+                                      "timed_out",
+                                      "unavailable",
+                                      "not_found"
+                                    ]
+                                  },
+                                  "qualifying_sessions": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "requests": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "unread_files": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "observed_window": {
+                                    "oneOf": [
+                                      {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": [
+                                          "first_day",
+                                          "last_day"
+                                        ],
+                                        "properties": {
+                                          "first_day": {
+                                            "type": "string",
+                                            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                          },
+                                          "last_day": {
+                                            "type": "string",
+                                            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                          }
+                                        }
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "metrics": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "active_days",
+                            "qualifying_sessions",
+                            "requests",
+                            "tokens",
+                            "months",
+                            "peak_month",
+                            "harness_mix"
+                          ],
+                          "properties": {
+                            "active_days": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "value",
+                                "unit",
+                                "denominator"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "unit": {
+                                  "const": "days"
+                                },
+                                "denominator": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "qualifying_sessions": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "value",
+                                "unit",
+                                "denominator"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "unit": {
+                                  "type": "string"
+                                },
+                                "denominator": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "requests": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "value",
+                                "unit",
+                                "denominator"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "unit": {
+                                  "const": "requests"
+                                },
+                                "denominator": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "tokens": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "value",
+                                "unit",
+                                "denominator"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "unit": {
+                                  "const": "tokens"
+                                },
+                                "denominator": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "months": {
+                              "type": "array",
+                              "minItems": 12,
+                              "maxItems": 12,
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "month",
+                                  "qualifying_sessions",
+                                  "requests",
+                                  "active_days"
+                                ],
+                                "properties": {
+                                  "month": {
+                                    "type": "string",
+                                    "pattern": "^\\d{4}-\\d{2}$"
+                                  },
+                                  "qualifying_sessions": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "value",
+                                      "unit",
+                                      "denominator"
+                                    ],
+                                    "properties": {
+                                      "value": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      },
+                                      "unit": {
+                                        "type": "string"
+                                      },
+                                      "denominator": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      }
+                                    }
+                                  },
+                                  "requests": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "value",
+                                      "unit",
+                                      "denominator"
+                                    ],
+                                    "properties": {
+                                      "value": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      },
+                                      "unit": {
+                                        "const": "requests"
+                                      },
+                                      "denominator": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      }
+                                    }
+                                  },
+                                  "active_days": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "value",
+                                      "unit",
+                                      "denominator"
+                                    ],
+                                    "properties": {
+                                      "value": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      },
+                                      "unit": {
+                                        "const": "days"
+                                      },
+                                      "denominator": {
+                                        "type": [
+                                          "number",
+                                          "null"
+                                        ],
+                                        "minimum": 0
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "peak_month": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "month",
+                                "value",
+                                "unit",
+                                "denominator"
+                              ],
+                              "properties": {
+                                "month": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "pattern": "^\\d{4}-\\d{2}$"
+                                },
+                                "value": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "unit": {
+                                  "const": "requests"
+                                },
+                                "denominator": {
+                                  "type": [
+                                    "number",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "harness_mix": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "harness",
+                                  "value",
+                                  "unit",
+                                  "denominator"
+                                ],
+                                "properties": {
+                                  "harness": {
+                                    "type": "string"
+                                  },
+                                  "value": {
+                                    "type": [
+                                      "number",
+                                      "null"
+                                    ],
+                                    "minimum": 0
+                                  },
+                                  "unit": {
+                                    "type": "string"
+                                  },
+                                  "denominator": {
+                                    "type": [
+                                      "number",
+                                      "null"
+                                    ],
+                                    "minimum": 0
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "work_style": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "id",
+                            "rule_version",
+                            "reason",
+                            "basis",
+                            "window"
+                          ],
+                          "properties": {
+                            "id": {
+                              "enum": [
+                                "switch_hitter",
+                                "sprinter",
+                                "regular",
+                                "all_rounder",
+                                null
+                              ]
+                            },
+                            "rule_version": {
+                              "const": "work-style/1"
+                            },
+                            "reason": {
+                              "enum": [
+                                "eligible",
+                                "not_enough_activity"
+                              ]
+                            },
+                            "basis": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "qualifying_sessions",
+                                "active_days",
+                                "qualifying_harnesses",
+                                "busiest_fifth_days",
+                                "busiest_fifth_requests",
+                                "busiest_fifth_share",
+                                "calendar_weeks",
+                                "active_weeks",
+                                "active_week_share"
+                              ],
+                              "properties": {
+                                "qualifying_sessions": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "active_days": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "qualifying_harnesses": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "busiest_fifth_days": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "busiest_fifth_requests": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "busiest_fifth_share": {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                },
+                                "calendar_weeks": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "active_weeks": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "active_week_share": {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                }
+                              }
+                            },
+                            "window": {
+                              "oneOf": [
+                                {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "first_day",
+                                    "last_day"
+                                  ],
+                                  "properties": {
+                                    "first_day": {
+                                      "type": "string",
+                                      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                    },
+                                    "last_day": {
+                                      "type": "string",
+                                      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "cards": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "year",
+                            "toolkit",
+                            "work_style",
+                            "share"
+                          ],
+                          "properties": {
+                            "year": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "eligible",
+                                "reason"
+                              ],
+                              "properties": {
+                                "eligible": {
+                                  "type": "boolean"
+                                },
+                                "reason": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "toolkit": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "eligible",
+                                "reason"
+                              ],
+                              "properties": {
+                                "eligible": {
+                                  "type": "boolean"
+                                },
+                                "reason": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "work_style": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "eligible",
+                                "reason"
+                              ],
+                              "properties": {
+                                "eligible": {
+                                  "type": "boolean"
+                                },
+                                "reason": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "share": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "eligible",
+                                "reason"
+                              ],
+                              "properties": {
+                                "eligible": {
+                                  "type": "boolean"
+                                },
+                                "reason": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "description": "A surface-neutral private summary derived only from counts. Coverage describes observed sources, not the whole year."
                     }
                   },
                   "description": "A year of the work under this machine's home, bucketed by each request's time in the server's local zone."

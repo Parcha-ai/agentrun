@@ -749,6 +749,30 @@ __all__ = [
     "GetWrappedResponseModelsItem",
     "GetWrappedResponseSecrets",
     "GetWrappedResponseSourcesItem",
+    "GetWrappedResponseSummary",
+    "GetWrappedResponseSummaryCards",
+    "GetWrappedResponseSummaryCardsShare",
+    "GetWrappedResponseSummaryCardsToolkit",
+    "GetWrappedResponseSummaryCardsWorkStyle",
+    "GetWrappedResponseSummaryCardsYear",
+    "GetWrappedResponseSummaryCoverage",
+    "GetWrappedResponseSummaryCoverageSourcesItem",
+    "GetWrappedResponseSummaryCoverageSourcesItemObservedWindow",
+    "GetWrappedResponseSummaryMetrics",
+    "GetWrappedResponseSummaryMetricsActiveDays",
+    "GetWrappedResponseSummaryMetricsHarnessMixItem",
+    "GetWrappedResponseSummaryMetricsMonthsItem",
+    "GetWrappedResponseSummaryMetricsMonthsItemActiveDays",
+    "GetWrappedResponseSummaryMetricsMonthsItemQualifyingSessions",
+    "GetWrappedResponseSummaryMetricsMonthsItemRequests",
+    "GetWrappedResponseSummaryMetricsPeakMonth",
+    "GetWrappedResponseSummaryMetricsQualifyingSessions",
+    "GetWrappedResponseSummaryMetricsRequests",
+    "GetWrappedResponseSummaryMetricsTokens",
+    "GetWrappedResponseSummaryObservedWindow",
+    "GetWrappedResponseSummaryWorkStyle",
+    "GetWrappedResponseSummaryWorkStyleBasis",
+    "GetWrappedResponseSummaryWorkStyleWindow",
     "GetWrappedResponseTokens",
     "GradeRunBody",
     "GradeRunResponse",
@@ -15015,6 +15039,7 @@ class GetWrappedResponse(TypedDict):
     unread_files: int
     cache: GetWrappedResponseCache | None
     secrets: GetWrappedResponseSecrets | None
+    summary: GetWrappedResponseSummary
 
 
 class GetWrappedResponseTokens(TypedDict):
@@ -15089,6 +15114,168 @@ class GetWrappedResponseSecrets(TypedDict):
     runs: int
     runs_holding: int
     removed: int
+
+
+class GetWrappedResponseSummary(TypedDict):
+    schema: Literal["wrapped-summary/1"]
+    surface: Literal["local", "hosted"]
+    year: int
+    timezone: str
+    cutoff: str
+    observed_window: GetWrappedResponseSummaryObservedWindow | None
+    coverage: GetWrappedResponseSummaryCoverage
+    metrics: GetWrappedResponseSummaryMetrics
+    work_style: GetWrappedResponseSummaryWorkStyle
+    cards: GetWrappedResponseSummaryCards
+
+
+class GetWrappedResponseSummaryObservedWindow(TypedDict):
+    first_day: str
+    last_day: str
+
+
+class GetWrappedResponseSummaryCoverage(TypedDict):
+    sources: list[GetWrappedResponseSummaryCoverageSourcesItem]
+
+
+class GetWrappedResponseSummaryCoverageSourcesItem(TypedDict):
+    source: str
+    harness: str
+    status: Literal["read", "partial", "timed_out", "unavailable", "not_found"]
+    qualifying_sessions: int
+    requests: int
+    unread_files: int
+    observed_window: GetWrappedResponseSummaryCoverageSourcesItemObservedWindow | None
+
+
+class GetWrappedResponseSummaryCoverageSourcesItemObservedWindow(TypedDict):
+    first_day: str
+    last_day: str
+
+
+class GetWrappedResponseSummaryMetrics(TypedDict):
+    active_days: GetWrappedResponseSummaryMetricsActiveDays
+    qualifying_sessions: GetWrappedResponseSummaryMetricsQualifyingSessions
+    requests: GetWrappedResponseSummaryMetricsRequests
+    tokens: GetWrappedResponseSummaryMetricsTokens
+    months: list[GetWrappedResponseSummaryMetricsMonthsItem]
+    peak_month: GetWrappedResponseSummaryMetricsPeakMonth
+    harness_mix: list[GetWrappedResponseSummaryMetricsHarnessMixItem]
+
+
+class GetWrappedResponseSummaryMetricsActiveDays(TypedDict):
+    value: float | None
+    unit: Literal["days"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsQualifyingSessions(TypedDict):
+    value: float | None
+    unit: str
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsRequests(TypedDict):
+    value: float | None
+    unit: Literal["requests"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsTokens(TypedDict):
+    value: float | None
+    unit: Literal["tokens"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsMonthsItem(TypedDict):
+    month: str
+    qualifying_sessions: GetWrappedResponseSummaryMetricsMonthsItemQualifyingSessions
+    requests: GetWrappedResponseSummaryMetricsMonthsItemRequests
+    active_days: GetWrappedResponseSummaryMetricsMonthsItemActiveDays
+
+
+class GetWrappedResponseSummaryMetricsMonthsItemQualifyingSessions(TypedDict):
+    value: float | None
+    unit: str
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsMonthsItemRequests(TypedDict):
+    value: float | None
+    unit: Literal["requests"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsMonthsItemActiveDays(TypedDict):
+    value: float | None
+    unit: Literal["days"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsPeakMonth(TypedDict):
+    month: str | None
+    value: float | None
+    unit: Literal["requests"]
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryMetricsHarnessMixItem(TypedDict):
+    harness: str
+    value: float | None
+    unit: str
+    denominator: float | None
+
+
+class GetWrappedResponseSummaryWorkStyle(TypedDict):
+    id: Literal["switch_hitter", "sprinter", "regular", "all_rounder"] | None
+    rule_version: Literal["work-style/1"]
+    reason: Literal["eligible", "not_enough_activity"]
+    basis: GetWrappedResponseSummaryWorkStyleBasis
+    window: GetWrappedResponseSummaryWorkStyleWindow | None
+
+
+class GetWrappedResponseSummaryWorkStyleBasis(TypedDict):
+    qualifying_sessions: int
+    active_days: int
+    qualifying_harnesses: int
+    busiest_fifth_days: int
+    busiest_fifth_requests: int
+    busiest_fifth_share: float
+    calendar_weeks: int
+    active_weeks: int
+    active_week_share: float
+
+
+class GetWrappedResponseSummaryWorkStyleWindow(TypedDict):
+    first_day: str
+    last_day: str
+
+
+class GetWrappedResponseSummaryCards(TypedDict):
+    year: GetWrappedResponseSummaryCardsYear
+    toolkit: GetWrappedResponseSummaryCardsToolkit
+    work_style: GetWrappedResponseSummaryCardsWorkStyle
+    share: GetWrappedResponseSummaryCardsShare
+
+
+class GetWrappedResponseSummaryCardsYear(TypedDict):
+    eligible: bool
+    reason: str
+
+
+class GetWrappedResponseSummaryCardsToolkit(TypedDict):
+    eligible: bool
+    reason: str
+
+
+class GetWrappedResponseSummaryCardsWorkStyle(TypedDict):
+    eligible: bool
+    reason: str
+
+
+class GetWrappedResponseSummaryCardsShare(TypedDict):
+    eligible: bool
+    reason: str
 
 
 # Each operation as the runtime sends it, by operationId.

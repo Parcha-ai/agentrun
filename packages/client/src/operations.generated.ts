@@ -9508,6 +9508,121 @@ export type GetWrappedResponse = {
     runs_holding: number;
     removed: number;
   } | null;
+  summary: {
+    schema: "wrapped-summary/1";
+    surface: "local" | "hosted";
+    year: number;
+    timezone: string;
+    cutoff: string;
+    observed_window: {
+      first_day: string;
+      last_day: string;
+    } | null;
+    coverage: {
+      sources: Array<{
+        source: string;
+        harness: string;
+        status: "read" | "partial" | "timed_out" | "unavailable" | "not_found";
+        qualifying_sessions: number;
+        requests: number;
+        unread_files: number;
+        observed_window: {
+          first_day: string;
+          last_day: string;
+        } | null;
+      }>;
+    };
+    metrics: {
+      active_days: {
+        value: number | null;
+        unit: "days";
+        denominator: number | null;
+      };
+      qualifying_sessions: {
+        value: number | null;
+        unit: string;
+        denominator: number | null;
+      };
+      requests: {
+        value: number | null;
+        unit: "requests";
+        denominator: number | null;
+      };
+      tokens: {
+        value: number | null;
+        unit: "tokens";
+        denominator: number | null;
+      };
+      months: Array<{
+        month: string;
+        qualifying_sessions: {
+          value: number | null;
+          unit: string;
+          denominator: number | null;
+        };
+        requests: {
+          value: number | null;
+          unit: "requests";
+          denominator: number | null;
+        };
+        active_days: {
+          value: number | null;
+          unit: "days";
+          denominator: number | null;
+        };
+      }>;
+      peak_month: {
+        month: string | null;
+        value: number | null;
+        unit: "requests";
+        denominator: number | null;
+      };
+      harness_mix: Array<{
+        harness: string;
+        value: number | null;
+        unit: string;
+        denominator: number | null;
+      }>;
+    };
+    work_style: {
+      id: "switch_hitter" | "sprinter" | "regular" | "all_rounder" | null;
+      rule_version: "work-style/1";
+      reason: "eligible" | "not_enough_activity";
+      basis: {
+        qualifying_sessions: number;
+        active_days: number;
+        qualifying_harnesses: number;
+        busiest_fifth_days: number;
+        busiest_fifth_requests: number;
+        busiest_fifth_share: number;
+        calendar_weeks: number;
+        active_weeks: number;
+        active_week_share: number;
+      };
+      window: {
+        first_day: string;
+        last_day: string;
+      } | null;
+    };
+    cards: {
+      year: {
+        eligible: boolean;
+        reason: string;
+      };
+      toolkit: {
+        eligible: boolean;
+        reason: string;
+      };
+      work_style: {
+        eligible: boolean;
+        reason: string;
+      };
+      share: {
+        eligible: boolean;
+        reason: string;
+      };
+    };
+  };
 };
 
 /** Each operation as the runtime sends it, by operationId. */

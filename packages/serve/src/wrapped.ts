@@ -2,6 +2,7 @@
 // package reads), as numbers. The import package's wrappedHome does the reading; this is its answer in the API's words,
 // with the runs imported here beside it. Numbers and names only: no prompt, title, path or project is in it.
 import { CACHE_CAUSES, HARNESS_OF, type Wrapped } from "@parcha/agentrun-import";
+import { deriveWrappedSummary, type WrappedSummary } from "@parcha/agentrun-wrapped";
 import type { StoreAnalytics } from "./store-reads/analytics.js";
 
 const total = ({ input, output, cacheRead, cacheWrite }: Wrapped["tokens"]) => input + output + cacheRead + cacheWrite;
@@ -31,7 +32,35 @@ export function secretsView(secrets: StoreAnalytics["secrets"] | undefined) {
 
 /** `wrapped` (the import package's) as GET /v2/wrapped serves it, the runs imported from each source (`imported`), their
  *  cache (`cache`, cacheView) and the keys their import cut (`secrets`, secretsView). */
-export function wrappedView(wrapped: Wrapped, imported: readonly { source: string; runs: number }[], unreadFiles = 0, cache?: StoreAnalytics["cache"], secrets?: StoreAnalytics["secrets"]) {
+export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary {
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const cutoff = wrapped.year === now.getFullYear() ? now.toISOString() : new Date(wrapped.year + 1, 0, 1).toISOString();
+  return deriveWrappedSummary({
+    surface: "local",
+    year: wrapped.year,
+    timezone,
+    cutoff,
+    session_unit: "sessions",
+    qualifying_sessions: wrapped.sessions,
+    requests: wrapped.requests,
+    tokens: wrapped.tokensUnknownRequests > 0 ? null : total(wrapped.tokens),
+    days: wrapped.days.map(({ day, requests }) => ({ day, requests })),
+    months: wrapped.months.map(({ month, sessions, requests, activeDays }) => ({ month, qualifying_sessions: sessions, requests, active_days: activeDays })),
+    harnesses: wrapped.harnesses.map(({ harness, sessions }) => ({ harness, qualifying_sessions: sessions })),
+    sources: wrapped.coverage.map(({ source, harness, status, sessions, requests, unreadFiles, firstDay, lastDay }) => ({
+      source,
+      harness,
+      status,
+      qualifying_sessions: sessions,
+      requests,
+      unread_files: unreadFiles,
+      first_day: firstDay,
+      last_day: lastDay,
+    })),
+  });
+}
+
+export function wrappedView(wrapped: Wrapped, imported: readonly { source: string; runs: number }[], unreadFiles = 0, cache?: StoreAnalytics["cache"], secrets?: StoreAnalytics["secrets"], now?: Date) {
   const { input, output, cacheRead, cacheWrite } = wrapped.tokens;
   return {
     year: wrapped.year,
@@ -56,6 +85,7 @@ export function wrappedView(wrapped: Wrapped, imported: readonly { source: strin
     unread_files: unreadFiles,
     cache: cacheView(cache),
     secrets: secretsView(secrets),
+    summary: summaryView(wrapped, now),
   };
 }
 

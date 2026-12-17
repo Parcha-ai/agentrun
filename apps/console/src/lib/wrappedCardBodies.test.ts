@@ -7,6 +7,7 @@ import type { Wrapped } from "./v2";
 // Each Wrapped card as the words and bars it draws: a year in, the exact CardBody out. A card is drawn only when every
 // wait it has is met and the year has sessions; no number on a card is one the year does not give.
 const YEAR: Wrapped = {
+  summary: {} as Wrapped["summary"],
   year: 2025, sessions: 12, turns: 40, requests: 300, tokens: { input: 1_000_000, output: 200_000, cache_read: 5_000_000, cache_write: 100_000 },
   cost_usd: 42.5, unpriced_requests: 3, tokens_unknown_requests: 0, time_unknown_requests: 0, unread_files: 0,
   days: [{ day: "2025-03-02", requests: 100, tokens: 4_000_000 }, { day: "2025-03-03", requests: 200, tokens: 2_300_000 }],

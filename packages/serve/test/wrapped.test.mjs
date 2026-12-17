@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { request } from "node:http";
 import { once } from "node:events";
 import { keptReads, loggedReads, within, wrappedView } from "../dist/wrapped.js";
+import { serverReadRoutes } from "../dist/routes/server-reads.js";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
@@ -59,6 +60,12 @@ test("GET /wrapped reads the year under the home: tokens, days, hours, models, h
   assert.deepEqual(body.sources, [{ source: "claude-code", sessions: 0, requests: 2 }]);
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["claude-agent", ["claude-code"]]], "each harness row names the sources behind it, for the console's links to their runs");
   assert.deepEqual(body.imported.map((g) => [g.source, g.runs]).sort(), [["claude-code", 2], ["codex", 1]]);
+  assert.deepEqual([body.summary.schema, body.summary.surface, body.summary.year, body.summary.timezone], ["wrapped-summary/1", "local", 2026, "UTC"]);
+  assert.deepEqual(body.summary.observed_window, { first_day: "2026-03-02", last_day: "2026-03-02" });
+  assert.equal(body.summary.metrics.tokens.value, 440);
+  assert.equal(body.summary.metrics.months.find((month) => month.month === "2026-03").requests.value, 2);
+  assert.ok(body.summary.metrics.harness_mix.some(({ harness }) => harness === "unknown"), "the mix always carries the unknown bucket");
+  assert.equal(body.summary.coverage.sources.find(({ source }) => source === "claude-code").status, "read");
   const was = (await api("GET", "/wrapped?year=2025")).body;
   assert.deepEqual([was.sessions, was.turns, was.requests], [1, 1, 1]);
   const text = JSON.stringify(body) + JSON.stringify(was);
@@ -77,6 +84,7 @@ test("GET /wrapped says a Cursor-only year's tokens are unknown, not zero: token
   assert.equal(body.tokens_unknown_requests, body.requests, "every request's tokens unknown");
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.requests, h.tokens_unknown_requests]), [["cursor", body.requests, body.requests]]);
   assert.deepEqual(body.models.map((m) => [m.requests, m.tokens_unknown_requests]), [[body.requests, body.requests]]);
+  assert.equal(body.summary.metrics.tokens.value, null, "unknown tokens are null in wrapped-summary/1");
 });
 
 test("GET /wrapped says a Cursor-only year's time is unknown, not zero: time_unknown_requests on the year", { timeout: 120_000 }, async (t) => {
@@ -178,6 +186,22 @@ test("a Host that is not a loopback name is 403 here even where the server's own
   assert.equal((await api("GET", "/wrapped")).status, 200);
 });
 
+test("the owner and loopback checks run before any history read", async () => {
+  let reads = 0;
+  const routes = (ownershipIssues) => serverReadRoutes({
+    store: {},
+    ownershipIssues,
+    readWrapped: async () => { reads += 1; return { wrapped: {}, unread: 0 }; },
+    wrappedWaitMs: () => 0,
+    runningViews: () => async () => undefined,
+    byHost: () => true,
+    bodyOf: async () => ({}),
+  });
+  await assert.rejects(routes(() => ["is not an owner's server"]).getWrapped({ headers: { host: "127.0.0.1" } }, {}, new URL("http://127.0.0.1/wrapped")), (error) => error?.code === "forbidden");
+  await assert.rejects(routes(() => []).getWrapped({ headers: { host: "tunnel.example.test" } }, {}, new URL("http://tunnel.example.test/wrapped")), (error) => error?.code === "forbidden");
+  assert.equal(reads, 0);
+});
+
 test("the API-only profile refuses it in its own words: 403, not an unknown address", { timeout: 120_000 }, async (t) => {
   const home = await homeWith(t);
   const { api } = await serve(t, { apiOnly: true, runner: false, sessionsHome: { home } });
@@ -230,20 +254,20 @@ test("the import worker's Wrapped read names its threads and read-ahead: the cor
   t.after(() => rm(dir, { recursive: true, force: true }));
   // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
   const stub = join(dir, "stub.mjs");
-  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead }) => ({ threads, readAhead });\nexport const withRetired = (catalog) => catalog;\n");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead, sourceTimeoutMs }) => ({ threads, readAhead, sourceTimeoutMs });\nexport const withRetired = (catalog) => catalog;\n");
   const hooks = join(dir, "hooks.mjs");
   await writeFile(hooks, `import { registerHooks } from "node:module";
 registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });
 `);
   const worker = new Worker(new URL("../dist/import-worker.js", import.meta.url), { workerData: { task: "wrapped", data: dir, home: dir, year: 2026 }, execArgv: ["--import", pathToFileURL(hooks).href] });
   const [answer] = await once(worker, "message");
-  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20 }, unread: 0 });
+  assert.deepEqual(answer, { wrapped: { threads: Math.max(1, Math.min(availableParallelism() - 1, 8)), readAhead: 512 * 2 ** 20, sourceTimeoutMs: 10_000 }, unread: 0 });
 });
 
 test("a harness row lists the source behind it, a source of a reader outside the table standing for itself", () => {
   const row = (harness) => ({ harness, sessions: 1, requests: 1, tokens: 1 });
   const src = (source) => ({ source, sessions: 1, requests: 1 });
-  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, days: [], hours: [], weekdays: [], activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")] }, []);
+  const body = wrappedView({ year: 2026, sessions: 3, turns: 0, requests: 3, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: [], weekdays: [], activeMs: 0, harnesses: [row("pi"), row("claude-agent"), row("own-harness")], models: [], sources: [src("pi"), src("claude-code"), src("own-harness")], coverage: [] }, [], 0, undefined, undefined, new Date("2026-06-01T00:00:00.000Z"));
   assert.deepEqual(body.harnesses.map((h) => [h.harness, h.sources]), [["pi", ["pi"]], ["claude-agent", ["claude-code"]], ["own-harness", ["own-harness"]]]);
 });
 

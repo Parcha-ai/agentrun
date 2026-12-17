@@ -5,8 +5,9 @@ import { test } from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { catalogOf } from "../dist/index.js";
-import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, piFile, piMeta, piUser, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
+import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, codexAnswer, codexContext, codexFile, codexTokens, codexUser, openaiUsage, piFile, piMeta, piUser, tempHome, wrappedHome, writeJsonl } from "./fixtures.mjs";
 import { buildChat } from "./fixtures/cursor/fixture.mjs";
+import { writeMixedHarnessWrappedHome } from "./fixtures/wrapped-home.mjs";
 
 const WORDS = "Fixture prompt, never reported.";
 const answer = (n, i, usage = anthropicUsage(100, 10, 50, 5), model = "claude-fixture-1") => claudeAnswer({ uuid: `a${n}`, msg: `m${n}`, req: `r${n}`, usage, i, model });
@@ -23,6 +24,35 @@ test("a session across New Year splits by request: tokens, requests and days to 
   assert.equal(now.turns, 0, "the session's prompts count with the session, in 2025");
   assert.equal(was.turns, 1);
   assert.equal((await wrappedHome(home, 2024, nothing)).requests, 0);
+  assert.deepEqual(now.months.find(({ month }) => month === "2026-01"), { month: "2026-01", sessions: 0, requests: 2, activeDays: 1 });
+});
+
+test("a session copied under a renamed workspace counts once through the import lineage", async (t) => {
+  const home = await tempHome(t);
+  const records = [claudeUser({ uuid: "u1", text: WORDS, i: 0 }), answer(1, 10)];
+  await writeJsonl(claudeFile(home), records);
+  await writeJsonl(claudeFile(home, "00000000-0000-4000-8000-000000000001", "-work-renamed"), records);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [1, 1]);
+});
+
+test("a forked Codex transcript counts copied history once through the import lineage", async (t) => {
+  const home = await tempHome(t);
+  const parent = "019b76da-a800-7000-8000-00000000000a";
+  const fork = "019b76da-a800-7000-8000-00000000000b";
+  const meta = (id, i, extra = {}) => ({ type: "session_meta", timestamp: at(i), payload: { id, cwd: "/work/fixture", model_provider: "openai", ...extra } });
+  const parentUse = openaiUsage(100, 40, 10);
+  const ownUse = openaiUsage(7, 0, 3);
+  const parentTurn = [codexContext(1), codexUser("Parent question.", 2), codexAnswer("Parent answer.", 3), codexTokens(parentUse, parentUse, 4)];
+  await writeJsonl(codexFile(home, `rollout-2026-01-01T00-00-00-${parent}.jsonl`), [meta(parent, 0), ...parentTurn]);
+  await writeJsonl(codexFile(home, `rollout-2026-01-01T00-00-01-${fork}.jsonl`), [
+    meta(fork, 20, { forked_from_id: parent }),
+    ...parentTurn.map((line) => ({ ...line, timestamp: at(20) })),
+    codexContext(30), codexUser("Fork question.", 31), codexAnswer("Fork answer.", 32),
+    codexTokens(ownUse, openaiUsage(107, 40, 13), 33),
+  ]);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [2, 2], "the parent's request and the fork's own request");
 });
 
 test("hours and weekdays follow the machine's local zone", async (t) => {
@@ -175,6 +205,38 @@ test("harnesses are the ones of the readers it is given, not only the built-in o
   };
   const wrapped = await wrappedHome(home, 2026, { sources: ["own"], readers: { own }, catalog: false });
   assert.deepEqual(wrapped.harnesses, [{ harness: "own-harness", sessions: 1, requests: 1, tokens: 10, tokensUnknownRequests: 0 }]);
+});
+
+test("one timed-out or unavailable source does not block a finished source, and coverage names each result", async (t) => {
+  const home = await tempHome(t);
+  const file = join(home, "session.jsonl");
+  await writeFile(file, "fixture");
+  const session = (source) => ({
+    sessions: [{ locator: { file }, session: { source, id: `${source}-1`, file, state: "completed", child: false, turns: [], users: 1, activeMs: 0, copies: 0 }, requests: [{ role: "assistant", text: "", calls: [], at: Date.parse(at(10)), usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 } }] }],
+    cursor: 0, read: 1, resumed: false,
+  });
+  const readers = {
+    stalled: { source: "stalled", name: "Stalled", harness: "stalled", discover: async () => [{ file }], read: async () => new Promise(() => {}) },
+    unavailable: { source: "unavailable", name: "Unavailable", harness: "unavailable", discover: async () => { throw new Error("reader unavailable"); }, read: async () => session("unavailable") },
+    finished: { source: "finished", name: "Finished", harness: "finished", discover: async () => [{ file }], read: async () => session("finished") },
+  };
+  const wrapped = await wrappedHome(home, 2026, { sources: ["stalled", "unavailable", "finished"], readers, sourceTimeoutMs: 5, catalog: false });
+  assert.deepEqual([wrapped.sessions, wrapped.requests], [1, 1]);
+  assert.deepEqual(wrapped.coverage.map(({ source, status, sessions, requests }) => [source, status, sessions, requests]), [
+    ["stalled", "timed_out", 0, 0],
+    ["unavailable", "unavailable", 0, 0],
+    ["finished", "read", 1, 1],
+  ]);
+});
+
+test("the exported mixed-harness fixture produces stable Claude Code and pi counts", async (t) => {
+  const home = await tempHome(t);
+  await writeMixedHarnessWrappedHome(home);
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  assert.deepEqual(wrapped.harnesses.map(({ harness, sessions, requests }) => [harness, sessions, requests]).sort(), [
+    ["claude-agent", 1, 1],
+    ["pi", 1, 1],
+  ]);
 });
 
 test("the report holds no prompt, path or project, only numbers and names", async (t) => {

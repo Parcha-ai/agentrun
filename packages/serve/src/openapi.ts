@@ -310,8 +310,32 @@ const HARNESS_PROMISES = {
 };
 const closed = (properties: Json, description?: string) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties, ...(description ? { description } : {}) });
 const USD = { type: ["number", "null"], minimum: 0, description: "The sum of the known costs, rounded to 1e-6; null when no run's cost is known, never 0 for unknown." };
-/** wrapped/1: GET /wrapped's answer (wrapped.ts). */
+/** wrapped/2: GET /wrapped's answer (wrapped.ts), including wrapped-summary/1. */
 const WRAPPED_TOKENS = closed({ input: COUNT, output: COUNT, cache_read: COUNT, cache_write: COUNT });
+const WRAPPED_NULLABLE_COUNT = { type: ["number", "null"], minimum: 0 };
+const WRAPPED_METRIC = (unit?: string) => closed({ value: WRAPPED_NULLABLE_COUNT, unit: unit ? { const: unit } : { type: "string" }, denominator: WRAPPED_NULLABLE_COUNT });
+const WRAPPED_WINDOW = closed({ first_day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }, last_day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" } });
+const WRAPPED_SUMMARY: Json = closed({
+  schema: { const: "wrapped-summary/1" }, surface: { enum: ["local", "hosted"] },
+  year: { type: "integer", minimum: 1000, maximum: 9999 }, timezone: { type: "string" }, cutoff: { type: "string", format: "date-time" },
+  observed_window: { oneOf: [WRAPPED_WINDOW, { type: "null" }] },
+  coverage: closed({ sources: { type: "array", items: closed({
+    source: { type: "string" }, harness: { type: "string" }, status: { enum: ["read", "partial", "timed_out", "unavailable", "not_found"] },
+    qualifying_sessions: COUNT, requests: COUNT, unread_files: COUNT, observed_window: { oneOf: [WRAPPED_WINDOW, { type: "null" }] },
+  }) } }),
+  metrics: closed({
+    active_days: WRAPPED_METRIC("days"), qualifying_sessions: WRAPPED_METRIC(), requests: WRAPPED_METRIC("requests"), tokens: WRAPPED_METRIC("tokens"),
+    months: { type: "array", minItems: 12, maxItems: 12, items: closed({ month: { type: "string", pattern: "^\\d{4}-\\d{2}$" }, qualifying_sessions: WRAPPED_METRIC(), requests: WRAPPED_METRIC("requests"), active_days: WRAPPED_METRIC("days") }) },
+    peak_month: closed({ month: { type: ["string", "null"], pattern: "^\\d{4}-\\d{2}$" }, value: WRAPPED_NULLABLE_COUNT, unit: { const: "requests" }, denominator: WRAPPED_NULLABLE_COUNT }),
+    harness_mix: { type: "array", items: closed({ harness: { type: "string" }, value: WRAPPED_NULLABLE_COUNT, unit: { type: "string" }, denominator: WRAPPED_NULLABLE_COUNT }) },
+  }),
+  work_style: closed({
+    id: { enum: ["switch_hitter", "sprinter", "regular", "all_rounder", null] }, rule_version: { const: "work-style/1" }, reason: { enum: ["eligible", "not_enough_activity"] },
+    basis: closed({ qualifying_sessions: COUNT, active_days: COUNT, qualifying_harnesses: COUNT, busiest_fifth_days: COUNT, busiest_fifth_requests: COUNT, busiest_fifth_share: { type: "number", minimum: 0, maximum: 1 }, calendar_weeks: COUNT, active_weeks: COUNT, active_week_share: { type: "number", minimum: 0, maximum: 1 } }),
+    window: { oneOf: [WRAPPED_WINDOW, { type: "null" }] },
+  }),
+  cards: closed(Object.fromEntries(["year", "toolkit", "work_style", "share"].map((card) => [card, closed({ eligible: { type: "boolean" }, reason: { type: "string" } })]))),
+}, "A surface-neutral private summary derived only from counts. Coverage describes observed sources, not the whole year.");
 /** One figure per cache cause (the import package's CACHE_CAUSES), each always there. */
 const CACHE_BY_CAUSE = (value: Record<string, unknown>) => closed(Object.fromEntries(["model", "idle", "compaction", "edited", "sidechain", "unknown"].map((cause) => [cause, value])));
 const WRAPPED: Json = closed({
@@ -357,6 +381,7 @@ const WRAPPED: Json = closed({
     ],
     description: "The keys and tokens the import cut from the runs imported here in the year, as counts only (no key, shape or place); null when none was counted.",
   },
+  summary: WRAPPED_SUMMARY,
 }, "A year of the work under this machine's home, bucketed by each request's time in the server's local zone.");
 /** Runs counted together (AgentStoreReader.analytics's AnalyticsGroup). */
 const GROUP = {
@@ -3288,7 +3313,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "year", in: "query", required: false, description: "A four-digit year, in the server's local zone. Default the current year.", schema: { type: "integer", minimum: 1000, maximum: 9999 } },
       ],
       responses: { "200": json(WRAPPED, "The year, read now."), ...errors(400, 401, 403, 429, 500, 503) },
-      "x-agentrun-serve": "wrapped/1",
+      "x-agentrun-serve": "wrapped/2",
     },
   },
   "/runs/{run_id}/graph": {

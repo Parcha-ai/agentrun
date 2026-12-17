@@ -3,8 +3,8 @@
 // `sessions` for the year its first request falls in. Text-free as parseHome's totals are: counts, names and times only,
 // never a prompt, a title, a path or a project.
 import { type Catalog, builtinCatalog, priceRequests } from "./price.js";
-import { type ParseOptions, parseHome, type SessionRequest } from "./home.js";
-import { READERS } from "./readers/index.js";
+import { type ParseOptions, parseHome, type SessionRequest, type SourceOutcome } from "./home.js";
+import { READERS, SOURCES } from "./readers/index.js";
 import { ACTIVE_GAP_MS, type Usage } from "./types.js";
 import { addTokens, noTokens, type Tokens } from "./usage.js";
 
@@ -28,6 +28,8 @@ export type Wrapped = {
   timeUnknownRequests: number;
   /** Local days with a request, ascending: that day's requests and tokens (input, output and cache together). */
   days: { day: string; requests: number; tokens: number }[];
+  /** All twelve local months: qualifying sessions (by first request), requests, and active days. */
+  months: { month: string; sessions: number; requests: number; activeDays: number }[];
   /** Requests by local hour of the day (24) and by weekday (7, Sunday first). */
   hours: number[];
   weekdays: number[];
@@ -38,6 +40,8 @@ export type Wrapped = {
   /** `unpricedRequests` per model: of its requests, those its `cost` leaves out (all of them: no price was known). */
   models: { model: string; requests: number; tokens: Tokens; cost: number; unpricedRequests: number; tokensUnknownRequests: number }[];
   sources: { source: string; sessions: number; requests: number }[];
+  /** Every requested source, including those with no files or a bounded read that did not finish. */
+  coverage: { source: string; harness: string; status: SourceOutcome["status"]; sessions: number; requests: number; unreadFiles: number; firstDay: string | null; lastDay: string | null }[];
 };
 
 const all = (t: Tokens) => t.input + t.output + t.cacheRead + t.cacheWrite;
@@ -47,8 +51,10 @@ const by = <T>(map: Map<string, T>, key: string, make: () => T): T => map.get(ke
 /** `year` under `home`, from parseHome's reads: its options (`state` and `requests` aside). */
 export async function wrappedHome(home: string, year: number, options: Omit<ParseOptions, "state" | "requests"> & { price?: (model: string | undefined, usage: Usage) => Promise<number | undefined> | number | undefined } = {}): Promise<Wrapped> {
   const prices: Catalog | undefined = options.catalog === false ? undefined : (options.catalog ?? (await builtinCatalog()));
-  const out: Wrapped = { year, sessions: 0, turns: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0), activeMs: 0, harnesses: [], models: [], sources: [] };
+  const out: Wrapped = { year, sessions: 0, turns: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0, tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [], hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0), activeMs: 0, harnesses: [], models: [], sources: [], coverage: [] };
   const days = new Map<string, { requests: number; tokens: number }>();
+  const monthSessions = new Map<string, number>();
+  const sourceDays = new Map<string, Set<string>>();
   const harnesses = new Map<string, { sessions: number; requests: number; tokens: number; tokensUnknownRequests: number }>();
   const models = new Map<string, { requests: number; tokens: Tokens; cost: number; unpricedRequests: number; tokensUnknownRequests: number }>();
   const sources = new Map<string, { sessions: number; requests: number }>();
@@ -57,8 +63,10 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
   const usages = new Map<string, Usage[]>();
   const readerOf = (source: string) => ((options.readers ?? READERS) as Record<string, { harness: string; untimed?: true } | undefined>)[source];
   const harnessOf = (source: string) => readerOf(source)?.harness ?? source;
+  const outcomes = options.sourceOutcomes ?? new Map<string, SourceOutcome>();
   await parseHome(home, {
     ...options,
+    sourceOutcomes: outcomes,
     requests: (totals, requests, started) => {
       const mine = requests.filter((r) => Number.isFinite(r.at) && new Date(r.at).getFullYear() === year).sort((a, b) => a.at - b.at);
       const counted = started !== undefined && new Date(started).getFullYear() === year;
@@ -67,6 +75,7 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
         out.turns += totals.turns;
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).sessions += 1;
         by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 })).sessions += 1;
+        monthSessions.set(day(new Date(started!)).slice(0, 7), (monthSessions.get(day(new Date(started!)).slice(0, 7)) ?? 0) + 1);
       }
       const untimed = readerOf(totals.source)?.untimed === true;
       for (let i = 0; i < mine.length; i++) {
@@ -80,6 +89,7 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
         const d = by(days, day(when), () => ({ requests: 0, tokens: 0 }));
         d.requests += 1;
         d.tokens += held;
+        by(sourceDays, totals.source, () => new Set()).add(day(when));
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).requests += 1;
         const h = by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 }));
         h.requests += 1;
@@ -132,8 +142,29 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
   }
   out.cost = round(out.cost);
   out.days = [...days].sort(([a], [b]) => (a < b ? -1 : 1)).map(([d, v]) => ({ day: d, ...v }));
+  out.months = Array.from({ length: 12 }, (_, index) => {
+    const month = `${year}-${String(index + 1).padStart(2, "0")}`;
+    const active = out.days.filter(({ day }) => day.startsWith(`${month}-`));
+    return { month, sessions: monthSessions.get(month) ?? 0, requests: active.reduce((sum, entry) => sum + entry.requests, 0), activeDays: active.length };
+  });
   out.harnesses = [...harnesses].map(([harness, v]) => ({ harness, ...v })).sort((a, b) => b.tokens - a.tokens || (a.harness < b.harness ? -1 : 1));
   out.models = [...models].map(([model, v]) => ({ model, ...v, cost: round(v.cost) })).sort((a, b) => all(b.tokens) - all(a.tokens) || (a.model < b.model ? -1 : 1));
   out.sources = [...sources].map(([source, v]) => ({ source, ...v })).sort((a, b) => b.requests - a.requests || (a.source < b.source ? -1 : 1));
+  const requested = options.sources ?? SOURCES;
+  out.coverage = requested.map((source) => {
+    const counts = sources.get(source) ?? { sessions: 0, requests: 0 };
+    const observed = [...(sourceDays.get(source) ?? [])].sort();
+    const outcome = outcomes.get(source) ?? { status: "unavailable" as const, unreadFiles: 0 };
+    return {
+      source,
+      harness: harnessOf(source) || "unknown",
+      status: outcome.status,
+      sessions: counts.sessions,
+      requests: counts.requests,
+      unreadFiles: outcome.unreadFiles,
+      firstDay: observed[0] ?? null,
+      lastDay: observed.at(-1) ?? null,
+    };
+  });
   return out;
 }
