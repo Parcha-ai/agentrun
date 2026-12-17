@@ -111,6 +111,7 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.ok(SERVICES.includes('pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }'), "a running cluster's port comes from its postmaster.pid");
   assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$pg_port/);
   assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$redis_port/);
+  assert.ok(SERVICES.indexOf("another server answers on 127.0.0.1:$redis_port") < SERVICES.indexOf('"$PG_BIN/pg_ctl" -D "$dir/pg" -l'), "both ports are checked before postgres starts");
   assert.match(SERVICES, /bash_background/, "it says to start them from a process whose daemons outlive the call");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));

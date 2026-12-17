@@ -55,12 +55,23 @@ start() {
 	[ "$(id -u)" != 0 ] || { say "run it as the tool user, not root: PostgreSQL refuses root"; exit 2; }
 	mkdir -p "$dir/run" "$dir/valkey"
 	chmod 0700 "$dir"
+	# Both ports are checked before either server starts, so a refusal leaves nothing running that was not before.
+	pg_start=1 valkey_start=1
 	if pg_ours; then
 		[ "$(pg_ours_port)" = "$pg_port" ] || { say "this folder's postgres runs on port $(pg_ours_port), not $pg_port: run stop first, or set AGENTRUN_DEV_PG_PORT=$(pg_ours_port)"; exit 1; }
+		pg_start=0
 	elif pg_answers "$pg_port"; then
 		say "another server answers on 127.0.0.1:$pg_port: set AGENTRUN_DEV_PG_PORT to a free port"
 		exit 1
-	else
+	fi
+	if valkey_pid >/dev/null; then
+		[ "$(valkey_ours_port)" = "$redis_port" ] || { say "this folder's valkey runs on port $(valkey_ours_port), not $redis_port: run stop first, or set AGENTRUN_DEV_REDIS_PORT=$(valkey_ours_port)"; exit 1; }
+		valkey_start=0
+	elif redis_answers "$redis_port"; then
+		say "another server answers on 127.0.0.1:$redis_port: set AGENTRUN_DEV_REDIS_PORT to a free port"
+		exit 1
+	fi
+	if [ "$pg_start" = 1 ]; then
 		if [ ! -f "$dir/pg/PG_VERSION" ]; then
 			"$PG_BIN/initdb" -D "$dir/pg" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >"$dir/initdb.log" 2>&1 ||
 				{ say "initdb failed; its log:"; cat "$dir/initdb.log" >&2; exit 1; }
@@ -68,19 +79,16 @@ start() {
 		"$PG_BIN/pg_ctl" -D "$dir/pg" -l "$dir/postgres.log" -w -t 60 -o "-c listen_addresses=127.0.0.1 -p $pg_port -k '$dir/run'" start >/dev/null ||
 			{ say "postgres did not start; the end of its log:"; tail -n 20 "$dir/postgres.log" >&2; exit 1; }
 	fi
-	if valkey_pid >/dev/null; then
-		[ "$(valkey_ours_port)" = "$redis_port" ] || { say "this folder's valkey runs on port $(valkey_ours_port), not $redis_port: run stop first, or set AGENTRUN_DEV_REDIS_PORT=$(valkey_ours_port)"; exit 1; }
-	elif redis_answers "$redis_port"; then
-		say "another server answers on 127.0.0.1:$redis_port: set AGENTRUN_DEV_REDIS_PORT to a free port"
-		exit 1
-	else
+	# A valkey that fails to start stops the postgres this call started, so a failed start leaves no port held.
+	undo() { [ "$pg_start" = 0 ] || "$PG_BIN/pg_ctl" -D "$dir/pg" -m fast -w stop >/dev/null 2>&1 || true; }
+	if [ "$valkey_start" = 1 ]; then
 		echo "$redis_port" >"$dir/run/valkey.port"
 		valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$dir/valkey" --daemonize yes --pidfile "$dir/run/valkey.pid" \
-			--logfile "$dir/valkey.log" --save '' --appendonly no
+			--logfile "$dir/valkey.log" --save '' --appendonly no || { say "valkey did not start; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
 		i=0
 		until valkey_pid >/dev/null && redis_answers "$redis_port"; do
 			i=$((i + 1))
-			[ "$i" -le 100 ] || { say "valkey did not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; exit 1; }
+			[ "$i" -le 100 ] || { say "valkey did not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
 			sleep 0.1
 		done
 	fi

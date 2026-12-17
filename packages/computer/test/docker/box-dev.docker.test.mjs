@@ -53,11 +53,12 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 		assert.deepEqual(out.trim().split("\n"), ["CREATE EXTENSION", "1", "v", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379", "postgres: down", "valkey: down", "down", "2510"]);
 	});
 
-	it("refuses a port another server answers on, stops only its own servers, and names the port a running cluster is on", () => {
+	it("refuses a port another server answers on before starting either server, stops only its own servers, and names the port a running cluster is on", () => {
 		const out = asTool(image, `
 			valkey-server --port 6390 --bind 127.0.0.1 --daemonize yes --save '' --appendonly no --logfile /tmp/other.log
 			until [ "$(redis-cli -p 6390 ping 2>/dev/null)" = PONG ]; do sleep 0.1; done
 			if AGENTRUN_DEV_REDIS_PORT=6390 agentrun-dev-services start >/dev/null 2>/tmp/err; then echo started; else tail -n 1 /tmp/err; fi
+			agentrun-dev-services status || true
 			agentrun-dev-services stop
 			redis-cli -p 6390 ping
 			agentrun-dev-services start >/dev/null
@@ -65,6 +66,8 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			agentrun-dev-services stop`);
 		assert.deepEqual(out.trim().split("\n"), [
 			"agentrun-dev-services: another server answers on 127.0.0.1:6390: set AGENTRUN_DEV_REDIS_PORT to a free port",
+			"postgres: down",
+			"valkey: down",
 			"PONG",
 			"agentrun-dev-services: this folder's postgres runs on port 5432, not 5433: run stop first, or set AGENTRUN_DEV_PG_PORT=5432",
 		]);
