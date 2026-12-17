@@ -1143,7 +1143,7 @@ async function providerLaunch(
     at = stepNow();
     await writes.opened(entry, ref.id, claim.runId, interval.kind, figures);
     mark("computer.interval", at);
-    interval.meter?.start(entry, ref.id, figures, ahead);
+    await interval.meter?.start(entry, ref.id, figures, ahead);
     const ended: EndInterval = (confirm) => writes.ended(entry, ref.id, confirm);
     at = stepNow();
     const connected = await byProvider(() => provider.connect(ref));
@@ -1712,9 +1712,9 @@ export async function computerForClaim(
    *  judged by everywhere (computer-kept.ts Kept.until), never this runner's own. */
   const storeClock = (): Promise<number> => store.sealedKeys.clock();
   /** Each computer this claim makes through its provider, from its create to its proven delete. */
-  const written = intervalWrites(store, deps.log, now);
+  const written = intervalWrites(store, deps.log, now, fence);
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
-  const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
+  const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed: intervals.owed, custody: intervals.custody } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
   // The interval's booked and owed time is the run's ledger's meter's to write, as it was; the runner's own meter books on
   // its ledger alone.
   const meter = deps.compute ? (deps.compute.runner ? teeMeter(meterOn(deps.compute.runner), meterOn(deps.compute.ledger, written)) : meterOn(deps.compute.ledger, written)) : undefined;
@@ -1908,7 +1908,7 @@ export async function computerForClaim(
         const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
         const figures = figuresOf(spec, created.value.resources);
         await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
-        meter?.start(entry.id, ref.id, figures, ahead);
+        await meter?.start(entry.id, ref.id, figures, ahead);
         const ended: EndInterval = (confirm) => writes.ended(entry.id, ref.id, confirm);
         const connected = await byProvider(() => provider.connect(ref));
         if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
@@ -2071,7 +2071,7 @@ export async function computerForClaim(
         return undefined;
       }
       const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === back.id) : undefined;
-      if (row) meter?.start(entry.id, back.id, row);
+      if (row) await meter?.start(entry.id, back.id, row);
       deps.inheritMount?.();
       const again = back.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
@@ -2191,7 +2191,7 @@ export async function computerForClaim(
         }
         // Metered again from here, with what its interval says it was made with: the time it was kept is no claim's.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
-        if (row) meter?.start(entry.id, record.id, row);
+        if (row) await meter?.start(entry.id, record.id, row);
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.

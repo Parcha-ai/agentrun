@@ -6,6 +6,7 @@ import { browserSessionsOf } from "./browser-sessions.js";
 import { attemptTags, type AttemptTag } from "./run-usage.js";
 import { unheldBrowserTag } from "./cap.js";
 import { COMPUTE_UNITS, computeRate, resourcesOf, SECONDS_PER_MONTH, unmetered } from "./compute-cost.js";
+import type { ComputeHold } from "./store/time-evidence.js";
 import type { ComputerIntervalRow, RunAttemptRow } from "./store/store.js";
 import type { UsageTimeLine, UsageTimeSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
 import type { EntryLike } from "./timeline/index.js";
@@ -74,14 +75,37 @@ function groups() {
   };
 }
 
-export function computeTime(history: History, rows: readonly ComputerIntervalRow[]): Evidence {
+type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: number | null };
+
+// Meter stretches, not ledger settlements, delimit custody. Keep the same
+// lifetime allocation across attempts as the final usage read. Never extend
+// an abandoned meter past the claim that actually observed it.
+function idleMs(history: ComputeHistory, row: ComputerIntervalRow, end: number): number | undefined {
+  if (unmetered(row.provider) || end === row.startedAt) return 0;
+  const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
+    .sort((a, b) => a.from - b.from);
+  if (!holds.length && history.attempts.length) return undefined;
+  let cursor = row.startedAt, idle = 0;
+  for (const { epoch, from, to } of holds) {
+    if (to === undefined && (epoch !== history.activeEpoch || row.endedAt !== null)) return undefined;
+    // The provider can confirm deletion while the claim is still winding down.
+    const until = to === undefined ? end : Math.min(to, row.endedAt ?? to);
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from < cursor || until < from || until > end) return undefined;
+    idle += from - cursor;
+    cursor = until;
+  }
+  return idle + (end - cursor);
+}
+
+export function computeTime(history: ComputeHistory, rows: readonly ComputerIntervalRow[]): Evidence {
   const sums = groups();
   const tags = attemptTags(history.attempts, history.turns);
   for (const row of rows) {
     const end = row.endedAt ?? history.through;
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
-    const unheld = unmetered(row.provider) ? 0 : Math.max(0, lifetime - row.bookedMs);
+    const unheld = idleMs(history, row, end);
+    if (unheld === undefined) sums.gap();
     const windows = tags.spans(row.startedAt, end);
     for (const window of windows) {
       const { ms } = window;
@@ -91,7 +115,7 @@ export function computeTime(history: History, rows: readonly ComputerIntervalRow
         const quantity = perSecond === null ? null : resource === "disk"
           ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
           : round(decimal(perSecond) * BigInt(ms), 1000n);
-        const unused = quantity === null ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
+        const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
         sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
           quantity, quantity === null || rate === null ? null : quantity * decimal(rate), unused,
           row.endedAt === null && window === windows.at(-1));
