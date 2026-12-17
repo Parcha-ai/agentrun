@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
 const { agent, scratch, serve, withEnv } = await import("./support.mjs");
+const { schemaProblems } = await import("./schema-support.mjs");
 const { mkdir, writeFile } = await import("node:fs/promises");
 const { join } = await import("node:path");
 
@@ -68,6 +69,13 @@ test("a pane start right after a stop of the agent's pane that still runs (claim
   assert.equal(refused.body.error?.code, "agent_not_runnable");
   assert.equal(refused.body.error?.message, `This agent's pane (run ${first.body.run_id}) is still stopping: start again once it has ended (agentrun runs get ${first.body.run_id} shows it).`);
   assert.deepEqual([refused.body.error?.retryable, refused.body.error?.details], [true, { reason: "pane_stopping", run_id: first.body.run_id }]);
+  // The body is the served contract's: the error envelope, and agent_not_runnable's declared details.
+  const doc = await (await fetch(`${server.baseUrl}/openapi.json`)).json();
+  assert.deepEqual(schemaProblems(doc, doc.components.schemas.Error, refused.body), [], JSON.stringify(refused.body));
+  const shape = doc.components.schemas.ErrorBody.properties.details["x-agentrun-serve-details"].agent_not_runnable;
+  assert.deepEqual(schemaProblems(doc, shape, refused.body.error.details), [], JSON.stringify(refused.body.error.details));
+  assert.notDeepEqual(schemaProblems(doc, shape, { reason: "pane_stopping" }), [], "run_id is required");
+  assert.notDeepEqual(schemaProblems(doc, shape, { reason: "other", run_id: first.body.run_id }), [], "the reason is pane_stopping alone");
   assert.deepEqual(await live(), [first.body.run_id], "no second pane beside the one stopping");
   const listed = await server.api("GET", "/agents/coder/panes");
   assert.deepEqual(listed.body.panes.map((one) => [one.run_id, one.stopping]), [[first.body.run_id, true]], "the stopping pane is still listed");

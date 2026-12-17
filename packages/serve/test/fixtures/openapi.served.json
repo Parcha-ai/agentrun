@@ -60337,6 +60337,24 @@
                         "description": "When the agent was archived: unarchive it to run it."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "reason",
+                      "run_id"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "const": "pane_stopping",
+                        "description": "A pane of the name asked, or every pane filling the agent's maximum, has a stop or a cancel asked of it and has not ended. Start again once it has: `retryable` is true."
+                      },
+                      "run_id": {
+                        "type": "string",
+                        "description": "The stopping pane's run (GET /agents/{agent_id}/panes lists it, `stopping: true`)."
+                      }
+                    }
                   }
                 ]
               },
@@ -60354,6 +60372,41 @@
                       "link"
                     ],
                     "description": "`unreadable`: another user made the file private. `host_owned`: a read, write or delete in an agent's home at or under a path only the server writes, in any case. `link`: a write or a delete in an agent's home through a link."
+                  }
+                }
+              },
+              "pane_limit": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "max_panes",
+                  "panes"
+                ],
+                "properties": {
+                  "max_panes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "How many of the agent's panes may be live at once here."
+                  },
+                  "panes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "name",
+                        "run_id"
+                      ],
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "run_id": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "description": "Each of the agent's panes that has not ended: a start with its `pane_name` joins it."
                   }
                 }
               },

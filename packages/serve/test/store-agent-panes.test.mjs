@@ -108,6 +108,35 @@ test("a named pane asked to stop: queued and never claimed, a start of its name 
   assert.deepEqual(await rows(), [{ name: "feat-x", run_id: "q-2" }, { name: "feat-y", run_id: "p-3" }, { name: "feat-z", run_id: "r-3" }]);
 });
 
+/** Run `runId`'s stored cost and its ledger row's cost, as the store keeps them. */
+async function bookedCost(store, file, runId) {
+  const run = await store.runs.get(runId);
+  const db = await raw(file, { readOnly: true });
+  try {
+    const row = await db.get("SELECT job_usd, look_back_usd, cost FROM learning_ledger WHERE run_id = ?", runId);
+    return { costUsd: run.costUsd, ledger: row === undefined ? undefined : { job_usd: row.job_usd === null ? null : Number(row.job_usd), look_back_usd: Number(row.look_back_usd), cost: row.cost } };
+  } finally {
+    await db.close();
+  }
+}
+
+test("a pane no runner ever claimed, ended by a start of its name, books a known $0 where it provably spent nothing; one with a computer interval keeps its cost unknown", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store);
+  // Nothing held: no computer interval, no spend, no call.
+  await named(store, "zero-1", "feat-x", 2);
+  await store.command("zero-1", { kind: "stop", body: {} });
+  await named(store, "zero-2", "feat-x", 2);
+  assert.deepEqual(await bookedCost(store, file, "zero-1"), { costUsd: 0, ledger: { job_usd: 0, look_back_usd: 0, cost: "known" } }, "a known $0, on the run and its ledger row");
+  // A computer interval written for it before any claim: its cost is not provably 0, so it stays unknown.
+  await named(store, "held-1", "feat-y", 2);
+  await store.computerIntervals.opened({ runId: "held-1", provider: "docker", providerId: "box-held-1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 2048, diskGb: null, startedAt: Date.now() });
+  await store.command("held-1", { kind: "cancel", body: {} });
+  await named(store, "held-2", "feat-y", 2);
+  assert.equal((await store.runs.get("held-1")).state, "stopped", "ended all the same");
+  assert.deepEqual(await bookedCost(store, file, "held-1"), { costUsd: null, ledger: { job_usd: null, look_back_usd: 0, cost: "unknown" } }, "unknown, not $0");
+});
+
 test("a stopping pane counts against the maximum until it has ended: with max 1 a start of another name beside a queued or parked stopping pane is refused (PaneStopping), the listing never past max; with room, another name starts beside it", async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);

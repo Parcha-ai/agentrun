@@ -6423,7 +6423,24 @@ const ARCHIVED_DETAILS = {
   type: "object", additionalProperties: false, required: ["archived_at"],
   properties: { archived_at: { type: "string", format: "date-time", description: "When the agent was archived: unarchive it to run it." } },
 };
-const NOT_RUNNABLE_DETAILS = { oneOf: [BLOCKED_DETAILS, ARCHIVED_DETAILS] };
+/** EXPERIMENTAL: a pane start (POST /agents/{agent_id}/runs with `pane`) refused while a pane it would replace or pass the
+ *  maximum beside is stopping and has not ended (runs-over-store.ts PaneStopping): retryable, once that pane has ended. */
+const PANE_STOPPING_DETAILS = {
+  type: "object", additionalProperties: false, required: ["reason", "run_id"],
+  properties: {
+    reason: { const: "pane_stopping", description: "A pane of the name asked, or every pane filling the agent's maximum, has a stop or a cancel asked of it and has not ended. Start again once it has: `retryable` is true." },
+    run_id: { type: "string", description: "The stopping pane's run (GET /agents/{agent_id}/panes lists it, `stopping: true`)." },
+  },
+};
+const NOT_RUNNABLE_DETAILS = { oneOf: [BLOCKED_DETAILS, ARCHIVED_DETAILS, PANE_STOPPING_DETAILS] };
+/** EXPERIMENTAL: what a pane start refused `409 pane_limit` holds in `error.details` (runs-over-store.ts PaneLimit). */
+const PANE_LIMIT_DETAILS = {
+  type: "object", additionalProperties: false, required: ["max_panes", "panes"],
+  properties: {
+    max_panes: { type: "integer", minimum: 1, description: "How many of the agent's panes may be live at once here." },
+    panes: { type: "array", items: { type: "object", additionalProperties: false, required: ["name", "run_id"], properties: { name: { type: "string" }, run_id: { type: "string" } } }, description: "Each of the agent's panes that has not ended: a start with its `pane_name` joins it." },
+  },
+};
 /** What a file refused `403 system_file_forbidden` holds in `error.details` here, when it holds any (a dot-name holds none). */
 const FORBIDDEN_DETAILS = {
   type: "object", additionalProperties: false, required: ["reason"],
@@ -7027,7 +7044,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;
   details["x-agentrun-serve-details"] = {
-    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS,
+    agent_not_runnable: NOT_RUNNABLE_DETAILS, system_file_forbidden: FORBIDDEN_DETAILS, pane_limit: PANE_LIMIT_DETAILS,
     external_body_conflict: closed({ external: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string", description: "The version already run with another definition, as text." } }, "The reference and version POST /runs named.") }),
     auth_required: closedWith({
       auth: { enum: ["bearer", "oauth"], description: "What the MCP server asks for: `oauth` when it names protected-resource metadata, else `bearer`." },

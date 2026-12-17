@@ -31,6 +31,14 @@ type FailUnclaimed = { kind: "failUnclaimed"; id: string; summary: string; at: n
 /** A pane never claimed, asked to stop or cancel, ended as a pane's stop ends it (pane-loop.ts paneEnd): for good. */
 type StopUnclaimed = { kind: "stopUnclaimed"; id: string; at: number };
 
+/** Whether run `runs.id` provably spent nothing: no computer interval, no booked learning spend (its own or of it), no
+ *  admitted tool call and no cut request. A run no runner ever claimed with none of these books a known $0 at its end, as
+ *  a runner's end of a turn that sent no request does; one with any of them keeps its cost unknown. */
+export const SPENT_NOTHING = `NOT EXISTS (SELECT 1 FROM computer_intervals ci WHERE ci.run_id = runs.id)
+        AND NOT EXISTS (SELECT 1 FROM learning_spend ls WHERE ls.run_id = runs.id OR ls.of_run = runs.id)
+        AND NOT EXISTS (SELECT 1 FROM tool_intents ti WHERE ti.run_id = runs.id)
+        AND NOT EXISTS (SELECT 1 FROM usage_cuts uc WHERE uc.run_id = runs.id)`;
+
 /** What a claim sets: the next epoch, the runner and its lease (from `n`, the deadlines' clock, plus a lease in ms), running,
  *  no backoff. Binds the runner, `n`'s parameters, then the lease. */
 const claimSet = (n: StoreNow): string => `epoch = epoch + 1, runner = ?, claimed_until = ${n.sql} + ?, state = 'running', backoff_until = NULL`;
@@ -73,12 +81,15 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     // Only a run no runner ever claimed (queued, epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
     // folder mounted, so the store ends it in its runner's place. A claim that won the race moved its epoch, and this
     // changes nothing (false). Its stop or cancel is taken, as a runner's end takes it; the end's words are endedBy's
-    // (loop-contract.ts), outcome 'cancelled' as every pane's stop (never reopened by a message).
+    // (loop-contract.ts), outcome 'cancelled' as every pane's stop (never reopened by a message). Its cost is a known $0
+    // where it provably spent nothing (SPENT_NOTHING), which its ledger row then books; otherwise it stays as it was.
     const { id, at } = change;
     const n = storeNow(tx.dialect, () => at);
     const cancel = await tx.get<{ one: number }>("SELECT 1 AS one FROM commands WHERE run_id = ? AND kind = 'cancel' AND refused IS NULL LIMIT 1", id);
     const row = await tx.get<RunRecord>(
-      `UPDATE runs SET state = 'stopped', outcome = 'cancelled', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL
+      `UPDATE runs SET state = 'stopped', outcome = 'cancelled', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1,
+        cost_usd = CASE WHEN cost_usd IS NULL AND ${SPENT_NOTHING} THEN 0 ELSE cost_usd END
+        WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL
         AND EXISTS (SELECT 1 FROM commands c WHERE c.run_id = runs.id AND c.kind IN ('stop', 'cancel') AND c.refused IS NULL) RETURNING ${RUN_COLUMNS}`,
       cancel ? "cancelled" : "stopped by a person", at, ...n.params, id,
     );

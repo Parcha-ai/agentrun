@@ -15,6 +15,7 @@ const { localFolderOf } = await import("../dist/workspace/local.js");
 const { bindingOf, repoOf } = await import("../dist/run-repo.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { agent, scratch, serve, withEnv } = await import("./support.mjs");
+const { schemaProblems } = await import("./schema-support.mjs");
 const { mkdir, writeFile } = await import("node:fs/promises");
 const { join } = await import("node:path");
 
@@ -203,6 +204,9 @@ test("a second pane name past the maximum is 409 pane_limit, naming each live pa
   const refused = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex", pane_name: "feat-x" });
   assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details], [409, "pane_limit", { max_panes: 1, panes: [{ name: "main", run_id: first.body.run_id }] }], JSON.stringify(refused.body));
   assert.match(refused.body.error.message, /maximum of 1: main \(run [^)]+\)\. Join one with its pane_name/);
+  const doc = await (await fetch(`${server.baseUrl}/openapi.json`)).json();
+  assert.deepEqual(schemaProblems(doc, doc.components.schemas.Error, refused.body), [], JSON.stringify(refused.body));
+  assert.deepEqual(schemaProblems(doc, doc.components.schemas.ErrorBody.properties.details["x-agentrun-serve-details"].pane_limit, refused.body.error.details), [], "pane_limit's declared details");
   assert.equal((await server.store.runs.list({ agentId: "coder" })).filter((row) => row.state !== "ended").length, 1, "the refusal made no run");
   assert.equal((await server.api("GET", "/agents/coder/panes")).body.max_panes, 1);
 });
