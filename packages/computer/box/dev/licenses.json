@@ -1,0 +1,94 @@
+{
+  "image": "ghcr.io/parcha-ai/agentrun-box-dev",
+  "note": "What the dev box image adds to the box image, unmodified, with the license each project publishes. The image redistributes these binaries; Debian's packages keep their copyright files under /usr/share/doc, and their source is on Debian's mirrors. install-dev.sh pins the release downloads; box-dev-recipe.test.mjs holds this file's versions to its pins.",
+  "tools": [
+    {
+      "name": "Go",
+      "version": "1.27.5",
+      "license": "BSD-3-Clause",
+      "source": "https://go.dev/dl/ (release tarball, sha256)",
+      "where": "/usr/local/go"
+    },
+    {
+      "name": "Node.js",
+      "version": "22.24.0",
+      "license": "MIT",
+      "source": "https://nodejs.org/dist/ (release tarball, sha256)",
+      "where": "/opt/node22",
+      "review": "its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others)"
+    },
+    {
+      "name": "bun",
+      "version": "1.3.14",
+      "license": "MIT",
+      "source": "https://github.com/oven-sh/bun/releases (release zip, sha256)",
+      "where": "/usr/local/bin/bun",
+      "review": "the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names"
+    },
+    {
+      "name": "uv",
+      "version": "0.13.17",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/astral-sh/uv/releases (release tarball, sha256)",
+      "where": "/usr/local/bin/uv, uvx"
+    },
+    {
+      "name": "pnpm",
+      "version": "12.22.0",
+      "license": "MIT",
+      "source": "https://registry.npmjs.org/pnpm (npm tarball, sha512)",
+      "where": "/usr/local/lib/node_modules/pnpm"
+    },
+    {
+      "name": "PostgreSQL",
+      "version": "17 (Debian 13 postgresql-17)",
+      "license": "PostgreSQL",
+      "source": "Debian 13 main",
+      "where": "/usr/lib/postgresql/17"
+    },
+    {
+      "name": "pgvector",
+      "version": "0.8 (Debian 13 postgresql-17-pgvector)",
+      "license": "PostgreSQL",
+      "source": "Debian 13 main",
+      "where": "/usr/lib/postgresql/17/lib/vector.so"
+    },
+    {
+      "name": "Valkey",
+      "version": "8.1 (Debian 13 valkey-server)",
+      "license": "BSD-3-Clause",
+      "source": "Debian 13 main",
+      "where": "/usr/bin/valkey-server, valkey-cli (also redis-server, redis-cli)"
+    },
+    {
+      "name": "GCC, GNU Make, glibc headers (build-essential)",
+      "version": "Debian 13",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1, GPL-3.0-or-later, LGPL-2.1-or-later",
+      "source": "Debian 13 main",
+      "where": "/usr/bin/gcc, g++, make",
+      "review": "GPL tools shipped unmodified in an image; their source is Debian's"
+    },
+    {
+      "name": "pkg-config, libpq, libffi, OpenSSL headers",
+      "version": "Debian 13",
+      "license": "GPL-2.0-or-later, PostgreSQL, MIT, Apache-2.0",
+      "source": "Debian 13 main",
+      "where": "/usr/include, /usr/lib"
+    },
+    {
+      "name": "jq, zip, unzip, openssh-client, procps, lsof, less",
+      "version": "Debian 13",
+      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause",
+      "source": "Debian 13 main",
+      "where": "/usr/bin"
+    },
+    {
+      "name": "1Password CLI (op)",
+      "version": "2.43.0 (downloaded on first use, not in the image)",
+      "license": "proprietary (1Password's terms)",
+      "source": "https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256)",
+      "where": "$HOME/.local/share/agentrun-op",
+      "review": "not redistributed: the image carries only the shim, since 1Password's terms give no right to redistribute the binary"
+    }
+  ]
+}
