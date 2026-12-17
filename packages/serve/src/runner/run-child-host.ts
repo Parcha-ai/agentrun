@@ -49,7 +49,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
-import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./run-cut-pool.js";
+import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
@@ -1055,6 +1055,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let mountedFolder: Workspace | undefined;
   /** A folderless hold reads settings for placement, without claiming a disk. */
   const agentless = launch.hold?.agent === false;
+  // The first large file answer otherwise waits for a new journal worker's imports before it can be committed.
+  if (agentless) warmRunCuts();
   let archilSettings: ReturnType<typeof loadArchilSettings> | undefined;
   const archilSettingsOf = () =>
     (archilSettings ??= (async () => {
