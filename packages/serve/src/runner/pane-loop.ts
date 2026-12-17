@@ -75,6 +75,8 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { bashPolicyOf } from "../bash-read-only.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -905,8 +907,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
+            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
+            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
+            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              : undefined;
+            holds.hold({ github: operatorGithub });
             const common = {
               runId: claim.runId,
+              ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),

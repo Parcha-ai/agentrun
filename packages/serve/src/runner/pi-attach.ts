@@ -48,7 +48,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
-import { bearerIs, boxWork, startPaneBridge } from "./pane-bridge.js";
+import { bearerIs, boxWork, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
@@ -123,6 +123,8 @@ export type PiAttachOptions = {
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens, for each command the bridge runs (pane-bridge.ts `github`). */
+  readonly github?: PaneGithub;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
    *  none (the pane loop's makeBox, Codex's too). `lost` is told, with serve's words, when its provider is found to have
    *  lost it: the session lets it go then, so the next tool call makes a new one. */
@@ -392,7 +394,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
     // and its output files kept in the sandbox by keepOutput.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) });
     const secrets = opts.secrets;
     const shownLine = secrets ? lineMask(() => secrets.shown()) : (line: string) => line;
     stops.push(() => bridge.close());
