@@ -8,7 +8,7 @@ import type { ProviderSecrets } from "./descriptor.js";
 import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL } from "./drift.js";
 import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { bounded, codeOfError, words } from "./hosted/process.js";
+import { bounded, codeOfError, orThrow, runToExit, words } from "./hosted/process.js";
 import { HostedProvider, NAME_LABEL, type HostedOptions } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
@@ -452,6 +452,15 @@ class LambdaHost implements MachineHost {
 		return this.#ssh.exec(id, argv, ctx);
 	}
 
+	// SSH preserves binary stdin and EOF. Send the daemon's gzip as-is, without
+	// the extra third of a transfer needed by the default text-only upload.
+	async upload(id: string, path: string, bytes: Uint8Array, ctx: HostCall) {
+		const ran = orThrow(await runToExit(this, id, ["sh", "-c", 'umask 077 && cat > "$1"', "sh", path], {
+			ms: ctx.timeoutMs, ...(ctx.signal ? { signal: ctx.signal } : {}), stdin: [bytes], what: "the Lambda daemon upload",
+		}));
+		if (ran.exitCode !== 0) throw new HostError("vendor", `The Lambda daemon upload exited with ${ran.exitCode}: ${ran.stderr.trim().slice(0, 300)}`);
+	}
+
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
 		await this.session(id, ctx);
 		const ports = this.#ports.get(id) ?? new Map<number, { server: Server; opened: PortOpen }>();
@@ -525,7 +534,7 @@ export class LambdaProvider extends HostedProvider {
 		const arm: MachineHost = {
 			descriptor: LAMBDA, facts: { ...machines.facts, arch: "arm64" },
 			create: machines.create.bind(machines), get: machines.get.bind(machines), list: machines.list.bind(machines),
-			delete: machines.delete.bind(machines), exec: machines.exec.bind(machines), port: machines.port.bind(machines),
+			delete: machines.delete.bind(machines), exec: machines.exec.bind(machines), upload: machines.upload.bind(machines), port: machines.port.bind(machines),
 			check: machines.check.bind(machines),
 		};
 		this.#arm = new HostedProvider(arm, options);

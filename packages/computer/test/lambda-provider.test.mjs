@@ -468,3 +468,29 @@ test("Lambda reports a boot still in progress at 30 minutes or at an earlier cal
 		assert.deepEqual(f.killed, ["1"]);
 	}
 });
+
+test("Lambda streams the exact packed daemon bytes over one sudo SSH channel on either architecture", async (t) => {
+	const { host, id, log, f } = await sshMachine(t);
+	const chunks = [];
+	let exit = 0;
+	log.exec = (_command, channel) => {
+		channel.on("data", (chunk) => chunks.push(chunk));
+		channel.on("end", () => {
+			channel.exit(exit);
+			channel.end();
+		});
+	};
+	// Cross the SSH channel window, including zero, line breaks and non-UTF-8 bytes.
+	const bytes = Buffer.alloc(2 * 1024 * 1024 + 1);
+	for (let i = 0; i < bytes.length; i++) bytes[i] = i & 255;
+	const path = "/tmp/packed-daemon";
+	await host.upload(id, path, bytes, ctx);
+	assert.equal(log.commands.length, 1);
+	assert.match(log.commands[0], /^sudo -n -- .*umask 077.*packed-daemon/s);
+	assert.doesNotMatch(log.commands[0], /base64/);
+	assert.deepEqual(Buffer.concat(chunks), bytes);
+	exit = 1;
+	await assert.rejects(host.upload(id, path, bytes.subarray(0, 10), ctx), /exited with 1/);
+	const provider = await create(f.options);
+	assert.equal(typeof provider.hostFor({ type: "GH200", count: 1 }).upload, "function");
+});
