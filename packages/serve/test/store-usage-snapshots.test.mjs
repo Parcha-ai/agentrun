@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
-import { raw } from "./store-target.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 
 const scope = { source: "example", kind: "session", id: "cafe\u0301:02", version: "001" };
 const runId = "run-1";
 const iso = (ms) => new Date(ms).toISOString();
 
-async function started(t) {
+async function started(t, extra = {}) {
   const fixture = await storeOn(t);
   const { store } = fixture;
   await agentWithRevision(store);
   const run = { id: runId, agentId: "agent-1", revisionId: "rev-1" };
   await store.runs.create({ ...run, id: "ordinary" }, { body: {} });
   await store.runs.create(run, { body: { input: {}, title: "Example", place: { mode: "runner" },
-    host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
+    ...extra, host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
   const launch = await store.runs.launch(runId);
   assert.ok(launch.body.turn_id);
   return { ...fixture, usage: store.usageSnapshots, turnId: launch.body.turn_id };
@@ -54,6 +54,57 @@ test("launch and snapshots keep scope across restart, stale publishers and compe
   assert.deepEqual((await usage.cut(runId, 4)).lines.map(x => x.providerMicros), [7]);
   assert.deepEqual(await other.cut(runId, 1), before);
 });
+
+test("a negotiated run with no cut cannot fall back to an ordinary launch", async t => {
+  const { file, usage } = await started(t);
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
+  await assert.rejects(usage.head(runId), { name: "UsageCutUnavailable" });
+});
+
+test("a control cannot advance an incomplete cut", async t => {
+  const { advanceUsageControl } = await import("../dist/store/usage-snapshots.js");
+  const { file, usage, turnId } = await started(t);
+  await usage.recordTimeSample(time(turnId, 1));
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  await assert.rejects(advanceUsageControl(tx, runId, turnId), { name: "UsageCutUnavailable" });
+  assert.equal((await usage.head(runId)).sequence, 1);
+});
+
+for (const reason of ["uncertified end", "reused turn", "early observation", "outstanding hold", "open computer"]) {
+  test("a complete cut cannot start a follow-up with " + reason, async t => {
+    const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
+    const { store, file, usage, turnId, clock } = await started(t);
+    const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+    const journal = epoch => usage.recordSource({ ...time(turnId, 1, epoch), source: "journal", lines: [], unmatched: [] });
+    if (reason === "uncertified end") await journal(claim.epoch);
+    if (reason === "early observation") clock.now++;
+    await store.runs.update(claim, { state: "ended", costUsd: 0 });
+    const { epoch, endedAt } = await store.runs.get(runId);
+    if (reason !== "uncertified end") await journal(epoch);
+    const compute = time(turnId, 2, epoch);
+    if (reason === "open computer") compute.lines[0].openComputers = 1;
+    await usage.recordTimeSample(compute);
+    await usage.recordTimeSample({ ...time(turnId, 3, epoch), source: "browser_time", lines: [] });
+    const unmatched = reason === "outstanding hold" ? [{ turnId, callId: "one", meter: "tools", provider: "example",
+      charged_by: "example", reservedProviderMicros: 5 }] : [];
+    await usage.recordSource({ ...time(turnId, 4, epoch), source: "tools", lines: [], unmatched });
+    await usage.recordSource({ ...time(turnId, 5, epoch), source: "gateway", lines: [], unmatched: [] });
+    assert.equal((await usage.cut(runId, 5)).complete, true);
+    const tx = await raw(file);
+    t.after(() => tx.close());
+    await tx.exec("BEGIN");
+    try {
+      await assert.rejects(consumeUsageEndCut(tx, { runId, turnId, completedTurn: epoch + "." + endedAt,
+        nextTurnId: reason === "reused turn" ? turnId : "second" }), { name: "UsageCutUnavailable" });
+    } finally {
+      await tx.exec("ROLLBACK");
+    }
+    assert.equal((await usage.head(runId)).sequence, 5);
+  });
+}
 
 test("a control pins spend and expiry, and only a complete end cut can advance the turn", async (t) => {
   const { store, file, usage, turnId } = await started(t);
@@ -103,21 +154,29 @@ test("the trusted live projection retains exact scope and evidence after DELETE"
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
   const epoch = (await store.runs.get(runId)).epoch;
   await usage.recordTimeSample(time(turnId, 1, epoch));
+  const kept = { meters: null, spend: { usd: 0 } };
+  await assert.rejects(store.runs.purge(runId, kept), { name: "UsageNotFinal" });
+  assert.equal((await store.runs.get(runId)).purgedAt, null);
+  assert.equal((await usage.head(runId)).sequence, 1);
+  for (const [i, source] of ["browser_time", "tools", "gateway", "journal"].entries()) {
+    await usage.recordSource({ ...time(turnId, i + 2, epoch), source, lines: [], unmatched: [] });
+  }
   const before = await liveUsageOverStore(store, runId);
   assert.deepEqual(before.host_scope, scope);
-  assert.equal(before.sequence, 1);
+  assert.equal(before.final, true);
+  assert.equal(before.sequence, 5);
   await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
   await store.close();
   const reopened = await storeOn(t, { file });
   const after = await liveUsageOverStore(reopened.store, runId);
   assert.deepEqual(after, { ...before, purged_at: iso(T0) });
-  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 2, epoch)), "stale");
-  const correction = { ...time(turnId, 2, epoch), source: "gateway", lines: [], unmatched: [] };
+  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 6, epoch)), "stale");
+  const correction = { ...time(turnId, 6, epoch), source: "gateway", lines: [], unmatched: [] };
   const snapshots = reopened.store.usageSnapshots;
   assert.equal(await snapshots.recordSource(correction), "stored");
   assert.equal(await snapshots.recordSource(correction), "duplicate");
   assert.deepEqual((await snapshots.cut(runId, 1)).hostScope, scope);
-  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 2);
+  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 6);
 });
 
 test("a journal observation uses the same snapshot for the turn, attempt and sequence", async (t) => {
@@ -203,4 +262,206 @@ test("a running journal reports the booked model amount once and leaves local fl
   const amounts = new Map(measured.lines.map(l => [l.model, l.providerMicros]));
   assert.deepEqual(edges.map((_, i) => amounts.get("example/edge-" + i)), [0, 1, 2, 3, 1000003, 125, 124, null]);
   assert.equal(measured.complete, false);
+});
+
+test("only a settled runner booking contributes overlap in the pinned journal, never on the wire", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const paid = (turn, ledgerId) => entry(conversation, "runner.request", {
+    turn, ledgerId, model: "paid:job", heldUsd: 400, paid: true, charged_by: "example",
+  });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation }),
+    await paid(1, "booked-step"),
+    await entry(conversation, "runner.turn", { turn: 1, usd: 400, bookedUsd: 400, rule: "answered" }),
+    await paid(2, "returned-step"),
+    await entry(conversation, "runner.turn", { turn: 2, usd: 0, bookedUsd: 0, givenBack: true }),
+  ], BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.lines[0].providerMicros, 400_000_000);
+  assert.equal(await usage.recordSource(sample), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const base = { runId, turnId, claimEpoch: claim.epoch, source, revision: 2 + i,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    const saved = i < 2 ? await usage.recordSource({ ...base, unmatched: [] }) : await usage.recordTimeSample(base);
+    assert.equal(saved, "stored");
+  }
+  assert.deepEqual((await store.runs.turnBudget(claim)).journalThrough,
+    { "paid-tools": { through: 2, rated: 400_000_000 } });
+  assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
+    { "booked-step": { turnId, micros: 400_000_000 } });
+  const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const settled = 400_000_000;
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), {
+    epoch: claim.epoch, settled, turn: { id: turnId, settled }, open: {},
+    charges: { "booked-step": { turnId, micros: settled } },
+  }, undefined, claim);
+  const ledger = runnerLedger(store, claim, 1000, undefined, undefined, () => store.runs.turnBudget(claim));
+  let nextId;
+  const booking = ledger.over({ admit: async request => { nextId = request.ledgerId; }, settle: async () => {} });
+  await booking.admit({ id: "next", name: "job", basis: "quote", holdUsd: 600 });
+  await booking.settle("next", 100);
+  assert.equal(await ledger.spentUsd(), 500);
+  const compact = await usageJournalSample(store, runId, T0);
+  assert.equal(compact.ledgerCharges, undefined);
+  assert.equal(await usage.recordSource(compact), "stored");
+  await assert.rejects(booking.admit({ id: "over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await commitWrites(journal, [
+    await paid(3, nextId),
+    await entry(conversation, "runner.turn", { turn: 3, usd: 100, bookedUsd: 100, rule: "answered" }),
+  ], BACKGROUND_CONTEXT);
+  const extended = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(extended.ledgerCharges.map(charge => charge.id), [nextId]);
+  assert.equal(await usage.recordSource(extended), "stored");
+  await assert.rejects(booking.admit({ id: "still-over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await booking.admit({ id: "fits", name: "job", basis: "quote", holdUsd: 500 });
+  assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /ledgerProof|ledgerCharges|booked-step/);
+});
+
+test("purge reads usage after acquiring the run lock", sqliteOnly("inject a racing write via the SQLite lock seam"), async t => {
+  const { SQLITE } = await import("../dist/store/dialect.js");
+  const { recordUsageSample } = await import("../dist/store/usage-snapshots.js");
+  const { store, usage, turnId } = await started(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const { epoch } = await store.runs.get(runId);
+  for (const [i, source] of ["compute_time", "browser_time", "tools", "gateway", "journal"].entries()) {
+    await usage.recordSource({ ...time(turnId, i + 1, epoch), source, lines: [], unmatched: [] });
+  }
+  await usage.checkPurge([runId]);
+  // A writer that got the row first becomes visible when the purge's lock returns.
+  let written = false;
+  t.mock.method(SQLITE, "lockRow", async (tx, table, column, value, mode) => {
+    if (table !== "runs" || value !== runId || mode !== "update" || written) return;
+    written = true;
+    assert.equal(await recordUsageSample(tx, { ...time(turnId, 6, epoch), complete: false }), "stored");
+  });
+  await assert.rejects(store.runs.purge(runId, { meters: null, spend: { usd: 0 } }),
+    { name: "UsageNotFinal", missingSources: ["compute_time"] });
+  assert.ok(written);
+  assert.ok(await store.runs.launch(runId));
+});
+
+test("journal proof stops at a gap and advances only when the missing booking settles", async t => {
+  const { store, usage } = await started(t, {
+    max_cost_usd: 100, limits: { time_usd: 10, other_usd: 90, rates: { example: 1.25 } },
+  });
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const request = (turn, model = "example") => entry("runner.request", { turn, model, heldUsd: 10 });
+  const settle = turn => entry("runner.turn", { turn, usd: turn, bookedUsd: turn, rule: "answered" });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "example-session", conversation }, 1),
+    await request(1), await settle(1), await request(2, "other"), await request(3), await settle(3),
+  ], BACKGROUND_CONTEXT);
+  for (const [through, rated] of [[1, 1_250_000], [3, 7_500_000]]) {
+    if (through === 3) await commitWrites(journal, [await settle(2)], BACKGROUND_CONTEXT);
+    const sample = await usageJournalSample(store, runId, T0);
+    assert.deepEqual(sample.journalThrough["example-session"], { through, rated });
+    if (through === 1) continue; // an open request can also leave this sample incomplete
+    assert.equal(await usage.recordSource(sample), "stored");
+    const pinned = await usage.cut(runId, sample.revision);
+    assert.deepEqual(pinned.journalThrough, { "example-session": { through, rated } });
+    assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /journalThrough|example-session/);
+  }
+  await commitWrites(journal, [await request(3, "duplicate")], BACKGROUND_CONTEXT);
+  assert.equal((await usageJournalSample(store, runId, T0)).journalThrough, undefined);
+});
+
+test("a paid meter booking stops overlap credit, including for later tool calls", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const sessions = memorySessionStore();
+  const cap = runCap({ sessions, capUsd: () => 100, modelOf: () => undefined,
+    turnBudget: () => store.runs.turnBudget(claim) });
+  // Five minutes at $8/minute. The same computer time appears in two
+  // producers, but the journal has no proof of which stretch was sampled.
+  const records = [
+    { kind: "runner.request", data: { turn: 1, model: "paid:compute", tool: "compute", paid: true, heldUsd: 40,
+      charged_by: "example", tag: "vcpu", ref: "compute:example:one:vcpu@0-300000" } },
+    { kind: "runner.turn", data: { turn: 1, usd: 40, bookedUsd: 40, rule: "answered" } },
+    { kind: "runner.request", data: { turn: 2, model: "paid:tool", tool: "job", paid: true, heldUsd: 5, charged_by: "example" } },
+    { kind: "runner.turn", data: { turn: 2, usd: 5, bookedUsd: 5, rule: "answered" } },
+  ];
+  const writer = await sessions.open(TOOL_SESSION);
+  await writer.append(records);
+  const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }];
+  for (const record of records) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: conversation, ...record } });
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.journalThrough, undefined);
+  assert.equal(await usage.recordSource(sample), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const lines = source === "compute_time" ? [{ ...time(turnId, 1).lines[0], quantity: "300", providerMicros: 40_000_000 }] : [];
+    const observation = { runId, turnId, claimEpoch: claim.epoch, source, revision: 2 + i, observedThrough: iso(T0), complete: true, lines };
+    assert.equal(i < 2 ? await usage.recordSource({ ...observation, unmatched: [] }) : await usage.recordTimeSample(observation), "stored");
+  }
+  assert.equal((await store.runs.turnBudget(claim)).spentUsd, 45);
+  const tools = await cap.tools(writer);
+  const ask = usd => tools.admit({ id: String(usd), name: "next", tool: "job", holdUsd: usd, basis: "quoted" });
+  // The $100 cap has $55 of actual room. Without a stretch match the
+  // admission check keeps the extra $45, leaving only $10.
+  await assert.rejects(ask(56), CapRefused);
+  await assert.rejects(ask(11), CapRefused);
+  await ask(10);
+});
+
+test("a keyed zero amendment cannot credit another booking against an older prefix", async t => {
+  const { store, usage, turnId } = await started(t, { max_cost_usd: 1 });
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const { sessions, paid, close } = await openToolSession(store, runId, claim.epoch);
+  t.after(close);
+  const step = (id, holdUsd) => ({ id, name: id, tool: "job", chargedBy: "example", holdUsd, basis: "quoted" });
+  const key = "tool-booking:first";
+  await paid.admit(step("first", 0.25));
+  await paid.settle("first", 0.25, { awaitingCharge: { key, ceilingUsd: 0.25 } });
+  const first = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(first.journalThrough[TOOL_SESSION], { through: 1, rated: 250000 });
+  assert.equal(await usage.recordSource(first), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const lines = source === "compute_time" ? [{ ...time(turnId, 1).lines[0], providerMicros: 125000 }] : [];
+    const sample = { runId, turnId, source, claimEpoch: claim.epoch, revision: 2 + i, observedThrough: iso(T0), complete: true, lines };
+    assert.equal(i < 2 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const budget = () => store.runs.turnBudget(claim);
+  assert.equal((await budget()).spentUsd, 0.375);
+  assert.equal(await paid.amend(key, () => 0), 0);
+  await paid.admit(step("second", 0.5));
+  await paid.settle("second", 0.5);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, turnBudget: budget });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  assert.equal(tools.spentUsd(), 0.5);
+  // The old cut still counts the first charge. Its proof cannot cancel any of the second.
+  await assert.rejects(tools.admit(step("before", 0.125001)), CapRefused);
+  const corrected = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(corrected.journalThrough[TOOL_SESSION], { through: 2, rated: 500000 });
+  assert.equal(await usage.recordSource(corrected), "stored");
+  assert.equal((await budget()).spentUsd, 0.625);
+  await assert.rejects(tools.admit(step("over", 0.375001)), CapRefused);
+  await tools.admit(step("fits", 0.375));
 });

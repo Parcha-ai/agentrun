@@ -172,3 +172,19 @@ test("a listening program inside the gVisor network still gets its tunnel", asyn
 	assert.equal(opened.ok, true, opened.ok ? "" : opened.error.message);
 	assert.deepEqual(fake.tunnels.map(({ port }) => port), [8080]);
 });
+
+test("only a tunnel ending inside the guest asks port-out to bind to loopback", async (t) => {
+	const { create } = await import("../dist/lambda.js");
+	const { fakeLambda } = await import("./fake-lambda.mjs");
+	const lambda = await create(fakeLambda().options);
+	for (const [facts, local] of [[{}, false], [lambda.host.facts, true], [lambda.hostFor({ type: "GH200", count: 1 }).facts, true]]) {
+		const { fake, provider } = setup({ facts: { ...facts, arch: "amd64" } });
+		const ref = await computer(provider);
+		const exec = t.mock.method(fake.host, "exec");
+		const opened = await provider.port(ref, 8000);
+		assert.equal(opened.ok, true, opened.ok ? "" : opened.error.message);
+		const scripts = exec.mock.calls.map((call) => call.arguments[1][2]).filter((script) => script.includes(" port-out --port"));
+		assert.equal(scripts.length, 1);
+		assert.equal(scripts[0].endsWith(" --loopback"), local, scripts[0]);
+	}
+});

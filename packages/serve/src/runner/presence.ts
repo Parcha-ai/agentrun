@@ -261,11 +261,19 @@ export function knowsExpectMode(version: string | null, server: string = RUNNER_
   return knowsSince(EXPECT_MODE_FLOOR, version, server);
 }
 
+/** The identity the server mints for the runner it starts in its own process. */
+export type BesideRunner = Pick<RunnerRow, "runner" | "incarnation">;
+
 /** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
  *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
-  await refuseWhileEarlierRunner(runners, build, knowsExpectMode, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  // A dated answer without expect_mode also needs the no-reopen guarantee. A source
+  // checkout can report an old package version even though its own runner has the
+  // code. Only the exact process the server started is known independently of semver.
+  const compatible = (version: string | null, server: string, row: RunnerRow) =>
+    knowsExpectMode(version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+  await refuseWhileEarlierRunner(runners, build, compatible, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
 }
 
 /** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
@@ -448,8 +456,8 @@ export async function offersRunnersRun<T extends { readonly id: string; readonly
 }
 
 /** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
-async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
-  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string, row: RunnerRow) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build, row));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
   throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): ${harm}, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });

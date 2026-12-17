@@ -80,8 +80,8 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 267);
-  assert.equal(digest(JSON.stringify(routes)), "a2085ba882e94074b6f301b80d7f5114fa40a8a25817a694f7268d9741d54ad0");
+  assert.equal(routes.length, 268);
+  assert.equal(digest(JSON.stringify(routes)), "4ebbc0018551ddddad55ebf157597c8d86540a8fd01f928fa843616cb86b8f24");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -244,6 +244,7 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(schemas.RunCreateMedia.properties.definition, undefined);
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_answer.type, "boolean");
   assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
   assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);

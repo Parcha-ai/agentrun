@@ -43,6 +43,11 @@ import { mcpNameOf } from "../tool-names.js";
 import { UNUSABLE, unconnectedWords } from "../mcp-probe.js";
 import { type ApprovalPrice, mcpToolName, permissionKeys, pinnedEffect, type ToolEffect } from "../tool-gate.js";
 import { pinAnnotations } from "../learn/replay-calls.js";
+import { isDeepStrictEqual } from "node:util";
+import type { McpTools } from "../mcp-admission.js";
+import { recoverMcpCuts } from "../paid-calls.js";
+import type { RunLaunch } from "../run-launch.js";
+import { approvalOf } from "./loop.js";
 import type { Claim } from "./loop-contract.js";
 import { mcpClaim, type McpClaimOptions, type McpClaimStep } from "./mcp-claim.js";
 import { registryListing } from "../mcp-pin-first.js";
@@ -52,12 +57,16 @@ import { type HeldMcp, type HeldMcpTool, heldOrThrow } from "./held.js";
 import type { HeldCallCheck } from "./held-mcp-gate.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { filedBy } from "../filed-tool.js";
+import { withUnshapedInput } from "./unshaped-input.js";
 
 /** The GitHub App access for a claim (runner/github-app.ts githubAppAccess, tl-triggers'): the server's App, read from
  *  the store with the runner's seal key, bound to the repository the run's launch input names. */
 export type GithubAppAccessOf = (store: GithubAppStore, sealKey: Buffer | undefined, launchInput: unknown) => Promise<GithubAppAccess | undefined>;
 
+export type McpToolsFor = (claim: Claim, turnId: string) => Promise<McpTools | null>;
+
 export interface McpForClaimOptions {
+  readonly protectedMcp?: McpToolsFor;
   /** The data directory identifies a server running beside the runner for signed host questions. */
   readonly data?: string;
   /** The claim this pass holds: the pin is written under its fence, and a refresh is confirmed against its epoch. */
@@ -65,12 +74,13 @@ export interface McpForClaimOptions {
   /** The one store: the registry's rows, the run's pin row and its run row (the epoch), the GitHub App's settings, and
    *  where it is (Store.where: the claims waiting on a server's refresh lease meet by it); for a run whose revision has
    *  no pin, its revision and the registry a listing reads (its sign-in state, flush). */
-  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush" | "sealedKeys">;
+  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush" | "sealedKeys"> & Partial<Pick<Store, "commands" | "usageSnapshots">>;
   /** The runner's seal key (the server's): always present (seal-key.ts boots one before any claim), so the claim's sealed
    *  credentials always open; there is no no-seal-key path here (E6). */
   readonly sealKey: Buffer;
   /** The run's granted tools, by catalog name (`mcp:<server>/<tool>` among them), as its revision grants them. */
   readonly grants: readonly string[];
+  readonly paneMcpPin?: McpClaimOptions["paneMcpPin"];
   /** The loop's Harness for this pass (AdapterRun.harness): a call's records (not metered) go on the run's root through it. */
   readonly harness: Pick<Harness, "commit">;
   /** The run's work folder, where an answer too long for the model is filed. */
@@ -126,12 +136,23 @@ export interface McpForClaimOptions {
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
  *  whether its launch has a cap, and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
-export function claimMetering(deps: { readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots }, web: WebFake | undefined, launch: { readonly maxCostUsd?: number | undefined }): Pick<McpForClaimOptions, "capped" | "media" | "data"> {
-  return { data: deps.data, capped: launch.maxCostUsd !== undefined, media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
+export function claimMetering(deps: { readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
+  web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd">):
+  Pick<McpForClaimOptions, "capped" | "media" | "data" | "protectedMcp"> {
+  const protectedMcp: McpToolsFor = async (claim, turnId) => {
+    const tools = await deps.mcpTools?.(claim, turnId);
+    if (!tools || !turnId || tools.key.turn_id !== turnId || tools.version !== 1 || !launch.hostScope || !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)
+        || tools.key.run_id !== claim.runId || tools.key.claim_epoch !== claim.epoch) return null;
+    return tools;
+  };
+  return { data: deps.data, capped: launch.maxCostUsd !== undefined, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
+    media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
 
 /** A claim's MCP (AdapterRunSpec.mcp): what the loop reaches the gateway by, and the claim step's own hooks. */
 export interface ClaimMcp {
+  recoverCuts?(steps: readonly string[]): Promise<void>;
+  readonly admissionVersion?: 1;
   /** One host tool per pinned tool, under its wire name, on every harness. Each reaches the gateway only as the loop
    *  wraps it, behind the run's one gate (the gate before the intent); nothing else does. */
   readonly tools: readonly HostTool[];
@@ -237,6 +258,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       store: options.store,
       claim: options.claim,
       grants: options.grants,
+      ...(options.paneMcpPin ? { paneMcpPin: options.paneMcpPin } : {}),
       sealKey: options.sealKey,
       signal: held.signal,
       // A run whose revision has no pin (one made before the upgrade) pins it here, listing as a save does.
@@ -277,12 +299,28 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   // The claim is open from here: a read or the gateway's construction that throws lets it go before the throw, since a
   // caller handed no release could never let it go itself.
   let gateway: ReturnType<typeof mcpGateway>;
+  const mcpTools = async () => {
+    const turn = (await options.store.usageSnapshots?.head(options.claim.runId))?.turnId;
+    return turn ? options.protectedMcp!(options.claim, turn) : null;
+  };
   try {
     const workspace = await options.store.runs.workspace(options.claim.runId);
     const strictNow = async (url: string, server: string) => (await onPublicHttpsAlone(options.store, url)) && (await workspaceServer(options.store, workspace, server));
     const strictAtClaim = new Set<string>();
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
+      ...(options.protectedMcp ? {
+        mcpTools,
+        approved: async (id: string) => {
+          if (!options.store.commands) throw new Error("Cannot verify MCP approval.");
+          const commands = await options.store.commands(options.claim.runId, 0);
+          return commands.some(c => {
+            const approval = approvalOf(c);
+            return c.kind === "approve" && c.refused === null && approval &&
+              (approval === id || id.startsWith(approval + "/"));
+          });
+        },
+      } : {}),
       pin,
       resultGuard: await resultGuardForClaim(options),
       credentials: step.credentials,
@@ -363,7 +401,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       const properties = (tool.inputSchema as { properties?: unknown } | undefined)?.properties;
       if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) declared.set(name, new Set(Object.keys(properties)));
       schemas.set(name, tool.inputSchema);
-      tools.push({
+      // Its shapeless fields offered as their value or JSON text, read back before the call leaves (unshaped-input.ts).
+      tools.push(withUnshapedInput({
         name: wire,
         description: tool.description || tool.title || `${tool.name}, a tool of the MCP server ${server}.`,
         inputSchema: tool.inputSchema,
@@ -371,17 +410,23 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         replay: "never",
         call: async (args, context) => {
           // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
-          const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          const { sending, releaseApproval } = context as {
+            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>;
+          };
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
-      });
+      }));
     }
   }
   return {
+    ...(options.protectedMcp ? { admissionVersion: 1 as const, async recoverCuts(steps: readonly string[]) {
+      const tools = await mcpTools();
+      if (tools) await recoverMcpCuts(tools, steps);
+    } } : {}),
     tools,
     unconnected,
     catalogOf: (tool) => catalog.get(tool),
@@ -418,6 +463,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
  *  leaves. */
 export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: HeldCallCheck): HeldMcp {
   return {
+    ...(mcp.admissionVersion ? { admissionVersion: mcp.admissionVersion } : {}),
+    ...(mcp.recoverCuts && { recoverCuts: mcp.recoverCuts }),
     tools: mcp.tools.map((tool): HeldMcpTool => {
       const catalog = mcp.catalogOf(tool.name) ?? tool.name;
       const declared = mcp.argumentsOf(catalog);
@@ -439,8 +486,8 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
             if (checked && "refused" in checked) return { text: cut(checked.refused), isError: true as const };
             // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
             // (its price past the cap, its credential, its address) keeps it.
-            const sending = checked && "spend" in checked ? checked.spend : undefined;
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(sending ? { sending } : {}) } as never);
+            const approval = checked && "spend" in checked ? checked : undefined;
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
             return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
@@ -460,6 +507,8 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
   const byWire = new Map(held.tools.map((tool) => [tool.name, tool]));
   const byCatalog = new Map(held.tools.map((tool) => [tool.catalog, tool]));
   return {
+    ...(held.admissionVersion ? { admissionVersion: held.admissionVersion } : {}),
+    ...(held.recoverCuts && { recoverCuts: (steps: readonly string[]) => held.recoverCuts!(steps) }),
     tools: held.tools.map((tool): HostTool => ({
       name: tool.name,
       description: tool.description,
@@ -506,5 +555,9 @@ async function mcpHeld(options: Omit<McpForClaimOptions, "sealKey"> & { readonly
   const at = heldOrThrow("a run's MCP");
   const appendRoot = (entry: unknown) => options.harness.commit((async (tx: { appendEntry(conversation: number, entry: unknown): Promise<unknown> }) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, entry))) as never, BACKGROUND_CONTEXT) as Promise<void>;
   const given = await at.mcp({ appendRoot });
+  if (given && options.protectedMcp && given.admissionVersion !== 1) {
+    await given.release();
+    throw new Error("The runner cannot admit protected MCP calls.");
+  }
   return given ? claimMcpOfHeld(given) : undefined;
 }

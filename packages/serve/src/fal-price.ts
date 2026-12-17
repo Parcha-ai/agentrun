@@ -302,10 +302,11 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
 // Passing null asks the model to choose the duration from the prompt.
 const KLING_PREVIEW = "kling/v4.5-preview/image-to-video";
 const KLING_PREVIEW_BASE = 0.197;
+const MUSIC_V25 = "elevenlabs/music/v2.5";
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
  *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan (sections on Music, chunks on Music v2.5). Only
  *  these are read by hand: on another endpoint a length its input names may be a field fal ignores, or none it has, while
  *  fal bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. Another
  *  endpoint billed per second is read only where fal's OpenAPI for it leaves one reading of its length
@@ -316,6 +317,7 @@ const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Ma
   [KLING_PREVIEW, "duration"],
   ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
+  [MUSIC_V25, "music_length_ms"],
 ]);
 
 /** The endpoints whose input may also split the video into shots (`multi_prompt`, each shot with its own duration), from
@@ -346,6 +348,28 @@ function planSeconds(input: Record<string, unknown>): { seconds: number; from: s
   if (!Array.isArray(sections) || !sections.length) return undefined;
   const each = sections.map((section) => (isObject(section) ? section.duration_ms : undefined));
   return each.every(positive) ? { seconds: each.reduce((sum, ms) => sum + ms, 0) / 1000, from: "its composition plan's sections" } : "bad";
+}
+
+/** https://fal.ai/models/elevenlabs/music/v2.5/api (2026-12-17). A prompt can leave the length to the model.
+ *  A plan gives each chunk a duration. BILLING_STEP rounds the sum once for the whole song. */
+function musicV25Minutes(input: Record<string, unknown>): Units {
+  const valid = (ms: unknown, max: number): ms is number => typeof ms === "number" && Number.isInteger(ms) && ms >= 3000 && ms <= max;
+  const plan = input.composition_plan;
+  if (plan === undefined || plan === null) {
+    const ms = input.music_length_ms;
+    return typeof input.prompt === "string" && input.prompt.trim() && valid(ms, 600_000)
+      ? { units: ms / 60_000, from: "music_length_ms" }
+      : { unknown: "a Music v2.5 prompt needs music_length_ms from 3000 to 600000 to quote the song" };
+  }
+  if (input.prompt != null || input.music_length_ms != null) return { unknown: "a Music v2.5 composition plan cannot also specify a prompt or music_length_ms" };
+  const chunks = isObject(plan) ? plan.chunks : undefined;
+  if (!Array.isArray(chunks) || !chunks.length || chunks.length > 30) return { unknown: "a Music v2.5 composition plan needs 1 to 30 chunks" };
+  let total = 0;
+  for (const chunk of chunks) {
+    if (!isObject(chunk) || !valid(chunk.duration_ms, 120_000)) return { unknown: "each Music v2.5 chunk needs an integer duration_ms from 3000 to 120000" };
+    total += chunk.duration_ms;
+  }
+  return total <= 600_000 ? { units: total / 60_000, from: "its composition plan's chunks" } : { unknown: "a Music v2.5 plan exceeds 600000 ms" };
 }
 
 /** The endpoints fal bills per minute of media whose length the input's media bound (fal's model pages, read 2026-11-21):
@@ -1014,7 +1038,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
     entries.set(endpoint, entry);
   };
   const length = ["seconds", "minutes"];
-  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", length);
+  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", endpoint === MUSIC_V25 ? ["minutes"] : length);
   for (const endpoint of BY_INPUT_MEDIA) add(endpoint, "BY_INPUT_MEDIA", length);
   for (const endpoint of TALKING_HEADS) add(endpoint, "TALKING_HEADS", length);
   for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
@@ -1192,11 +1216,11 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 /** A job held at the most it can cost, from its input alone: `units` of fal's unit at `rate` USD each (the rate fal's
  *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
  *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
- *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
- *  most its OpenAPI lets the job run because no length was read for it (its audio's could not be read, a video's is
- *  never read, or the model picks it, "auto"), so its quote's words start "estimated:", as worstJob's do: a backend
- *  charging on POST /v2/fal/quote reads that as an estimate, and this server charges it that estimate, lowered once to
- *  what fal bills (Priced.estimated).
+ *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: the hold
+ *  assumes a maximum length or frame size: no length was read for it (its audio's could not be read, a video's is never
+ *  read, or the model picks it, "auto"), or a Seedance video's token count, which its frame size sets, is not known until
+ *  fal renders it. Its quote's words start "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads
+ *  that as an estimate, and this server charges it that estimate, lowered once to what fal bills (Priced.estimated).
  *  `inBaseUnits`: `units` count the bound's base rate, not fal's unit (a media-length hold at a rate over its base, as
  *  H3 Max lip-sync at 1080P: $0.16 a second × 901 s × 1.2 is 3459.84 units at $0.05), so its quote's words name them as
  *  units at that rate, never as seconds or minutes. */
@@ -1218,12 +1242,11 @@ type Heard = { seconds: number } | { images: Readonly<Record<string, readonly Im
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
 /** Seedance 2.0 and 2.5 (fal's model pages and OpenAPI, read 2026-12-10): billed per 1,000 tokens, "(height of output
  *  video * width of output video * duration * 24) / 1024", at the rate its page states for each resolution (`rates`).
- *  fal reports no usage after the job (its OpenAPI output states no length or usage, read 2026-12-10), so a job is
- *  held and booked at its bound (an "auto" one, an estimate, booked at $0): its resolution as named (or its default,
- *  720p), its duration as named (4 s to `longest`), or, for "auto" (its default, which leaves the length to the model),
- *  `longest`, the most its OpenAPI's duration takes (15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9
- *  (the widest aspect ratio it names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
- *  (fal bills each input video's length too, which is not read here) or with draft set (its rate is not decided here). */
+ *  The admission ceiling uses the requested duration or the longest allowed for "auto" (15 s on 2.0, 30 s on
+ *  2.5), at the requested resolution or 720p by default. Even a fixed duration leaves the delivered frame size
+ *  unknown. The widest supported frame (21:9) bounds the token count for admission. Settlement uses the same
+ *  estimate handling for both durations, including reported costs and verified token counts.
+ *  Refused: video_urls (input video lengths are billed too) and draft jobs (a different rate). */
 function seedance(rates: Readonly<Record<string, number>>, longest: number): Bound {
   const resolutions = Object.keys(rates);
   return {
@@ -1235,8 +1258,6 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
-      // "auto", its default, leaves the length to the model: held at the longest it takes, an estimate (Held.estimated),
-      // booked at $0 absent a reported cost, as its output states no length. A named duration, 15 or 30 s too, is exact.
       const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
       if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${shownJson(asked)}, not a whole number of seconds from 4 to ${longest}` };
@@ -1244,7 +1265,7 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
-      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}`, ...(auto ? { estimated: true as const } : {}) };
+      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}`, estimated: true };
     },
   };
 }
@@ -2661,6 +2682,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
   if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
+  if (endpoint === MUSIC_V25) return unit === "minutes" ? musicV25Minutes(input) : { unknown: `${bills}, but Music v2.5 is priced in whole minutes` };
   const tokens = TOKEN_BILLED.get(endpoint);
   if (tokens && unit === TOKEN_UNIT) {
     const refused = (why: string): Units => ({ unknown: `fal bills ${endpoint} by its token usage, and this job ${why}` });
@@ -2864,7 +2886,7 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
  *  its length rounded up to that step. */
 const BILLING_STEP: ReadonlyMap<string, number> = new Map([
   ...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const),
-  ...["fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
+  ...[MUSIC_V25, "fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
 ]);
 
 /** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
@@ -2874,11 +2896,11 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
-/** `estimated`: held at the longest its OpenAPI takes because no length was read for it (Held.estimated, its words
- *  "estimated:"): its audio's could not be read, a video's is never read, or the model picks it ("auto"). It is charged
- *  its hold, its estimate, which the cap counts, lowered to the cost fal reports ($0 included), else, for "auto", to the
- *  length its output states (book), else to the units fal billed priced within `limits` (estimatedUnitsUsd); never raised
- *  past it (estimatedJobCharge). */
+/** `estimated`: held at a maximum length or frame size (Held.estimated, its words "estimated:"): no length was read for
+ *  it (its audio's could not be read, a video's is never read, or the model picks it, "auto"), or a Seedance video's
+ *  output geometry is unknown when it is quoted. It is charged its hold, its estimate, which the cap counts, lowered to
+ *  the cost fal reports ($0 included), else, for "auto", to the length its output states (book), else to the units fal
+ *  billed priced within `limits` (estimatedUnitsUsd); never raised past it (estimatedJobCharge). */
 type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; listedUsd?: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 

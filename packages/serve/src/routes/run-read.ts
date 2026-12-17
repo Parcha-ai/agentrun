@@ -17,6 +17,7 @@ import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
 import { UsageCutUnavailable } from "../store/usage-snapshots.js";
 import { turnBudget, usageUnavailable } from "../turn-budget.js";
+import { privateBudget } from "../turn-limits.js";
 import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
@@ -128,9 +129,14 @@ export function runReadRoutes({
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
           const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
-          const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
+          // A terminal answer is still readable while its fal cost is unknown. Report no budget from a partial cut.
+          const budget = ended && run.poll_after_ms === 0 && current.falCostUnknown
+            ? { host_scope: current.hostScope, turn_budget_unavailable: {
+                reason: "fal_cost_unknown", turn_id: current.turnId, usage_sequence: current.sequence,
+              } }
+            : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...run, ...budget });
+          return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending) });
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();

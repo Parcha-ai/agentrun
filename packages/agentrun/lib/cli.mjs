@@ -74,7 +74,7 @@ const HELP = ({ keep = () => true, note } = {}) => {
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
     ...(note ? ["", note] : []),
     "",
-    "agentrun connect [--origin URL] pairs selected Codex and Claude Code sessions with a workspace.",
+    "agentrun connect [--origin URL] pairs selected coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, Copilot) with a workspace.",
     "agentrun connect status shows delivery, and agentrun connect disconnect ends observation.",
     "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",

@@ -70,6 +70,9 @@ test("a child only asks for enabled web result checks and sends no identity", as
   const answer = await deps.resultCheck({ ...page, run_id: "other", agent_id: "other", labels: { batch: "other" } });
   assert.deepEqual(answer, { verdict: "allow" });
   assert.deepEqual(calls, [["runner", "resultCheck", [page]]]);
+  const controller = new AbortController();
+  await deps.resultCheck(page, controller.signal);
+  assert.equal(calls[1][2][1], controller.signal, "the runner receives the check's cancellation signal");
 });
 
 test("the runner takes web result identity from its claim even when a child supplies other ids", async () => {
@@ -80,6 +83,8 @@ test("the runner takes web result identity from its claim even when a child supp
   assert.deepEqual(checkedResultOf(other, run, "run-a"), {
     ...page, kind: "connector_result", agent_id: run.agentId, run_id: "run-a", labels: run.labels, result_chars: 6,
   });
+  const search = checkedResultOf({ ...other, tool: "web_search", arguments: {} }, run, "run-a");
+  assert.deepEqual([search.tool, search.arguments, search.run_id], ["web_search", {}, "run-a"]);
   assert.throws(() => checkedResultOf({ ...other, tool: "other" }, run, "run-a"), /web result/);
   assert.throws(() => checkedResultOf({ ...other, result_text: "a".repeat(16_001) }, run, "run-a"), /web result/);
 });
@@ -97,4 +102,53 @@ test("no launch hook leaves the web result check disabled on both sides of a cla
   assert.equal(await webCheckFor({ ...runner, resultCheck, env: { AGENTRUN_PAGE_GUARD: "off" } }), resultCheck);
   assert.equal(await webCheckFor({ ...runner, env: { AGENTRUN_WEB_RESULT_GUARD: "off" } }), undefined);
   assert.equal(reads, 1, "the child and disabled mode make no relay reads");
+});
+
+test("a child abort reaches the runner's pending result check over the run channel", { timeout: 30_000 }, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { childLoops } = await import("../dist/runner/run-child-host.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { store, dir: data } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi" }),
+  });
+  const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
+  // The child waits for the runner to enter resultCheck before stopping just that check.
+  const child = `
+    import { Socket } from "node:net";
+    import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+    import { childDeps } from ${JSON.stringify(new URL("../dist/runner/run-child-deps.js", import.meta.url).href)};
+    const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+    channel.expose("loop", async (method, [init]) => {
+      if (method !== "start") return;
+      const deps = childDeps(init, {}, {}, {}, channel);
+      const stop = new AbortController();
+      const pending = deps.resultCheck({ tool: "web_fetch", arguments: {}, result_text: "PAGE-A" }, stop.signal);
+      await channel.call("runner", "flush", []);
+      stop.abort("read stopped");
+      await pending;
+      return { state: "interrupted" };
+    });
+  `;
+  const started = Promise.withResolvers();
+  const seen = [];
+  const deps = {
+    store, data, sealKey: Buffer.alloc(32), env: { AGENTRUN_PAGE_GUARD: "gate" },
+    async resultCheck(question, signal) {
+      seen.push([question.run_id, signal instanceof AbortSignal, signal?.aborted]);
+      started.resolve();
+      if (signal && !signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      seen.push(signal?.reason);
+      return { verdict: "unjudged" };
+    },
+  };
+  const argv = [process.execPath, "--input-type=module", "-e", child];
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "test" }, log: () => {}, argv })({
+    signal: t.signal, journal: c => store.journal(c), flush: () => started.promise,
+    delivered: Promise.resolve(), redact: heldRedactor(text => text),
+  });
+  await loop.start(claim);
+  assert.deepEqual(seen, [["run", true, false], "read stopped"]);
 });

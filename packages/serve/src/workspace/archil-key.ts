@@ -9,6 +9,21 @@ import { type ArchilControlOptions, archilHasExec } from "./archil-mount-credent
 
 export { ARCHIL_API_KEY_ENV, archilKeyEnv };
 
+/** Only a provider asking for the Archil account key gets the disk account. All other
+ *  provider keys continue through their own reader. */
+export function withArchilKey(read: (name: string) => Promise<string | undefined>, key: (() => string) | undefined) {
+  return key === undefined ? read : async (name: string) => name === ARCHIL_API_KEY_ENV ? key() : read(name);
+}
+
+/** The key of an additional account, including one that used to be the default. */
+export function regionalArchilKey(region: string, env: KeyEnv = {}): string {
+  if (regionS3Url(region) === undefined) throw new ArchilClaimRefused(`Unknown Archil region ${region}.`);
+  const name = archilKeyEnv(region);
+  const key = envValue(env, name);
+  if (key === undefined) throw new ArchilClaimRefused(`Set ${name} for Archil region ${region}.`);
+  return key.trim();
+}
+
 export interface ArchilKeyOptions {
   /** The server's environment. */
   readonly env?: KeyEnv;
@@ -54,15 +69,7 @@ export async function archilAccount(region: string, options: ArchilAccountOption
   const home = region === defaults.region;
   const s3Url = home ? defaults.s3Url : regionS3Url(region);
   if (s3Url === undefined) throw new ArchilClaimRefused(`Unknown Archil region ${region}.`);
-  let value: string;
-  if (home) {
-    value = (await archilApiKey({ env, keys: store.sealedKeys, sealKey })).value;
-  } else {
-    const name = archilKeyEnv(region);
-    const key = envValue(env ?? {}, name);
-    if (key === undefined) throw new ArchilClaimRefused(`Set ${name} for Archil region ${region}.`);
-    value = key.trim();
-  }
+  const value = home ? (await archilApiKey({ env, keys: store.sealedKeys, sealKey })).value : regionalArchilKey(region, env);
   const control = { region, key: () => value, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
   return { ...defaults, region, s3Url, control, hasExec: archilHasExec(region) };
 }

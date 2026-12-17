@@ -90,8 +90,15 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly settings?: readonly DescriptorSetting[];
 	/** The vendor bills by time; prices are the vendor's page, not ours. */
 	readonly metered: boolean;
+	/** Minimum start window for a slow boot, still bounded by the caller's cap. */
+	readonly startMs?: number;
 	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
 	readonly usdPerHour?: number;
+	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */
+	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
+	/** The provider may substitute these models for a generic request. Reserve the highest rate including the requested model. */
+	readonly gpuAliases?: readonly { type: string; variants: readonly string[] }[];
+	readonly billing?: string;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on
 	 * every create, the vendor's figure over the spec's. A metered provider's time is priced by that size, so one

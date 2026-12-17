@@ -212,6 +212,20 @@ export function ceilingNowOf(launchCeilingUsd: number | undefined, entries: read
   return figure(ceiling) ? ceiling : undefined;
 }
 
+/** A pane's runner and its run view restore the same funded cap. Only a launch can opt into a ceiling, and no
+ *  later entry can lift it, including a cap-only entry left by an older runner. */
+export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly ceilingUsd?: number }, entries: readonly { readonly kind: string; readonly data?: unknown }[]) {
+  const capUsd = capNowOf(launch.maxCostUsd, entries);
+  let ceilingUsd = launch.ceilingUsd;
+  if (ceilingUsd === undefined) return { capUsd, ceilingUsd };
+  for (const entry of entries) {
+    if (!raisedEntry(entry)) continue;
+    const ceiling = (entry.data as RaiseData).ceilingUsd;
+    if (figure(ceiling)) ceilingUsd = Math.min(ceilingUsd, ceiling);
+  }
+  return { capUsd: capUsd === undefined ? undefined : Math.min(capUsd, ceilingUsd), ceilingUsd };
+}
+
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {

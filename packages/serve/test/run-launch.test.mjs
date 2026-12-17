@@ -7,6 +7,31 @@ import { test } from "node:test";
 
 const { launchBody, readLaunchBody, keepInputOrigin, learningStartOf } = await import("../dist/run-launch.js");
 
+test("a pane keeps the region checked before it had an Archil disk without inventing a disk pin", () => {
+  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" }, pane: "pi" };
+  const body = launchBody({ ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.equal(body.archil_disk, undefined);
+  assert.equal(body.pane_disk_region, "aws-us-east-1");
+  assert.deepEqual(readLaunchBody(body), { ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.deepEqual(readLaunchBody(launchBody(launch)), launch, "an old launch keeps the region absent");
+});
+
+test("mcp_grants keep the pane's exact tools and prices across a wake and reject a damaged or non-pane launch", () => {
+  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" } };
+  const calc = { url: "https://calc.example/mcp", tools: [{ name: "add", inputSchema: { type: "object" } }], prices: { add: 0 } };
+  const pane = { ...launch, pane: "codex", paneMcpPin: { calc } };
+  const body = JSON.parse(JSON.stringify(launchBody(pane)));
+  assert.deepEqual(readLaunchBody(body), pane);
+  assert.deepEqual(launchBody({ ...launch, paneMcpPin: { calc } }), launch);
+  assert.equal(readLaunchBody({ ...body, pane: undefined }), undefined);
+  for (const tools of [[], ["add"], [{ name: "*", inputSchema: {} }], [{ name: "add" }]]) {
+    assert.equal(readLaunchBody({ ...body, pane_mcp_pin: { calc: { ...calc, tools } } }), undefined);
+  }
+  for (const prices of [[], { add: -1 }, { add: "free" }]) {
+    assert.equal(readLaunchBody({ ...body, pane_mcp_pin: { calc: { ...calc, prices } } }), undefined);
+  }
+});
+
 test("a launch body round-trips its per-run fields", () => {
   const launch = {
     input: { messages: [{ role: "user", content: "hi" }] },

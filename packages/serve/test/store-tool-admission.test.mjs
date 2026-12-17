@@ -116,7 +116,9 @@ test("receipts survive reclaim, redeliver in sequence and deduplicate by source 
   await assert.rejects(journal.record(evidence("outcome_conflict", candidate)), /idempotency_mismatch/);
   await assert.rejects(journal.record({ ...evidence("credit", candidate), credit_provider_micros: 1 }), /idempotency_mismatch/);
   const next = await restart();
-  await assert.rejects(next.ack(evidence("credit", candidate)), /gap/);
+  await assert.rejects(next.ack(evidence("credit", candidate)), { message: "gap", retryable: false });
+  await assert.rejects(next.ack({ ...evidence("accepted", candidate), record_id: "wrong" }),
+    { message: "idempotency_mismatch", retryable: false });
   for (const name of ["accepted", "metered", "credit"]) {
     const [event] = await next.pending(call);
     assert.deepEqual(event, evidence(name, candidate));
@@ -237,6 +239,39 @@ for (const state of ["ready", "dispatching", "uncertain", "accepted"]) {
     await assert.rejects(journal.begin({ ...call, claim_epoch }, read, c.decision_id), /proof/);
   });
 }
+
+for (const [carrier, route, name] of [["fal", "direct", "unknown"], ["mcp", "mcp", "equality"], ["mcp", "gateway", "equality"]]) {
+  test(`cancellation fences a gateway retirement proof for ${carrier} on the ${route} route`, async t => {
+    const { store, journal } = await scenario(t);
+    const { candidate: c } = await journal.begin({ ...request(name), carrier, route }, read);
+    await journal.decide(c, { ...response(name), decision_id: c.decision_id });
+    assert.equal((await journal.claim(c, read, current)).won, true);
+    await store.command(c.run_id, { kind: "cancel", body: {} });
+    const proof = { ...evidence("stale_unsent", c), call_id: c.call_id, quote_id: c.quote_id, input_digest: c.input_digest,
+      sequence: undefined, reason: "gateway_refused", record_id: `fal:${c.decision_id}:unsent` };
+    await assert.rejects(journal.record(proof, c.claim_epoch), /fenced/i);
+    assert.equal((await journal.lookup(c)).state, "dispatching");
+    assert.deepEqual(await journal.pending(c), []);
+  });
+}
+
+test("cancellation still fences dispatch and stale claims while the current claim retires an uncertain proxy call", async t => {
+  const { store, journal, reclaim } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  await journal.ack(await journal.record(evidence("uncertain", c)));
+  const epoch = await reclaim();
+  await store.command(c.run_id, { kind: "cancel", body: {} });
+  const proof = { ...evidence("stale_unsent", c), sequence: undefined, reason: "gateway_refused", record_id: `fal:${c.decision_id}:unsent` };
+  await assert.rejects(journal.record(proof), /fenced/i);
+  await assert.rejects(journal.record(proof, c.claim_epoch), /fenced/i);
+  await assert.rejects(journal.record({ ...proof, record_id: "other" }, epoch), /proof/);
+  const proposal = await journal.record(proof, epoch);
+  assert.equal((await journal.lookup(c)).state, "uncertain");
+  await journal.ack(proposal);
+  assert.equal((await journal.lookup(c)).state, "unsent");
+  await assert.rejects(journal.begin({ ...call, claim_epoch: epoch }, read, c.decision_id), /fenced/i);
+});
 
 test("scope is checked before feature availability", async t => {
   const { journal } = await scenario(t, false);
