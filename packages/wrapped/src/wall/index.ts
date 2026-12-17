@@ -1,4 +1,4 @@
-import type { WrappedSharePayload } from "../index.js";
+import type { WrappedSharePayload, WrappedSummary } from "../index.js";
 
 export type WrappedStoryCardId = "01" | "02" | "05" | "07" | "09";
 export type WrappedCardId = WrappedStoryCardId | "share";
@@ -52,13 +52,19 @@ export type WrappedCardPlan =
       status: "skipped";
       cardId: WrappedCardId;
       format: WrappedCardFormat;
-      reason: "copy_does_not_fit" | "unsupported_format" | "renderer_pending";
+      reason: "copy_does_not_fit" | "unsupported_format" | "missing_fields" | "no_activity" | "invalid_data" | "renderer_pending";
       details: string[];
     };
 
 export type WrappedCardRenderResult = Extract<WrappedCardPlan, { status: "ready" }> & {
   notes: string[];
 };
+
+export type WrappedStoryCardAdaptation =
+  | { status: "ready"; cardId: WrappedStoryCardId; options: WrappedCardRenderOptions<WrappedStoryCardId> }
+  | { status: "skipped"; cardId: WrappedStoryCardId; reason: "missing_fields" | "ineligible"; fields: string[] };
+
+export type WrappedStoryCardAdaptations = Record<WrappedStoryCardId, WrappedStoryCardAdaptation>;
 
 const PORTRAIT = { width: 1080, height: 1920 } as const;
 const MAX_PERSONA_WORDS = 4;
@@ -106,7 +112,67 @@ export function planWrappedCard<I extends WrappedCardId>(options: WrappedCardRen
       renderedText: ["Your persona", normalizedPersonaName(data.personaName), ...fit.taglineLines],
     };
   }
+  if (options.cardId === "01") {
+    const data = options.data as WrappedCardDataById["01"];
+    if (!Number.isInteger(data.year) || data.year < 1000 || data.year > 9999) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "invalid_data", details: ["year"] };
+    return { status: "ready", cardId: options.cardId, format: options.format, ...PORTRAIT, renderedText: [`Unwrapped ${data.year}`, `Your ${data.year} in AgentRun.`, "Every prompt. Every line. Every file."] };
+  }
+  if (options.cardId === "02") {
+    const data = options.data as WrappedCardDataById["02"];
+    if (data.weekendActivity === null) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "missing_fields", details: ["timeline.dailyActivity"] };
+    if (!Number.isFinite(data.prompts) || data.prompts <= 0) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "no_activity", details: ["metrics.requests"] };
+    const days = daysInYear(data.year);
+    const perDay = Math.max(1, Math.round(data.prompts / days));
+    return {
+      status: "ready",
+      cardId: options.cardId,
+      format: options.format,
+      ...PORTRAIT,
+      renderedText: ["Prompts sent", `About ${formatCount(perDay)} a day.`, ...(data.weekendActivity ? ["Weekends included."] : [])],
+    };
+  }
+  if (options.cardId === "05") {
+    const data = options.data as WrappedCardDataById["05"];
+    if (!Number.isInteger(data.peakHour) || data.peakHour < 0 || data.peakHour > 23 || data.hourlyHeatmap.length !== 24 || data.hourlyHeatmap.some((value) => !Number.isFinite(value) || value < 0)) {
+      return { status: "skipped", cardId: options.cardId, format: options.format, reason: "invalid_data", details: ["timeline.peakHour", "timeline.hourlyHeatmap"] };
+    }
+    if (data.hourlyHeatmap.every((value) => value === 0)) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "no_activity", details: ["timeline.hourlyHeatmap"] };
+    const period = data.peakHour >= 5 && data.peakHour < 12 ? "before noon." : data.peakHour >= 12 && data.peakHour < 18 ? "in the afternoon." : "after dark.";
+    return { status: "ready", cardId: options.cardId, format: options.format, ...PORTRAIT, renderedText: ["Peak hour", `You do your best work ${period}`] };
+  }
+  if (options.cardId === "09") {
+    const data = options.data as WrappedCardDataById["09"];
+    const activeDays = activeDaysForYear(data.year, data.activeDays);
+    if (!activeDays.size) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "no_activity", details: ["timeline.dailyActivity"] };
+    return { status: "ready", cardId: options.cardId, format: options.format, ...PORTRAIT, renderedText: ["Days shipped", `${activeDays.size} ${activeDays.size === 1 ? "day" : "days"} shipped.`, "Each light is a day you shipped."] };
+  }
   return { status: "skipped", cardId: options.cardId, format: options.format, reason: "renderer_pending", details: [] };
+}
+
+const missing = (cardId: WrappedStoryCardId, fields: string[]): WrappedStoryCardAdaptation => ({ status: "skipped", cardId, reason: "missing_fields", fields });
+
+/** Map the private summary to story-card inputs without filling absent facts with zero. */
+export function adaptWrappedSummaryToStoryCards(summary: WrappedSummary): WrappedStoryCardAdaptations {
+  return {
+    "01": { status: "ready", cardId: "01", options: { cardId: "01", format: "portrait", data: { year: summary.year } } },
+    "02": missing("02", ["timeline.dailyActivity"]),
+    "05": missing("05", ["timeline.peakHour", "timeline.hourlyHeatmap"]),
+    "07": missing("07", ["work_style.shift.id", "work_style.role.id", "work_style.copy"]),
+    "09": missing("09", ["timeline.dailyActivity"]),
+  };
+}
+
+function daysInYear(year: number): number {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 366 : 365;
+}
+
+function activeDaysForYear(year: number, values: readonly string[]): Set<string> {
+  const prefix = `${year}-`;
+  return new Set(values.filter((value) => value.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}$/.test(value)));
+}
+
+function formatCount(value: number): string {
+  return Math.round(value).toLocaleString("en-US");
 }
 
 type Wave = (column: number, row: number) => number;
@@ -119,20 +185,33 @@ type WallState = {
   ox: number;
   oy: number;
   lvl: Float32Array;
+  dim: Uint8Array;
+  gone: Uint8Array;
+  hot: Uint8Array;
+  free: Array<{ x: number; y: number; size: number; L?: number; hot?: boolean; dim?: boolean }>;
   hash2(x: number, y: number, seed: number): number;
   fbm(x: number, y: number, seed: number): number;
   X(column: number): number;
   Y(row: number): number;
+  i(column: number, row: number): number;
+  inb(column: number, row: number): boolean;
+  col(x: number): number;
+  row(y: number): number;
+  clamp(value: number, low: number, high: number): number;
   set(column: number, row: number, level: number): void;
   orange(column: number, row: number): void;
   pixelBitmap(text: string): { w: number };
   pixelText(options: { text: string; c0: number; rBase: number; wave: Wave }): { cells: Array<[number, number]> };
-  ambient(field: Wave): void;
+  measure(text: string, size: number, letterSpacing?: number): { w: number };
+  text(options: { text: string; size: number; x: number; y: number; align?: "left" | "right"; wave: Wave; ls?: number; thr?: number }): { cov: Float32Array; x1: number };
+  moat(coverage: Float32Array, radius: number): Float32Array;
+  ambient(field: Wave, exclusion?: Float32Array): void;
   draw(canvas: HTMLCanvasElement): void;
 };
 type WallFactory = {
   (config: Record<string, unknown>): WallState;
   waves: {
+    flat(level: number): Wave;
     streak(seed: number, sx: number, sy: number, lo: number, contrast: number): Wave;
     band(angle: number, length: number, phase: number, lo: number, sharp: number): Wave;
     mul(left: Wave, right: Wave): Wave;
@@ -195,6 +274,183 @@ function drift(wall: WallState, seed: number, where: (column: number, row: numbe
     if (noise <= 0) return 0;
     return Math.min(1, noise) * (0.5 + 0.5 * wall.hash2(column, 7, seed)) * amount * peak;
   };
+}
+
+function streaks(wall: WallState, seed: number, where: (column: number, row: number, x: number, y: number) => number, peak = 0.5, cut = 0.52): Wave {
+  const scale = wall.p / 20;
+  return (column, row) => {
+    const x = wall.X(column), y = wall.Y(row), amount = where(column, row, x, y);
+    if (amount <= 0) return 0;
+    const jitter = (wall.hash2(column, 3, seed) - 0.5) * 5;
+    let noise = wall.fbm(column * 0.21 * scale, (row + jitter) * 0.045 * scale, seed);
+    noise = (noise - cut) / 0.3;
+    if (noise <= 0) return 0;
+    return Math.min(1, noise) * (0.55 + 0.45 * wall.hash2(column, 7, seed)) * amount * peak;
+  };
+}
+
+function figureWave(Wall: WallFactory, seed: number, angle: number, length: number, phase: number): Wave {
+  return Wall.waves.mul(Wall.waves.streak(seed, 0.3, 0.075, 0.8, 2.2), Wall.waves.band(angle, length, phase, 0.66, 1.3));
+}
+
+function maxCoverage(...values: Float32Array[]): Float32Array {
+  const output = new Float32Array(values[0]?.length ?? 0);
+  for (const value of values) for (let index = 0; index < output.length; index++) if ((value[index] ?? 0) > (output[index] ?? 0)) output[index] = value[index] ?? 0;
+  return output;
+}
+
+function bulbComma(wall: WallState, column: number, baseline: number): void {
+  for (const [dc, dr] of [[0, -1], [1, -1], [0, 0], [1, 0]]) wall.set(column + dc, baseline + dr, 0.9);
+  wall.set(column + 1, baseline + 1, 0.84);
+  wall.set(column, baseline + 2, 0.68);
+}
+
+function headerCalm(margin: number, labelWidth: number): Array<{ x: number; y: number; w: number; h: number; f: number }> {
+  return [
+    { x: margin - 40, y: 238, w: labelWidth + 60, h: 62, f: 34 },
+    { x: PORTRAIT.width - margin - 210, y: 236, w: 260, h: 66, f: 34 },
+  ];
+}
+
+function buildCoverWall(Wall: WallFactory, year: number): WallState {
+  const margin = 84;
+  const wall = Wall({
+    W: PORTRAIT.width,
+    H: PORTRAIT.height,
+    pitch: 24,
+    calm: Wall.calmRects(headerCalm(margin, 230).concat([{ x: -50, y: 1250, w: 1200, h: 330, f: 56 }])),
+    bloom: { wide: 90, wideA: 0.55 },
+  });
+  const size = 384 / 0.71;
+  const wave = figureWave(Wall, 21, 0.9, 30, 0.18);
+  const digits = String(year);
+  const top = wall.text({ text: digits.slice(0, 2), size, x: 960, y: 720, align: "right", wave });
+  const bottom = wall.text({ text: digits.slice(2), size, x: 960, y: 1176, align: "right", wave });
+  const near = wall.moat(maxCoverage(top.cov, bottom.cov), 3);
+  wall.ambient(streaks(wall, 8, (_column, _row, x, y) => y < 1250 ? (0.35 + 0.65 * ramp(x, 420, 60)) * (0.45 + 0.55 * ramp(y, 900, 100)) : ramp(y, 1640, 1900) * 0.9, 0.62, 0.5), near);
+  const orangeColumn = wall.col(996), orangeRow = wall.row(1164);
+  for (let dc = -1; dc <= 1; dc++) for (let dr = -2; dr <= 1; dr++) wall.set(orangeColumn + dc, orangeRow + dr, 0);
+  wall.orange(orangeColumn, orangeRow);
+  return wall;
+}
+
+function buildPromptsWall(Wall: WallFactory, data: WrappedCardDataById["02"]): WallState {
+  const margin = 80;
+  const wall = Wall({
+    W: PORTRAIT.width,
+    H: PORTRAIT.height,
+    pitch: 20,
+    fuseSolid: true,
+    neck: 0.4,
+    rmax: 0.47,
+    calm: Wall.calmRects(headerCalm(margin, 200).concat([{ x: -50, y: 1322, w: 1200, h: 200, f: 44 }])),
+    bloom: { wide: 80, wideA: 0.5 },
+  });
+  const groups = formatCount(data.prompts).split(","), count = groups.length;
+  const step = count <= 2 ? 480 : 840 / count;
+  let cap = count <= 2 ? 18 : Math.floor(step * 0.75 / 20);
+  while (cap > 6 && groups.some((group) => wall.measure(group, cap * 20 / 0.71).w > 920)) cap--;
+  const size = cap * 20 / 0.71;
+  const stroke = Wall.waves.streak(11, 0.3, 0.075, 0.9, 2.2), center = 20;
+  const wave: Wave = (column, row) => {
+    const value = Math.pow(0.5 + 0.5 * Math.cos((column - center) / 64 * 2 * Math.PI), 40);
+    return value > 0.85 ? 1 : (0.7 + 0.3 * value) * stroke(column, row);
+  };
+  const coverages: Float32Array[] = [];
+  const commas = new Float32Array(wall.cols * wall.rows);
+  let last: { cov: Float32Array; x1: number } | undefined;
+  let lastBaseline = 1180;
+  groups.forEach((group, index) => {
+    const baseline = 1180 - (count - 1 - index) * step;
+    last = wall.text({ text: group, size, x: 80, y: baseline, wave });
+    lastBaseline = baseline;
+    coverages.push(last.cov);
+    if (index < count - 1) {
+      const column = wall.col(last.x1) + 2, row = wall.row(baseline - 10);
+      bulbComma(wall, column, row);
+      for (const [dc, dr] of [[0, -1], [1, -1], [0, 0], [1, 0], [1, 1], [0, 2]]) if (wall.inb(column + dc, row + dr)) commas[wall.i(column + dc, row + dr)] = 1;
+    }
+  });
+  const near = wall.moat(maxCoverage(...coverages, commas), 3);
+  wall.ambient(streaks(wall, 5, (_column, _row, x, y) => y < 1300 ? wall.clamp(1 - (y - 150) / 1000, 0.1, 1) * wall.clamp((x - 200) / 500, 0.25, 1) : ramp(y, 1600, 1860) * 0.85, 0.56), near);
+  const row = wall.row(1270), perDay = Math.max(1, Math.round(data.prompts / daysInYear(data.year)));
+  if (perDay <= 50) {
+    for (let column = 0; column < wall.cols; column++) for (let delta = -2; delta <= 2; delta++) wall.set(column, row + delta, 0);
+    for (let index = 0; index < perDay; index++) wall.set(2 + index, row, index % 5 === 4 ? 0.5 : 0.34);
+    wall.orange(1 + perDay, row);
+  } else if (last) {
+    const column = Math.min(wall.cols - 2, wall.col(last.x1) + 2), orangeRow = wall.row(lastBaseline - 10);
+    for (let dc = -1; dc <= 1; dc++) for (let dr = -2; dr <= 1; dr++) wall.set(column + dc, orangeRow + dr, 0);
+    wall.orange(column, orangeRow);
+  }
+  return wall;
+}
+
+function buildPeakWall(Wall: WallFactory, data: WrappedCardDataById["05"]): WallState {
+  const margin = 84, pitch = 16, centerX = 540, centerY = 1024, radius = 200, step = 35, bulbs = 6, bulbSize = 32;
+  const wall = Wall({
+    W: PORTRAIT.width,
+    H: PORTRAIT.height,
+    pitch,
+    dimR: 0.15,
+    calm: Wall.calmRects(headerCalm(margin, 150).concat([{ x: -50, y: 1440, w: 1200, h: 150, f: 40 }])),
+    bloom: { wide: 70, wideA: 0.5 },
+  });
+  const hour = `${data.peakHour % 12 || 12}${data.peakHour < 12 ? " AM" : " PM"}`;
+  let cap = 16;
+  while (cap > 6 && wall.measure(hour, cap * pitch / 0.71).w > 912) cap--;
+  wall.text({ text: hour, size: cap * pitch / 0.71, x: 84, y: 592, wave: figureWave(Wall, 17, 0.4, 50, 0.62) });
+  const outer = radius + (bulbs - 1) * step + bulbSize / 2 + 14;
+  for (let row = 0; row < wall.rows; row++) for (let column = 0; column < wall.cols; column++) if (Math.hypot(wall.X(column) - centerX, wall.Y(row) - centerY) < outer) wall.gone[wall.i(column, row)] = 1;
+  const values = Array.from({ length: 24 }, (_, hourIndex) => Math.max(0, data.hourlyHeatmap[hourIndex] ?? 0));
+  const maximum = Math.max(1, ...values);
+  values.forEach((raw, hourIndex) => {
+    const value = raw / maximum, angle = (hourIndex + 0.5) * 15 * Math.PI / 180, lit = Math.max(1, Math.round(value * bulbs));
+    for (let index = 0; index < bulbs; index++) {
+      const distance = radius + index * step, x = centerX + distance * Math.sin(angle), y = centerY - distance * Math.cos(angle);
+      if (index < lit && value > 0) wall.free.push({ x, y, size: bulbSize, L: 0.34 + 0.66 * Math.pow(value, 0.8), hot: hourIndex === data.peakHour });
+      else wall.free.push({ x, y, size: bulbSize, dim: true });
+    }
+  });
+  wall.ambient(drift(wall, 41, (_column, _row, x, y) => Math.max(ramp(y, 210, 40) * ramp(x, 1000, 300), ramp(y, 1650, 1900) * ramp(x, 80, 700)), 0.2));
+  return wall;
+}
+
+function buildDaysWall(Wall: WallFactory, data: WrappedCardDataById["09"]): WallState {
+  const margin = 80;
+  const wall = Wall({
+    W: PORTRAIT.width,
+    H: PORTRAIT.height,
+    pitch: 40,
+    cols: 27,
+    rows: 48,
+    ox: 20,
+    oy: 20,
+    unlitR: 0.085,
+    dimR: 0.2,
+    rmax: 0.41,
+    hotR: 0.36,
+    fuse: 0,
+    calm: Wall.calmRects(headerCalm(margin, 170).concat([{ x: -50, y: 1250, w: 1200, h: 340, f: 30 }])),
+    halo: 0.3,
+    bloom: { wide: 100, wideA: 0.2, tight: 0.35, tightA: 0.05 },
+  });
+  const wave = Wall.waves.mul(Wall.waves.band(0.6, 15, 0.1, 0.92, 1), Wall.waves.streak(3, 0.5, 0.3, 0.95, 2));
+  const active = activeDaysForYear(data.year, data.activeDays);
+  const activeList = [...active].sort(), lastActive = activeList.at(-1);
+  const monthDays = [31, daysInYear(data.year) === 366 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  monthDays.forEach((count, monthIndex) => {
+    const baseColumn = 2 + (monthIndex % 3) * 8, baseRow = 8 + Math.floor(monthIndex / 3) * 6;
+    for (let day = 1; day <= count; day++) {
+      const date = `${data.year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      const index = day - 1, column = baseColumn + index % 7, row = baseRow + Math.floor(index / 7), cell = wall.i(column, row);
+      if (date === lastActive) wall.hot[cell] = 1;
+      else if (!active.has(date)) wall.dim[cell] = 1;
+      else wall.lvl[cell] = wave(column, row);
+    }
+  });
+  wall.ambient(drift(wall, 23, (_column, _row, _x, y) => ramp(y, 1650, 1880), 0.2));
+  return wall;
 }
 
 function marqueeLines(wall: WallState, name: string): string[] {
@@ -271,16 +527,78 @@ function setLetterSpacing(context: CanvasRenderingContext2D, value: string): voi
   (context as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = value;
 }
 
-async function drawPersonaType(canvas: HTMLCanvasElement, data: WrappedPersonaCardData): Promise<void> {
+async function drawHeader(canvas: HTMLCanvasElement, label: string, margin: number): Promise<CanvasRenderingContext2D> {
   const context = canvas.getContext("2d");
   if (!context) throw new Error("this browser draws no canvas");
   const lockup = await imageFrom(assetUrl("agentrun-lockup-on-ink.svg"));
-  context.drawImage(lockup, PORTRAIT.width - 84 - 190, 251, 190, lockup.height * (190 / lockup.width));
+  context.drawImage(lockup, PORTRAIT.width - margin - 190, 251, 190, lockup.height * (190 / lockup.width));
   context.textBaseline = "alphabetic";
   context.fillStyle = "#EDEBE4";
   context.font = '500 24px "Geist Mono"';
   setLetterSpacing(context, "1.44px");
-  context.fillText("YOUR PERSONA", 84, 282);
+  context.fillText(label.toUpperCase(), margin, 282);
+  return context;
+}
+
+function drawLines(context: CanvasRenderingContext2D, lines: readonly string[], x: number, firstBaseline: number, lineHeight: number): void {
+  lines.forEach((line, index) => context.fillText(line, x, firstBaseline + index * lineHeight));
+}
+
+async function drawCoverType(canvas: HTMLCanvasElement, data: WrappedCardDataById["01"]): Promise<void> {
+  const context = await drawHeader(canvas, `Unwrapped ${data.year}`, 84);
+  context.fillStyle = "#FAF9F5";
+  context.font = "600 104px Geist";
+  setLetterSpacing(context, "-7.8px");
+  drawLines(context, [`Your ${data.year}`, "in AgentRun."], 79, 1352, 94);
+  context.fillStyle = "#8B8D92";
+  context.font = "500 40px Geist";
+  setLetterSpacing(context, "-1.6px");
+  context.fillText("Every prompt. Every line. Every file.", 83, 1522);
+}
+
+async function drawPromptsType(canvas: HTMLCanvasElement, data: WrappedCardDataById["02"]): Promise<void> {
+  const context = await drawHeader(canvas, "Prompts sent", 80);
+  const perDay = Math.max(1, Math.round(data.prompts / daysInYear(data.year)));
+  context.fillStyle = "#EDEBE4";
+  context.font = "500 54px Geist";
+  setLetterSpacing(context, "-2.16px");
+  drawLines(context, [`About ${formatCount(perDay)} a day.`, ...(data.weekendActivity ? ["Weekends included."] : [])], 78, 1380, 58);
+}
+
+async function drawPeakType(canvas: HTMLCanvasElement, data: WrappedCardDataById["05"]): Promise<void> {
+  const context = await drawHeader(canvas, "Peak hour", 84);
+  context.fillStyle = "#8B8D92";
+  context.font = '500 22px "Geist Mono"';
+  setLetterSpacing(context, "1.32px");
+  context.textAlign = "center";
+  const centerX = 540, centerY = 1024, radius = 160;
+  context.fillText("00", centerX, centerY - radius + 8);
+  context.fillText("06", centerX + radius, centerY + 8);
+  context.fillText("12", centerX, centerY + radius + 8);
+  context.fillText("18", centerX - radius, centerY + 8);
+  context.textAlign = "left";
+  context.fillStyle = "#EDEBE4";
+  context.font = "500 54px Geist";
+  setLetterSpacing(context, "-2.16px");
+  const period = data.peakHour >= 5 && data.peakHour < 12 ? "before noon." : data.peakHour >= 12 && data.peakHour < 18 ? "in the afternoon." : "after dark.";
+  drawLines(context, ["You do your best work", period], 82, 1496, 58);
+}
+
+async function drawDaysType(canvas: HTMLCanvasElement, data: WrappedCardDataById["09"]): Promise<void> {
+  const context = await drawHeader(canvas, "Days shipped", 80);
+  const count = activeDaysForYear(data.year, data.activeDays).size;
+  context.fillStyle = "#FAF9F5";
+  context.font = "600 104px Geist";
+  setLetterSpacing(context, "-7.8px");
+  context.fillText(`${count} ${count === 1 ? "day" : "days"} shipped.`, 75, 1354);
+  context.fillStyle = "#EDEBE4";
+  context.font = "500 54px Geist";
+  setLetterSpacing(context, "-2.16px");
+  context.fillText("Each light is a day you shipped.", 78, 1450);
+}
+
+async function drawPersonaType(canvas: HTMLCanvasElement, data: WrappedPersonaCardData): Promise<void> {
+  const context = await drawHeader(canvas, "Your persona", 84);
   context.font = "500 54px Geist";
   setLetterSpacing(context, "-2.16px");
   cleanLines(data.personaTagline).forEach((line, index) => context.fillText(line, 82, 1344 + index * 58));
@@ -292,11 +610,31 @@ export async function renderWrappedCard<I extends WrappedCardId>(canvas: HTMLCan
   if (plan.status === "skipped") throw new Error(`Wrapped card ${plan.cardId} was skipped: ${plan.reason}${plan.details.length ? ` (${plan.details.join(", ")})` : ""}`);
   await loadFonts();
   const Wall = await loadWall();
-  if (options.cardId !== "07") throw new Error(`Wrapped card ${options.cardId} is not implemented`);
-  const data = options.data as WrappedPersonaCardData;
-  const wall = buildPersonaWall(Wall, data);
+  let wall: WallState;
+  let drawType: () => Promise<void>;
+  if (options.cardId === "01") {
+    const data = options.data as WrappedCardDataById["01"];
+    wall = buildCoverWall(Wall, data.year);
+    drawType = () => drawCoverType(canvas, data);
+  } else if (options.cardId === "02") {
+    const data = options.data as WrappedCardDataById["02"];
+    wall = buildPromptsWall(Wall, data);
+    drawType = () => drawPromptsType(canvas, data);
+  } else if (options.cardId === "05") {
+    const data = options.data as WrappedCardDataById["05"];
+    wall = buildPeakWall(Wall, data);
+    drawType = () => drawPeakType(canvas, data);
+  } else if (options.cardId === "07") {
+    const data = options.data as WrappedPersonaCardData;
+    wall = buildPersonaWall(Wall, data);
+    drawType = () => drawPersonaType(canvas, data);
+  } else if (options.cardId === "09") {
+    const data = options.data as WrappedCardDataById["09"];
+    wall = buildDaysWall(Wall, data);
+    drawType = () => drawDaysType(canvas, data);
+  } else throw new Error(`Wrapped card ${options.cardId} is not implemented`);
   wall.draw(canvas);
-  await drawPersonaType(canvas, data);
+  await drawType();
   return { ...plan, notes: [] };
 }
 
