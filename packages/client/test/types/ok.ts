@@ -17,6 +17,8 @@ export async function consumer(): Promise<void> {
   const agent = await client.agents.create({ definition: { id: "notes", version: 1, name: "Notes", instructions: "Write notes.", skills: [], tools: ["write"] } });
   const id: string = agent.agent_id;
   const started = await client.runs.start(id, { input: { content: "Write notes.md." }, max_cost_usd: 0.5 }, { "Idempotency-Key": "start-1" });
+  const paneMode = "token_in_box";
+  await client.runs.start(id, { input: { content: "" }, pane: "codex" }, { "AgentRun-OnePassword": paneMode });
   const run: Run = await client.runs.wait(started.run_id, { timeoutMs: 60_000, signal: AbortSignal.timeout(120_000) });
   // A template's delete, written as before it took a sha (options second), and with the sha.
   await client.template.delete("upload:notes", { signal: AbortSignal.timeout(5_000), timeoutMs: 5_000 });

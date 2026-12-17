@@ -197,6 +197,14 @@ const BROWSER_SENDS_NOTE_PARAMETER: Json = {
   "x-agentrun-serve": "browsersends/1",
 };
 
+/** Only a saved agent's pane can opt into this server's 1Password connection. */
+const PANE_ONEPASSWORD_PARAMETER: Json = {
+  name: "AgentRun-OnePassword", in: "header", required: false,
+  description: "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane.",
+  schema: { type: "string", enum: ["token_in_box"] },
+  "x-agentrun-serve": "paneonepassword/1",
+};
+
 /** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */
 const REPLAY_ONLY_PARAMETER: Json = {
   name: "AgentRun-Replay-Only", in: "header", required: false,
@@ -6845,7 +6853,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
   // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own);
   // fetchgroup/1: the run's fetch group, a header after it.
-  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER, BROWSER_SENDS_PARAMETER, BROWSER_SENDS_NOTE_PARAMETER];
+  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER, BROWSER_SENDS_PARAMETER, BROWSER_SENDS_NOTE_PARAMETER, PANE_ONEPASSWORD_PARAMETER];
   // pane/2 (EXPERIMENTAL, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): one live pane per agent. A pane start while the agent has a
   // pane that has not ended answers that pane: 200, the run as the 202 sends it, with `existing: true` (Run.existing).
   (createRun.responses as Record<string, Json>)["200"] = {
@@ -6853,7 +6861,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     headers: { Location: ref("headers/Location") },
     content: { "application/json": { schema: ref("schemas/Run") } },
   };
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2", "AgentRun-Fetch-Group": "fetchgroup/1", "AgentRun-Browser-Sends": "browsersends/1", "AgentRun-Browser-Sends-Note": "browsersends/1" };
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2", "AgentRun-Fetch-Group": "fetchgroup/1", "AgentRun-Browser-Sends": "browsersends/1", "AgentRun-Browser-Sends-Note": "browsersends/1", "AgentRun-OnePassword": PANE_ONEPASSWORD_PARAMETER["x-agentrun-serve"] };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,

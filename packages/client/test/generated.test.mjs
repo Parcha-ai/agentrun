@@ -8,6 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { AgentRun } from "../dist/index.js";
+import { listener } from "./helpers.mjs";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const TYPES = new URL("./types/", import.meta.url).pathname;
@@ -16,6 +18,20 @@ const GENERATOR = join(ROOT, "scripts", "generate-clients.mjs");
 const TSC = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 
 const typecheck = (file) => spawnSync(process.execPath, [TSC, "--noEmit", "--strict", "--target", "es2023", "--module", "nodenext", "--moduleResolution", "nodenext", "--types", "node", "--skipLibCheck", join(TYPES, file)], { cwd: ROOT, encoding: "utf8", timeout: 120_000 });
+
+test("runs.start sends the 1Password opt-in header only when requested", async (t) => {
+  const server = await listener(t);
+  const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key" });
+  const body = { input: { content: "" }, pane: "codex" };
+  const mode = "token_in_box";
+  await client.runs.start("coder", body);
+  await client.runs.start("coder", body, { "AgentRun-OnePassword": mode });
+  assert.deepEqual(server.requests.map((req) => req.headers["agentrun-onepassword"]), [undefined, mode]);
+  for (const req of server.requests) {
+    assert.equal(req.url, "/v2/agents/coder/runs");
+    assert.deepEqual(JSON.parse(req.body), body);
+  }
+});
 
 test("a consumer of the documented calls typechecks; a wrong body field, a wrong type, a missing field, an unknown method fail on their lines", { timeout: 240_000 }, () => {
   const ok = typecheck("ok.ts");

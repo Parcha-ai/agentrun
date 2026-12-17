@@ -4861,6 +4861,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
+      },
+      {
+        "name": "AgentRun-OnePassword",
+        "type": "string",
+        "enum": [
+          "token_in_box"
+        ],
+        "required": false,
+        "description": "Send `token_in_box` to give each command in this pane the runner's 1Password service account token in its environment. Off by default. Commands and their children get the account's full vault access. Requires a server token without AgentRun-Caller and a saved agent's pane without a shell policy. Send only the mode here. Changing the mode requires a new pane."
       }
     ],
     "bodyFlags": [
