@@ -206,10 +206,17 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
 
 /** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
 export async function runnerCodex(cache: string): Promise<string> {
+  return codexOnRunner(boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache)));
+}
+
+/** `script` run by bash on the runner, as runnerCodex runs its fetch: its stdout, else its failure in Codex's words, the
+ *  process's own error kept as its `cause` (its exit code or signal: a machine's stop that ended it is read there,
+ *  run-death.ts stopSignalled). */
+export function codexOnRunner(script: string, timeoutMs = 300_000): Promise<string> {
   return new Promise((resolve, reject) => {
     // npm's environment (harness-install.ts npmEnv), never the runner's whole one: the script runs npm, node and tar.
-    execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20, env: npmEnv(process.env) }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
+    execFile("bash", ["-c", script], { timeout: timeoutMs, maxBuffer: 1 << 20, env: npmEnv(process.env) }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`, { cause: error }));
       else resolve(String(stdout).trim());
     });
   });

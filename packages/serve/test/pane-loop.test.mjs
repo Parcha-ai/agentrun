@@ -46,7 +46,7 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 clockHook.deregister();
-const { bridgeConnection, sharedBox, startCodexAttach } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, codexOnRunner, sharedBox, startCodexAttach } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
@@ -647,17 +647,23 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   };
   // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
   const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
-  const runner = startRunner({
-    store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
-    // in its runner is a process of its own; else the pane loop alone, in this process.
-    createLoop: ownProcesses
-      ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
-      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
-  });
-  t.after(() => runner.close().catch(() => {}));
+  const runnerOf = (name, deps) => {
+    const one = startRunner({
+      store: claimed, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+      // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
+      // in its runner is a process of its own; else the pane loop alone, in this process.
+      createLoop: ownProcesses
+        ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
+        : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, deps) : undefined) }),
+    });
+    t.after(() => one.close().catch(() => {}));
+    return one;
+  };
+  const runner = runnerOf("runner-a", host);
+  // `another(hosted)`: a second runner over the same store, its host as `hosted` changes it.
+  const another = (more = {}) => runnerOf("runner-b", { ...host, ...more });
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, store, sandbox, logged, requests, entries, runner, dir };
+  return { server, store, sandbox, logged, requests, entries, runner, another, dir };
 }
 
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
@@ -2126,6 +2132,70 @@ test("a pane whose CLI ends with no runner closing still fails, in the same word
     return now.state === "failed" && now.runner === null && now;
   }, `the pane fails: ${said()}`);
   assert.equal(row.summary, "Codex's session ended: app-server exited (0)");
+  // Still its CLI's own error, served with its model: a CLI that ran and ended is never the harness missing.
+  const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(view.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(view.error));
+});
+
+/** A fetch of the pane's Codex on the runner, run as runnerCodex runs its own (codexOnRunner), that waits on a child of
+ *  its shell until something signals it: the child's pid written to `pid` once it runs. */
+function stalledFetch(t) {
+  const pid = join(scratch(t, "stalled-fetch"), "pid");
+  return { pid, fetch: () => codexOnRunner(`set -eu\nsleep 60 &\necho $! > ${JSON.stringify(pid)}\nwait $!`) };
+}
+
+/** The pid `fetching`'s child wrote, once the pane waits on the fetch to start its CLI (it says what the CLI is told
+ *  right before): a signal then ends the step before the session, never the setup before it. */
+async function fetchWaitedOn(fetching, logged) {
+  const said = () => logged.join("\n");
+  await until(() => /Codex is told \d+ bytes of instructions/.test(said()), `the pane waits on its Codex: ${said()}`);
+  return Number(await until(() => existsSync(fetching.pid) && readFileSync(fetching.pid, "utf8").trim(), `the fetch runs: ${said()}`));
+}
+
+test("a pane whose Codex fetch on the runner a machine's stop ends as its runner closes is handed back, not failed, and the next runner starts it", { timeout: 120_000 }, async (t) => {
+  const fetching = stalledFetch(t);
+  const { server, runner, another, logged, entries } = await paneRun(t, { hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  // The stop's signal reaches the fetch's child first (its shell exits 143, "Terminated"); the runner's own is handled a
+  // moment later (runner.ts RUN_GONE_CLOSE_WAIT_MS).
+  process.kill(await fetchWaitedOn(fetching, logged), "SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.notEqual(row.state, "failed", `the machine's stop failed the pane before its session: ${JSON.stringify(row)} ${said()}`);
+  assert.equal(row.runner, null, "its claim was let go");
+  assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.end), [], "no end written: the next claim starts it");
+  // The next runner claims it and its Codex starts there.
+  another({ paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the next runner's session is handed over: ${said()}`);
+  const resumed = await server.runs.get(RUN);
+  assert.equal(resumed.runner, "runner-b", JSON.stringify(resumed));
+  assert.notEqual(resumed.state, "failed", JSON.stringify(resumed));
+});
+
+test("a pane whose Codex fetch on the runner fails with no runner closing fails as the harness not available here, never as its model's error", { timeout: 120_000 }, async (t) => {
+  // Signalled too, but by nothing that closes the runner: the run fails once the runner's close does not come.
+  const fetching = stalledFetch(t);
+  const signalled = await paneRun(t, { hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  process.kill(await fetchWaitedOn(fetching, signalled.logged), "SIGTERM");
+  const row = await until(async () => {
+    const now = await signalled.server.runs.get(RUN);
+    return now.state === "failed" && now.runner === null && now;
+  }, `the pane fails: ${signalled.logged.join("\n")}`);
+  assert.match(row.summary, /^Codex \S+ on the runner: /, JSON.stringify(row));
+  const view = await viewOverStore(signalled.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(view.error?.details, { reason: "harness_install" }, JSON.stringify(view.error));
+
+  // A fetch that fails on its own: its words, the same class.
+  const failing = await paneRun(t, { hosted: { paneCodex: { fetch: () => codexOnRunner("echo 'the Codex package fetched is not the pinned one (sha512-x)' >&2; exit 4"), boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const failed = await until(async () => {
+    const now = await failing.server.runs.get(RUN);
+    return now.state === "failed" && now;
+  }, `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match(failed.summary, /^Codex \S+ on the runner: the Codex package fetched is not the pinned one \(sha512-x\)$/);
+  assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: Codex \\S+ on the runner: the Codex package fetched`), failing.logged.join("\n"));
+  const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(failedView.error?.details, { reason: "harness_install" }, JSON.stringify(failedView.error));
 });
 
 test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
