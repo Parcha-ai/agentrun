@@ -102,7 +102,15 @@
     "unique": [],
     "foreignKeys": [],
     "checks": [],
-    "indexes": {},
+    "indexes": {
+      "agent_named_panes_by_run": {
+        "keys": [
+          "run_id"
+        ],
+        "unique": false,
+        "predicate": null
+      }
+    },
     "triggers": []
   },
   "agent_panes": {

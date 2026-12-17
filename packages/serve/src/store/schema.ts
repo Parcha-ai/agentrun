@@ -487,6 +487,9 @@ export const AGENT_NAMED_PANES = `CREATE TABLE IF NOT EXISTS agent_named_panes (
     run_id TEXT NOT NULL,
     PRIMARY KEY (agent_id, name)
   ) STRICT`;
+/** A run's pane by name (AGENT_NAMED_PANES), found by its run: a run's delete drops its row, and a pane read passes over
+ *  an agent_panes row a named row holds. As on Postgres (0051_agent_named_panes_by_run.sql). */
+export const AGENT_NAMED_PANES_RUN = "CREATE INDEX IF NOT EXISTS agent_named_panes_by_run ON agent_named_panes (run_id)";
 
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
@@ -1153,6 +1156,7 @@ export const STORE_DDL: readonly string[] = [
   AGENT_ATTACHES,
   AGENT_PANES,
   AGENT_NAMED_PANES,
+  AGENT_NAMED_PANES_RUN,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,
