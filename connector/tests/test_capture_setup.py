@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
@@ -294,6 +295,98 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         self.assertEqual(done2["status"], "completed")
         self.assertEqual(done2["setup_bundle"]["project_name"], "newer-zeta")
         self.assertEqual([s["name"] for s in done2["setup_bundle"]["skills"]], ["zeta-skill"])
+
+    def test_early_capture_setup_goose_and_opencode_db_sessions_beat_older_legacy_files(self):
+        older_db_proj = _write_project(
+            self.root,
+            "older-db-proj",
+            instruction_file="AGENTS.md",
+            instruction_text="Older DB session rules.",
+            skill_name="older-db-skill",
+        )
+        newer_db_proj = _write_project(
+            self.root,
+            "newer-db-proj",
+            instruction_file="AGENTS.md",
+            instruction_text="Newer DB session rules.",
+            skill_name="newer-db-skill",
+        )
+        legacy_proj = _write_project(
+            self.root,
+            "legacy-file-proj",
+            instruction_file="AGENTS.md",
+            instruction_text="Legacy file session rules.",
+            skill_name="legacy-skill",
+        )
+        now = time.time()
+
+        # Goose: sessions.db has two sessions (newest first via updated_at DESC) + older legacy .jsonl file.
+        goose_root = self.root / "goose-root"
+        goose_sessions = goose_root / "sessions"
+        goose_sessions.mkdir(parents=True)
+        goose_db = goose_sessions / "sessions.db"
+        conn = sqlite3.connect(str(goose_db))
+        try:
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, description TEXT, updated_at TEXT)")
+            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-old", str(older_db_proj), "Old", "2026-12-10T09:00:00Z"))
+            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-new", str(newer_db_proj), "New", "2026-12-10T10:00:00Z"))
+            conn.commit()
+        finally:
+            conn.close()
+        os.utime(goose_db, (now - 60, now - 60))
+        goose_legacy = goose_sessions / "legacy-goose.jsonl"
+        goose_legacy.write_text(json.dumps({"id": "g-legacy", "working_dir": str(legacy_proj)}) + "\n")
+        os.utime(goose_legacy, (now - 600, now - 600))
+
+        # OpenCode: opencode.db has a recently resumed DB session + older legacy storage/session JSON file.
+        oc_data = self.root / "xdg-data" / "opencode"
+        oc_data.mkdir(parents=True)
+        oc_db = oc_data / "opencode.db"
+        oc_conn = sqlite3.connect(str(oc_db))
+        try:
+            oc_conn.execute("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER)")
+            oc_conn.execute("INSERT INTO session VALUES (?, ?, ?, ?)", ("oc-old", str(older_db_proj), "Old", int((now - 3600) * 1000)))
+            oc_conn.execute("INSERT INTO session VALUES (?, ?, ?, ?)", ("oc-new", str(newer_db_proj), "New", int((now - 60) * 1000)))
+            oc_conn.commit()
+        finally:
+            oc_conn.close()
+        os.utime(oc_db, (now - 60, now - 60))
+        oc_legacy_dir = oc_data / "storage" / "session" / "proj1"
+        oc_legacy_dir.mkdir(parents=True)
+        oc_legacy = oc_legacy_dir / "oc-legacy.json"
+        oc_legacy.write_text(json.dumps({"id": "oc-legacy", "directory": str(legacy_proj), "title": "Legacy"}))
+        os.utime(oc_legacy, (now - 600, now - 600))
+
+        selections = [
+            {"source_id": "src-goose", "harness": "goose", "mode": "harness", "external_session_id": None, "include_future_sessions": True},
+            {"source_id": "src-opencode", "harness": "opencode", "mode": "harness", "external_session_id": None, "include_future_sessions": True},
+        ]
+        state, queue = self._connected_state("state-mixed-db-legacy", selections)
+        cmds = [
+            {"command_id": "cmd-goose-db", "lease_id": "l-1", "kind": "capture_setup", "harness": "goose", "external_session_id": None},
+            {"command_id": "cmd-oc-db", "lease_id": "l-2", "kind": "capture_setup", "harness": "opencode", "external_session_id": None},
+        ]
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_root)}):
+            _, completions = self._run_commands(state, queue, cmds)
+
+        for cid in ("cmd-goose-db", "cmd-oc-db"):
+            done = completions[cid]
+            self.assertEqual(done["status"], "completed", cid)
+            self.assertEqual(done["setup_bundle"]["project_name"], "newer-db-proj", cid)
+            self.assertIn("Newer DB session rules.", done["setup_bundle"]["instructions"], cid)
+            self.assertEqual([s["name"] for s in done["setup_bundle"]["skills"]], ["newer-db-skill"], cid)
+
+        # When the legacy JSONL file is actually newer than the DB, the legacy file wins.
+        os.utime(goose_legacy, (now - 5, now - 5))
+        state2, queue2 = self._connected_state("state-mixed-legacy-newer", selections)
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_root)}):
+            _, comp_legacy = self._run_commands(
+                state2,
+                queue2,
+                [{"command_id": "cmd-goose-legacy", "lease_id": "l-3", "kind": "capture_setup", "harness": "goose", "external_session_id": None}],
+            )
+        self.assertEqual(comp_legacy["cmd-goose-legacy"]["status"], "completed")
+        self.assertEqual(comp_legacy["cmd-goose-legacy"]["setup_bundle"]["project_name"], "legacy-file-proj")
 
     def test_early_capture_setup_subscribe_project_only_reads_subscribed_project(self):
         allowed_proj = _write_project(

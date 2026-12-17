@@ -9,12 +9,11 @@ import selectors
 import select
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import time
 
-from .adapters import observe, observe_harness
+from .adapters import file_recency, observe, observe_harness
 from .harnesses import ALL_HARNESSES, EXTRA_HARNESSES
 from .network import APIError, request
 from .queue import Queue, destination
@@ -327,14 +326,8 @@ def _candidate_recency_key(index, candidate, now):
     ts = getattr(candidate, "updated_at", None)
     if not isinstance(ts, (int, float)) or isinstance(ts, bool):
         ts = None
-    usage_path = getattr(candidate, "usage_path", None)
-    if ts is None and isinstance(usage_path, str) and usage_path and not usage_path.endswith(".db"):
-        try:
-            info = os.stat(usage_path, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode):
-                ts = info.st_mtime
-        except OSError:
-            pass
+    if ts is None:
+        ts = file_recency(getattr(candidate, "usage_path", None))
     if ts is None:
         ts = now if getattr(candidate, "activity", None) in ("working", "waiting_input") else -1.0
     return (float(ts), -index)

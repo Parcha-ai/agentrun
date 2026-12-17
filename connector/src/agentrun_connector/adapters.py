@@ -61,19 +61,39 @@ def _parse_timestamp(value):
     return None
 
 
+def file_recency(usage_path):
+    """Return the latest regular-file mtime for a session file or SQLite store (+ WAL/meta sidecars)."""
+    if not isinstance(usage_path, str) or not usage_path:
+        return None
+    paths = [usage_path]
+    if usage_path.endswith(".db"):
+        paths.append(usage_path + "-wal")
+        if Path(usage_path).name == "store.db":
+            paths.append(str(Path(usage_path).with_name("meta.json")))
+    best = None
+    for candidate_path in paths:
+        try:
+            info = os.stat(candidate_path, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and (best is None or info.st_mtime > best):
+                best = info.st_mtime
+        except OSError:
+            pass
+    return best
+
+
 def _row_updated_at(row, usage_path):
     best = None
     for key in ("updatedAt", "updated_at", "updatedAtMs", "createdAt", "created_at", "createdAtMs"):
         ts = _parse_timestamp(row.get(key))
         if ts is not None and (best is None or ts > best):
             best = ts
-    if isinstance(usage_path, str) and usage_path and not usage_path.endswith(".db"):
-        try:
-            info = os.stat(usage_path, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode) and (best is None or info.st_mtime > best):
-                best = info.st_mtime
-        except OSError:
-            pass
+    file_ts = file_recency(usage_path)
+    if file_ts is not None:
+        if isinstance(usage_path, str) and usage_path.endswith(".db"):
+            if best is None:
+                best = file_ts
+        elif best is None or file_ts > best:
+            best = file_ts
     return best
 
 
