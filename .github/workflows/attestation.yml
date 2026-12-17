@@ -1,0 +1,57 @@
+name: Attestation
+
+# attestation-current passes when an approval from a reviewer with write access still describes this pull request's own
+# change: the approved commit and the head have the same diff id (.github/attestation/attestation_current.py). Merging main
+# into the branch keeps an approval current; a push that changes what the pull request does needs a new approval. It
+# fails until the pull request is approved, and on any doubt (a commit it cannot fetch, no single merge base, an API error).
+#
+# It runs on every head (pull_request), again whenever a review is submitted, edited or dismissed (pull_request_review),
+# and on each merge-queue candidate (merge_group), where it checks the queued pull request's head the same way. It reads
+# git objects and the reviews API only: it never builds or runs the pull request's code. To see a branch's diff id before
+# asking for a review: python3 .github/attestation/attestation_current.py diff-id origin/main HEAD
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# A newer event on the same pull request replaces a running check: it reads the reviews and the head afresh. Merge-queue
+# candidates keep every run.
+concurrency:
+  group: attestation-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+
+jobs:
+  attestation-current:
+    name: attestation-current
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Only the checker's directory; the script fetches the base branch and the commits it compares without blobs, and
+      # git reads the blobs of the changed files on demand.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: .github/attestation
+      - name: The approval still describes this change
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/attestation/attestation_current.py ci
+
+  attestation-selftest:
+    name: attestation-selftest
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/attestation
+      - name: Checker tests (temporary git repositories, no network)
+        run: python3 -m unittest discover -s .github/attestation -p 'test_*.py' -v
