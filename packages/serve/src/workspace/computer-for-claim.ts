@@ -1051,9 +1051,9 @@ async function providerLaunch(
   let healed = false;
   // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
   let machineRetried = false;
-  // The first stretch a failed try held on the run's ledger, being given back: the next try's hold waits for it, so a
-  // run with room for one stretch has that room again for the next try.
-  let givingBack: Promise<void> | undefined;
+  // The first stretch a failed try held on the run's ledger, being given back, and that try's failure: the next try's
+  // hold waits for it, so a run with room for one stretch has that room again for the next try.
+  let givingBack: { readonly back: Promise<void>; readonly after: ComputerError } | undefined;
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
   // computer.vendor.<step>, under the provider's registry id.
@@ -1118,16 +1118,29 @@ async function providerLaunch(
       return !aborted() && inBounds(0);
     };
     // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
-    // Held only once the failed try's hold is given back, waited on while the budget lasts; one not back by then ends the
-    // start in serve's words, with no other try.
-    at = stepNow();
+    // Held only once the failed try's hold is given back, waited on while a try could still begin with leastMs of the
+    // budget left, and only while the claim holds: the give-back goes on either way. A stop ends the start as a stop
+    // during a pause does, with the failed try's refusal; a give-back not back in time, or one that leaves less than
+    // leastMs, ends it in serve's words, with no other try.
     if (givingBack !== undefined) {
-      const back = givingBack;
+      const { back, after } = givingBack;
       givingBack = undefined;
-      let timer: NodeJS.Timeout | undefined;
-      const late = new Promise<false>((resolve) => (timer = setTimeout(resolve, Math.max(0, budgetLeft()), false)));
-      const inTime = await Promise.race([back.then(() => true, () => true), late]).finally(() => clearTimeout(timer));
-      if (!inTime) throw ownWords(`the run's spend held for its computer's try that failed was not given back within the start's budget, so no other computer was started`);
+      const roomMs = (): number => budgetLeft() - Math.max(1, retry.leastMs);
+      const inTime = aborted()
+        ? false
+        : await new Promise<boolean>((resolve) => {
+            const done = (answer: boolean): void => {
+              clearTimeout(timer);
+              signal?.removeEventListener("abort", stopped);
+              resolve(answer);
+            };
+            const stopped = (): void => done(false);
+            const timer = setTimeout(() => done(false), Math.max(0, roomMs()));
+            signal?.addEventListener("abort", stopped, { once: true });
+            void back.then(() => done(true), () => done(true));
+          });
+      if (aborted()) throw createRefusal(after, claim.runId, entry, log);
+      if (!inTime || roomMs() < 0) throw ownWords("the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started");
     }
     const ahead = await interval.meter?.before(entry, figuresOf(creating));
     mark("computer.meter", at);
@@ -1140,9 +1153,10 @@ async function providerLaunch(
     const created = await byProvider(() => provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
-      givingBack = ahead?.drop();
+      const back = ahead?.drop();
       // Cut by the budget, not the claim: a provider not reached in time.
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
+      if (back !== undefined) givingBack = { back, after: error };
       if (await again(error, cleared)) continue;
       // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
       // its spec, then started from the new one (heal). Anything else is the create's own refusal.

@@ -90,7 +90,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, signal, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -108,7 +108,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, server: serverId, startedAt: STARTED, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}) },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}), ...(signal ? { signal } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -450,6 +450,34 @@ test("a failed try's hold that is never given back ends the start at its budget,
   await assert.rejects(made, (error) => ((thrown = error), true));
   assert.deepEqual(record.requests, [REQUEST], "no other create");
   assert.equal(thrown.code, "computer_unavailable");
-  assert.match(thrown.message, /^computer_unavailable: E2B could not start a sandbox computer: the run's spend held for its computer's try that failed was not given back within the start's budget, so no other computer was started/);
+  assert.match(thrown.message, /^computer_unavailable: E2B could not start a sandbox computer: the run's spend held for its computer's try that failed was not given back in time for another try within the start's budget, so no other computer was started/);
   assert.ok(Date.now() - startedAt < 400 + 1_000, "ends at the budget, never held past it");
+});
+
+const NO_HOLD_BACK = "was not given back in time for another try within the start's budget";
+
+// The budget at 1/600 of the time: a hold given back 300 of 400 ms in, with 150 ms the least a try begins with.
+test("a failed try's hold given back too late for a try to begin with leastMs left starts no other computer, and the start ends in words", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: 300 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no create with less than leastMs of the budget left");
+  assert.equal(ledger.admitted.includes("compute:e2b#hold-2"), false, "no other stretch held");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.ok(thrown.message.includes(NO_HOLD_BACK), thrown.message);
+});
+
+test("a stop while a failed try's hold is given back ends the wait at once: no other hold, no other create, the failed try's refusal", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ settleMs: Number.POSITIVE_INFINITY });
+  const stop = new AbortController();
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, signal: stop.signal });
+  setTimeout(() => stop.abort(new Error("the run was stopped")), 100);
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.ok(Date.now() - startedAt < 5_000, "ended by the stop, never by the 60 s budget");
+  assert.deepEqual(record.requests, [REQUEST]);
+  assert.equal(ledger.admitted.includes("compute:e2b#hold-2"), false, "no other stretch held");
+  assert.equal(thrown.message.includes(NO_HOLD_BACK), false, thrown.message);
 });
