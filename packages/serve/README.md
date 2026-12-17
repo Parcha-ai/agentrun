@@ -1418,26 +1418,25 @@ several terminals on the same account. Closing one terminal leaves the others ru
 the pane returns the account after the final journal update and cleanup. Waking it restores the conversation
 in a fresh folder on the next available account. If you install `agentrun-jail` separately, update it with
 the runner. A jail that rejects terminal sessions fails the startup check before the first attach.
-A runner configured with `AGENTRUN_RUN_USER=same` keeps its existing behavior.
+Before opening a Codex, Claude Code or agy pane, the runner checks whether the jail can
+confine that CLI's files. A shared server requires a working jail, even with a reserved account.
+This also applies when the runner cannot verify who the server serves, including standalone runners.
+If the check fails, use a runner with a compatible kernel and the matching `agentrun-jail` binary.
 
-The signal rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
-Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
-does, the CLI runs in the jail. Where the kernel lacks the required features, a pane with a reserved account
-keeps that account. On a host with neither a dedicated account nor a usable jail, the CLI runs as the server's own
-user. The server's log then says
-`pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
-the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
-it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
-the CLI sees it. Its file reads are not confined then. As the server's user, the CLI can read the server's keys (the
-server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
-such a host a pane is for a server whose users all trust each other.
+The runner logs `pane_isolation: A` for a dedicated uid, `B` for Linux 6.12's Landlock signal scope
+(Landlock ABI 6), or `A+B` for both. Both tiers enforce file rules. The CLI may need a specific tier
+as described below.
+
+Only a server private to its owner can fall back when the host lacks support. The CLI then keeps
+its assigned account if any, otherwise it runs as the server's user. The runner logs
+`pane_isolation: none` with the reason. Its file reads are unconfined. The runner checks the
+server's current callers again before starting each new terminal. Other jail errors fail the pane.
 
 Where a pane has a dedicated account (tier A or A+B), the runner records its uid at startup. The jail checks the
 same uid each time it starts a CLI for that pane. If you install the runner and `agentrun-jail` separately on such a
 host, update both together. The container image already pairs them.
 
-Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
-network-only jail (`agentrun-jail pane --network-only`).
+Where supported, the owner-only fallback uses the network-only jail (`agentrun-jail pane --network-only`).
 - Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
   model proxy, bridge and MCP server, and nothing else: no metadata service, no other host, no other server port.
 - It reads no other process's `/proc/<pid>/environ` (Landlock's process rule).
@@ -1447,19 +1446,16 @@ That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says 
 `pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
 of the network-only jail other than the host's facts fails the pane, as the jail's does.
 
-A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
-jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
-of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
-`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
-by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
+A Claude Code pane (`pane: "claude"`) needs its own uid (tier A or A+B) on a shared server.
+Claude Code reads `/proc/self` at startup, and the jail grants access to `/proc` only with a dedicated uid.
+On a host with tier B alone, only the owner-only fallback is available.
 
 An agy pane (`pane: "agy"`) keeps the jail's file and signal rules when the host supports its two private loopback
 listeners. The jail supplies both sockets for the language server. agy reads `/etc/hosts` to resolve localhost and
 runs interactive `!` commands through the sandbox shell. Look for `pane_isolation: A`, `B` or `A+B` in the runner log.
 
-The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). With an older helper or a
-host that lacks support, the runner checks the network-only mode described above. If the log says
-`pane_isolation: none`, file reads are unconfined. Reserve those hosts for a single user or users who trust each other.
+The listeners need a seccomp listener and a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`). If those listeners are
+unavailable, agy requires another runner on a shared server. An owner-only server can use the fallback above.
 
 On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless

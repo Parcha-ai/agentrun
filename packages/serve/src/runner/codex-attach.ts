@@ -37,7 +37,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import { heldRedactor, keepText } from "./redact.js";
@@ -67,6 +67,7 @@ export type CodexAttachModel = {
 export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
 
 export type CodexAttachOptions = {
+  readonly serverFacts: PaneCommon["serverFacts"];
   readonly claim: PaneCommon["claim"];
   readonly paneSlot?: PaneCommon["paneSlot"];
   readonly runId: string;
@@ -714,7 +715,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
     // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
     // logged as pane_isolation): it reads its own install, writes its home and its working folder (its temp folder in
-    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Where it doesn't, without it.
+    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Only an owner-only server may fall back.
     const bind = opts.live?.bind ?? "127.0.0.1";
     const tmp = join(opts.dir, "tmp");
     await mkdir(tmp, { recursive: true, mode: 0o700 });
@@ -722,7 +723,11 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const path = opts.path ?? "/usr/bin:/bin";
     const account = await opts.paneSlot?.prepare();
     const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
-    const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
+    const files = await paneIsolation(jail, probe);
+    await checkPaneFiles(files, opts.serverFacts);
+    const isolation = await holdNetwork(files, jail, probe);
+    // The network probe can take time. Check again before starting app-server.
+    await checkPaneFiles(isolation, opts.serverFacts);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
       ...(account ? { account } : {}),

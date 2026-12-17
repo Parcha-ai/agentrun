@@ -634,6 +634,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
   const host = {
+    serverFacts: () => ({ host: "127.0.0.1" }),
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
     env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin, ...hostEnv },
     data: dir,
@@ -772,7 +773,19 @@ fi
   assert.ok(calls().every(([, slot]) => slot === "7"));
 });
 
-test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+for (const [where, serverFacts] of [["shared", () => ({ host: "127.0.0.1", apiKeys: 1 })], ["unknown", undefined]]) {
+  test(`Codex needs filesystem isolation before handover when the server is ${where}`, { timeout: 60_000 }, async (t) => {
+    const paneCodex = { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL };
+    const { server } = await paneRun(t, { hosted: { serverFacts, paneCodex } });
+    await until(async () => (await server.runs.get(RUN)).state === "failed" || await readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the startup decision");
+    const row = await server.runs.get(RUN);
+    assert.equal(row.state, "failed");
+    assert.match(row.summary, /filesystem isolation/);
+    assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined);
+  });
+}
+
+test("an owner-only pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
   const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
   const said = () => logged.join("\n");
   await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
@@ -792,7 +805,7 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
   assert.deepEqual(failedView.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(failedView.error));
 
-  const jailed = await paneRun(t, {});
+  const jailed = await paneRun(t, { hosted: { serverFacts: () => ({ runner: { placement: "separate" } }) } });
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
   assert.match(jailed.logged.join("\n"), /codex-attach: pane_isolation: B\b/);
 });
