@@ -134,7 +134,7 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
     },
   });
   const ended = Promise.withResolvers();
-  const runner = startRunner({ store, name: "first", pollMs: 20, commandPollMs: 20, createLoop,
+  const runner = startRunner({ store, now: () => clock.now, name: "first", pollMs: 20, commandPollMs: 20, createLoop,
     onEvent(event) {
       if (event.type === "ended") ended.resolve();
     },
@@ -315,7 +315,7 @@ async function retryEnd(t, live, mode) {
   const second = await storeOn(t, { file, clock, role: "runner" });
   const ended = Promise.withResolvers();
   let starts = 0;
-  const runner = startRunner({ store: second.store, name: "second", pollMs: 20,
+  const runner = startRunner({ store: second.store, now: () => clock.now, name: "second", pollMs: 20,
     createLoop() { starts++; throw new Error("unexpected loop"); },
     onEvent(event) {
       if (event.type === "error") ended.reject(new Error(event.message));
