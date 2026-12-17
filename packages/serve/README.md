@@ -4056,6 +4056,10 @@ AgentRun-OnePassword: token_in_box
 {"pane":"codex","input":{"content":""}}
 ```
 
+In TypeScript, set `params["AgentRun-OnePassword"]` to `token_in_box` in the third argument to
+`client.runs.start(agentId, body, params)`. In Python, set the `agent_run_one_password` keyword to `token_in_box` in
+`client.runs.start`. The CLI accepts `agentrun runs start` with `--agentrun-onepassword token_in_box`.
+
 Console keys, browser sessions and delegated requests receive 403. A non-pane start, an inline agent or a shell
 policy is incompatible with this option. A retry must request the same access. To change access, stop the live
 pane and start a new one. An attach or a wake continues the existing pane with its original setting.
@@ -4064,13 +4068,15 @@ The runner stores only the opt-in on the launch. Before each command it reads it
 (the runner's environment first, then the sealed setting), registers the value for masking and supplies
 `OP_SERVICE_ACCOUNT_TOKEN` in that process's environment. A missing or unreadable connection refuses the command.
 AgentRun keeps the value out of arguments, files, Git configuration and the coding CLI's environment. The timeline
-records the grant by name. Ending the pane stops new grants. It does not revoke the account at 1Password or erase
-a value a command already received.
+records the grant by name. Ending the pane stops new grants. A command started after a disconnect or rotation
+cannot inherit an earlier command's connection lookup. Running commands keep their environment, and commands can
+write the token into workspace files. To invalidate a token already in the box, rotate it at 1Password.
 
 Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
 Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
-directly to its consumer. Never print a secret or persist the service account token. The runner masks the token
-in command output, live views and the journal, including across output chunks. It cannot automatically mask
+directly to its consumer. Never print a secret or persist the service account token. The runner masks the token and
+named grants in command output, live views and the journal, including base64, base64url and hex forms. It checks
+stdout and stderr separately and together across chunks. Masking cannot protect arbitrary transformations or
 other secrets a command retrieves directly with `op`.
 
 ## MCP servers
