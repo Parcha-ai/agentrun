@@ -30,8 +30,10 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     });
     let actual: number | null = 0;
     let admitted = false;
+    let ledgerId: string | undefined;
     try {
-      await booking?.admit({ id, name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
+      const admission = await booking?.admit({ id, name: "Jev decision", chargedBy: "typesafe", tag: "operator_jev", holdUsd, basis: "Jev input at the published price" });
+      if (admission && typeof admission === "object" && "ledgerId" in admission && typeof admission.ledgerId === "string") ledgerId = admission.ledgerId;
       admitted = true;
       signal.throwIfAborted();
       actual = null;
@@ -50,7 +52,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       try {
         if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
       } finally {
-        await settle(actual, guard ? undefined : !!paid);
+        await settle(actual, guard ? undefined : !!paid, ledgerId);
       }
     }
   }

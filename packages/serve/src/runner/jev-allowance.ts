@@ -23,7 +23,7 @@ export function jevCeilingError(retryable = false) {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
-type Usage = CostWords & { calls: number; billable: boolean };
+type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[] };
 type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
 
 export async function operatorDecisions(store: Pick<Store, "settings">, runId: string) {
@@ -37,7 +37,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   let queue = Promise.resolve();
   // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
   let live = 0;
-  const change = (delta: number | null, reserve: boolean, decision?: { usd: number | null; billable: boolean }) => {
+  const change = (delta: number | null, reserve: boolean, decision?: { usd: number | null; billable: boolean; ledgerId?: string }) => {
     const turn = queue.then(async () => {
       if (!reserve) live--;
       if (delta === null) return;
@@ -53,8 +53,10 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
         const prev = prior?.decisions?.[claim.epoch];
         const known = (prev?.usd ?? prev?.so_far_usd ?? 0) + (decision.usd ?? 0);
         const unpriced = (prev?.unpriced ?? 0) + (decision.usd === null ? 1 : 0);
+        const bookings = decision.ledgerId && decision.usd !== null
+          ? [...(prev?.bookings ?? []), { id: decision.ledgerId, usd: decision.usd }] : prev?.bookings;
         next.decisions = { ...prior?.decisions, [claim.epoch]: { billable: decision.billable,
-          calls: (prev?.calls ?? 0) + 1, ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
+          calls: (prev?.calls ?? 0) + 1, ...(bookings && { bookings }), ...(unpriced ? { usd: null, so_far_usd: known, unpriced } : { usd: known }) } };
       }
       if (refused || prior?.reported) next.reported = true;
       if (!Number.isSafeInteger(next.spent) || next.spent < 0) throw new Error("Invalid operator Jev spend");
@@ -75,14 +77,14 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     await change(hold, true);
-    return async (actual: number | null, billable?: boolean) => {
+    return async (actual: number | null, billable?: boolean, ledgerId?: string) => {
       if (actual === null || !Number.isFinite(actual) || actual < 0) {
         // Leave the reservation intact. Only decisions, never page guards, contribute to run usage.
         return billable === undefined ? change(null, false) : change(0, false, { usd: null, billable });
       }
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
-      await change(reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable } : undefined);
+      await change(reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable, ledgerId } : undefined);
     };
   };
 }

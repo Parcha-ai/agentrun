@@ -942,16 +942,25 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 
 /** The host settles every operator decision. An ordinary workflow also records its tokens and a
  *  ranking records a paid call. Keep those details and supply only the missing calls from the
- *  same attempt's host total. This presentation join never credits a hold on the admission ledger. */
+ *  same attempt's host total. Only priced, billable settlements carry booking evidence. */
 function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
+  const charges: LedgerCharge[] = [];
   const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; unpriced: number; tools?: RunUsageLine }>();
   const byEpoch = new Map(attempts.map(row => [row.epoch, row.attempt]));
   for (const [epoch, cost] of Object.entries(decisions)) {
     const attempt = byEpoch.get(Number(epoch)) ?? null;
     const turnId = boundaries?.findLast(boundary => boundary.afterEpoch < Number(epoch))?.turnId;
     const tag = { attempt, ...(turnId && { turnId }), billable: cost.billable };
+    if (turnId && cost.billable && cost.usd !== null && cost.bookings) {
+      let left = actualMicros(cost.usd) ?? 0;
+      for (const { id, usd } of cost.bookings) {
+        const providerMicros = Math.min(left, actualMicros(usd) ?? 0);
+        if (providerMicros > 0) charges.push({ entry: -1, id, turnId, provider: "typesafe", providerMicros });
+        left -= providerMicros;
+      }
+    }
     const key = attemptKey(tag);
     const group = groups.get(key) ?? { tag, missing: 0, balance: 0, unpriced: 0 };
     group.missing += cost.calls;
@@ -983,6 +992,7 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decis
         quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
     }
   }
+  return charges;
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
@@ -1017,7 +1027,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
   const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator });
   if (prefixes) prefixes.write(entries, journalThrough!);
-  includeOperatorDecisions(booked, operator, attempts, boundaries);
+  const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
+  if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);

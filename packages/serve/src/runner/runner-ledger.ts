@@ -49,7 +49,7 @@ type Open = { readonly by?: string; readonly computeEnd?: number; readonly ledge
  *  written; none when it carries no whole set. */
 const evidenceFields = (receipt: { listedUsd?: unknown; listedUnit?: unknown; quotedUnits?: unknown } | undefined) => evidenceOf(receipt) ?? {};
 type Charges = Record<string, { turnId: string; micros: number }>;
-type Folded = { count: number; hash: string; run: number; turn: number; turnId: string };
+type Folded = { count: number; hostCount?: number; hash: string; run: number; turn: number; turnId: string };
 type Metered = Record<number, number>;
 function metered(previous: Metered | undefined, through: number, micros: number): Metered {
   return { ...previous, [through]: (previous?.[through] ?? 0) + micros };
@@ -72,17 +72,21 @@ const proofHash = (value: unknown) => createHash("sha256").update(JSON.stringify
 
 /** Journal replacement can correct earlier prices. Omit an acknowledged prefix
  * only when the same billed entries, attribution and amounts are still there.
- * The order is journal order, independent of how lines were grouped. */
+ * The host settles independently of the journal. Check both prefixes against
+ * the same hash so appending to either keeps the other source's credit. */
 export async function journalBookings(store: Pick<Store, "settings">, runId: string, entries: LedgerCharge[]) {
   if (!entries.length) return {};
   const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
   const folded = row?.folded;
   const ordered = entries.toSorted((a, b) => a.entry - b.entry);
   const hash = proofHash(ordered);
-  const prefix = folded && folded.count <= ordered.length &&
-    (folded.count === ordered.length ? hash : proofHash(ordered.slice(0, folded.count))) === folded.hash ? folded : undefined;
-  const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(prefix && { after: prefix.hash }) };
-  const ledgerCharges = ordered.slice(prefix?.count ?? 0);
+  const hostCount = ordered.findLastIndex(charge => charge.entry < 0) + 1;
+  const hosts = folded?.hostCount ?? 0;
+  const journal = (folded?.count ?? 0) - hosts;
+  const prefix = folded && hosts <= hostCount && journal <= ordered.length - hostCount &&
+    (folded.count === ordered.length ? hash : proofHash([...ordered.slice(0, hosts), ...ordered.slice(hostCount, hostCount + journal)])) === folded.hash;
+  const ledgerProof: LedgerProof = { count: ordered.length, hash, ...(hostCount && { hostCount }), ...(prefix && { after: folded.hash }) };
+  const ledgerCharges = prefix ? [...ordered.slice(hosts, hostCount), ...ordered.slice(hostCount + journal)] : ordered;
   return { ledgerProof, ...(ledgerCharges.length && { ledgerCharges }) };
 }
 
@@ -117,7 +121,7 @@ function reconcileBookings(at: Row, budget: Budget, guard: boolean) {
   if (!proof || (prior && !extendsPrior) || Object.values(at.open).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId]) ||
       Object.values(at.awaiting ?? {}).some(s => s.ledgerId && ledgerCharges?.[s.ledgerId])) return { row: at, included };
   // Folding credits overlap for admission only. The settled total and provider totals both stay cumulative.
-  const folded = { count: proof.count, hash: proof.hash, run, turn, turnId };
+  const folded = { count: proof.count, ...(proof.hostCount && { hostCount: proof.hostCount }), hash: proof.hash, run, turn, turnId };
   return { row: { ...at, charges, folded }, included };
 }
 
@@ -582,6 +586,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const end = turnBudget && !child && request.owed && !request.hold
             ? request.ref ? computeStretchOf(request.ref, request.tag ?? "")?.to : 0 : undefined;
           const held = await take(booking, request.holdUsd, rated?.get(request.id), end);
+          if (!child && request.tag === "operator_jev" && booking.ledgerId) return { ledgerId: booking.ledgerId };
           let answer: unknown;
           try {
             answer = child ? await child.admit(booking) : undefined;
