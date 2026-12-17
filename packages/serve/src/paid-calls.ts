@@ -284,7 +284,7 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   return landed ? outcome : { ...outcome, unsettled: true as const };
 }
 
-export const mcpReceiptKey = (step: string) => "mcp-booking:" + step;
+export const toolReceiptKey = (step: string) => "tool-booking:" + step;
 
 /** Project one kernel decision into the runner's rated ledger and the run's provider
  * ledger. Both are local records. Only the admission journal can authorize dispatch. */
@@ -309,8 +309,8 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
         holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
-        ...(item.provider_micros === null ? { pendingEstimate: true } : {}),
-        ...(item.carrier === "mcp" ? { pendingReceiptKey: mcpReceiptKey(id) } : {}),
+        // A price bounds admission. Only a receipt can turn a cut into a charge.
+        pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),
       }) as { fitUsd?: number } | undefined;
       open.set(item.call_id, id);
       if (answer?.fitUsd !== undefined && answer.fitUsd < holdUsd) throw new Error("incomplete tool booking");

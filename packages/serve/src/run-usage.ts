@@ -376,6 +376,14 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
 export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[] } = {}): { lines: RunUsageLine[]; total: CostWords } {
+  // A recovered zero amendment on a keyed cut releases its hold. Count
+  // neither a charge nor an extra tool invocation for that unused turn.
+  entries = entries.map(e => {
+    if (e.kind !== RUNNER_RECORDS.turn) return e;
+    const d = e.data as { usd?: number; awaitingCharge?: { key?: string } } | undefined;
+    return d?.usd === 0 && d.awaitingCharge?.key?.startsWith("tool-booking:")
+      ? { ...e, data: { ...d, givenBack: true } } : e;
+  });
   const conversation = (key: string) => entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === key)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(conversation(TOOL_SESSION)?.conversation ?? Number.NaN);
   const conv = (e: EntryLike) => Number(e.conversationId);
@@ -1020,7 +1028,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const usage = await usageIn(snapshot, runId, boundaries);
     let complete = !!usage?.lines;
-    if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnpricedMcp(runId)) complete = false;
+    if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId)) complete = false;
     const lines: UsageCutLine[] = [];
     for (const line of usage?.lines ?? []) {
       if (line.meter !== "tokens" && line.meter !== "tools") continue;

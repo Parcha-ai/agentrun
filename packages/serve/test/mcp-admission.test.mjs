@@ -146,7 +146,7 @@ for (const check of ["final", "admission"]) test("MCP settle throws after the du
   }
   await assert.rejects(runner.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 }), /cap/);
   assert.equal(await runner.spentUsd(), 0.768);
-  assert.equal(await bridge.journal.hasUnpricedMcp(runId), false);
+  assert.equal(await bridge.journal.hasUnsettledTools(runId), false);
 });
 
 for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
@@ -216,7 +216,7 @@ for (const unsafe of [false, true]) {
     assert.equal(bridge.paid.heldUsd(), unsafe ? 0.192 : 0);
     assert.equal(receipts[0].outcome, unsafe ? "uncertain" : "metered");
     assert.equal(receipts[0].actual_provider_micros, actual);
-    assert.equal(await bridge.journal.hasUnpricedMcp(key.run_id), unsafe);
+    assert.equal(await bridge.journal.hasUnsettledTools(key.run_id), unsafe);
   });
 }
 
@@ -269,10 +269,10 @@ test("unknown MCP meter in one batch slot keeps only its own booking open until 
   assert.equal(await bridge.runner.spentUsd(), 0.02);
   assert.equal(bridge.paid.spentUsd(), 0.01);
   const journal = await restart();
-  assert.equal(await journal.hasUnpricedMcp(key.run_id), true);
+  assert.equal(await journal.hasUnsettledTools(key.run_id), true);
   const missing = receipts.find(e => e.outcome === "uncertain");
   await journal.record({ ...missing, sequence: 2, record_id: "proof", outcome: "not_charged" });
-  assert.equal(await journal.hasUnpricedMcp(key.run_id), false);
+  assert.equal(await journal.hasUnsettledTools(key.run_id), false);
 });
 
 for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {

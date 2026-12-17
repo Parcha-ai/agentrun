@@ -753,7 +753,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // A lost claim may leave only its request. Keep the key in the same
     // append so a later claim can amend that exact pending booking.
     const receipt = paid?.pending && paid.pendingReceiptKey
-      ? { key: paid.pendingReceiptKey, ...(paid.pendingEstimate || hold === undefined ? {} : { ceilingUsd: hold }) }
+      ? { key: paid.pendingReceiptKey }
       : undefined;
     await write(receipt ? [start, { kind: "runner.pending", data: { turn, awaitingCharge: receipt } }] : [start]);
     turns = turn;

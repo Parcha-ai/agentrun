@@ -3,7 +3,7 @@
 import { retryableToolStatus } from "./tool-host.js";
 import { randomUUID } from "node:crypto";
 import { hasActiveBalanceStop } from "./store/balance-stop.js";
-import { bookToolDecision, type PaidBooking } from "./paid-calls.js";
+import { bookToolDecision, toolReceiptKey, type PaidBooking } from "./paid-calls.js";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
 import {
   itemsOf, type Amounts, type Candidate, type ReadTurnLimits, type Receipt, type ToolAdmissions,
@@ -120,6 +120,33 @@ type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToo
 // concurrent duplicate from retiring it. The database alone grants dispatch.
 const owners = new Set<string>();
 
+/** Correct an earlier claim's cut on the original child turn. A receipt
+ * is bound to a decision and ordinal, never just to a reusable call id. */
+export async function recoverToolBooking(options: Pick<Admission, "journal" | "paid" | "runner">,
+  c: Candidate, epoch: number, unsent: boolean) {
+  if (c.claim_epoch >= epoch) return;
+  const { journal, paid, runner } = options;
+  if (unsent) {
+    for (const id of await journal.acknowledgedUnused(c, epoch)) {
+      for (const i of itemsOf(c).keys()) {
+        const step = id + ":" + i;
+        await runner.releaseUnusedTool?.(step);
+        await paid.amend?.(toolReceiptKey(step), () => 0);
+      }
+    }
+    return;
+  }
+  if (!paid.amend) return;
+  for (const [i, item] of itemsOf(c).entries()) {
+    const receipt = (await journal.history({ ...c, call_id: item.call_id })).find(e =>
+      e.decision_id === c.decision_id && e.quote_id === item.quote_id && e.input_digest === item.input_digest &&
+      (e.outcome === "metered" && e.actual_provider_micros != null || e.outcome === "not_charged"));
+    if (!receipt) continue;
+    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
+    await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
+  }
+}
+
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;
   const read: ReadTurnLimits = async (tx, runId) => {
@@ -141,7 +168,16 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     const releaseUnused = async (id: string) => {
       for (const i of itemsOf(c).keys()) await options.runner.releaseUnusedTool?.(id + ":" + i);
     };
-    for (const id of saved.unusedAllows) await releaseUnused(id);
+    if (saved.replayed && saved.decision && saved.state !== "ready") {
+      await recoverToolBooking(options, c, input.claim_epoch, saved.state === "unsent");
+    }
+    for (const id of saved.unusedAllows) {
+      await releaseUnused(id);
+      // begin admits a replacement only after all prior proofs are acknowledged.
+      if (owner && replace) {
+        for (const i of itemsOf(c).keys()) await options.paid.amend?.(toolReceiptKey(id + ":" + i), () => 0);
+      }
+    }
     const recover = async (decision: ToolDecision) => {
       if (c.claim_epoch === input.claim_epoch && owners.has(c.decision_id)) return { decision: { ...decision, replayed: true } };
       const checked = await journal.claim(c, read, () => options.roomRevision(), { epoch: input.claim_epoch });

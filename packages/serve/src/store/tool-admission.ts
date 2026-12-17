@@ -543,7 +543,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
-    async hasUnpricedMcp(runId: string) {
+    async hasUnsettledTools(runId: string) {
       // A closed decision proves the meter arrived, not that its cost
       // reached the runner ledger. Do not publish a final cut in that gap.
       const ledger = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", runnerLedgerKey(runId));
@@ -555,26 +555,20 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
         WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
-      const unpriced = new Map<string, boolean>();
+      const pending = new Set<string>();
       for (const row of decisions) {
         const c: Candidate = JSON.parse(row.candidate);
-        for (const item of itemsOf(c)) {
-          if (item.carrier === "mcp") {
-            unpriced.set(JSON.stringify([c.turn_id, c.decision_id, item.call_id]), item.provider_micros === null);
-          }
-        }
+        for (const item of itemsOf(c)) pending.add(JSON.stringify([c.turn_id, c.decision_id, item.call_id]));
       }
-      if (!unpriced.size) return false;
-      const rows = await db.all<{ event: string }>(`SELECT event FROM tool_outcomes
-        WHERE run_id = ? AND call_id LIKE 'mcp-%'`, runId);
+      if (!pending.size) return false;
+      const rows = await db.all<{ event: string }>("SELECT event FROM tool_outcomes WHERE run_id = ?", runId);
       for (const row of rows) {
         const e: Receipt = JSON.parse(row.event);
-        const id = JSON.stringify([e.turn_id, e.decision_id, e.call_id]);
-        if (e.outcome === "metered" || e.outcome === "not_charged") unpriced.delete(id);
-        // Even a quoted call can have an overage that could not be rated.
-        else if (unpriced.has(id) && e.outcome === "uncertain" && e.actual_provider_micros) unpriced.set(id, true);
+        if (e.outcome === "not_charged" || (e.outcome === "metered" && e.actual_provider_micros != null)) {
+          pending.delete(JSON.stringify([e.turn_id, e.decision_id, e.call_id]));
+        }
       }
-      return [...unpriced.values()].some(Boolean);
+      return pending.size > 0;
     },
 
     // The outbox scan includes earlier turns. For each turn,
