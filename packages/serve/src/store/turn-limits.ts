@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { channel, turnRate } from "../turn-rates.js";
 // All reads use the caller's transaction and run lock. Recheck these limits
 // when consuming a decision. A stop can arrive without a new usage revision.
@@ -12,7 +13,8 @@ import { readUsageCut, readUsageHead, UsageCutUnavailable } from "./usage-snapsh
 async function current(tx: Tx, runId: string) {
   const head = await readUsageHead(tx, runId);
   if (!head) throw new UsageCutUnavailable(runId);
-  const cut = await readUsageCut(tx, runId, head.sequence);
+  const observation = await readUsageCut(tx, runId, head.sequence);
+  const cut = observation.admission ?? observation;
   const row = await tx.get<{ state: string; runner: string | null; body: string; raised: string | null }>(
     `SELECT r.state, r.runner, l.body,
        (SELECT body FROM commands WHERE run_id = r.id AND kind = 'raise' AND taken_at IS NOT NULL
@@ -27,7 +29,10 @@ async function current(tx: Tx, runId: string) {
   const stopped = row.state !== "running" || row.runner === null ||
     !!await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('stop','cancel','pause') LIMIT 1", runId) ||
     await hasActiveBalanceStop(tx, runId);
-  if (head.turnBudgetV1) turnRate(launch.turn_rates, runId);
+  if (head.turnBudgetV1) {
+    turnRate(launch.turn_rates, runId);
+    if (!isDeepStrictEqual(cut.turnRates, launch.turn_rates)) throw new UsageCutUnavailable(runId);
+  }
   const limits = runLimitsOf(launch.limits);
   if (launch.limits !== undefined && !limits) throw new UsageCutUnavailable(runId);
   return { head, cut, cap, stopped, limits, rated: ratedTurn(cut, limits) };
@@ -54,11 +59,13 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   if (!head.turnBudgetV1 || !cut.complete || !(Number(row.at) < Date.parse(cut.validUntil))) throw new UsageCutUnavailable(claim.runId);
   const rate = turnRate(cut.turnRates, claim.runId);
   const compute = cut.lines.filter(line => line.meter === "compute_time");
-  const time = ratedTurn({ ...cut, lines: compute, unmatched: [] }, limits);
+  const { reservations, ...measured } = cut;
+  const time = ratedTurn({ ...measured, lines: compute, unmatched: [] }, limits);
   const heldByFlight = Object.fromEntries(cut.unmatched.filter(one => one.turnId === head.turnId).map(one =>
     [one.callId, one.reservedProviderMicros! * (rate(one.charged_by ?? one.provider ?? undefined, channel(one.meter))) / 1e6]));
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
+    ...(reservations && { reservationOverlap: reservations.overlap }),
     compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
     ...(cut.journalThrough && { journalThrough: cut.journalThrough }),
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),

@@ -74,6 +74,17 @@ function sampled(booked: Metered, through: number) {
 }
 type Row = { readonly compute?: Metered; readonly folded?: Folded; readonly charges?: Charges; readonly turn?: { id: string; settled: number; compute?: Metered }; readonly mismatches?: readonly Mismatch[]; readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, Open>> };
 
+/** Only durable positive charges can stand in for unknowns. A missed
+ * write, a given-back hold or another turn cannot open room. */
+export async function keptCharges(store: Pick<Store, "settings">, runId: string, turnId: string) {
+  const row = await store.settings.get(runnerLedgerKey(runId)) as Row | undefined;
+  const result = new Map<string, number>();
+  for (const [id, charge] of Object.entries(row?.charges ?? {})) {
+    if (charge.turnId === turnId && Number.isSafeInteger(charge.micros) && charge.micros > 0) result.set(id, charge.micros);
+  }
+  return result;
+}
+
 const proofHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /** Journal replacement can correct earlier prices. Omit an acknowledged prefix
@@ -428,7 +439,14 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           }
         }
         const open = spentOf(at) - at.settled - Math.min(openCredit, measured - settledCredit);
-        const spent = settled + open + heldElsewhere;
+        // Unknowns backed by a kept reservation are in the turn's held
+        // amount and in our own tally. Only these bookings overlap.
+        let reserved = 0;
+        for (const [id, amount] of Object.entries(turn?.reservationOverlap ?? {})) {
+          const charge = at.charges?.[id];
+          if (charge && charge.turnId === turn?.turnId) reserved += Math.min(amount, charge.micros);
+        }
+        const spent = settled + open + heldElsewhere - Math.min(reserved, own - settledCredit);
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
         if (bookedMicros > room) {
           const least = request.least?.usd;
@@ -691,7 +709,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           // never waiting on the process to hold or record it.
           // Step names can repeat across claims. Mint the correlation here,
           // before either side books the charge, only for protected runs.
-          const booking = turnBudget && child && !request.owed ? { ...request, ledgerId: randomUUID() } : request;
+          const operator = request.tag === "operator_jev" && request.chargedBy === "typesafe";
+          const booking = turnBudget && (child || operator) && !request.owed ? {
+            ...request, ledgerId: operator ? `decision:${claim.epoch}:${randomUUID()}` : randomUUID(),
+          } : request;
           // Only the runner's computer meter books owed work without a child.
           // Its advance reservation stays a hold until it is given back.
           const end = turnBudget && !child && request.owed && !request.hold
@@ -723,6 +744,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           // step with a `least` for less (what the run's cap has left), never below that least; a step with no `least`
           // is sent at its price whatever the process says, and held at it here.
           const { booked: _booked, fitUsd: fit, ...rest } = given;
+          if (!child && operator && booking.ledgerId) return { ledgerId: booking.ledgerId };
           let sent = held;
           if (request.least && typeof fit === "number" && Number.isFinite(fit) && fit >= request.least.usd && fit < held) {
             sent = fit;

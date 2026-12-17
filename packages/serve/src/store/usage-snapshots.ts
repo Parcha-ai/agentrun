@@ -101,7 +101,17 @@ export interface UsageExposure {
 export type LedgerProof = { count: number; hash: string; after?: string };
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
+// Only the admission reader may substitute a kept reservation for
+// missing evidence. Neither the live read nor a follow-up can use it.
+export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
+  readonly lines: readonly UsageCutLine[];
+  readonly reserved: number;
+  readonly overlap: Readonly<Record<string, number>>;
+};
+
 export interface PinnedUsageCut extends UsageHead {
+  readonly admission?: PinnedUsageCut;
+  readonly reservations?: Pick<AdmissionJournal, "reserved" | "overlap">;
   readonly turnRates?: TurnRates;
   readonly openBrowsers?: number;
   readonly falCostUnknown?: true;
@@ -127,6 +137,7 @@ const sources = ["journal", "tools", "gateway", "compute_time", "browser_time"] 
 type Source = typeof sources[number];
 export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly source: Exclude<Source, TimeSource>;
+  readonly admissionJournal?: AdmissionJournal;
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
@@ -155,6 +166,7 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  admissionJournal?: AdmissionJournal;
   openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
@@ -261,7 +273,19 @@ function pinned(value: Saved): PinnedUsageCut {
   const through = parts.map(p => Date.parse(p.observedThrough));
   const until = Math.min(...parts.map(p => Date.parse(p.validUntil)));
   const complete = sources.every(source => nonparticipant(value, source) || value.evidence[source]?.complete) && (value.closed === true || Math.max(...through) < until);
+  const journal = value.evidence.journal;
+  const fallback = value.head.turnBudgetV1 && !journal?.complete && journal?.admissionJournal;
+  let admission: PinnedUsageCut | undefined;
+  if (journal && fallback && !falCostUnknown(journal)) {
+    const { reserved, overlap, ...current } = fallback;
+    // Use the current observation, never the retained earlier subtotal.
+    const replacement: Evidence = { revision: journal.revision, digest: journal.digest,
+      observedThrough: journal.observedThrough, validUntil: journal.validUntil, ...current, unmatched: [], complete: true };
+    const view = pinned({ ...value, evidence: { ...value.evidence, journal: replacement } });
+    if (view.complete) admission = { ...view, reservations: { reserved, overlap } };
+  }
   return {
+    ...(admission && { admission }),
     ...(value.turnRates && { turnRates: value.turnRates }),
     ...value.head, hostScope: value.hostScope, complete,
     ...(falCostUnknown(value.evidence.journal) && { falCostUnknown: true as const }),
@@ -302,6 +326,12 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
+    ...(sample.source === "journal" && !sample.complete && !unmatched.length && sample.admissionJournal &&
+      { admissionJournal: {
+        ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
+        ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
+        ...(sample.journalThrough && { journalThrough: sample.journalThrough }),
+      } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),

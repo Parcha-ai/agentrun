@@ -57,6 +57,11 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
     add(line.turnId, line.charged_by ?? line.provider, line.providerMicros, false, line.meter);
   }
   for (const one of cut.unmatched) add(one.turnId, one.charged_by ?? one.provider, one.reservedProviderMicros, true, one.meter);
+  if (cut.reservations) {
+    const { reserved } = cut.reservations;
+    if (!Number.isSafeInteger(reserved) || reserved <= 0) throw new UsageCutUnavailable(cut.runId);
+    held += BigInt(reserved) * scale;
+  }
   const ceiling = (amount: bigint) => Number((amount + scale - 1n) / scale);
   const runMicros = ceiling(earlier + earlierHeld + spent + held);
   if (!Number.isSafeInteger(runMicros)) throw new UsageCutUnavailable(cut.runId);
@@ -67,6 +72,7 @@ export function ratedTurn(cut: PinnedUsageCut, limits: RunLimits | undefined) {
 }
 
 export function turnBudget(cut: PinnedUsageCut, capUsd: number | undefined, limits: RunLimits | undefined) {
+  cut = cut.admission ?? cut;
   const { runMicros, turnMicros, spentMicros } = ratedTurn(cut, limits);
   return {
     host_scope: cut.hostScope,

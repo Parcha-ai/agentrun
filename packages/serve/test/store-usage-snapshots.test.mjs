@@ -573,7 +573,9 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
   assert.equal(await usage.recordSource(sample), "stored");
   const cut = await usage.cut(runId, sample.revision);
   assert.equal(cut.complete, false);
-  assert.equal((await liveUsageOverStore(store, runId, T0)).final, false);
+  const live = await liveUsageOverStore(store, runId, T0);
+  assert.equal(live.final, false);
+  assert.doesNotMatch(JSON.stringify(live), /admissionJournal|turnRates|reservations/);
   const read = await store.runs.turnBudget(claim);
   assert.equal(read.heldUsd, 25 / 1e6);
   const ack = turnBudget(cut, cap).turn_budget;
@@ -582,9 +584,75 @@ for (const room of [0, 75]) test("a billable unknown keeps its reservation betwe
   assert.equal(ack.cap_remaining_micros, room);
   const ask = (id, micros) => ledger.over().admit({ ...basis, id, holdUsd: micros / 1e6 });
   if (room) {
-    await ask("another decision", 25);
+    const retry = ledger.over({
+      async admit({ holdUsd, ledgerId }) {
+        await commitWrites(journal, [await entry("runner.request", {
+          turn: 2, model: "paid:decision", paid: true, charged_by: "example", ledgerId, heldUsd: holdUsd,
+        })], BACKGROUND_CONTEXT);
+      },
+      async settle(_id, usd) {
+        await commitWrites(journal, [await entry("runner.turn", { turn: 2, usd })], BACKGROUND_CONTEXT);
+      },
+    });
+    await retry.admit({ ...basis, id: "another decision", holdUsd: 25 / 1e6 });
+    await retry.settle("another decision", 25 / 1e6);
+    await ledger.flush(5000);
+    const mixed = await usageJournalSample(store, runId, T0);
+    assert.equal(mixed.complete, false);
+    assert.equal(await usage.recordSource(mixed), "stored");
+    assert.equal((await store.runs.turnBudget(claim)).spentUsd, 25 / 1e6);
     await ask("unrelated tool", 50);
   }
   await assert.rejects(ask("over", 1), { code: "spend_cap_reached" });
   assert.equal(await ledger.spentUsd(), cap);
+});
+
+test("a missing operator answer shares one epoch with a priced retry and a separate paid step", async t => {
+  const rates = { "typesafe/tools": 2, "*": 1 };
+  const { store, usage, turnId } = await started(t, { max_cost_usd: 0.0201, turn_rates: rates });
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { boundedJournal, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const ledger = protectedLedger(store, claim, { turnRates: rates, maxCostUsd: 0.0201 });
+  const paid = ledger.over();
+  const decision = { name: "decision", tag: "operator_jev", chargedBy: "typesafe", basis: "estimate" };
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time", "journal"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    assert.equal(i === 2 || i === 3 ? await usage.recordTimeSample(sample) : await usage.recordSource({ ...sample, unmatched: [] }), "stored");
+  }
+
+  const missing = await paid.admit({ ...decision, id: "first", holdUsd: 25 / 1e6 });
+  await paid.settle("first", null);
+  const retry = await paid.admit({ ...decision, id: "retry", holdUsd: 0.01 });
+  await paid.settle("retry", 0.01);
+  await ledger.flush(5000);
+  assert.ok(retry.ledgerId && missing.ledgerId !== retry.ledgerId);
+  // Only the priced request has a booking id in the aggregate.
+  await store.settings.putIfAbsent("runner-jev." + runId, { epoch: claim.epoch, spent: 10025, decisions: {
+    [claim.epoch]: { calls: 2, billable: true, usd: null, so_far_usd: 0.01, unpriced: 1, bookings: [{ id: retry.ledgerId, usd: 0.01 }] },
+  } });
+  const line = { sourceLineId: "decision", meter: "tools", turnId, charged_by: "typesafe", billable: true, providerMicros: null };
+  const boundaries = await usage.turns(runId);
+  const project = (count, known) => boundedJournal(store, runId, turnId, boundaries, [line],
+    [{ ...line, usd: null, unpriced: count, so_far_usd: known }], new Map());
+  assert.equal(await project(2, 0.01), undefined);
+  assert.equal(await project(1, 0.02), undefined);
+  const admissionJournal = await project(1, 0.01);
+  assert.equal(admissionJournal.reserved, 50);
+  assert.equal(await usage.recordSource({ runId, turnId, claimEpoch: claim.epoch, source: "journal", revision: 6,
+    observedThrough: iso(T0), complete: false, lines: [line], unmatched: [], admissionJournal }), "stored");
+  const read = await store.runs.turnBudget(claim);
+  assert.equal(read.spentUsd, 0.02);
+  assert.equal(read.heldUsd, 50 / 1e6);
+  const ask = (id, micros) => paid.admit({ id, name: "other", basis: "estimate", holdUsd: micros / 1e6 });
+  await ask("fits", 50);
+  await assert.rejects(ask("exhausted", 1), { code: "spend_cap_reached" });
+  assert.equal((await liveUsageOverStore(store, runId, T0)).final, false);
+  const key = "runner-jev." + runId;
+  const actual = await store.settings.get(key);
+  const other = structuredClone(actual);
+  other.decisions[claim.epoch].bookings[0].id = "unrelated";
+  assert.equal(await store.settings.replaceIf(key, actual, other), true);
+  assert.equal(await project(1, 0.01), undefined, "a different priced booking cannot account for the retry");
 });
