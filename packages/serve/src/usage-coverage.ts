@@ -1,4 +1,5 @@
 import type { HostScope } from "./host-scope.js";
+import { flushToolOutcomes, type ToolHost } from "./tool-admission.js";
 import { usageJournalSample } from "./run-usage.js";
 import { watchUsage } from "./store/usage-wake.js";
 import type { Store } from "./store/store.js";
@@ -17,6 +18,8 @@ type Wake = (notice: UsageChanged, signal: AbortSignal) => Promise<void>;
 /** Operators supply authenticated adapters. Each gets only its own receiver. No HTTP
  * request, run input, or tool argument can select a producer or supply a checkpoint. */
 export interface UsageAdapters {
+  /** Trusted receipt sink for protected MCP calls, including after the runner exits. */
+  readonly mcpOutcomeHost?: Pick<ToolHost, "toolOutcome">;
   readonly tools: Subscribe;
   readonly gateway: Subscribe;
   /** Resolve on acknowledgement. Repeated delivery of a run sequence must be harmless. */
@@ -90,6 +93,21 @@ export function usageDelivery(store: Store, wake: Wake, signal = new AbortContro
 
 export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal: AbortSignal, failed: () => void) {
   const delivery = usageDelivery(store, adapters.usageChanged, signal);
+  // A lost acknowledgement need not advance usage. Scan the outbox separately
+  // so idle runs still retry and a slow sink cannot delay usage notifications.
+  const scanReceipts = async (host: NonNullable<UsageAdapters["mcpOutcomeHost"]>) => {
+    const journal = store.toolAdmissions;
+    let after = { run_id: "", turn_id: "" };
+    while (!signal.aborted) {
+      const turns = await journal.pendingMcpTurns(after);
+      if (!turns.length || signal.aborted) return;
+      await Promise.all(turns.map(async key => {
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
+        await flushToolOutcomes(journal, host, key, deadline, failed, "mcp");
+      }));
+      after = turns[turns.length - 1]!;
+    }
+  };
   const notify = async (id: string) => {
     const run = await store.runs.get(id);
     if (run?.endedAt != null) await delivery.refresh(id, Date.now());
@@ -104,7 +122,11 @@ export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal
   adapters.tools(receive("tools"), signal);
   adapters.gateway(receive("gateway"), signal);
   let scanning: Promise<void> | undefined;
+  let receipts: Promise<void> | undefined;
   const tick = () => {
+    if (adapters.mcpOutcomeHost) {
+      receipts ??= scanReceipts(adapters.mcpOutcomeHost).catch(failed).finally(() => { receipts = undefined; });
+    }
     scanning ??= delivery.scan(Date.now(), failed).catch(failed).finally(() => { scanning = undefined; });
   };
   const changed = (id: string) => {
@@ -122,7 +144,7 @@ export function startUsageCoverage(store: Store, adapters: UsageAdapters, signal
     stop: async () => {
       unwatch();
       clearInterval(timer);
-      await scanning;
+      await Promise.all([scanning, receipts]);
       await delivery.drain();
     },
   };

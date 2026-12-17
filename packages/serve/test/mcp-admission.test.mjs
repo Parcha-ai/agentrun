@@ -616,9 +616,14 @@ test("the adapter spec forwards the protected claim and active turn to the MCP f
     } },
   });
   t.after(() => spec.release?.());
+  const ack = bridge.host.toolOutcome;
+  bridge.host.toolOutcome = async () => { throw new Error("offline"); };
   const answer = await spec.mcp.tools[0].call({ a: 1, b: 2 }, { signal, callId: "adapter" });
   assert.deepEqual(turns, [[claim.runId, claim.epoch, key.turn_id]]);
   assert.equal(answer.text, "3");
+  assert.equal(receipts.length, 0);
+  bridge.host.toolOutcome = ack;
+  for (const release of spec.lifecycle.beforeRelease) await release(run.harness);
   assert.deepEqual([assessed.length, receipts.length, fake.log.filter(e => e.method === "tools/call").length], [1, 1, 1]);
 });
 
@@ -708,6 +713,11 @@ test("the usage scan recovers a lost last MCP flush after restart, even after a 
   const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
   const { raw } = await import("./store-target.mjs");
   const { invoke, ack, pending, receipts, store, file, clock, sent } = await lastCall(t);
+  // A different carrier shares the same turn and must never reach the MCP sink.
+  const { candidate } = await store.toolAdmissions.begin(call, read);
+  await store.toolAdmissions.cancelAssessment(candidate);
+  const before = await store.toolAdmissions.pending(key);
+  assert.equal(before.length, pending.length + 1);
   await invoke.settleOpen();
   assert.equal(receipts.length, 0);
   const { run_id: runId, turn_id: turnId } = key;
@@ -737,11 +747,11 @@ test("the usage scan recovers a lost last MCP flush after restart, even after a 
     await delivery.stop();
   };
   await scan(undefined);
-  assert.deepEqual(await restarted.toolAdmissions.pending(key), pending);
+  assert.deepEqual(await restarted.toolAdmissions.pending(key), before);
   await scan({ toolOutcome: ack });
   await scan({ toolOutcome: ack });
   assert.deepEqual(errors, []);
   assert.deepEqual(receipts, pending);
-  assert.deepEqual(await restarted.toolAdmissions.pending(key), []);
+  assert.deepEqual(await restarted.toolAdmissions.pending(key), before.filter(e => e.call_id === call.call_id));
   assert.equal(sent.length, 1);
 });
