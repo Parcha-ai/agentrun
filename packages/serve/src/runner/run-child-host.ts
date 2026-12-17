@@ -46,7 +46,8 @@ import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-b
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
+import { DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
+import { pageGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./run-cut-pool.js";
@@ -1136,9 +1137,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  tier and decision keys it hands. None until it chose. */
   let learnedFlows: readonly LearnedWorkflow[] = [];
   let needs: ReturnType<typeof needsOf> | undefined;
-  const jev = heldJev(binding, store, claim, deps.env, ledger, log, async () => {
+  const jev = heldJev(binding, store, claim, deps.env, ledger, log, async kind => {
     if (modelRefused) return false;
     const { tools, decisionProviders } = await (needs ??= needsOf(revision as Revision));
+    if (kind === "page") {
+      const { body } = revision as Revision;
+      if (pageGuardFrom(deps.env).mode === "off" || webJevOff(deps.env) || launch.plane?.jev === "off") return false;
+      // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
+      return (revision.kind === "agentic" && body.computer?.kind === "browser") ||
+        (["web_fetch", "browser"] as const).some(tool => tools.includes(tool) &&
+          body.toolSettings?.[tool]?.permission !== "deny" && !isUnavailable(launch.plane?.[tool]));
+    }
     return decisionProviders.includes("jev") || tools.some(name => name === "web_search" || name === "web_fetch") || learnsWorkflows(revision.kind, learnedFlows);
   }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */

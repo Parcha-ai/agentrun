@@ -18,8 +18,8 @@ export function jevOperatorLimit(env: NodeJS.ProcessEnv): number {
   throw new Error("AGENTRUN_JEV_OPERATOR_RUN_USD must be a non-negative decimal USD amount representable in safe integer microdollars.");
 }
 
-export function jevCeilingError() {
-  return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable: false, unsent: true });
+export function jevCeilingError(retryable = false) {
+  return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable, unsent: true });
 }
 
 type Usage = { calls: number; usd: number; billable: boolean };
@@ -34,8 +34,12 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
   const key = `runner-jev.${claim.runId}`;
   const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
-  const change = (delta: number, reserve: boolean, decision?: { usd: number; billable: boolean }) => {
+  // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
+  let live = 0;
+  const change = (delta: number | null, reserve: boolean, decision?: { usd: number; billable: boolean }) => {
     const turn = queue.then(async () => {
+      if (!reserve) live--;
+      if (delta === null) return;
       const prior = await store.settings.get(key) as Row | undefined;
       if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
         throw new Error("Operator Jev spend is unavailable");
@@ -57,8 +61,9 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       if (!written) throw new Error("The operator Jev booking lost its claim");
       if (refused) {
         if (!prior?.reported) log(`event=operator_jev_ceiling run_id=${claim.runId} spent_usd=${spent / 1e6}`);
-        throw jevCeilingError();
+        throw jevCeilingError(live > 0);
       }
+      if (reserve) live++;
     });
     queue = turn.catch(() => {});
     return turn;
@@ -68,7 +73,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     await change(hold, true);
     return async (actual: number | null, billable?: boolean) => {
-      if (actual === null || !Number.isFinite(actual) || actual < 0) return;
+      if (actual === null || !Number.isFinite(actual) || actual < 0) return change(null, false);
       const reported = micros(actual);
       if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
       await change(reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable } : undefined);

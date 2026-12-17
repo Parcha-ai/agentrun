@@ -84,7 +84,7 @@ export async function guardParts(decider: Pick<WebDecider, "guard"> | undefined,
 
 /** Record a positive or missing score once per check. Keep query, credentials, fragment and error text out of the log. */
 export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog): Promise<PageGuard> {
-  const result: PageGuard = decider ? await scorePage(decider, url, read, options, policy.threshold)
+  const { retryable, ...result }: PageGuard & { retryable?: true } = decider ? await scorePage(decider, url, read, options, policy.threshold)
     : { wall: { verdict: "unjudged", error: { code: "unavailable", message: "No page judge available" } }, injection: "unjudged" };
   const { injection } = result;
   const { mode } = policy;
@@ -96,6 +96,7 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
   if (injection === "unjudged") {
     const ceiling = guardError(result) === "operator_jev_ceiling";
     log?.("page_guard", { mode, chars, ...(ceiling && { verdict: "unjudged", reason: "operator_jev_ceiling" }), action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    if (ceiling && mode === "gate" && retryable) return { ...result, withheld: true, refusal: { withheld: withheldLine(url, true), retryable } };
     if (ceiling && mode === "gate") return { ...result, withheld: true, refusal: { withheld: "Page withheld because the operator Jev ceiling was reached for this run." } };
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
@@ -106,9 +107,9 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
 }
 
 /** The page `read` judged by `decider`'s guard. Never rejects: a failed guard leaves the page unjudged. */
-async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard> {
+async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard & { retryable?: true }> {
   const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, ctx), options);
-  if ("code" in got) return { wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
+  if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
   const scores = got.wall;
   const content = scores?.content ?? 0;
   const placed = scores && Object.values(scores).some((p) => p > 0);

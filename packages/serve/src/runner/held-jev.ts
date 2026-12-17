@@ -15,7 +15,7 @@ const unbilled = new Set(["configuration", "auth", "payment_required", "rate_lim
 
 /** Only the metered decision adapter goes in init. The runner handles page verdicts separately. */
 export function heldJev(binding: HostedJev | undefined, store: Store, claim: Claim, env: NodeJS.ProcessEnv,
-  ledger: RunnerLedger, log: (line: string) => void, mayDecide: () => Promise<boolean>, stop?: AbortSignal) {
+  ledger: RunnerLedger, log: (line: string) => void, authorized: (kind: "decision" | "page") => Promise<boolean>, stop?: AbortSignal) {
   const reserve = jevAllowance(store, claim, env, log);
   const paid = absorbedProviders(env).has("typesafe") ? undefined : ledger.over(undefined);
   let blocked = false;
@@ -59,7 +59,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   const provider: DecisionProvider | undefined = raw && {
     id: raw.id, capabilities: raw.capabilities, needs: raw.needs,
     async decide(request, ctx) {
-      if (!await mayDecide() || (request.model !== undefined && request.model !== JEV_MODEL)) {
+      if (!await authorized("decision") || (request.model !== undefined && request.model !== JEV_MODEL)) {
         throw new DecisionProviderError("invalid_request", "This decision is unavailable on the operator route.", { unsent: true });
       }
       // Keep only data the provider takes. In particular, assets are built from the images we priced.
@@ -82,6 +82,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       if (!guard || typeof text !== "string" || text.length > GUARD_CHARS || !(signal instanceof AbortSignal)) {
         throw new Error("A bounded page is required for the operator check.");
       }
+      if (!await authorized("page")) throw new DecisionProviderError("invalid_request", "This run has no operator page check.", { unsent: true });
       signal.throwIfAborted();
       if (text === "") {
         log(`event=guard_skipped_empty run_id=${claim.runId}`);
