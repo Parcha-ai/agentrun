@@ -115,6 +115,20 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
+for (const [actual, rated] of [[200000, 500000], [384000, 768000]]) {
+  test("MCP overage preserves the admitted floor for provider micros " + actual, async t => {
+    const { bridge, invoke, sent, assessed } = await setup(t, "equality");
+    const assess = bridge.host.assessTool;
+    bridge.host.assessTool = async c => ({ ...await assess(c), rated_cost_micros: 500000, rated_cash_micros: 500000 });
+    bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+    assert.equal((await invoke({ a: 4, b: 3 })).content[0].text, "7");
+    assert.equal(sent.length, 1);
+    assert.equal(assessed[0].provider_micros, 192000);
+    assert.equal(bridge.paid.spentUsd(), actual / 1e6);
+    assert.equal(await bridge.runner.spentUsd(), rated / 1e6);
+  });
+}
+
 for (const unsafe of [false, true]) {
   test("quoted MCP overage uses the booking rate: " + (unsafe ? "unsafe" : "double"), async t => {
     const { bridge, invoke, sent, receipts, assessed } = await setup(t, "equality");
