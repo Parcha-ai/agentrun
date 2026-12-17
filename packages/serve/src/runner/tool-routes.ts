@@ -11,21 +11,26 @@ type Carrier = "fal" | "mcp" | "monid" | "web";
 export function requiredCarriers(launch: RunLaunch, tooling: Tooling): Carrier[] {
   if (!launch.features?.tool_admission_v1) return [];
   const unsupported = () => new Error("Unsupported protected tool route.");
-  if (!launch.hostScope || launch.native || launch.sdk || launch.cli_learning || launch.pane || tooling.browserComputer) {
+  if (!launch.hostScope || launch.native || launch.sdk || launch.cli_learning || launch.pane) {
     throw unsupported();
   }
+  // A media program runs only on the media loop. Extra agent grants are
+  // unreachable there and must not strand an accepted job on reclaim.
+  if (launch.mediaProgram) {
+    if (tooling.workflow || !tooling.tools.includes("fal")) throw unsupported();
+    return ["fal"];
+  }
+  if (tooling.browserComputer) throw unsupported();
   const required = new Set<Carrier>();
   for (const name of tooling.tools) {
     // Native search runs inside a CLI or a model request, outside the direct web sender.
     if (name === "web_search" && launch.plane?.web_search === "native") throw unsupported();
     const tool = parseToolName(name);
-    if (launch.mediaProgram && name === "fal") required.add("fal");
-    else if (name === "web_search" || name === "web_fetch") required.add("web");
+    if (name === "web_search" || name === "web_fetch") required.add("web");
     else if (!tooling.workflow && (tool?.kind === "mcp" || tool?.kind === "mcp-server")) required.add("mcp");
     else if (!tooling.workflow && (tool?.kind === "monid" || tool?.kind === "monid-provider")) required.add("monid");
     else throw unsupported();
   }
-  if (launch.mediaProgram && (required.size !== 1 || !required.has("fal"))) throw unsupported();
   return [...required];
 }
 

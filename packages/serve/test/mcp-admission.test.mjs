@@ -115,6 +115,92 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
+for (const [actual, rated] of [[200000, 500000], [384000, 768000]]) {
+  test("MCP overage preserves the admitted floor for provider micros " + actual, async t => {
+    const { bridge, invoke, sent, assessed } = await setup(t, "equality");
+    const assess = bridge.host.assessTool;
+    bridge.host.assessTool = async c => ({ ...await assess(c), rated_cost_micros: 500000, rated_cash_micros: 500000 });
+    bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+    assert.equal((await invoke({ a: 4, b: 3 })).content[0].text, "7");
+    assert.equal(sent.length, 1);
+    assert.equal(assessed[0].provider_micros, 192000);
+    assert.equal(bridge.paid.spentUsd(), actual / 1e6);
+    assert.equal(await bridge.runner.spentUsd(), rated / 1e6);
+  });
+}
+
+for (const unsafe of [false, true]) {
+  test("quoted MCP overage uses the booking rate: " + (unsafe ? "unsafe" : "double"), async t => {
+    const { bridge, invoke, sent, receipts, assessed } = await setup(t, "equality");
+    const actual = unsafe ? Number.MAX_SAFE_INTEGER : 384000;
+    bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+    assert.equal((await invoke({ a: 4, b: 3 })).content[0].text, "7");
+    assert.equal(sent.length, 1);
+    assert.equal(assessed[0].provider_micros, 192000);
+    assert.equal(await bridge.runner.spentUsd(), unsafe ? 0.384 : 0.768);
+    assert.equal(bridge.paid.spentUsd(), unsafe ? 0 : 0.384);
+    assert.equal(bridge.paid.heldUsd(), unsafe ? 0.192 : 0);
+    assert.equal(receipts[0].outcome, unsafe ? "uncertain" : "metered");
+    assert.equal(receipts[0].actual_provider_micros, actual);
+    assert.equal(await bridge.journal.hasUnpricedMcp(key.run_id), unsafe);
+  });
+}
+
+for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", Number.MAX_SAFE_INTEGER], ["absent", undefined]]) {
+  test("unknown MCP meter settles only with a safe price: " + mode, async t => {
+    const { bridge, invoke, sent, assessed, receipts, store, clock } = await setup(t, "unknown", true);
+    bridge.observe = async ({ call_id }) => actual === undefined ? [] : [
+      { call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual },
+    ];
+    const result = await invoke({ a: 4, b: 3 });
+    assert.equal(result.content[0].text, "7");
+    const pending = mode === "unpriceable" || mode === "absent";
+    const saved = await bridge.journal.lookup({ ...key, call_id: assessed[0].call_id });
+    assert.equal(saved.state, pending ? "uncertain" : "closed");
+    assert.deepEqual(receipts.map(e => [e.outcome, e.actual_provider_micros]), [[pending ? "uncertain" : "metered", actual]]);
+    const { run_id: runId, turn_id: turnId } = key;
+    const row = await store.settings.get("runner-ledger." + runId);
+    assert.equal(Object.keys(row.open).length, pending ? 1 : 0);
+    assert.equal(row.settled, mode === "positive" ? 20000 : 0);
+    assert.equal(bridge.paid.spentUsd(), mode === "positive" ? 0.01 : 0);
+    assert.equal((await invoke({ a: 4, b: 3 })).isError, true);
+    assert.equal(sent.length, 1);
+    if (mode === "positive") return;
+
+    const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+    await store.runs.update({ runId, runner: "runner", epoch: 3 }, { state: "ended", costUsd: 0 });
+    const usage = store.usageSnapshots;
+    const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch, complete: true,
+      observedThrough: new Date(clock.now).toISOString() };
+    await usage.recordTimeSample({ ...base, source: "compute_time", revision: 1, lines: [] });
+    await usage.recordTimeSample({ ...base, source: "browser_time", revision: 2, lines: [] });
+    for (const source of ["tools", "gateway"]) {
+      await usage.reportCoverage(source, { ...base, hostScope: key.host_scope, revision: 1, coveredIds: [], unmatched: [] });
+    }
+    await usage.recordSource(await usageJournalSample(store, runId, clock.now));
+    assert.equal((await liveUsageOverStore(store, runId, clock.now, true)).final, !pending);
+  });
+}
+
+test("unknown MCP meter in one batch slot keeps only its own booking open until proven free", async t => {
+  const { bridge, invoke, sent, receipts, restart } = await setup(t, "unknown", true);
+  const reply = response("unknown");
+  bridge.host.assessTool = async c => ({
+    decision_id: c.decision_id, coverage_status: "exempt", room_revision: reply.room_revision, valid_until: reply.valid_until,
+    items: c.items.map(({ call_id }) => ({ ...reply, call_id })),
+  });
+  bridge.observe = async c => [{ call_id: c.items[0].call_id, outcome: "metered", actual_provider_micros: 10000, record_id: "first" }];
+  assert.equal((await invoke()).content[0].text, "received");
+  assert.equal(sent.length, 1);
+  assert.equal(await bridge.runner.spentUsd(), 0.02);
+  assert.equal(bridge.paid.spentUsd(), 0.01);
+  const journal = await restart();
+  assert.equal(await journal.hasUnpricedMcp(key.run_id), true);
+  const missing = receipts.find(e => e.outcome === "uncertain");
+  await journal.record({ ...missing, sequence: 2, record_id: "proof", outcome: "not_charged" });
+  assert.equal(await journal.hasUnpricedMcp(key.run_id), false);
+});
+
 for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {
   test("a bad resolution fails before assessment and transport: " + change, async t => {
     const { invoke, assessed, sent, bridge } = await setup(t);
@@ -206,6 +292,8 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
   assert.equal(runFeatures(enabled, { tool_admission_v1: await ready(current) }).tool_admission_v1, true);
   assert.deepEqual(runFeatures(runFeatureSwitches({}), { tool_admission_v1: await ready(current) }), {});
   assert.deepEqual(requiredCarriers({ ...pinned, mediaProgram: {} }, { tools: ["fal"] }), ["fal"]);
+  assert.throws(() => requiredCarriers({ ...pinned, mediaProgram: {} }, { tools: ["web_search"] }), /unsupported/i);
+  assert.throws(() => requiredCarriers({ ...pinned, mediaProgram: {} }, { workflow: true, tools: ["fal"] }), /unsupported/i);
   assert.deepEqual(requiredCarriers(pinned, { tools: ["web_search", "monid:search/*", "mcp:fake/add"] }), ["web", "monid", "mcp"]);
   assert.deepEqual(requiredCarriers(pinned, { workflow: true, tools: ["web_fetch"] }), ["web"]);
   for (const name of ["fal", "browser", "unregistered", "mcp:invalid"]) {

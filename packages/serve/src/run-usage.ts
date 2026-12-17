@@ -1020,6 +1020,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const usage = await usageIn(snapshot, runId, boundaries);
     let complete = !!usage?.lines;
+    if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnpricedMcp(runId)) complete = false;
     const lines: UsageCutLine[] = [];
     for (const line of usage?.lines ?? []) {
       if (line.meter !== "tokens" && line.meter !== "tools") continue;
