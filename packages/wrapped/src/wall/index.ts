@@ -111,13 +111,19 @@ function displayHarness(value: string): string {
   return (safe || "Other").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function shareStats(payload: WrappedSharePayload): string[] {
+function fitHarnessLabel(value: string, format: WrappedCardFormat): string {
+  const label = displayHarness(value);
+  const limit = format === "square" ? 21 : 15;
+  return label.length <= limit ? label : `${label.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function shareStats(payload: WrappedSharePayload, format: WrappedCardFormat): string[] {
   const stats = payload.stats;
   if (!stats) return [];
   const lines: string[] = [];
   if (stats.active_days !== undefined) lines.push(`${formatCount(stats.active_days)} active days`);
   if (stats.qualifying_sessions !== undefined) lines.push(`${formatCount(stats.qualifying_sessions)} sessions`);
-  for (const entry of stats.harness_mix?.slice(0, 3) ?? []) lines.push(`${displayHarness(entry.harness)} ${percent(entry.qualifying_sessions, entry.denominator)}%`);
+  for (const entry of stats.harness_mix?.slice(0, 3) ?? []) lines.push(`${fitHarnessLabel(entry.harness, format)} ${percent(entry.qualifying_sessions, entry.denominator)}%`);
   return lines;
 }
 
@@ -155,7 +161,7 @@ export function planWrappedCard<I extends WrappedCardId>(options: WrappedCardRen
       cardId: options.cardId,
       format: options.format,
       ...(options.format === "square" ? SQUARE : PORTRAIT),
-      renderedText: [`Unwrapped ${data.year}`, normalizedPersonaName(persona.personaName), ...fit.taglineLines, shareBasisFact(data), ...shareStats(data), "agentrun.ai"],
+      renderedText: [`Unwrapped ${data.year}`, normalizedPersonaName(persona.personaName), ...fit.taglineLines, shareBasisFact(data), ...shareStats(data, options.format), "agentrun.ai"],
     };
   }
   if (options.cardId === "07") {
@@ -791,7 +797,7 @@ async function drawShareType(canvas: HTMLCanvasElement, payload: WrappedSharePay
   const context = await drawShareHeader(canvas, payload.year);
   const square = canvas.height === SQUARE.height;
   const persona = workStylePersona(payload.work_style.shift.id, payload.work_style.role.id);
-  const stats = shareStats(payload);
+  const stats = shareStats(payload, square ? "square" : "portrait");
   if (payload.variant === "type_led") {
     context.fillStyle = "#EDEBE4";
     context.font = `500 ${square ? 34 : 48}px Geist`;

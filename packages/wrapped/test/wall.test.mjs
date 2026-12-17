@@ -230,3 +230,24 @@ test("share plans use only the public payload and support both variants and form
   assert.equal(extraPlan.status, "ready");
   assert.equal(extraPlan.renderedText.join(" ").includes("secret"), false);
 });
+
+test("share plans shorten long harness names before the two-column layout", () => {
+  const longHarnessPayload = {
+    ...sharePayload,
+    stats: {
+      ...sharePayload.stats,
+      harness_mix: [
+        { harness: "my-company-custom-coding-assistant", qualifying_sessions: 8, denominator: 20 },
+      ],
+    },
+  };
+  const portrait = planWrappedCard({ cardId: "share", format: "portrait", data: longHarnessPayload });
+  const square = planWrappedCard({ cardId: "share", format: "square", data: longHarnessPayload });
+
+  assert.equal(portrait.status, "ready");
+  assert.equal(square.status, "ready");
+  assert.equal(portrait.renderedText.includes("My Company Cus… 40%"), true);
+  assert.equal(square.renderedText.includes("My Company Custom Co… 40%"), true);
+  assert.equal(portrait.renderedText.some((line) => line.includes("Coding Assistant")), false);
+  assert.equal(square.renderedText.some((line) => line.includes("Coding Assistant")), false);
+});
