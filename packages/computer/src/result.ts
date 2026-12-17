@@ -28,6 +28,8 @@ export type ComputerErrorCode =
 	| "vendor";
 
 export interface ComputerError {
+	/** A failed create left this machine without a confirmed deletion. For local cleanup only. */
+	readonly cleanupPendingId?: string;
 	code: ComputerErrorCode;
 	message: string;
 	/** With code vendor: the provider whose vendor failed (docker, daytona, ...), its descriptor's id. */

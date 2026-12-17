@@ -98,6 +98,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
 	/** The provider may substitute these models for a generic request. Reserve the highest rate including the requested model. */
 	readonly gpuAliases?: readonly { type: string; variants: readonly string[] }[];
+	/** Image names that select a GPU machine even without an explicit GPU request. */
+	readonly gpuSnapshotPattern?: string;
 	readonly billing?: string;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on

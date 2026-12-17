@@ -1,6 +1,6 @@
 import { releaseStart, signalRelease } from "./balance-release.js";
 import type { Store } from "./store/store.js";
-import type { ComputerProvider } from "@parcha/agentrun-computer";
+import { PROVIDERS, type ComputerProvider } from "@parcha/agentrun-computer";
 import type { Candidate } from "./store/gpu-deadlines.js";
 import type { GpuRoomRequest, GpuRoomReading } from "./gpu-room.js";
 
@@ -24,8 +24,12 @@ export async function gpuDelivered(where: string, runId: string) {
 export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, "where" | "gpuDeadlines">>,
   claim: { runId: string; epoch: number }, entry: string): ComputerProvider {
   const deadlines = store.gpuDeadlines;
+  const pattern = PROVIDERS.find(p => p.id === entry)?.gpuSnapshotPattern;
+  const gpuImage = pattern && new RegExp(pattern);
   const create: ComputerProvider["create"] = async (spec, context) => {
-    if (!spec.gpu || (deadlines && !await deadlines.protected(claim.runId))) return provider.create(spec, context);
+    if (!spec.gpu && !(gpuImage && gpuImage.test(spec.image))) return provider.create(spec, context);
+    if (deadlines && !await deadlines.protected(claim.runId)) return provider.create(spec, context);
+    if (!spec.gpu) return { ok: false, error: { code: "refused", message: "Specify a GPU model and count for this GPU snapshot." } };
     const admit = deadlines && admissions.get(store.where!);
     const admission = await admit?.(claim.runId, { epoch: claim.epoch, provider: entry, requestId: context.requestId,
       type: spec.gpu.type, count: spec.gpu.count }).catch(() => undefined);
@@ -41,8 +45,9 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
     // The caller still needs the provider ref to record and clean up a paid create.
     // If recording the provider ID fails, an unbound GPU gets a short recovery
     // deadline. After any prior local stop, the server releases it immediately.
-    if (result.ok || ["refused", "denied", "invalid", "unsupported", "limit"].includes(result.error.code)) {
-      await deadlines!.settleCreate(claim.runId, admission.id, result.ok ? result.value.id : null).catch(() => {
+    const handle = result.ok ? result.value.id : result.error.cleanupPendingId;
+    if (result.ok || handle || ["refused", "denied", "invalid", "unsupported", "limit"].includes(result.error.code)) {
+      await deadlines!.settleCreate(claim.runId, admission.id, handle ?? null).catch(() => {
         console.warn("Unable to record the GPU create outcome.");
       });
     }

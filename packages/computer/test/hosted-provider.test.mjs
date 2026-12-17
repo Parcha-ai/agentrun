@@ -350,6 +350,12 @@ test("a spec's named volumes are made the computer user's, as root, before the d
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /making the volumes the computer user's failed \(exit 5\): the volume at \/data/);
 	await nothingLeft(failing.fake, "a computer whose volumes were not made its user's");
+	assert.equal(refused.error.cleanupPendingId, undefined);
+	const left = setup({ descriptor }, { deleteVolume, volumesFail: "preparation failed" });
+	left.fake.host.delete = async () => { throw new HostError("vendor", "unavailable"); };
+	const pending = await create(left.provider, { ...SPEC, volumes });
+	assert.equal(pending.error.code, "refused");
+	assert.equal(pending.error.cleanupPendingId, only(left.fake).id);
 });
 
 test("the volumes script, run by sh: each mount chowned to the user as root (sudo -n here), a link to a folder too (Modal's gVisor mounts one so); a path that is no folder refuses", { skip: process.getuid?.() === 0 ? "run as root" : false }, () => {

@@ -134,6 +134,7 @@ export const DAYTONA = defineProvider({
 	settings: [{ name: "daytonaConnect", option: "connect" }],
 	connect: "either",
 	metered: true,
+	gpuSnapshotPattern: `^${DAYTONA_GPU_SNAPSHOT}$|${ARCHIL_GPU_SNAPSHOT.source}`,
 	// A sandbox's create takes no size of its own: its snapshot fixes it (daytona.ts create: the image is the snapshot).
 	// With none named, Daytona's default snapshot (1 vCPU, 1 GiB); each of its other default snapshots is an exact type
 	// among the configurations below, with its size (DAYTONA_SIZED_TYPES). An operator's own snapshot (imageEnv) has its
