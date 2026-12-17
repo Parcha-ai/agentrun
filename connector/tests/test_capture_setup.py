@@ -328,8 +328,10 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         conn = sqlite3.connect(str(goose_db))
         try:
             conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, description TEXT, updated_at TEXT)")
-            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-old", str(older_db_proj), "Old", "2026-12-10T09:00:00Z"))
-            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-new", str(newer_db_proj), "New", "2026-12-10T10:00:00Z"))
+            goose_old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600))
+            goose_new = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-old", str(older_db_proj), "Old", goose_old))
+            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", ("g-new", str(newer_db_proj), "New", goose_new))
             conn.commit()
         finally:
             conn.close()
@@ -368,6 +370,28 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         ]
         with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_root)}):
             _, completions = self._run_commands(state, queue, cmds)
+
+            observed_goose, _ = daemon.observe_harness(
+                state,
+                "goose",
+                selections=selections,
+                since=now - 30 * 86400,
+                persist_poll_state=False,
+            )
+            observed_opencode, _ = daemon.observe_harness(
+                state,
+                "opencode",
+                selections=selections,
+                since=now - 30 * 86400,
+                persist_poll_state=False,
+            )
+
+        goose_recency = {candidate.native_id: candidate.updated_at for candidate in observed_goose}
+        self.assertLess(goose_recency["g-old"], goose_recency["g-new"])
+        self.assertAlmostEqual(goose_recency["g-new"], now - 60, delta=1)
+        opencode_recency = {candidate.native_id: candidate.updated_at for candidate in observed_opencode}
+        self.assertLess(opencode_recency["oc-old"], opencode_recency["oc-new"])
+        self.assertAlmostEqual(opencode_recency["oc-new"], now - 60, delta=1)
 
         for cid in ("cmd-goose-db", "cmd-oc-db"):
             done = completions[cid]
