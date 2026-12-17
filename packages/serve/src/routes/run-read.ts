@@ -15,6 +15,8 @@ import type { RunTrace } from "../run-trace.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
+import { UsageCutUnavailable } from "../store/usage-snapshots.js";
+import { turnBudget, usageUnavailable } from "../turn-budget.js";
 import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { billableUsdOf, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
@@ -113,6 +115,26 @@ export function runReadRoutes({
       if (isObject(row?.body) && row.body.host_scope !== undefined) {
         host_scope = hostScopeOf(row.body.host_scope);
         if (!host_scope) throw new ApiError("unavailable", "The stored host scope is invalid.", { details: { reason: "invalid_host_scope" } });
+      }
+    }
+    if (host_scope) {
+      // A turn budget moves with each cut, so it is read live, never from kept answers.
+      const usage = readSources.store.usageSnapshots;
+      try {
+        const head = await usage.head(id);
+        if (head?.turnBudgetV1) {
+          const run = await runRead(id, origin);
+          if (!run) throw new ApiError("not_found", `no run ${id}`);
+          const cut = await usage.cut(id, head.sequence);
+          const cost = run.cost as { cap_usd: number | null; limits?: unknown };
+          const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+          const budget = turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
+          if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
+          return send(res, 200, { ...run, ...budget });
+        }
+      } catch (error) {
+        if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+        throw error;
       }
     }
     if (ended) {
