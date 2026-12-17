@@ -149,7 +149,7 @@ test("a rise in get_pricing's rate raises the hold; a fall never lowers it under
   assert.match((await falQuote(OMNIHUMAN, input, { unit: "minutes", unitPrice: 8.4 }, { media })).unpriceable ?? "", /decided per second/);
 });
 
-test("a job held at the longest its OpenAPI takes, as its audio could not be read, is quoted as estimated; one held at its audio's own length is not", async () => {
+test("a job held at the longest its OpenAPI takes, as no length was read for it, is quoted as estimated; one held at its audio's own length is not", async () => {
   const { falQuote } = await load();
   const media = readers(9.4);
   const price = { unit: "seconds", unitPrice: 0.05 };
@@ -162,10 +162,10 @@ test("a job held at the longest its OpenAPI takes, as its audio could not be rea
   const read = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: VOICE, resolution: "1080P" }, price, { media, lengths: NO_RULES });
   atLeast(read, 10 * 0.16, "read audio");
   assert.ok(!read.words.startsWith("estimated:"), read.words);
-  // H3 relight never reads its video, so it is always held at its longest, as before: charged, not estimated.
+  // H3 relight never reads its video, so it is always held at its longest, the same figure as before, and estimated.
   const relight = await falQuote("minimax/h3-max/relight", { video_url: MP4 }, { unit: "units", unitPrice: 0.05 }, { media, lengths: NO_RULES });
   atLeast(relight, 15 * 0.08, "relight");
-  assert.ok(!relight.words.startsWith("estimated:"), relight.words);
+  assert.ok(relight.words.startsWith("estimated: "), relight.words);
 });
 
 test("a measured 900 s audio and an unread one hold the same figures; only the unread one is estimated, and both name their units at the base rate, not as seconds", async () => {

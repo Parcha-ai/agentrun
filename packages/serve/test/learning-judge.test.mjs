@@ -355,7 +355,7 @@ test("eight slow result checks leave the tool check relay free and the next shad
   const apart = await runner();
   const pending = [], full = Promise.withResolvers();
   const hook = await hookServer(t, (res, sent) => {
-    if (sent.kind === "tool_check") return answerWith(200, { verdict: "allow" })(res);
+    if (sent.kind === "tool_check" || sent.tool === "web_fetch") return answerWith(200, { verdict: "allow" })(res);
     pending.push(res);
     if (pending.length === 8) full.resolve();
   });
@@ -367,7 +367,7 @@ test("eight slow result checks leave the tool check relay free and the next shad
     await full.promise;
     assert.deepEqual(await toolCheckOf(apart.settings, dir, { pollMs: 10 })(CHECK), { keep: true });
     const log = Promise.withResolvers();
-    const shown = await guardResult({ surface: "web", tool: "read", text: "PAGE-A", agentId: "agent-1", runId: "run-1" },
+    const shown = await guardResult({ surface: "web", tool: "web_fetch", text: "PAGE-A", agentId: "agent-1", runId: "run-1" },
       { mode: "shadow", check, log: log.resolve });
     assert.equal(shown.text, "PAGE-A");
     assert.equal(logRecordOf(await log.promise, "info").attributes["agentrun.skipped"], "busy");
