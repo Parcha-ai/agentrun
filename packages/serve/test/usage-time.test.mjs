@@ -44,13 +44,15 @@ test("the first sample prices open CPU, memory and GPU through five seconds, bef
 test("an attachment without saved prices stays incomplete across a settings change", () => {
   const closed = { ...open, endedAt: 5000 };
   for (const rate of ["0.0003", "0"]) {
-    const reading = { ...history, env: { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate } };
+    const reading = { ...history, env: { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate,
+      AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: rate } };
     const missing = computeTime({ ...reading, holds: [{ ...history.holds[0], prices: undefined }] }, [closed]);
     assert.equal(missing.complete, false);
     assert.deepEqual(resources(missing.lines)[0], ["vcpu", "vcpu_second", "10", null, "0", 0]);
+    assert.equal(missing.lines[2].providerMicros, null);
     const recorded = computeTime(reading, [closed]);
     assert.equal(recorded.complete, true);
-    assert.equal(recorded.lines[0].providerMicros, 1000);
+    assert.deepEqual(recorded.lines.map(line => line.providerMicros), [1000, 150, 11920]);
   }
 });
 
@@ -106,6 +108,12 @@ test("provider close bounds custody even if the meter stops later", () => {
   const sample = computeTime(history, [{ ...open, endedAt: 4000 }]);
   assert.equal(sample.complete, true);
   assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "8", 800, "0", 0]);
+});
+
+test("missing custody on a claimed computer stays incomplete after provider close", () => {
+  const sample = computeTime({ ...history, holds: [], activeEpoch: null }, [{ ...open, endedAt: 5000 }]);
+  assert.equal(sample.complete, false);
+  assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "10", null, null, 0]);
 });
 
 test("a standalone computer has no claim, so its entire interval stays unheld", () => {
