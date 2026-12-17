@@ -7134,7 +7134,7 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
   their share of what the cap leaves, and an audit's shadow on what is left after that. A start held to a turn budget
   (`turn_budget_v1` pinned at its start) may leave out `max_cost_usd`: no cap is stored for it, and its learning work
   shares what the turn's guard leaves instead, the guard less what the turn spent and holds (what the run booked counts
-  even before its usage catches up) and what that work took already (never what earlier turns spent), with none when the turn's usage can't be read. With an explicit
+  even before its usage catches up) and what that work took already (never what earlier turns spent, their compile turns included), with none when the turn's usage can't be read. With an explicit
   `max_cost_usd` it is bound by its cap as above. A start that is not held to a turn budget still needs both. A replay or a shadow that does
   not fit is dropped before it starts, nothing spent, and says so in words in the run's `learning_work.dropped` and in a
   `learning` row of its timeline. A follow-up keeps the numbers and spends its own key alone: once the run's turn ended

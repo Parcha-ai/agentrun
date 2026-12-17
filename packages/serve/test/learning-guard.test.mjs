@@ -8,6 +8,8 @@ import { agent, answered, serve, withEnv } from "./support.mjs";
 import { prepareLaunch } from "../dist/runs-over-store.js";
 import { launchBody } from "../dist/run-launch.js";
 import { learningCeilingOf } from "../dist/learning-work.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { REFLECT_PREFIX } from "../dist/runner/end-of-run.js";
 import { guardBound, guardRoomOf, learningRoomOf } from "../dist/runner/learning-end.js";
 import { keyedCapOf } from "../dist/runner/promotion.js";
 // The kernel cap's admission ceiling is not on the package's index (kernel/cap/index.ts): read beside it.
@@ -33,14 +35,18 @@ function prepare(body, { features = { turn_budget_v1: true }, ...options } = {})
 const BUDGET = { guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
 
 /** A store with run `run-1` on its turn's counter (`turn`, or a read that throws) and learning children of its own. */
-function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [] } = {}) {
+function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [], submissions = [], turns, attempts } = {}) {
   const read = [];
   const store = {
-    // The run's journal: one conversation holding `journal`'s booking records.
+    // The run's journal: one conversation holding `journal`'s booking records, and its inputs' submissions.
     readJournal: () => ({
       scanConversations: async () => ({ items: journal.length ? [{ id: 1 }] : [] }),
       scanEntries: async () => ({ items: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) }),
+      scanSubmissions: async () => ({ items: submissions }),
     }),
+    // The turn boundaries its follow-ups wrote and its claims' attempts, when the store keeps them.
+    ...(turns ? { usageSnapshots: { turns: async () => turns } } : {}),
+    ...(attempts ? { runAttempts: { forRun: async () => attempts } } : {}),
     runs: {
       get: async (id) => (id === "run-1" ? { id, epoch: 3, state: "running" } : rows[id]?.row),
       launch: async (id) => ({ body: rows[id]?.body ?? {} }),
@@ -130,6 +136,28 @@ test("what the run booked past the prefix the turn's cut proves counts against t
   // A booking whose cost is unknown leaves no room.
   const unknown = storeOf({ journal: [{ kind: RUNNER_RECORDS.request, data: { turn: 1, model: "cap-model" } }, { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: null } }] });
   assert.equal(await guardRoomOf(unknown.store, "run-1"), 0);
+});
+
+test("an earlier turn's compile rounds never count against a later turn's guard; this turn's do, across a feedback reopen", async () => {
+  const end = { kind: KINDS.end, data: {} };
+  const round = (name, entry) => ({ type: "input", requestId: `${REFLECT_PREFIX}${name}`, entry });
+  const attempt = (epoch, journalFrom) => ({ epoch, turn: 1, attempt: 1, journalFrom, claimedAt: epoch * 1000, from: epoch === 1 ? "queued" : "ended" });
+  // Turn "one" (claim 1): $200 of work, then a $30 compile round, then its end. A follow-up opened turn "two" (claim 2):
+  // $100 of work, a $20 compile round, its end; a grader's feedback steer reopened it on the same turn (claim 3): a $10
+  // round. The cut proves the $300 of work (journalThrough) and counts turn two's $100; it never counts a round.
+  const journal = [...booking(1, 200), ...booking(2, 30), end, ...booking(3, 100), ...booking(4, 20), end, ...booking(5, 10), end];
+  const submissions = [round("a", 3), round("b", 8), round("c", 11)];
+  const turn = { ...BUDGET, turnId: "two", spentUsd: 100, journalThrough: { model: { through: 3, rated: 300_000_000 } } };
+  const attempts = [attempt(1, 1), attempt(2, 6), attempt(3, 11)];
+  const placed = storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts });
+  assert.equal(await guardRoomOf(placed.store, "run-1"), 1000 - 100 - 20 - 10);
+  assert.equal(await keyedCapOf({ store: placed.store, runId: "run-1", launch: guarded }, 10), 87);
+  // Where a round can't be placed, every round counts: high, never low.
+  const all = 1000 - 100 - 30 - 20 - 10;
+  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions }).store, "run-1"), all, "no boundaries or attempts kept");
+  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }] }).store, "run-1"), all, "no attempts");
+  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }, { turnId: "three", afterEpoch: 3 }], attempts }).store, "run-1"), all, "newest boundary not this turn's");
+  assert.equal(await guardRoomOf(storeOf({ turn, journal, submissions, turns: [{ turnId: "two", afterEpoch: 1 }], attempts: [attempt(2, 6), attempt(3, 11)] }).store, "run-1"), all, "a round no attempt places stays counted");
 });
 
 test("a turn counter that cannot be read, or learning work whose spend is unknown, leaves no room", async () => {
