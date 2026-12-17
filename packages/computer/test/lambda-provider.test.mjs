@@ -302,9 +302,11 @@ test("the five tags alone recover a plain run, but a malformed epoch, lease or d
 test("WebSocket upgrades need the port token before SSH opens and the guest never sees it", { timeout: 30_000 }, async (t) => {
 	const { host, id, log } = await sshMachine(t);
 	const { url, auth } = await host.port(id, 8080, ctx);
+	const messages = [];
 	const open = (token) => new Promise((resolve, reject) => {
 		const headers = token === undefined ? {} : { [auth.header]: token };
 		const socket = new WebSocket(url.replace(/^http:/, "ws:") + "/echo?channel=1", { headers });
+		socket.addEventListener("message", ({ data }) => messages.push(data));
 		socket.onerror = () => reject(new Error("upgrade refused"));
 		socket.onopen = () => resolve(socket);
 	});
@@ -316,12 +318,15 @@ test("WebSocket upgrades need the port token before SSH opens and the guest neve
 	log.echo = true;
 	const socket = await open(auth.value);
 	const echo = new Promise((resolve, reject) => {
-		socket.onmessage = ({ data }) => resolve(data);
+		socket.onmessage = ({ data }) => {
+			if (data === "through the tunnel") resolve();
+		};
 		socket.onerror = () => reject(new Error("echo failed"));
 		socket.onclose = () => reject(new Error("closed before echo"));
 	});
 	socket.send("through the tunnel");
-	assert.equal(await echo, "through the tunnel");
+	await echo;
+	assert.deepEqual(messages, ["ready", "through the tunnel"]);
 	assert.match(log.request, /^GET \/echo\?channel=1 HTTP\/1\.1\r\n/);
 	assert.ok(!log.request.toLowerCase().includes(auth.header));
 	assert.ok(!log.request.includes(auth.value));
