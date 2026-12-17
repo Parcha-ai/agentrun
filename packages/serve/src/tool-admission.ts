@@ -1,5 +1,6 @@
 // One compare-and-register per decision. The host reports attributable amounts and
 // coverage. Only the winner of the journal's final claim may call the sender.
+import { retryableToolStatus } from "./tool-host.js";
 import { randomUUID } from "node:crypto";
 import { hasActiveBalanceStop } from "./store/balance-stop.js";
 import { bookToolDecision, type PaidBooking } from "./paid-calls.js";
@@ -22,7 +23,7 @@ export interface ToolHost {
   toolOutcome(event: Receipt, signal: AbortSignal): Promise<{ call_id: string; sequence: number }>;
 }
 
-interface Admission {
+export interface Admission {
   journal: ToolAdmissions;
   log?(line: string): void;
   beforeClaim?: (candidate: Candidate, decision: ToolDecision) => Promise<void>;
@@ -34,6 +35,8 @@ interface Admission {
   roomRevision: () => number;
   now: () => number;
   signal: AbortSignal;
+  onDeliveryFailure?: (error: unknown) => void;
+  rememberDecision?: (id: string) => Promise<void>;
 }
 
 const micros = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
@@ -111,7 +114,7 @@ function retry(reason: string, proof: Receipt) {
   return { decision: "retry", reason, dispatch_state: "unsent", record_id: proof.record_id } as const;
 }
 
-type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>) => Promise<T>;
+type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToolDecision>>, decision: ToolDecision) => Promise<T>;
 
 // Only a live original can still consume an allow. This hint prevents a
 // concurrent duplicate from retiring it. The database alone grants dispatch.
@@ -149,6 +152,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     if (saved.decision) return saved.state === "ready" ? await recover(saved.decision)
       : { decision: { ...saved.decision, dispatch_state: saved.state, replayed: true } };
     signal.throwIfAborted();
+    await options.rememberDecision?.(c.decision_id);
     const reply = await host.assessTool(c, signal);
     if (reply.coverage_status === "retired") {
       check(reply.replayed === true && reply.decision_id === c.decision_id);
@@ -177,15 +181,18 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
       return { decision: { ...decision, dispatch_state: claim.state, replayed: true } };
     }
     try {
-      return { decision, result: await send(c, booking) };
+      return { decision, result: await send(c, booking, decision) };
     } catch (error) {
       const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
-      for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
+      for (const { call_id, input_digest, quote_id, carrier, route } of itemsOf(c)) {
         // Never supersede a receipt saved before a later failure.
         if ((await journal.history({ host_scope, run_id, turn_id, call_id })).some(e => e.decision_id === decision_id)) continue;
         await journal.record({
           host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
-          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain", record_id: randomUUID(),
+          ...("batch_id" in c ? { batch_id: c.batch_id } : {}), outcome: "uncertain",
+          ...(carrier === "fal" && route === "gateway"
+            ? { record_id: `fal:${decision_id}:uncertain`, billable: true, actual_provider_micros: null }
+            : { record_id: randomUUID() }),
         });
       }
       throw error;
@@ -199,7 +206,8 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     throw error;
   } finally {
     if (owner) owners.delete(c.decision_id);
-    await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    const failure = await flushToolOutcomes(journal, host, c, signal, options.log, itemsOf(c).map(i => i.call_id));
+    if (failure) options.onDeliveryFailure?.(failure.error);
   }
 }
 
@@ -209,34 +217,58 @@ export function cancelTool(journal: ToolAdmissions, request: Candidate) {
   return journal.cancelAssessment(request);
 }
 
+export function permanentDeliveryFailure(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  if ("status" in error && typeof error.status === "number") return !retryableToolStatus(error.status);
+  return "retryable" in error && error.retryable === false;
+}
+
 // Strict preflight can select just the calls whose proof is required. An
 // unacknowledged sequence blocks its successors, never a sibling's receipt.
-export async function deliverToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
-  callIds?: readonly string[]) {
-  const blocked = new Set<string>();
-  let failure: unknown;
+async function attemptOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
+  callIds?: readonly string[], rejected?: ReadonlySet<string>) {
+  const failures = new Map<string, unknown>();
   for (const event of await journal.pending(key)) {
-    if (blocked.has(event.call_id) || (callIds && !callIds.includes(event.call_id))) continue;
+    if (failures.has(event.call_id) || rejected?.has(event.call_id) || (callIds && !callIds.includes(event.call_id))) continue;
     try {
       const ack = await host.toolOutcome(event, signal);
-      if (ack.call_id !== event.call_id || ack.sequence !== event.sequence) throw new Error("tool outcome acknowledgment mismatch");
+      if (ack?.call_id !== event.call_id || ack.sequence !== event.sequence) {
+        throw Object.assign(new Error("tool outcome acknowledgment mismatch"), { retryable: false });
+      }
       await journal.ack(event);
     } catch (error) {
-      if (!blocked.size || (error instanceof Error && "status" in error && error.status === 403)) failure = error;
-      blocked.add(event.call_id);
+      // Only a deleted provisional retirement is resolved. A fingerprint
+      // conflict on a real receipt remains terminal.
+      if (event.outcome === "unsent" && error instanceof Error && "status" in error && error.status === 409 &&
+          await journal.rejectRetirement(event)) continue;
+      failures.set(event.call_id, error);
     }
   }
-  if (blocked.size) throw failure;
+  return failures;
+}
+
+function primaryFailure(failures: ReadonlyMap<string, unknown>) {
+  const errors = [...failures.values()];
+  return errors.find(e => e instanceof Error && "status" in e && e.status === 403)
+    ?? errors.find(permanentDeliveryFailure) ?? errors[0];
+}
+
+export async function deliverToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
+  callIds?: readonly string[]) {
+  const failures = await attemptOutcomes(journal, host, key, signal, callIds);
+  if (failures.size) throw primaryFailure(failures);
 }
 
 // Final delivery must preserve the sender's reply or original failure.
 // The host deduplicates by the original call and sequence on redelivery.
-export async function flushToolOutcomes(journal: ToolAdmissions, host: ToolHost, key: ToolKey, signal: AbortSignal,
-  log: (line: string) => void = console.warn, callIds?: readonly string[]) {
+export async function flushToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
+  log: (line: string) => void = console.warn, callIds?: readonly string[], rejected?: ReadonlySet<string>) {
+  let failures: Map<string, unknown> | undefined;
   try {
-    await deliverToolOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds);
+    failures = await attemptOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds, rejected);
+    if (failures.size) throw primaryFailure(failures);
   } catch (error) {
     try { log("Tool outcome delivery failed. Check pending receipts."); } catch {}
-    return { error };
+    return { error, failures };
   }
 }
