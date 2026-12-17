@@ -20,7 +20,8 @@
 # servers this folder started. A pid file is trusted only while its pid is a process of the right name whose working
 # folder is this folder's (each server changes into its own data folder): a computer that kept its home across a
 # restart counts pids from 1 again, so the pid a stale file names may be anyone's. A stale file is removed, its pid
-# never signalled. The cluster's superuser is postgres and it trusts every local connection: it listens on
+# never signalled. start and stop hold run/lock while they run, so two of them on one folder take turns: neither
+# decides a server is down while the other starts it. The cluster's superuser is postgres and it trusts every local connection: it listens on
 # 127.0.0.1 and a socket in run/ alone, and a box's programs reach no network but their own loopback. Valkey keeps
 # nothing on disk.
 set -eu
@@ -81,11 +82,20 @@ ready() {
 	done
 }
 
+# Hold this folder's lock, on fd 9, until the script ends. The servers it starts get fd 9 closed (9>&-), so the lock
+# ends with the script, never with them.
+lock() {
+	mkdir -p "$dir/run"
+	chmod 0700 "$dir"
+	exec 9>"$dir/run/lock"
+	flock -w 120 9 || { say "another start or stop of $dir has held its lock for 120 s"; exit 1; }
+}
+
 start() {
 	# Postgres refuses to run as root, so the check is here, in words, before anything is made.
 	[ "$(id -u)" != 0 ] || { say "run it as the tool user, not root: PostgreSQL refuses root"; exit 2; }
-	mkdir -p "$dir/run" "$dir/valkey"
-	chmod 0700 "$dir"
+	lock
+	mkdir -p "$dir/valkey"
 	# Both ports are checked before either server starts, so a refusal leaves nothing running that was not before.
 	pg_start=1 valkey_start=1
 	if pg_pid >/dev/null; then
@@ -102,26 +112,29 @@ start() {
 		say "another server answers on 127.0.0.1:$redis_port: set AGENTRUN_DEV_REDIS_PORT to a free port"
 		exit 1
 	fi
+	# A failed start stops what this call started, so it leaves no port held and nothing half up.
+	undo() {
+		[ "$pg_start" = 0 ] || stop_pg || true
+		[ "$valkey_start" = 0 ] || stop_valkey || true
+	}
 	if [ "$pg_start" = 1 ]; then
 		forget_pg
 		if [ ! -f "$dir/pg/PG_VERSION" ]; then
 			"$PG_BIN/initdb" -D "$dir/pg" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >"$dir/initdb.log" 2>&1 ||
 				{ say "initdb failed; its log:"; cat "$dir/initdb.log" >&2; exit 1; }
 		fi
-		"$PG_BIN/pg_ctl" -D "$dir/pg" -l "$dir/postgres.log" -w -t 60 -o "-c listen_addresses=127.0.0.1 -p $pg_port -k '$dir/run'" start >/dev/null ||
+		"$PG_BIN/pg_ctl" -D "$dir/pg" -l "$dir/postgres.log" -w -t 60 -o "-c listen_addresses=127.0.0.1 -p $pg_port -k '$dir/run'" start >/dev/null 9>&- ||
 			{ say "postgres did not start; the end of its log:"; tail -n 20 "$dir/postgres.log" >&2; exit 1; }
 	fi
-	# A valkey that fails to start stops the postgres this call started, so a failed start leaves no port held.
-	undo() { [ "$pg_start" = 0 ] || stop_pg || true; }
 	if [ "$valkey_start" = 1 ]; then
 		forget_valkey
 		echo "$redis_port" >"$dir/run/valkey.port"
 		valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$dir/valkey" --daemonize yes --pidfile "$dir/run/valkey.pid" \
-			--logfile "$dir/valkey.log" --save '' --appendonly no || { say "valkey did not start; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
+			--logfile "$dir/valkey.log" --save '' --appendonly no 9>&- || { say "valkey did not start; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
 	fi
 	ready redis "$redis_port" 10 && valkey_pid >/dev/null ||
 		{ say "valkey does not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
-	ready pg "$pg_port" 30 || { say "postgres does not answer on 127.0.0.1:$pg_port within 30 s"; exit 1; }
+	ready pg "$pg_port" 30 || { say "postgres does not answer on 127.0.0.1:$pg_port within 30 s"; undo; exit 1; }
 	envs
 }
 
@@ -144,7 +157,10 @@ end() {
 stop_pg() { if pid=$(pg_pid); then end "$pid" INT postgres; else forget_pg; fi; }
 stop_valkey() { if pid=$(valkey_pid); then end "$pid" TERM valkey; fi && forget_valkey; }
 
-stop() { stop_pg && stop_valkey; }
+stop() {
+	lock
+	stop_pg && stop_valkey
+}
 
 status() {
 	code=0

@@ -116,6 +116,12 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.ok(SERVICES.indexOf("another server answers on 127.0.0.1:$redis_port") < SERVICES.indexOf('"$PG_BIN/pg_ctl" -D "$dir/pg" -l'), "both ports are checked before postgres starts");
   assert.match(SERVICES, /bash_background/, "it says to start them from a process whose daemons outlive the call");
   const start = SERVICES.match(/^start\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
+  assert.match(start, /^\tlock$/m, "start holds the folder's lock");
+  assert.match(SERVICES, /^stop\(\) \{\n\tlock\n/m, "and so does stop");
+  assert.match(SERVICES, /-k '\$dir\/run'" start >\/dev\/null 9>&- \|\|/, "postgres never holds the lock");
+  assert.match(SERVICES, /--save '' --appendonly no 9>&- \|\|/, "nor valkey");
+  assert.match(start, /\tundo\(\) \{\n\t\t\[ "\$pg_start" = 0 \] \|\| stop_pg \|\| true\n\t\t\[ "\$valkey_start" = 0 \] \|\| stop_valkey \|\| true\n\t\}/, "a failed start stops each server it started");
+  assert.match(start, /ready pg "\$pg_port" 30 \|\| \{ say "postgres does not answer on 127\.0\.0\.1:\$pg_port within 30 s"; undo; exit 1; \}/, "including when postgres never answers");
   assert.match(start, /\n\tfi\n\tready redis "\$redis_port" 10 && valkey_pid >\/dev\/null \|\|\n/, "a valkey this call reused is waited on as one it started, outside the branch that starts one");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -224,8 +230,17 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
     "export PGHOST=127.0.0.1 PGPORT=15433 PGUSER=postgres",
     "",
   ]);
-  stop = run(["stop"]);
-  assert.equal(stop.status, 0, stop.stderr);
+  // stop waits its turn: a start or stop holding the folder's lock is waited for.
+  const holder = spawn("flock", [join(dir, "run/lock"), "sleep", "1"], { stdio: "ignore" });
+  await new Promise((done) => setTimeout(done, 200));
+  const began = Date.now();
+  stop = await new Promise((done) => {
+    const child = spawn("sh", [fileURLToPath(dev("agentrun-dev-services")), "stop"], { env: { PATH: process.env.PATH, HOME: home } });
+    child.on("close", (status) => done({ status }));
+  });
+  assert.equal(stop.status, 0);
+  assert.ok(Date.now() - began >= 600, `stop waited for the lock (${Date.now() - began} ms)`);
+  await new Promise((done) => (holder.exitCode === null ? holder.on("close", done) : done()));
   assert.ok((await gone(ownPostgres)) && (await gone(ownValkey)), "stop ends this folder's servers");
   assert.ok(alive(otherValkey) && alive(sleeper) && alive(otherPostgres), "and no one else's");
 });

@@ -55,7 +55,9 @@ whoever runs it, listening on 127.0.0.1 only. Their data goes in `$AGENTRUN_DEV_
 `stop`, `status` and `env` do what their names say. A port another server already answers on is refused rather than
 shared, and `stop` ends only the servers that folder started: a pid file counts only while its process works in that
 folder's data folder. A home kept across a restart can hold pid files whose pids now belong to other processes, and
-those files are removed without signalling anyone. `env` prints the ports the running servers use.
+those files are removed without signalling anyone. `env` prints the ports the running servers use. `start` and `stop`
+hold a lock on the folder while they run, so two calls on one folder take turns, and a failed `start` stops whatever
+it started.
 
 A computer ends everything a command started when that command returns, daemons included, unless the command was
 started to keep them. So an agent runs `agentrun-dev-services start` with its background tool (`bash_background`), or

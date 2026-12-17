@@ -108,6 +108,17 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 		]);
 	});
 
+	it("lets two starts on one folder take turns: one cluster, both report it, and the lock ends with the script", () => {
+		const out = asTool(image, `
+			agentrun-dev-services start >/tmp/a 2>&1 & a=$!
+			agentrun-dev-services start >/tmp/b 2>&1 & b=$!
+			wait "$a"; echo "a=$?"; wait "$b"; echo "b=$?"
+			echo "postmasters=$(pgrep -c -f '^/usr/lib/postgresql/17/bin/postgres -D')"
+			timeout 20 agentrun-dev-services start >/dev/null && echo third-start
+			agentrun-dev-services stop`);
+		assert.deepEqual(out.trim().split("\n"), ["a=0", "b=0", "postmasters=1", "third-start"]);
+	});
+
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
 		const out = asTool(image, `
 			cd "$(mktemp -d)"
