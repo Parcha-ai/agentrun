@@ -12,6 +12,7 @@ import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
+import { paidPartsOverStore } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
 
@@ -63,7 +64,7 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
   const collecting = Promise.withResolvers(), price = Promise.withResolvers(), interrupted = Promise.withResolvers();
   const events = [];
   let parent;
-  let amended, paid;
+  let amended, second, paid;
   const adapter = {
     id: "cli", check: () => [],
     async open() {
@@ -72,7 +73,15 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
         async send() {
           await paid.admit(job("A", by, 2));
           await paid.settle("A", null, { awaitingCharge: { key: "receipt" } });
+          if (order === "queued") {
+            await paid.admit(job("B", by, 1));
+            await paid.settle("B", null, { awaitingCharge: { key: "second" } });
+          }
           amended = paid.amend("receipt", () => {
+            if (order === "queued") {
+              second = paid.amend("second", () => 0.25);
+              second.catch(() => {});
+            }
             collecting.resolve();
             return price.promise;
           });
@@ -95,7 +104,7 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
       async endCheckout() {
         events.push("checkout");
         // A full tick after the session has stopped, past the synchronous end path.
-        if (order === "late" || order === "write") setImmediate(() => price.resolve(1.5));
+        if (order === "late" || order === "write" || order === "queued") setImmediate(() => price.resolve(1.5));
         if (order === "failed") setImmediate(() => price.reject(new Error("report unavailable")));
       },
       async endPatch() {
@@ -140,6 +149,15 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
   await ended.promise;
   const billed = order === "early" || (order === "late" && drainReports);
   assert.equal((await store.runs.get(runId)).state, "stopped");
+  if (order === "queued") {
+    assert.equal(await amended, 1.5);
+    assert.equal(await second, 0.25);
+    assert.equal(await parent.spentUsd(), 1.75);
+    assert.equal((await store.runs.get(runId)).costUsd, 1.75);
+    assert.deepEqual((await records(store)).filter(e => e.kind === "runner.charge").map(e => e.data.usd), [1.5, 0.25]);
+    assert.equal((await usage(store, clock, true))[0].usd, 1.75);
+    return;
+  }
   if (billed) {
     assert.equal(await amended, 1.5);
     assert.equal(await parent.spentUsd(), 1.5);
@@ -161,6 +179,8 @@ for (const by of ["mcp", "fal"]) {
   test("stop waits for an accepted " + by + " price before reading cost and staging the end",
     { timeout: 30_000 }, t => stopDuringReport(t, { by }));
 }
+test("a stop drains both reports already queued on the runner ledger", { timeout: 30_000 },
+  t => stopDuringReport(t, { order: "queued" }));
 test("a charge already written before stop is billed once", t => stopDuringReport(t, { order: "early" }));
 test("tool admission and turn budgets do not enable the wait", () => {
   assert.equal(drainReportsFor({ tool_admission_v1: true, turn_budget_v1: true }), false);
@@ -207,6 +227,9 @@ for (const live of [true, false]) {
     assert.equal(lines.length, 1);
     const [line] = lines;
     assert.equal(line.provider, "reserved");
+    assert.deepEqual(await paidPartsOverStore(store, runId), live
+      ? { tools_usd: null, absorbed_usd: 0 }
+      : { tools_usd: 0, absorbed_usd: null });
     assert.equal(line.usd, null);
     assert.equal(line.basis, "unpriced");
     assert.equal(line.billable, live);
@@ -251,6 +274,10 @@ async function retryEnd(t, live, mode) {
   const paid = await tools.tools(writer);
   await paid.admit({ ...job("A", "fal", 2.6), pending: true });
   await paid.rememberCharge("A", { key: "job", unitUsd: 0.1, ceilingUsd: 2.6, limitUsd: 2.6 });
+  if (mode === "model") {
+    const model = await sessions.open("chat");
+    await model.append([{ kind: "runner.request", data: { turn: 1, model: "example", heldUsd: 3 } }]);
+  }
   if (mode === "mixed") {
     await paid.admit({ ...job("B", "fal", 1), pending: true });
     await paid.admit({ ...job("C", "estimate", 1), pending: true, pendingEstimate: true });
@@ -304,6 +331,11 @@ async function retryEnd(t, live, mode) {
     const turns = (await records(store)).filter(e => e.kind === "runner.turn");
     const expected = mode === "committed" ? 1.5 : 2.6;
     assert.deepEqual(turns.map(e => e.data.usd), live ? [expected] : []);
+    if (mode === "model") {
+      assert.equal((await records(store)).filter(e => e.kind === "runner.request" && e.data.model === "example").length, 1);
+      assert.equal(turns.some(e => e.data.cut && e.data.bookedUsd === 3), false);
+      return;
+    }
     if (live) assert.equal((await store.runs.get(runId)).costUsd, mode === "mixed" ? null : expected);
     const lines = await usage(store, clock, live ? mode !== "mixed" : undefined);
     const line = lines.find(row => row.provider === "fal" && (!live || row.usd !== null));
@@ -359,4 +391,38 @@ test("a retried stop with only an unrelated session reads no launch", { timeout:
   await ended.promise;
   assert.equal((await store.runs.get(runId)).state, "stopped");
   assert.equal(launch.mock.callCount(), 0);
+});
+
+
+test("a retried ordinary stop books the tool receipt without cutting an open model request at its hold",
+  { timeout: 20_000 }, t => retryEnd(t, true, "model"));
+
+test("an unreadable journal on a stop retry still reaches the bounded row-only end", { timeout: 20_000 }, async t => {
+  const { store } = await queued(t, false);
+  const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const stop = await store.command(runId, { kind: "stop" });
+  await store.retry(claim, stop.id);
+  await store.release(claim, { state: "running" });
+  const journal = store.journal.bind(store);
+  t.mock.method(store, "journal", claim => {
+    const target = journal(claim);
+    target.scanConversations = async () => { throw new Error("journal unavailable"); };
+    return target;
+  });
+  const ended = Promise.withResolvers(), errors = [];
+  const runner = startRunner({ store, name: "second", pollMs: 20,
+    endRetryBackoffMs: 1, endRetryCapMs: 1, endRetryAtCap: 1,
+    createLoop() { throw new Error("unexpected loop"); },
+    onEvent(event) {
+      if (event.type === "error") {
+        errors.push(event.message);
+        if (event.message === "journal unavailable") ended.reject(new Error(event.message));
+      }
+      if (event.type === "ended") ended.resolve();
+    },
+  });
+  t.after(() => runner.close());
+  await ended.promise;
+  assert.equal((await store.runs.get(runId)).state, "stopped");
+  assert.match(errors.join(), /ended without withdrawing.*after 2 tries.*journal unavailable/);
 });
