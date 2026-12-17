@@ -252,6 +252,24 @@ for (const state of ["ready", "dispatching", "uncertain", "accepted"]) {
   });
 }
 
+test("cancellation still fences dispatch and stale claims while the current claim retires an uncertain proxy call", async t => {
+  const { store, journal, reclaim } = await scenario(t);
+  const c = await ready(journal);
+  await journal.claim(c, read, current);
+  await journal.ack(await journal.record(evidence("uncertain", c)));
+  const epoch = await reclaim();
+  await store.command(c.run_id, { kind: "cancel", body: {} });
+  const proof = { ...evidence("stale_unsent", c), sequence: undefined, reason: "gateway_refused", record_id: `fal:${c.decision_id}:unsent` };
+  await assert.rejects(journal.record(proof), /fenced/i);
+  await assert.rejects(journal.record(proof, c.claim_epoch), /fenced/i);
+  await assert.rejects(journal.record({ ...proof, record_id: "other" }, epoch), /proof/);
+  const proposal = await journal.record(proof, epoch);
+  assert.equal((await journal.lookup(c)).state, "uncertain");
+  await journal.ack(proposal);
+  assert.equal((await journal.lookup(c)).state, "unsent");
+  await assert.rejects(journal.begin({ ...call, claim_epoch: epoch }, read, c.decision_id), /fenced/i);
+});
+
 test("scope is checked before feature availability", async t => {
   const { journal } = await scenario(t, false);
   await assert.rejects(journal.begin({ ...call, host_scope: { ...call.host_scope, id: "other" } }, read), /scope/);
