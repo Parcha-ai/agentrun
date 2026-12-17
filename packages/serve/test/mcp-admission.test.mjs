@@ -376,7 +376,7 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
   assert.throws(() => requiredCarriers({ ...pinned, native: {} }, { tools: [] }), /unsupported/i);
 });
 
-for (const mode of ["unsent", "unacknowledged", "uncertain"]) {
+for (const mode of ["unsent", "unacknowledged", "uncertain", "resolver unavailable"]) {
   test("MCP reclaim gives back the child booking only after acknowledged nonexecution: " + mode, async t => {
     const { bookToolDecision } = await import("../dist/paid-calls.js");
     const { reportedTurns } = await import("@parcha/agentrun-kernel");
@@ -404,15 +404,17 @@ for (const mode of ["unsent", "unacknowledged", "uncertain"]) {
     };
     bridge.host.assessTool = async c => ({ ...await assess(c), valid_until });
     if (mode === "unacknowledged") bridge.host.toolOutcome = async () => { throw new Error("unavailable"); };
+    if (mode === "resolver unavailable") recovered.resolve = async () => { throw new Error("quote unavailable"); };
     const result = await open(recovered)();
     assert.equal(sent.length, mode === "unsent" ? 1 : 0, JSON.stringify(result));
-    assert.equal(paid.spentUsd(), 0.02);
-    assert.equal((await child()).spentUsd(), 0.02);
+    const cost = mode === "resolver unavailable" ? 0 : 0.02;
+    assert.equal(paid.spentUsd(), cost);
+    assert.equal((await child()).spentUsd(), cost);
     const records = await sessions.read(TOOL_SESSION);
-    assert.equal(records.filter(e => e.kind === "runner.charge").length, mode === "unsent" ? 2 : 0);
+    assert.equal(records.filter(e => e.kind === "runner.charge").length, mode === "unsent" || mode === "resolver unavailable" ? 2 : 0);
     const entries = [{ conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 9 } },
       ...reportedTurns(records).map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
-    assert.equal(usageLinesOf(entries).total.usd, 0.02);
+    assert.equal(usageLinesOf(entries).total.usd, cost);
   });
 }
 
