@@ -94,6 +94,19 @@ The connector redacts recognized credential values and patterns; other sensitive
 tool output can be visible to workspace members. Reconnect with the desired selections and omit the flag
 to end future transcript sharing. Previously delivered entries follow the destination's retention policy.
 
+To allow a workspace to run remote replies, new turns, and setup capture on selected harnesses, opt in with
+`agentrun connect --allow-remote-commands`. By default (`--remote-tools read-only`), remote turns run with
+no writes and no user or project MCP servers:
+
+- **Claude Code:** `--restricted --safe-mode --setting-sources ""` with `--permission-mode plan`, only its file-reading tools enabled (write, shell, and web tools disabled), and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`. No user, project, or local settings, hooks, or plugins load, and file tools stay inside the session's project directory.
+- **Codex:** read-only, network-disabled sandbox (`sandbox_mode="read-only"`) with web search, apps, and every server returned by `codex mcp list --json` disabled. Sandboxed read-only shell commands remain available to Codex.
+- **pi:** `--tools read,grep,find,ls --no-extensions`.
+- **Copilot:** `--available-tools=view,grep,glob`, explicit tool denies (`shell`, `write`, `memory`, `url`), `--disable-builtin-mcps`, `--disallow-temp-dir`, `--disable-mcp-server=<name>` for every user, workspace, or plugin server listed by `copilot mcp list --json` and workspace MCP configs, plus `COPILOT_ALLOW_ALL=false`, `COPILOT_ALLOW_PROCESS_SPAWN=false`, `COPILOT_PLUGIN_DIR_ONLY=true`, `COPILOT_DISABLE_RESUME_AUTO_CD=true`, `COPILOT_ASSISTED_APPROVAL=false`, and `GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS=false`. Turns refuse to start if any user or repository hook is configured or unreadable.
+- **Goose:** `GOOSE_MODE=chat` with `--no-profile` so default profile extensions do not load.
+- **opencode, Cursor, and Antigravity:** refused in read-only mode.
+
+Read-only turns fail closed if an installed CLI lacks a required isolation flag or environment control, if MCP listing fails, or if configured Copilot hooks cannot be disabled. Read-only mode prevents unattended writes and MCP tool calls (and disables hooks and profile extensions on Claude Code, Copilot, and Goose), but it does **not** prevent the model from reading files accessible to the harness (including user-readable files outside the session's project directory on Codex, pi, and Copilot) or returning text derived from readable files in its reply. Output redaction catches recognized secret patterns and environment values, not encoded, split, or paraphrased content. Reconnect with `--remote-tools own-config` only if you want remote turns to run under your full local CLI permission settings.
+
 Receivers advertising `cli_learning.session_association: true` can also show learning status beside an
 observed session. The source checks the exact project (or an enclosing project) and runtime against existing
 AgentRun hook receipts, configuration and a private connection for the same server. It signs the association

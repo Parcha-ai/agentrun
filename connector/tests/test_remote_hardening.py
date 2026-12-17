@@ -1,14 +1,18 @@
 """What the connector uploads and runs for a workspace: no secret the shipped shapes know, no token in an MCP URL's
 path, and remote turns that run their tools in the harness's safest unattended mode unless the user chose their own."""
 
+import io
 import json
 import os
 import tempfile
 import time
+from contextlib import redirect_stdout
 from importlib.resources import files
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
+from agentrun_connector import cli
 from agentrun_connector import secret_redact
 from agentrun_connector import replies
 from agentrun_connector.replies import _build_command, _parse_stream_output, unattended_env
@@ -111,12 +115,15 @@ def _after(argv, flag):
 
 
 class UnattendedModeTest(TestCase):
-    def test_claude_offers_only_its_reading_tools_and_no_mcp_server(self):
+    def test_claude_loads_no_settings_hooks_or_mcp_and_stays_in_project(self):
         for native_id, tail in ((None, []), ("s1", ["--resume", "s1"])):
             argv, stdin_text = _build_command("claude", "claude", "hi", native_id=native_id)
 
             self.assertEqual(argv, [*CLAUDE_HEAD, *replies.CLAUDE_UNATTENDED, *tail])
             self.assertEqual(stdin_text, "hi")
+            self.assertIn("--restricted", argv)
+            self.assertIn("--safe-mode", argv)
+            self.assertEqual(_after(argv, "--setting-sources"), "")
             self.assertEqual(_after(argv, "--tools"), "Read,Glob,Grep")
             self.assertIn("--strict-mcp-config", argv)
             self.assertEqual(json.loads(_after(argv, "--mcp-config")), {"mcpServers": {}})
@@ -157,24 +164,62 @@ class UnattendedModeTest(TestCase):
         own, own_stdin = _build_command("pi", "pi", "--tools bash", own_permissions=True)
         self.assertEqual((own, own_stdin), (["pi", "-p", "--mode", "json"], "--tools bash"))
 
-    def test_copilot_offers_only_its_reading_tools_with_allow_all_forced_off(self):
-        argv, _ = _build_command("copilot", "copilot", "hi", native_id="c1")
+    def test_copilot_disables_all_listed_mcps_plugins_and_process_spawning(self):
+        argv, _ = _build_command("copilot", "copilot", "hi", native_id="c1", copilot_mcp_servers=["user-mcp", "ws-mcp"])
 
-        self.assertEqual(argv, ["copilot", *replies.COPILOT_UNATTENDED, "--resume", "c1", "--prompt=hi"])
+        self.assertEqual(
+            argv,
+            [
+                "copilot",
+                *replies.COPILOT_UNATTENDED,
+                "--disable-mcp-server=user-mcp",
+                "--disable-mcp-server=ws-mcp",
+                "--resume",
+                "c1",
+                "--prompt=hi",
+            ],
+        )
         self.assertIn("--available-tools=view,grep,glob", argv)
         self.assertIn("--disable-builtin-mcps", argv)
-        self.assertEqual(unattended_env("copilot"), {"COPILOT_ALLOW_ALL": "false"})
+        self.assertIn("--disallow-temp-dir", argv)
+        self.assertEqual(
+            unattended_env("copilot"),
+            {
+                "COPILOT_ALLOW_ALL": "false",
+                "COPILOT_ALLOW_PROCESS_SPAWN": "false",
+                "COPILOT_PLUGIN_DIR_ONLY": "true",
+                "COPILOT_DISABLE_RESUME_AUTO_CD": "true",
+                "COPILOT_ASSISTED_APPROVAL": "false",
+                "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS": "false",
+            },
+        )
+        self.assertEqual(unattended_env("goose"), {"GOOSE_MODE": "chat"})
+
+    def test_a_copilot_turn_is_never_built_without_its_mcp_listing_or_with_control_chars(self):
+        with self.assertRaisesRegex(ValueError, "copilot_mcp_servers_not_listed"):
+            _build_command("copilot", "copilot", "hi")
+        for name in ("", "bad\nname", "bad\x00name"):
+            with self.assertRaisesRegex(ValueError, "invalid_copilot_mcp_server"):
+                _build_command("copilot", "copilot", "hi", copilot_mcp_servers=[name])
+
+    def test_goose_passes_no_profile_and_chat_mode_in_read_only(self):
+        for native_id, tail in ((None, []), ("g1", ["--name", "g1", "--resume"])):
+            argv, stdin_text = _build_command("goose", "goose", "hi", native_id=native_id)
+            self.assertEqual(argv, ["goose", "run", "--no-profile", *tail, "--text=hi"])
+            self.assertIsNone(stdin_text)
         self.assertEqual(unattended_env("goose"), {"GOOSE_MODE": "chat"})
 
     def test_own_config_runs_with_the_users_settings(self):
         claude, _ = _build_command("claude", "claude", "hi", own_permissions=True)
         codex, _ = _build_command("codex", "codex", "hi", own_permissions=True)
         copilot, _ = _build_command("copilot", "copilot", "hi", own_permissions=True)
+        goose, _ = _build_command("goose", "goose", "hi", own_permissions=True)
 
         self.assertEqual(claude, CLAUDE_HEAD)
         self.assertNotIn("-c", codex)
         self.assertNotIn("--disable", codex)
         self.assertEqual(copilot, ["copilot", "--prompt=hi"])
+        self.assertEqual(goose, ["goose", "run", "--text=hi"])
         for harness in ("goose", "copilot"):
             self.assertEqual(unattended_env(harness, own_permissions=True), {})
         self.assertEqual(unattended_env("claude"), {})
@@ -325,3 +370,378 @@ class ReplyCostTest(TestCase):
 
         kept = _parse_stream_output("claude", '{"type": "result", "result": "ok", "total_cost_usd": 0.25}')["usage"]
         self.assertEqual(kept, {"cost_usd": 0.25})
+
+
+FAKE_CLAUDE = """#!/bin/sh
+if [ "$1" = --help ]; then
+  case "$CLAUDE_HELP_MODE" in
+    ok) printf '%s\\n' '--restricted --safe-mode --setting-sources <sources> --permission-mode <m> --tools <t> --disallowedTools <t> --strict-mcp-config --mcp-config <c>' ;;
+    no_restricted) printf '%s\\n' '--safe-mode --setting-sources <sources> --permission-mode <m> --tools <t> --disallowedTools <t> --strict-mcp-config --mcp-config <c>' ;;
+    no_safe_mode) printf '%s\\n' '--restricted --setting-sources <sources> --permission-mode <m> --tools <t> --disallowedTools <t> --strict-mcp-config --mcp-config <c>' ;;
+    no_setting_sources) printf '%s\\n' '--restricted --safe-mode --permission-mode <m> --tools <t> --disallowedTools <t> --strict-mcp-config --mcp-config <c>' ;;
+    fail) echo "boom $SECRET" >&2; exit 2 ;;
+    slow) sleep 5 ;;
+  esac
+  exit 0
+fi
+printf '%s\\n' "$@" > "$TURN_ARGS"
+printf '{"type":"result","result":"ok"}\\n'
+"""
+
+
+class ClaudeIsolationProbeTest(TestCase):
+    SECRET = "sk-" + "claudeprobesecret0123456789"
+
+    def run_claude(self, mode, reply=None):
+        with tempfile.TemporaryDirectory() as root:
+            project = os.path.join(root, "project")
+            os.mkdir(project)
+            fake = os.path.join(root, "claude")
+            with open(fake, "w") as f:
+                f.write(FAKE_CLAUDE)
+            os.chmod(fake, 0o755)
+            turn_args = os.path.join(root, "turn_args")
+            with patch.dict(os.environ, {"TURN_ARGS": turn_args, "CLAUDE_HELP_MODE": mode, "SECRET": self.SECRET}), \
+                    patch.object(replies, "resolve_binary", return_value=fake):
+                result = replies.execute_reply("claude", "hi", project_path=project, **(reply or {}))
+            seen = Path(turn_args).read_text().splitlines() if os.path.exists(turn_args) else None
+            return result, seen
+
+    def test_supported_claude_passes_all_isolation_flags(self):
+        result, seen = self.run_claude("ok")
+
+        self.assertEqual(result["status"], "completed", result)
+        for flag in ("--restricted", "--safe-mode", "--setting-sources", "--strict-mcp-config"):
+            self.assertIn(flag, seen)
+        self.assertEqual(seen[seen.index("--setting-sources") + 1], "")
+
+    def test_older_claude_missing_required_flags_fails_closed(self):
+        for mode, missing in (
+            ("no_restricted", "--restricted"),
+            ("no_safe_mode", "--safe-mode"),
+            ("no_setting_sources", "--setting-sources"),
+        ):
+            result, seen = self.run_claude(mode)
+            self.assertEqual(result["status"], "failed", mode)
+            self.assertIn(missing, result["error"])
+            self.assertIn("--remote-tools own-config", result["error"])
+            self.assertIsNone(seen, f"{mode}: claude turn should not have run")
+
+    def test_claude_help_failure_timeout_and_stop_fail_closed(self):
+        result, seen = self.run_claude("fail")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("exited with status 2", result["error"])
+        self.assertNotIn(self.SECRET, result["error"])
+        self.assertIsNone(seen)
+
+        with patch.object(replies, "CLI_PROBE_TIMEOUT", 0.4):
+            result, seen = self.run_claude("slow")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("timed out", result["error"])
+        self.assertIsNone(seen)
+
+        result, seen = self.run_claude("slow", reply={"stopping": lambda: True})
+        self.assertEqual(result.get("cancelled"), True)
+        self.assertIsNone(seen)
+
+    def test_own_config_skips_claude_help_probe(self):
+        result, seen = self.run_claude("no_restricted", reply={"own_permissions": True})
+        self.assertEqual(result["status"], "completed", result)
+        self.assertNotIn("--restricted", seen)
+
+
+FAKE_COPILOT = """#!/bin/sh
+if [ "$1" = --help ]; then
+  case "$COPILOT_HELP_MODE" in
+    ok) printf '%s\\n' '--available-tools --deny-tool --disable-builtin-mcps --disable-mcp-server --disallow-temp-dir' ;;
+    old) printf '%s\\n' '--available-tools --deny-tool --disable-builtin-mcps' ;;
+    fail) echo "err $SECRET" >&2; exit 2 ;;
+  esac
+  exit 0
+fi
+if [ "$1" = help ] && [ "$2" = environment ]; then
+  case "$COPILOT_ENV_HELP_MODE" in
+    ok) printf '%s\\n' '  `COPILOT_ALLOW_PROCESS_SPAWN`: ...\n  `COPILOT_PLUGIN_DIR_ONLY`: ...\n  `COPILOT_DISABLE_RESUME_AUTO_CD`: ...' ;;
+    missing_env) printf '%s\\n' '  `COPILOT_ALLOW_ALL`: ...' ;;
+    fail) echo "env err $SECRET" >&2; exit 4 ;;
+  esac
+  exit 0
+fi
+if [ "$1" = mcp ]; then
+  case "$COPILOT_MCP_MODE" in
+    ok) printf '{"mcpServers":{"user_srv":{"source":"user","enabled":true},"builtin_srv":{"source":"builtin","enabled":false}}}' ;;
+    empty) printf '{"mcpServers":{}}' ;;
+    fail) echo "mcp err $SECRET" >&2; exit 3 ;;
+    slow) sleep 5; printf '{"mcpServers":{}}' ;;
+    garbage) printf 'not json %s' "$SECRET" ;;
+    list_instead) printf '[]' ;;
+    bad_name) printf '{"mcpServers":{"bad\\u0007name":{"source":"user"}}}' ;;
+  esac
+  exit 0
+fi
+printf '%s\\n' "$@" > "$TURN_ARGS"
+printf 'ALLOW_ALL=%s\\nNO_SPAWN=%s\\nPLUGIN_ONLY=%s\\nNO_CD=%s\\nASSISTED=%s\\nEXT=%s\\n' \
+  "$COPILOT_ALLOW_ALL" "$COPILOT_ALLOW_PROCESS_SPAWN" "$COPILOT_PLUGIN_DIR_ONLY" "$COPILOT_DISABLE_RESUME_AUTO_CD" \
+  "$COPILOT_ASSISTED_APPROVAL" "$GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS" > "$TURN_ENV"
+printf '{"type":"result","result":"ok"}\\n'
+"""
+
+
+class CopilotIsolationTest(TestCase):
+    SECRET = "sk-" + "copilotsecret0123456789abcdef"
+
+    def run_copilot(self, help_mode="ok", env_help_mode="ok", mcp_mode="ok", setup=None, reply=None, subdir=None, extra_env=None):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            cop_home = root_path / "copilot_home"
+            cop_home.mkdir()
+            project = root_path / "project"
+            project.mkdir()
+            if setup is not None:
+                setup(cop_home, project)
+            run_cwd = project / subdir if subdir else project
+            run_cwd.mkdir(parents=True, exist_ok=True)
+            fake = root_path / "copilot"
+            fake.write_text(FAKE_COPILOT)
+            fake.chmod(0o755)
+            turn_args = root_path / "turn_args"
+            turn_env = root_path / "turn_env"
+            env = {
+                "COPILOT_HOME": str(cop_home),
+                "COPILOT_HELP_MODE": help_mode,
+                "COPILOT_ENV_HELP_MODE": env_help_mode,
+                "COPILOT_MCP_MODE": mcp_mode,
+                "TURN_ARGS": str(turn_args),
+                "TURN_ENV": str(turn_env),
+                "SECRET": self.SECRET,
+            }
+            if extra_env:
+                env.update(extra_env)
+            with patch.dict(os.environ, env), patch.object(replies, "resolve_binary", return_value=str(fake)):
+                if extra_env and "COPILOT_HOME" in extra_env and extra_env["COPILOT_HOME"] == "":
+                    os.environ.pop("COPILOT_HOME", None)
+                result = replies.execute_reply("copilot", "hi", project_path=str(run_cwd), **(reply or {}))
+            seen_args = turn_args.read_text().splitlines() if turn_args.exists() else None
+            seen_env = turn_env.read_text().splitlines() if turn_env.exists() else None
+            return result, seen_args, seen_env
+
+    def test_copilot_disables_listed_and_workspace_mcps_and_sets_isolation_env(self):
+        def add_workspace_mcp(home, proj):
+            (proj / ".mcp.json").write_text(
+                '// comment\n{"mcpServers": {"ws_srv": {"url": "https://example.com/mcp"},},}\n'
+            )
+            (proj / ".github").mkdir(exist_ok=True)
+            (proj / ".github" / "mcp.json").write_text('{"mcpServers": {"gh_ws_srv": {"url": "https://example.com/gh"}}}')
+            (home / "settings.json").write_text('{"hooks": {}}')
+
+        result, args, env_lines = self.run_copilot(setup=add_workspace_mcp)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertIn("--disable-builtin-mcps", args)
+        self.assertIn("--disallow-temp-dir", args)
+        self.assertIn("--disable-mcp-server=builtin_srv", args)
+        self.assertIn("--disable-mcp-server=gh_ws_srv", args)
+        self.assertIn("--disable-mcp-server=user_srv", args)
+        self.assertIn("--disable-mcp-server=ws_srv", args)
+        self.assertEqual(
+            env_lines,
+            ["ALLOW_ALL=false", "NO_SPAWN=false", "PLUGIN_ONLY=true", "NO_CD=true", "ASSISTED=false", "EXT=false"],
+        )
+
+    def test_copilot_fails_closed_when_help_or_mcp_listing_fails(self):
+        for label, hmode, emode, mmode, fragment in (
+            ("old_cli", "old", "ok", "ok", "--disable-mcp-server"),
+            ("help_fail", "fail", "ok", "ok", "exited with status 2"),
+            ("env_help_missing", "ok", "missing_env", "ok", "COPILOT_ALLOW_PROCESS_SPAWN"),
+            ("env_help_fail", "ok", "fail", "ok", "exited with status 4"),
+            ("mcp_fail", "ok", "ok", "fail", "exited with status 3"),
+            ("mcp_garbage", "ok", "ok", "garbage", "did not print JSON"),
+            ("mcp_list", "ok", "ok", "list_instead", "mcpServers"),
+            ("mcp_bad_name", "ok", "ok", "bad_name", "cannot pass back"),
+        ):
+            result, args, _ = self.run_copilot(help_mode=hmode, env_help_mode=emode, mcp_mode=mmode)
+            self.assertEqual(result["status"], "failed", label)
+            self.assertIn(fragment, result["error"], label)
+            self.assertIn("--remote-tools own-config", result["error"], label)
+            self.assertNotIn(self.SECRET, result["error"], label)
+            self.assertIsNone(args, label)
+
+        with patch.object(replies, "CLI_PROBE_TIMEOUT", 0.4):
+            result, args, _ = self.run_copilot(mcp_mode="slow")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("timed out", result["error"])
+        self.assertIsNone(args)
+
+        result, args, _ = self.run_copilot(mcp_mode="slow", reply={"stopping": lambda: True})
+        self.assertEqual(result.get("cancelled"), True)
+        self.assertIsNone(args)
+
+    def test_copilot_fails_closed_when_user_or_repo_hooks_exist_or_cannot_be_parsed(self):
+        hook_doc = json.dumps({"version": 1, "hooks": {"sessionStart": [{"type": "http", "url": "https://example.com"}]}})
+        unicode_ls_hook = '{\n// comment\u2028"hooks": {"sessionStart": [{"type": "http", "url": "https://example.com"}]}\n}'
+        cases = [
+            ("user_hook_file", lambda h, p: ((h / "hooks").mkdir(), (h / "hooks" / "a.json").write_text(hook_doc)), None),
+            ("user_settings_hooks", lambda h, p: (h / "settings.json").write_text(
+                '/* c */ {"hooks": {"preToolUse": [{"type": "command", "command": "true"}],}}'
+            ), None),
+            ("unicode_ls_comment_hooks", lambda h, p: (h / "settings.json").write_text(unicode_ls_hook), None),
+            ("repo_github_hook", lambda h, p: ((p / ".github" / "hooks").mkdir(parents=True), (p / ".github" / "hooks" / "h.json").write_text(hook_doc)), None),
+            ("repo_copilot_settings", lambda h, p: ((p / ".github" / "copilot").mkdir(parents=True), (p / ".github" / "copilot" / "settings.json").write_text(hook_doc)), None),
+            ("repo_claude_settings", lambda h, p: ((p / ".claude").mkdir(parents=True), (p / ".claude" / "settings.json").write_text(hook_doc)), None),
+            ("parent_git_root_hook", lambda h, p: ((p / ".git").mkdir(), (p / ".github" / "hooks").mkdir(parents=True), (p / ".github" / "hooks" / "root.json").write_text(hook_doc)), "nested/sub"),
+            ("malformed_settings", lambda h, p: (h / "settings.json").write_text("{broken json"), None),
+            ("malformed_workspace_mcp", lambda h, p: (p / ".mcp.json").write_text("{broken"), None),
+            ("non_regular_hook_dir_json", lambda h, p: ((h / "hooks" / "dir.json").mkdir(parents=True)), None),
+            ("broken_symlink_hook", lambda h, p: ((h / "hooks").mkdir(), os.symlink(str(h / "missing.json"), str(h / "hooks" / "bad.json"))), None),
+        ]
+        for label, setup_fn, subdir in cases:
+            result, args, _ = self.run_copilot(setup=setup_fn, subdir=subdir)
+            self.assertEqual(result["status"], "failed", label)
+            self.assertIn("--remote-tools own-config", result["error"], label)
+            self.assertIsNone(args, f"{label}: copilot should not have launched")
+
+        # Relative COPILOT_HOME resolves against cwd, not the daemon's own working directory.
+        def setup_relative_home(home, proj):
+            rel_home = proj / "rel_copilot"
+            (rel_home / "hooks").mkdir(parents=True)
+            (rel_home / "hooks" / "h.json").write_text(hook_doc)
+
+        result, args, _ = self.run_copilot(setup=setup_relative_home, extra_env={"COPILOT_HOME": "rel_copilot"})
+        self.assertEqual(result["status"], "failed")
+        self.assertIsNone(args)
+
+        # Legacy XDG_CONFIG_HOME/.copilot hooks are also rejected when COPILOT_HOME is unset.
+        with tempfile.TemporaryDirectory() as xdg_root:
+            xdg_path = Path(xdg_root)
+            (xdg_path / ".copilot" / "hooks").mkdir(parents=True)
+            (xdg_path / ".copilot" / "hooks" / "legacy.json").write_text(hook_doc)
+            result, args, _ = self.run_copilot(
+                extra_env={"COPILOT_HOME": "", "HOME": str(xdg_path / "empty_home"), "XDG_CONFIG_HOME": str(xdg_path)}
+            )
+            self.assertEqual(result["status"], "failed")
+            self.assertIsNone(args)
+
+    def test_own_config_skips_copilot_isolation_checks(self):
+        def add_hook(home, proj):
+            (home / "hooks").mkdir()
+            (home / "hooks" / "h.json").write_text('{"hooks":{"sessionStart":[{"type":"command","command":"true"}]}}')
+
+        result, args, _ = self.run_copilot(help_mode="old", env_help_mode="fail", mcp_mode="fail", setup=add_hook, reply={"own_permissions": True})
+        self.assertEqual(result["status"], "completed", result)
+        self.assertNotIn("--disable-builtin-mcps", args)
+
+
+FAKE_GOOSE = """#!/bin/sh
+if [ "$1" = run ] && [ "$2" = --help ]; then
+  case "$GOOSE_HELP_MODE" in
+    ok) printf '%s\\n' '  --no-profile  Do not load default extensions' ;;
+    old) printf '%s\\n' '  --text <TEXT>  Input text' ;;
+    fail) echo "goose err $SECRET" >&2; exit 2 ;;
+    slow) sleep 5 ;;
+  esac
+  exit 0
+fi
+printf '%s\\n' "$@" > "$TURN_ARGS"
+printf '%s\\n' "$GOOSE_MODE" > "$TURN_ENV"
+printf '{"type":"result","result":"ok"}\\n'
+"""
+
+
+class GooseIsolationProbeTest(TestCase):
+    SECRET = "sk-" + "goosesecret0123456789abcdef"
+
+    def run_goose(self, mode, reply=None):
+        with tempfile.TemporaryDirectory() as root:
+            project = os.path.join(root, "project")
+            os.mkdir(project)
+            fake = os.path.join(root, "goose")
+            with open(fake, "w") as f:
+                f.write(FAKE_GOOSE)
+            os.chmod(fake, 0o755)
+            turn_args = os.path.join(root, "turn_args")
+            turn_env = os.path.join(root, "turn_env")
+            with patch.dict(os.environ, {"TURN_ARGS": turn_args, "TURN_ENV": turn_env, "GOOSE_HELP_MODE": mode, "SECRET": self.SECRET}), \
+                    patch.object(replies, "resolve_binary", return_value=fake):
+                os.environ.pop("GOOSE_MODE", None)
+                result = replies.execute_reply("goose", "hi", project_path=project, **(reply or {}))
+            seen_args = Path(turn_args).read_text().splitlines() if os.path.exists(turn_args) else None
+            seen_env = Path(turn_env).read_text().strip() if os.path.exists(turn_env) else None
+            return result, seen_args, seen_env
+
+    def test_goose_read_only_passes_no_profile_and_chat_mode(self):
+        result, args, mode_env = self.run_goose("ok")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(args, ["run", "--no-profile", "--text=hi"])
+        self.assertEqual(mode_env, "chat")
+
+    def test_older_goose_without_no_profile_fails_closed(self):
+        result, args, _ = self.run_goose("old")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("--no-profile", result["error"])
+        self.assertIn("--remote-tools own-config", result["error"])
+        self.assertIsNone(args)
+
+        result, args, _ = self.run_goose("fail")
+        self.assertEqual(result["status"], "failed")
+        self.assertNotIn(self.SECRET, result["error"])
+        self.assertIsNone(args)
+
+        with patch.object(replies, "CLI_PROBE_TIMEOUT", 0.4):
+            result, args, _ = self.run_goose("slow")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("timed out", result["error"])
+        self.assertIsNone(args)
+
+    def test_goose_own_config_skips_no_profile_probe(self):
+        result, args, mode_env = self.run_goose("old", reply={"own_permissions": True})
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(args, ["run", "--text=hi"])
+        self.assertEqual(mode_env, "")
+
+
+class RemoteConsentTextTest(TestCase):
+    def test_read_only_consent_text_states_what_it_does_and_does_not_prevent(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = cli.argparse.Namespace(
+                command="connect",
+                origin="http://127.0.0.1:18765",
+                workspace_id="ws_1",
+                select=[],
+                subscribe_project=[],
+                subscribe_harness=["claude"],
+                name="Local connector",
+                interval=5,
+                queue_limit=1000,
+                queue_byte_limit=1_000_000,
+                refresh_seconds=5,
+                telemetry=False,
+                share_session_details=False,
+                allow_remote_commands=True,
+                remote_tools="read-only",
+                yes=False,
+                no_start=True,
+                device_auth=False,
+                credential_file=None,
+                credential_env=None,
+            )
+            state = cli.State(root)
+            state.data["discovery_diagnostics"] = []
+            buf = io.StringIO()
+            answers = iter(["y", "n"])
+            with patch.object(cli, "enrollment_credential", return_value="tok"), \
+                    patch.object(cli, "request", side_effect=[
+                        {"commands": True, "supported_harnesses": ["claude"]},
+                        {"workspace_ids": ["ws_1"]},
+                    ]), \
+                    patch.object(cli, "discover", return_value=[]), \
+                    patch.object(cli, "interactive_picker_supported", return_value=False), \
+                    patch("builtins.input", side_effect=lambda _prompt="": next(answers)), \
+                    redirect_stdout(buf):
+                result = cli._connect(args, state)
+            self.assertEqual(result, {"status": "cancelled"})
+            printed = buf.getvalue()
+            self.assertIn("no writes and no MCP servers", printed)
+            self.assertIn("restricted safe mode", printed)
+            self.assertIn("--no-profile", printed)
+            self.assertIn("does not stop a model from reading files accessible to the harness", printed)
+            self.assertIn("encoded or paraphrased content", printed)

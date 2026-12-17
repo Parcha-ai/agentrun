@@ -321,11 +321,17 @@ def _connect(args, state):
             print("Remote replies and new turns run on this machine with nobody watching, and their tools run unattended. " +
                   ("They run with your own CLI permission settings (--remote-tools own-config), so whatever those allow runs without asking."
                    if remote_tools == "own-config" else
-                   "They run read-only, with no MCP server: Claude in plan mode with only its file-reading tools, Codex in its "
-                   "read-only sandbox without web search, pi and Copilot with only their file-reading tools, Goose with no tools. "
-                   "Remote turns on "
-                   "opencode, Cursor and Antigravity are refused. Connect with --remote-tools own-config to run them with your own "
-                   "CLI permission settings instead."))
+                   "They run read-only with no writes and no MCP servers: Claude in restricted safe mode with empty setting "
+                   "sources, no hooks or plugins, and file tools kept inside the project directory; Codex in its read-only, "
+                   "network-disabled sandbox without web search, apps, or MCP servers (sandboxed read-only shell commands "
+                   "remain available); pi with only its file-reading tools and no extensions; Copilot with only its "
+                   "file-reading tools, no plugins, no child processes, no MCP servers, and no hooks; Goose in chat mode "
+                   "with --no-profile and no tools. Turns fail closed when an installed CLI lacks required isolation flags "
+                   "or configured Copilot hooks cannot be turned off. Remote turns on opencode, Cursor, and Antigravity are "
+                   "refused. Read-only mode does not stop a model from reading files accessible to the harness (including "
+                   "user-readable files outside the project on Codex, pi, and Copilot) or returning text derived from them "
+                   "in its reply; output redaction catches recognized secret shapes but not encoded or paraphrased content. "
+                   "Connect with --remote-tools own-config to run them with your own CLI permission settings instead."))
         if share_details and allow_remote_commands:
             prompt = "Confirm workspace, session content sharing, and remote command execution?"
         elif allow_remote_commands:
@@ -464,7 +470,7 @@ def main(argv=None):
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
     parser.add_argument("--remote-tools", choices=["read-only", "own-config"], default="read-only",
-                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no MCP server; Claude plan mode, pi and Copilot with only their file-reading tools, Codex read-only sandbox without web search, Goose with no tools; opencode, Cursor and Antigravity refused) or own-config (your own CLI permission settings, on every harness)")
+                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no writes and no MCP servers; Claude in restricted safe mode with no hooks and file tools inside the project directory, Codex read-only network-disabled sandbox without web search or apps, pi with only its file-reading tools and no extensions, Copilot with only its file-reading tools, no plugins, no child processes, and no hooks, Goose chat mode with --no-profile; fails closed on unsupported CLI versions; opencode, Cursor and Antigravity refused; readable files can still be read and returned in replies on harnesses without path confinement) or own-config (your own CLI permission settings, on every harness)")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
     parser.add_argument("--hook-endpoint", default="http://127.0.0.1:4318/v1/logs", help="Loopback Collector endpoint for the Claude lifecycle hook")
     parser.add_argument("--select", action="append", default=[])
