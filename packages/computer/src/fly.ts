@@ -14,7 +14,7 @@ import { boxImageRef } from "./box-image.js";
 import { FLY } from "./descriptors/fly.js";
 import { DEADLINE_LABEL, DEFAULT_CPUS, DEFAULT_MEMORY_MB, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { orThrow } from "./hosted/process.js";
+import { orThrow, readAvailability } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dateOf, isWhole } from "./hosted/values.js";
@@ -294,7 +294,8 @@ export class FlyProvider extends HostedProvider {
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
 		super(new FlyHost({ apiToken, app, fetch: fetcher }), { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
 		// https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843
-		this.available = async ({ signal, cpus, memoryGb, size }) => {
+		this.available = (ctx) => readAvailability(ctx, async (signal) => {
+			const { cpus, memoryGb, size } = ctx;
 			const defaultSize = cpus === undefined && memoryGb === undefined && size === undefined;
 			const shape = FLY.sizes.sandbox.types.find((s) => (!size || s.name === size) &&
 				s.cpus >= (cpus ?? (defaultSize ? DEFAULT_CPUS : 0)) && s.memoryGb >= (memoryGb ?? 0));
@@ -310,6 +311,6 @@ export class FlyProvider extends HostedProvider {
 				type, cpus: shape.cpus, memory_gb: shape.memoryGb, arch: "amd64",
 				regions_with_capacity: Regions.filter((r) => r.capacity > 0).map((r) => r.code),
 			}];
-		};
+		});
 	}
 }

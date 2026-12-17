@@ -12,7 +12,7 @@ import { COMPUTER_LABEL } from "./drift.js";
 import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
-import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
+import { boundOf, orThrow, readAvailability, seconds, pause as sleep, words } from "./hosted/process.js";
 import { allPages, httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
 import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
 import type { ProviderNote } from "./mount-archil.js";
@@ -1050,7 +1050,7 @@ export class DaytonaProvider extends HostedProvider {
 			return id;
 		};
 		let owner: Promise<string> | undefined;
-		this.available = async ({ signal }) => {
+		this.available = (ctx) => readAvailability(ctx, async (signal) => {
 			owner ??= organization(signal).catch((error) => {
 				owner = undefined;
 				throw error;
@@ -1058,6 +1058,6 @@ export class DaytonaProvider extends HostedProvider {
 			const id = await owner;
 			const data = await get(`/organizations/${id}/gpu-capacity`, signal, "GPU capacity check failed");
 			return gpuCapacity(data, snapshot, arch, via);
-		};
+		});
 	}
 }

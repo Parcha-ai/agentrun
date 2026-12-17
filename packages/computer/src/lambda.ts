@@ -8,7 +8,7 @@ import type { ProviderSecrets } from "./descriptor.js";
 import { LAMBDA, LAMBDA_SHAPES } from "./descriptors/lambda.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL } from "./drift.js";
 import { HostError, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { bounded, codeOfError, orThrow, runToExit, words } from "./hosted/process.js";
+import { bounded, codeOfError, orThrow, readAvailability, runToExit, words } from "./hosted/process.js";
 import { HostedProvider, NAME_LABEL, type HostedOptions } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { HOST_KEY_PIN, pemOf, SshExec, SshTunnelError, type Ssh2Module } from "./hosted/ssh-exec.js";
@@ -253,7 +253,7 @@ class LambdaHost implements MachineHost {
 	}
 
 	async available(ctx: AvailabilityContext): Promise<AvailabilityRow[]> {
-		const { data } = await this.#api<Catalog>("/instance-types", { signal: ctx.signal, timeoutMs: Math.max(1, ctx.deadline - Date.now()) });
+		const { data } = await readAvailability(ctx, (signal, timeoutMs) => this.#api<Catalog>("/instance-types", { signal, timeoutMs }));
 		if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid instance catalog");
 		const rows: AvailabilityRow[] = [];
 		for (const { instance_type: type, regions_with_capacity_available: regions } of Object.values(data)) {

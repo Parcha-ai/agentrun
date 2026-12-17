@@ -21,6 +21,47 @@ function reply(expected, result) {
 	};
 }
 
+// AbortSignal.timeout uses an internal timer. Drive it from the same clock as the deadline.
+function clock(t) {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+	t.mock.method(AbortSignal, "timeout", (ms) => {
+		const timer = new AbortController();
+		setTimeout(() => timer.abort(new DOMException("timed out", "TimeoutError")), ms);
+		return timer.signal;
+	});
+}
+
+for (const [name, make] of [
+	["Daytona", (fetch) => daytona({ apiKey, organizationId: "own", fetch })],
+	["Fly", (fetch) => fly({ apiToken: apiKey, app: "test", fetch })],
+	["Lambda", (fetch) => lambda({ ...fakeLambda().options, fetch })],
+]) {
+	test(name + " bounds a direct capacity request by the caller's deadline", async (t) => {
+		clock(t);
+		const started = Promise.withResolvers();
+		const provider = await make((_url, { signal }) => {
+			started.resolve(signal);
+			return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+		});
+		const caller = new AbortController();
+		const reading = provider.available({ signal: caller.signal, deadline: Date.now() + 50 });
+		const signal = await started.promise;
+		t.mock.timers.tick(49);
+		assert.equal(signal.aborted, false);
+		t.mock.timers.tick(1);
+		assert.equal(signal.aborted, true);
+		await assert.rejects(reading, { name: "TimeoutError" });
+		assert.equal(caller.signal.aborted, false);
+	});
+
+	test(name + " skips a capacity request whose deadline already passed", async () => {
+		let requests = 0;
+		const provider = await make(async () => { requests++; return Response.json({}); });
+		await assert.rejects(provider.available({ ...ctx, deadline: Date.now() - 1 }), { name: "TimeoutError" });
+		assert.equal(requests, 0);
+	});
+}
+
 test("Lambda reports the catalog's instance prices, empty regions, counts and architecture with one GET", async () => {
 	const f = fakeLambda();
 	f.types = {
@@ -80,7 +121,7 @@ test("Daytona resolves the key's organization once per provider, even on concurr
 	let lookups = 0, reads = 0;
 	for (const id of ["one", "two"]) {
 		const fetch = async (url, init) => {
-			assert.equal(init.signal, ctx.signal);
+			assert.equal(init.signal.aborted, false);
 			if (url === base + "/api-keys/current") {
 				lookups++;
 				return reply(url, { organizationId: id })(url, init);
