@@ -624,6 +624,40 @@ test("a take that wins the cancellation comparison is marked and a concurrent an
   assert.equal((await resultRows(settings)).length, 0);
 });
 
+test("stopping a result leaves a GitHub ask alone even under the result key with the same event and deadline", async t => {
+  const { server: { settings } } = await stores(t);
+  const stop = new AbortController();
+  const github = { kind: "github_token", agent_id: "agent-1", run_id: "run-1", labels: {}, event_id: "shared" };
+  const key = LEARNING_ASK_PREFIX + github.event_id;
+  const verdict = { keep: true, sealed_token: "sealed", expires_at: 5000 };
+  const writes = [];
+  const tracked = {
+    ...settings,
+    replaceIf(k, row, next) { writes.push([k, next.state]); return settings.replaceIf(k, row, next); },
+    removeIf(k, row) { writes.push([k, "removed"]); return settings.removeIf(k, row); },
+  };
+  const now = () => 1;
+  const answerGithub = async () => {
+    const live = await settings.get(key);
+    const taken = { ...live, state: "taken" };
+    const stopResult = async () => {
+      // A replacement owns this take before the waiting result stops.
+      const [{ key: resultKey }] = await resultRows(settings);
+      await settings.put(resultKey, taken);
+      stop.abort();
+    };
+    const result = await askThroughStore(tracked, { ...RESULT, event_id: github.event_id }, live.until, { now, sleep: stopResult }, stop.signal);
+    assert.deepEqual(result, { unjudged: "the result check stopped" });
+    assert.deepEqual((await resultRows(settings)).map(row => row.value), [taken]);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(await settings.get(key), live);
+    await settings.put(key, { ...live, state: "answered", verdict, answeredAt: now() });
+  };
+  const answer = await askThroughStore(tracked, github, 1000, { now, sleep: answerGithub }, stop.signal);
+  assert.deepEqual(answer, verdict);
+  assert.deepEqual(writes, [[key, "removed"]]);
+});
+
 for (const state of ["taken", "answered"]) test("a result poll neither accepts nor removes a replacement " + state + " row", async t => {
   const { server } = await stores(t);
   const { settings } = server;

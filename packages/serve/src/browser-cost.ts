@@ -192,9 +192,12 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     [...(state.active(tag) ?? [])].reduce((sum, { from, to }) => sum + usdOf(Math.max(0, Math.min(to, now) - Math.max(from, since)) / 1000), 0);
   /** Each call under way, by its id: its conversation, its hold, `givenBack` (settles once its hold on the run's ledger
    *  is given back) and `reserves`, the reserves of the sessions it opened, each asked on the ledger once that has landed
-   *  (the call returns only once they are held, or refused and acted on), and `returning`, set once its tool has run: its
-   *  hold is being given back, and its reserves asked in the room it kept for them (personTime waits for those). */
-  const calls = new Map<string, { cid: number; hold: Hold; givenBack: Promise<void>; reserves: Promise<void>[]; returning: boolean }>();
+   *  (the call returns only once they are held, or refused and acted on). */
+  const calls = new Map<string, { cid: number; hold: Hold; givenBack: Promise<void>; reserves: Promise<void>[] }>();
+  // A person's admission and a call's transfer of its hold to session reserves must not overlap. Only these
+  // ledger operations wait on one another. Neither a running tool nor a person's time itself blocks the other.
+  const checking = new Set<Promise<unknown>>();
+  const returning = new Set<Promise<void>>();
   const take = (hold: Hold | undefined, usd: number) => void (hold && (hold.usd = Math.max(0, hold.usd - usd)));
 
   /** Session `tag`'s reserve, one stretch, asked of the cap and not owed: a new session's, or one whose reserve the cap
@@ -286,8 +289,16 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         state.move(data.tag, { kind: "reserve-status", hold: reserve, status: "reserved" });
         reserve = askReserve(data.tag, `${provider}'s next stretch of session time, asked again once the cap refused it`, data.call === null ? undefined : calls.get(data.call));
       } else if (session.reserve.usd !== stretch) {
-        const givenBack = session.reserve.drop();
-        reserve = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack }).hold;
+        // Keep the old reserve through any take already reading the ledger.
+        // Later takes must see its replacement, including one requested by
+        // the give-back's own settle callback.
+        const old = session.reserve;
+        const givenBack = checking.size ? Promise.all(checking).then(() => old.drop()) : old.drop();
+        const renewed = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack });
+        reserve = renewed.hold;
+        const done = renewed.admitted.then(() => undefined);
+        returning.add(done);
+        void done.finally(() => returning.delete(done));
       }
       state.move(data.tag, { kind: "reserve", replacing: session, open: { ...session, kind: reserve === session.reserve ? session.kind : "reserved", reserve, at: through, call: data.call ?? session.call } });
     } else {
@@ -420,7 +431,9 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         // One hold-only step, held at that figure and given back when the call returns (or its claim is lost): the call's
         // charges are each their own step (booked).
         let landed!: () => void;
-        const entry = { cid: api.conversationId, hold: { usd, drop: () => {} }, givenBack: new Promise<void>((resolve) => (landed = resolve)), reserves: [] as Promise<void>[], returning: false };
+        let returned!: () => void;
+        const done = new Promise<void>((resolve) => (returned = resolve));
+        const entry = { cid: api.conversationId, hold: { usd, drop: () => {} }, givenBack: new Promise<void>((resolve) => (landed = resolve)), reserves: [] as Promise<void>[] };
         calls.set(api.callId, entry);
         try {
           // A provider whose time has no price is held at no figure: the cap's rule refuses it for good, as main does.
@@ -435,16 +448,23 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
             try {
               return await tool.execute(args, api as never, context);
             } finally {
-              // Its hold is given back next, and its sessions' reserves asked after it: personTime waits for them.
-              entry.returning = true;
+              // Settle can give back a hold while an earlier admission is still reading sessions. Keep the
+              // hold until those reads finish, and make later admissions wait for the reserves instead.
+              returning.add(done);
+              if (checking.size) await Promise.all(checking);
             }
-          }, () => 0, ledger.pause, ledger.raises, ledger.refused).finally(async () => {
-            landed();
-            await Promise.all(entry.reserves);
-          });
+          }, () => 0, ledger.pause, ledger.raises, ledger.refused);
           return "refused" in stepped ? await refuse(stepped.refused, api, context) : stepped.result;
         } finally {
-          calls.delete(api.callId);
+          landed();
+          try {
+            // A commit can append a reserve while an earlier one is pending.
+            for (const reserve of entry.reserves) await reserve;
+          } finally {
+            calls.delete(api.callId);
+            returning.delete(done);
+            returned();
+          }
         }
       },
     } as ToolRegistration;
@@ -482,12 +502,19 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     // first moments) would take that room: the reserve refused, the run paused at its cap for a step the agent never
     // took. So it is asked once the reserves of every call returning are held or refused; a call still running holds its
     // sessions itself, and the person's time is judged beside its hold.
-    await Promise.all([...calls.values()].flatMap((call) => (call.returning ? call.reserves : [])));
-    // Held on the run's one ledger up front, refused in the cap's words when it has no room (an unpriced provider's time
-    // held at no figure, which the rule refuses for good; with no ledger, refused); let go at its end, the time itself
-    // booked by the session's next charge.
-    const held = holdOf(what, rate === null ? Number.NaN : usd, basis);
-    const answer = await held.admitted;
+    let held, answer;
+    do {
+      while (returning.size) await Promise.all(returning);
+      held = holdOf(what, rate === null ? Number.NaN : usd, basis);
+      checking.add(held.admitted);
+      try {
+        answer = await held.admitted;
+      } finally {
+        checking.delete(held.admitted);
+      }
+      // If a call finished during the read, judge a room refusal again beside its smaller reserve.
+      // An admitted hold already counts on the ledger and must never be asked twice.
+    } while (answer.refusal && !answer.refusal.forGood && returning.size);
     if (answer.refused !== undefined) {
       // The agent's own step (an ask) refused at the cap pauses the run, as main's paidCall pause does: its pause is
       // journaled now and the run's next request is refused in its words. A person's take-over (pauses: false) pauses
