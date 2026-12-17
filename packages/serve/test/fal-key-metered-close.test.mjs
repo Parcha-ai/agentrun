@@ -55,7 +55,7 @@ let bases = 0;
  *  "lost-503", "lost-thrown", or the cost header the gateway states. `price`: the operator's price for FAL_MODEL (a priced
  *  job), else none (unpriced). `route`: "gateway" (the model gateway, on the run's key) or "direct" (fal's own queue).
  *  `cap`: the run's max_cost_usd. Returns the run's row once it rests, its view, its usage and its tools lines. */
-async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 }, runEnv, outcome }) {
+async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 }, runEnv, outcome, requestUsd = REQUEST_USD }) {
   setSwitch(t, runEnv === undefined ? on : runEnv !== "on");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-close-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -73,7 +73,7 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
   const all = turns.flat();
   const routeOf = {
     model: MODEL, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
-    fetch: scriptedOrigin(script), price: () => REQUEST_USD,
+    fetch: scriptedOrigin(script), price: () => requestUsd,
     cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 64_000,
   };
   const base = `https://gateway-close-${(bases += 1)}.invalid`;
@@ -509,6 +509,13 @@ for (const outcome of [undefined, "escalated"]) test(`switch on: a lost answer (
   assert.equal(purged.lines.find((line) => line.meter === "tools")?.key_metered_unknown_calls, 1, `after the purge: the count kept: ${JSON.stringify(purged.lines)}`);
 });
 
+test("switch on, a run whose model requests cost $0: its marked call leaves a known $0 total, and GET /usage counts the call on tools, never as fully priced", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, requestUsd: 0 });
+  assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns });
+  agreed(run, 0, "a $0 run with a marked call");
+  assert.equal(run.metered.lines.find((line) => line.meter === "tools")?.key_metered_unknown_calls, 1, JSON.stringify(run.metered.lines));
+});
+
 test("near the cap, switch on: the lost job still holds the cap while live, so the next job is never sent; the close reads it at $0", async (t) => {
   const run = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.65 });
   assert.equal(run.posts, 1, "the second job was refused: the first one's $0.35 still held");
@@ -584,6 +591,30 @@ for (const [what, submits, on, provider] of [
     assert.equal(coverage.sample.complete, !unknown, "complete only when every billable line measured its provider cost");
     if (unknown) assert.equal(coverage.budget?.name, "UsageCutUnavailable", `the host's turn budget is unavailable: ${coverage.budget}`);
     else assert.equal(coverage.budget.turn_budget?.turn_spent_micros, 250000 + 420000, `the host's turn budget: ${JSON.stringify(coverage.budget)}`);
+  });
+}
+
+// Turn limits (the journal-through prefix the host's turn budget reads, run-usage.ts JournalPrefixes): it proves the
+// overlap of booked charges with what the host already counted, never a bill and never a hold. A marked call's $0 is the
+// bill's decision, not a measured cost: no overlap is proved against its line, so the prefix of the paid-tools session
+// stops short of it whichever side of a priced call it sits, and its hold stays on the reservation; the budget itself is
+// unavailable (UsageCutUnavailable: the host's follow-up is refused, 409) until its cost is measured.
+for (const [order, submits] of [["known then unknown", ["0.42", "lost-503"]], ["unknown then known", ["lost-503", "0.42"]], ["control: both known", ["0.42", "0.30"]]]) {
+  for (const on of [true, false]) test(`turn limits, ${order}, switch ${on ? "on" : "off"}: no overlap is proved past an unresolved call, and the budget fails closed`, async (t) => {
+    const run = await falRun(t, { submits, price: 0.35, on, launch: HOST });
+    const lost = submits.indexOf("lost-503");
+    assert.deepEqual(run.mark, on && lost >= 0 ? { rule: KEY_METERED_RULE, turns: [run.paidTurns[lost]] } : undefined);
+    const coverage = await coverageOf(run.server);
+    const through = coverage.sample.journalThrough?.["paid-tools"];
+    if (lost < 0) {
+      assert.deepEqual(through, { through: 2, rated: 420000 + 300000 }, `every known booking proved: ${JSON.stringify(coverage.sample.journalThrough)}`);
+      assert.equal(coverage.budget.turn_budget?.turn_spent_micros, Math.round(run.stored * 1e6), `the model's requests and both jobs: ${JSON.stringify(coverage.budget)}`);
+      return;
+    }
+    assert.equal(through, undefined, `no paid-tools prefix proved beside the unresolved call: ${JSON.stringify(coverage.sample.journalThrough)}`);
+    assert.deepEqual(coverage.tools.map((line) => line.providerMicros), [null], JSON.stringify(coverage.tools));
+    assert.equal(coverage.sample.complete, false);
+    assert.equal(coverage.budget?.name, "UsageCutUnavailable", `the turn budget fails closed: ${coverage.budget}`);
   });
 }
 
