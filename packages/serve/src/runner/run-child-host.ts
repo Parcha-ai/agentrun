@@ -39,7 +39,7 @@ import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -65,7 +65,7 @@ import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
-import { type ArchilClaim, archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -905,7 +905,7 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
     stepMarks(claim.runId, log)("claim.archil.settings", at);
     if (settings === undefined) return undefined;
     const minted = stepNow();
-    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
     // The disk's check (made where the run has none); its mount credential is minted at its first use.
     stepMarks(claim.runId, log)("claim.archil", minted);
     return made;
@@ -1428,7 +1428,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined)), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1437,7 +1437,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), mountDisk: () => made.disk.id } : {}),
+          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made) } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
@@ -1480,7 +1480,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
       const ws = mountRefused(await runWorkspace());
       // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
-      return { workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
+      return { ...(made.providerKey ? { region: made.region } : {}), workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
         revoke: () => cleanProject(() => made.revoke()), inherit: () => projectCall(async () => made.inherit()), release: async () => {} };
     }),
     endOfRun: async (input) => {

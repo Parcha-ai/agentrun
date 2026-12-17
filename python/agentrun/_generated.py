@@ -6038,12 +6038,16 @@ class GetWorkspaceDiskResponse(TypedDict):
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
 
 
-class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+class _GetWorkspaceDiskResponseWorkspaceDiskRequired(TypedDict):
     disk_id: str
     pending: bool
     folders: list[str]
     desk: str
     agents: list[GetWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(_GetWorkspaceDiskResponseWorkspaceDiskRequired, total=False):
+    region: str
 
 
 class GetWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
@@ -6076,12 +6080,16 @@ class EnsureWorkspaceDiskResponse(TypedDict):
     created: list[str]
 
 
-class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+class _EnsureWorkspaceDiskResponseWorkspaceDiskRequired(TypedDict):
     disk_id: str
     pending: bool
     folders: list[str]
     desk: str
     agents: list[EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(_EnsureWorkspaceDiskResponseWorkspaceDiskRequired, total=False):
+    region: str
 
 
 class EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):

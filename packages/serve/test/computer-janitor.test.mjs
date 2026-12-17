@@ -169,6 +169,28 @@ test("server-scoped janitor leaves the other store's expired computer on a share
   assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
 });
 
+test("the stand-alone Archil sweep finds an unparked box in the previous region after a change", async () => {
+  const { KINDS } = await import("./workspace-kinds-fixture.mjs");
+  const east = "aws-us-east-1", west = "aws-us-west-2";
+  const previous = provider("archil", [
+    { name: "left", labels: labels("run-mine", 1), deadline: AHEAD },
+    { name: "held", labels: labels("run-live", 3), deadline: AHEAD },
+  ]);
+  const current = provider("archil", []);
+  const made = [];
+  const env = { AGENTRUN_COMPUTER_ARCHIL_REGION: west, ARCHIL_API_KEY_AWS_US_EAST_1: "fake-east",
+    ARCHIL_API_KEY_AWS_US_WEST_2: "unused-west", ARCHIL_API_KEY_GCP_US_CENTRAL1: "unused-gcp" };
+  const result = await sweepServerComputers({ store: store(), now: () => NOW, env,
+    computers: { kinds: KINDS, keyOf: async () => "fake-default", providers: { archil: options => {
+      made.push([options.region, options.apiKey]);
+      return options.region === east ? previous.made : current.made;
+    } } },
+  });
+  assert.deepEqual(previous.released, [["left", "delete"]], JSON.stringify(result));
+  assert.deepEqual(made.sort(), [[east, "fake-east"], [west, "fake-default"]]);
+  assert.ok(result.every(entry => entry.swept.ok));
+});
+
 test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
   const server = await sweptStore(t);
   const account = provider("orgo", [{ name: "legacy", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: SKEWED_PAST }]);

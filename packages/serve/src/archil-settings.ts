@@ -16,8 +16,8 @@ import { ApiError, type InputIssue } from "./errors.js";
 import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
-import type { Runs, Settings } from "./store/index.js";
-import type { LaunchDisk } from "./run-launch.js";
+import type { Claim, Runs, Settings } from "./store/index.js";
+import type { LaunchDisk, RunLaunch } from "./run-launch.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
 
@@ -74,6 +74,11 @@ export function archilRegionsEnabled(env: KeyEnv = {}): boolean {
 /** The Archil settings in the server's environment are not whole or not right: the start stops, in these words. */
 export class ArchilSettingsEnvInvalid extends Error {
   override readonly name = "ArchilSettingsEnvInvalid";
+}
+
+/** A refusal the runner can report on the run, including a disk change while a claim waited. */
+export class ArchilClaimRefused extends Error {
+  override name = "ArchilClaimRefused";
 }
 
 /** Only new disks use placement. A typo must not silently put a disk in the default region. */
@@ -189,8 +194,19 @@ export function archilProviderSettings(archil: { readonly region: string } | und
 
 /** The server's provider settings `given` with Archil's region over them (archilProviderSettings): what every maker of
  *  a provider passes providerOptions, so a sandbox can be ended the way it was made. */
-export const withArchilRegion = (given: Readonly<Record<string, string | undefined>> | undefined, archil: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> =>
-  ({ ...given, ...archilProviderSettings(archil, env) });
+export function withArchilRegion(given: Readonly<Record<string, string | undefined>> | undefined, disk: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> {
+  const settings = { ...given };
+  // An exec-less disk must also cancel a region carried over from the server's offers.
+  if (disk && archilRegionsEnabled(env)) delete settings.archilRegion;
+  return { ...settings, ...archilProviderSettings(disk, env) };
+}
+
+/** Stand-alone claims have always read their computer region from the runner process. Only
+ *  a regional deployment selects the account from the environment supplied to the claim. */
+export const claimArchilEnv = (env: KeyEnv = process.env): KeyEnv => archilRegionsEnabled(env) ? env : process.env;
+
+/** A stand-alone Archil box also needs its own region kept across a change to the server's settings. */
+export const archilBoxRegion = (settings?: Readonly<Record<string, string | undefined>>): string | undefined => settings?.archilRegion;
 
 /** The server's provider settings `given` with Archil's region over them (withArchilRegion), read now from the
  *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's
@@ -303,7 +319,7 @@ export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> },
   });
 }
 
-/** The settings key of the agent disk run `runId` first resolved to (its launch record is written once, before any disk). */
+/** A disk selected at claim time, after the run's immutable launch was written. */
 export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run.${runId}`;
 
 export const UNUSED_DISK_PREFIX = `${ARCHIL_SETTINGS_KEY}.unused-disk.`;
@@ -402,17 +418,39 @@ export async function storePendingDisk(
   }
 }
 
-/** The agent disk run `runId` first resolved to, or undefined when none is kept: a later claim of the same run (a reopened
- *  one) uses that disk or is refused, never another. */
-export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string): Promise<Pick<LaunchDisk, "diskId" | "region"> | undefined> {
+/** The disk a run used. A pane may have found a ready workspace disk after admission picked
+ *  the agent's disk. Every other named disk remains pinned by the launch. */
+export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string, launch?: RunLaunch): Promise<LaunchDisk | undefined> {
+  const named = launch?.archilDisk;
+  if (named && (!launch?.pane || named.kind !== "agent")) return named;
   const read = await store.settings.get(runDiskKey(runId));
-  const { diskId, region } = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
-  return typeof diskId === "string" && ARCHIL_DISK_ID.test(diskId) ? { diskId, ...(nonEmpty(region) ? { region } : {}) } : undefined;
+  const { diskId, region, kind } = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
+  if (typeof diskId !== "string" || !ARCHIL_DISK_ID.test(diskId)) return named;
+  if (kind === "workspace" && nonEmpty(region)) return { diskId, region, kind };
+  return named ?? { diskId, kind: "agent", ...(nonEmpty(region) ? { region } : {}) };
 }
 
-/** Keeps disk `diskId` as the one run `runId` mounts. */
-export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string, region?: string): Promise<void> {
-  await store.settings.put(runDiskKey(runId), { diskId, ...(region ? { region } : {}) });
+/** Publish the first agent pin. A claim that waited on Archil may have lost its lease
+ *  or a pane may already have published a workspace pin. Never replace that decision. */
+export async function keepRunDisk(store: { settings: Pick<Settings, "put" | "putIfAbsent"> }, run: string | Claim, diskId: string, region?: string): Promise<void> {
+  const pin = { diskId, ...(region ? { region } : {}) };
+  // A single-account run has no competing workspace pin. Keep its original id-only write.
+  if (typeof run === "string" && !region) return store.settings.put(runDiskKey(run), pin);
+  const key = runDiskKey(typeof run === "string" ? run : run.runId);
+  const held = await store.settings.putIfAbsent(key, pin, undefined, typeof run === "string" ? undefined : run) as Partial<LaunchDisk> | null;
+  if (held?.diskId !== diskId || held.kind === "workspace" || held.region !== region) {
+    throw new ArchilClaimRefused("The run's disk changed before its agent disk was ready.");
+  }
+}
+
+/** Record a workspace disk that became ready after admission. Fence the write so an old pane
+ *  claim cannot redirect the cleanup of a newer one. An earlier claim may have used an agent disk. */
+export async function keepPaneDisk(settings: Pick<Settings, "putIfAbsent" | "replaceIf">, claim: Claim, disk: ArchilDiskRecord<"workspace">): Promise<void> {
+  const key = runDiskKey(claim.runId);
+  const pin = { diskId: disk.diskId, region: disk.region, kind: "workspace" };
+  const was = await settings.putIfAbsent(key, pin, undefined, claim) as Partial<LaunchDisk> | null;
+  if (was?.kind === pin.kind && was.diskId === pin.diskId && was.region === pin.region) return;
+  if (!await settings.replaceIf(key, was, pin, claim)) throw new ApiError("unavailable", "The pane's disk changed before its computer could start.");
 }
 
 /** Drop the pin after folder cleanup. Until then a retried DELETE still needs the disk id. */

@@ -318,7 +318,10 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskKey, agentDiskRow, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
+import { panePlacementRefusal } from "./workspace/pane-folder.js";
+import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { agentDiskKey, agentDiskRow, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2048,6 +2051,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The programs a provider runs on this machine (the phone's adb), looked for on PATH once, at the start, as the boxes
   // probe Docker: a provider whose program is missing is not ready, and its words say what to install.
   const hostWhy = hostCommandRefusals(COMPUTER_PROVIDERS, process.env.PATH);
+  // Startup removes account keys from process.env. Admission, file routes and cleanup must
+  // see the same regional accounts as the runner, even with no placement rule.
+  const archilEnv = withSecrets(process.env, "own");
+  const archilRegions = archilRegionsEnabled(archilEnv);
   const computersOf = (): ComputerRoutes => (computerRoutes ??= createComputerRoutes({
     // A provider's key set where the server starts is one of its secrets, held off process.env (secrets.ts): read by name
     // from what the server was started with, as computerReady below reads it.
@@ -2090,19 +2097,29 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A paired computer is one more provider of the registry (workspace/attached-computers.ts), ready while its driver is
   // attached: to this process's hub, or relayed to the runner that holds a run of it. `noFolder`: a computer held with no
   // agent (POST /v2/computers/held), which holds no run's folder in either mode (resolve-computer.ts resolveComputer).
-  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } }, { noFolder = false }: { noFolder?: boolean } = {}) => {
+  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } }, { noFolder = false, disk }: { noFolder?: boolean; disk?: { region: string } } = {}) => {
     const paired = await store.pairedComputers.list();
     const row = paired.find((one) => one.id === setting.provider);
     const offline = row ? pairedRefusal(row, { online: (id) => attachHub.online(id) || attach.relayedTo(id) !== undefined }) : undefined;
     if (offline) return { refused: offline };
-    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(await loadArchilSettings(store, process.env)), { noFolder });
+    const defaults = await loadArchilSettings(store, process.env);
+    let keys = runnerKeys();
+    if (setting.provider === "archil" && defaults && disk && disk.region !== defaults.region) {
+      try {
+        const account = await archilAccount(disk.region, { defaults, store, sealKey, env: withSecrets(process.env, "own") });
+        keys = withArchilKey(keys, account.control.key);
+      } catch (error) {
+        return { refused: (error as Error).message };
+      }
+    }
+    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(disk ?? defaults), { noFolder });
   };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
    *  server's Archil region has it (noExecNow). */
-  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }) =>
-    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), await noExecNow());
+  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }, disk?: { region: string }) =>
+    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), disk ? noExecRegionOf(disk) : await noExecNow());
   /** Where a revision that names no place has a shell now, besides a box (place.ts RunnerShell): on the runner where a
    *  run with no computer has one here (shellOf); else, in Mode 2 on a region with no exec, nowhere (Docker's box can't
    *  mount Archil), naming the region; else (Mode 1) in Docker's box. */
@@ -2157,8 +2174,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     })));
     return (pkg: Package) => read.get(pkg)!;
   };
-  // ARCHIL_API_KEY set where the server starts is one of its secrets, held off process.env (secrets.ts): read by name.
-  const archil = createArchilRoutes({ store, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) });
+  // An unscoped read or start uses the agent's workspace, just as the pane's claim does.
+  const workspaceDiskForAgent = async (agentId: string, defaultRegion: string) =>
+    workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, defaultRegion, archilRegions);
+  const archil = createArchilRoutes({ store, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
    *  settingOf), else its place's computer, else the place its run would resolve to (fallbackPlace). The agent's tool
    *  list reads it, so a tool of bash's family the run would not have shows unavailable (tool-plane.ts shellUnavailable). */
@@ -2178,6 +2197,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Whether the agent or run `id` is in another workspace than the scoped request's, or in none: read as missing. */
   const agentOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.agents.workspace(id));
   const runOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.runs.workspace(id));
+  const launchDiskScope = async (diskId: string, paneDisk?: WorkspaceDisk) => {
+    const owners = await agentsOnDisk(store, diskId);
+    if (owners.length === 0) {
+      // A pane already resolved its own workspace through the agent when the request
+      // had none. Only that exact disk can use the fallback, never an external disk.
+      const workspace = workspaceNow() ?? (paneDisk?.diskId === diskId ? paneDisk.scope.id ?? undefined : undefined);
+      return { launch: { workspace } };
+    }
+    const unseen = (await Promise.all(owners.map(agentOutOfScope))).some(Boolean);
+    return { unseen, owner: owners[0]! };
+  };
   // A trigger is its agent's: it is in a workspace when its agent is (an unknown one goes on to its own 404).
   const triggerOutOfScope = async (id: string) => {
     if (workspaceNow() === undefined) return false;
@@ -2273,7 +2303,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   // Mode 2 (uploads-archil.ts): the uploads on this server's own Archil disk, and each run's placed in its folder at its
   // start, so its runner reads no upload. Mode 1 keeps them in this data directory (uploads above), as before.
-  const archilFiles = archilUploads({ store, sealKey, env: withSecrets(process.env, "own"), ...(log ? { log } : {}), ...(options.archilControl ? { control: options.archilControl } : {}) });
+  const archilFiles = archilUploads({ store, sealKey, env: archilEnv, ...(log ? { log } : {}), ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where the files routes find uploads now: the uploads disk in Mode 2, else this data directory. `make`: an upload,
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
@@ -2373,7 +2403,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
-  const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
+  const sourceWorkspaces = { data, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) };
   // What the server knows of whom it serves, its environment with it: a capture runs only where it serves no one else.
   const localSources = new LocalSources(store, { serverFacts: () => ({ env: process.env, ...serverFacts() }), secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
   const sources = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
@@ -2479,36 +2509,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // scope.ts) names no disk that is an agent's own outside its workspace: it reads as a disk Archil does not have. A disk
     // no agent owns belongs to the first workspace whose run names it, its runs from before the binding row counted
     // (archil-settings.ts launchDiskHolder), and reads the same way to every other caller, an unscoped request too: its
-    // mount credential is minted disk-wide. An unscoped request has no workspace to bind, so it names a disk no workspace
-    // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
+    // mount credential is minted disk-wide. An unscoped request binds no disk. It can name an agent's own disk
+    // or the workspace disk already selected for its pane. Each claim checks the disk again (run-disk.ts).
     // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
     // agent's, as the run's row reads it after (Runs.workspace).
-    archilPlacement: archilPlacementEnabled(process.env),
+    archilRegions,
     paneDiskOf: async (agentId) => {
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      const { workspaceDiskOf } = await import("./workspace/workspace-disk.js");
-      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      const disk = await workspaceDiskForAgent(agentId, settings.region);
+      const missing = panePlacementRefusal(disk, archilEnv);
+      if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
-    launchDiskOf: async (agentId, named) => {
+    launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
-        const workspace = workspaceNow();
-        const owners = await agentsOnDisk(store, named);
-        const unseen = (await Promise.all(owners.map((owner) => agentOutOfScope(owner)))).some(Boolean);
-        const region = await archil.checkLaunchDisk(named, { unseen, ...(owners.length === 0 ? { launch: { workspace } } : { owner: owners[0] }) });
+        const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
         return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      // Startup removes account keys from process.env: read the regional accounts the runner sees.
-      const archilEnv = withSecrets(process.env, "own");
-      const regional = archilRegionsEnabled(archilEnv);
-      const row = await agentDiskRow(store, agentId, settings.region, regional);
+      const row = await agentDiskRow(store, agentId, settings.region, archilRegions);
       if (!row) return undefined;
       const { disk } = row;
       if (disk.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${disk.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
-      const pin = archilPlacementEnabled(archilEnv) || (regional && row.regional);
+      const pin = archilPlacementEnabled(archilEnv) || (archilRegions && row.regional);
       return { diskId: disk.diskId, kind: "agent", ...(pin ? { region: disk.region } : {}) };
     },
     workflowTitle,
@@ -3221,12 +3246,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
       // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
-      const launched = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      if (launched && launched.kind !== "agent") {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched, launched.kind), ["unavailable", "upstream_failed"], again);
-      } else if (alone) {
-        const own = launched ?? (await runDiskKept(store, runId));
-        if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);
+      const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+      // Only a regional pane can supersede its launch's disk at claim time.
+      const disk = launch?.pane && archilRegions
+        ? await runDiskKept(store, runId, launch)
+        : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
+      if (disk && (alone || disk.kind !== "agent")) {
+        await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
@@ -3354,7 +3380,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). Answers the tools the
    *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
    *  env of every other check here, and a held run's refusal (`refused`). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<StartCheck | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, noFolder = false, agent, pane, diskRegion, namedDisk }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string } = {}): Promise<StartCheck | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -3428,10 +3454,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const defaults = await loadArchilSettings(store, process.env);
+    if (defaults && agent && !noFolder && !diskRegion && archilRegions) {
+      if (namedDisk) {
+        diskRegion = await archil.launchDiskRegion(namedDisk, defaults.region, await launchDiskScope(namedDisk));
+      } else {
+        diskRegion = await runDiskRegion(store, agent, undefined, defaults, archilEnv);
+      }
+    }
+    const disk = diskRegion ? { region: diskRegion } : defaults;
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder, disk }), shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
-    const kept = leftOut.length ? { leftOut } : undefined;
+    // A pane may have no agent disk yet or a legacy disk with no region. Keep the
+    // region used by the readiness check even if the default changes before claim.
+    const paneCheck = pane && disk && archilRegions ? { paneDiskRegion: disk.region } : undefined;
+    const kept = leftOut.length ? { ...paneCheck, leftOut } : paneCheck;
     // A server-built media program runs only its script. Keep every tool and place check.
     const blockers = found.filter((b) => !b.leftOut && !(mediaOnly && b.model));
     if (!blockers.length) return kept;

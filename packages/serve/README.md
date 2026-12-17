@@ -1094,10 +1094,10 @@ with no setup: a Docker container made for each run, which binds the run's `work
 whose sandbox can hold the run's folder is a box too: `daytona`, `modal`, `e2b`, `agent37`, `morph`, `cloudflare`, `fly`,
 `render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle` and `archil`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
 and the keys its computer provider needs are set (the environment, or Settings → Computers): `AGENTRUN_BOXES=docker,e2b`
-with `E2B_API_KEY` set offers both. Archil's box takes no key of its own: listed there, it runs on the Archil key and
-region a server with Archil on (Mode 2) already holds, in an AWS region only (Archil's GCP region has no sandboxes),
-mounts the run's folder from the agent's Archil disk, and is paused while the run waits for a person, then resumed with
-its processes as they were. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
+with `E2B_API_KEY` set offers both. In Mode 2 the runner starts an Archil box in the region of the disk it mounts,
+using that region's account. Only AWS disks support an Archil box. The box mounts the run's folder with a temporary
+credential. It pauses while the run waits for a person and resumes with its processes as they were.
+A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
 box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
@@ -2047,7 +2047,11 @@ in uppercase with dashes changed to underscores. For example, a server with `AGE
 uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
 region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
-Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
+Additional keys alone keep Mode 1 folders local. With placement or a regional key configured, parked boxes
+and pending mount revocations record their region. In both modes, the janitor checks every configured
+account that supports boxes, including a previous stand-alone region where a runner stopped before
+parking its box. With neither setting, these records and their keys keep the single-account format.
+The workspace Archil settings API still manages the default account.
 
 **Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
 For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
@@ -2065,6 +2069,8 @@ disk. Keep its regional key available for access and for the janitor to finish o
 
 With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
 Existing disks stay in place. Older records without a region use the default region, with no migration.
+With a placement rule configured, `GET /v2/workspace/disk` and `POST /v2/workspace/disk` return that
+region in `workspace_disk.region`. Without a placement rule, the field is absent.
 If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
 This includes a disk found by name on retry after an interrupted creation.
 If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
@@ -2079,6 +2085,29 @@ error level with the disk ID and region. If Serve cannot read the row after dele
 `archil_disk_delete_check_failed` with the same fields.
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
 use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
+Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement rule, call
+`POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
+`false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
+Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
+When a placement rule or regional key is set, Serve records the region checked for the pane's computer
+at launch, even if its agent has no disk or only an older disk ID. If the workspace disk becomes ready
+later, the runner can use it in that region even if the default has since changed. For a different region
+or an older launch with no recorded region, start a new pane so Serve can check the computer there.
+An expired claim cannot change the run's disk pin.
+
+The disk's region determines where the runner reads files, mints the mount credential and runs Archil commands.
+An AWS workspace disk supports an Archil box and the pane's repository mirror even when the server defaults to
+GCP. A GCP disk has neither serverless exec nor an Archil box, even when the server defaults to AWS.
+
+Keep the regional key available until all boxes and mount credentials there have been cleaned up. A parked
+computer records its region. The janitor can end it and revoke its mount even after its disk record is removed.
+If a run resumes in a different region, it starts a fresh box and releases the old one in the original account.
+If the old box is still parked when the run ends, Serve checks both accounts. For a stand-alone box or a disk
+without a recorded region, Serve checks the current default as well as the old box's region. It can remove
+the new box even when the old account's key is missing.
+Keep the original region's key in its regional environment variable when changing the default or stand-alone
+box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
@@ -5612,7 +5641,9 @@ run of another workspace or a request with no header, reads it as a disk Archil 
 credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
 other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
 it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
-none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+none. With placement or a regional key configured, a pane started without a header can also name the ready
+workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
+A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
 same words; an agent's own disk binds nothing.
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each

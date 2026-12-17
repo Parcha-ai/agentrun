@@ -3259,6 +3259,7 @@ export interface operations {
           folder: string;
           instructions: string;
         }[];
+        region?: string;
       } | null;
       made: boolean;
       created: string[];
@@ -5336,6 +5337,7 @@ export interface operations {
           folder: string;
           instructions: string;
         }[];
+        region?: string;
       } | null;
     };
   };

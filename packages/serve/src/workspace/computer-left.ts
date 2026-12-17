@@ -37,6 +37,7 @@ export type Left = {
   readonly folder?: MountKind;
   /** The Archil disk of the mount credential it carries, where it was one a park kept that the lost claim took back. */
   readonly disk?: string;
+  readonly region?: string;
   /** Its delete, its interval's end and its mount credential's remove: what the lost claim's release would have done. */
   readonly drop: () => Promise<void>;
 };
@@ -65,7 +66,7 @@ export function leaveComputer(entry: Left, ms: number = LEFT_MS, log: (line: str
   left.set(key, { entry, timer });
 }
 
-export type LeftMatch = { readonly provider: string; readonly kind: string; readonly folder?: MountKind };
+export type LeftMatch = { readonly provider: string; readonly kind: string; readonly folder?: MountKind; readonly region?: string | undefined };
 
 /** The computer left for the claim's run (its id, server and start), taken: only by a claim of the same runner and
  *  incarnation at a later epoch, of the same provider and kind, holding the run's folder the same way. Any other finds
