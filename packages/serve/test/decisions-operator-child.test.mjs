@@ -7,25 +7,33 @@ import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
 import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD } from "../dist/decision-cap.js";
 
 const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, questions: { ok: { type: "noul", instructions: "Is this valid?" } } };
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, route = "operator_gateway", absorbed = false, cap = 1, limits, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absorbed = false, cap = 1, limits, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
   const { store, dir: data } = await storeOn(t);
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
-    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", maxCostUsd: cap, limits }),
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits,
+      ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true }, initialTurnId: "one",
+        hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
   const lines = [];
   const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
     AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
   const start = async exercise => {
     const claim = await store.claim("run", "runner", { leaseMs: 180_000 });
+    if (turnRoom !== undefined) {
+      const cut = await evidence(store, "run", 5);
+      await store.usageSnapshots.recordTimeSample({ runId: "run", turnId: "one", source: "compute_time", claimEpoch: claim.epoch,
+        revision: 6, complete: true, observedThrough: cut.observedThrough, lines: [cpu("one", 1_000_000_000 - turnRoom)] });
+    }
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -55,8 +63,30 @@ async function fixture(t, { ceiling, route = "operator_gateway", absorbed = fals
     await store.release(claim);
     return end.evidence;
   };
-  return { gw, start, lines, operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
+  return { gw, start, lines, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
+
+for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
+  const f = await fixture(t, { turnRoom: hold, absorbed });
+  const [first, second, guard] = await f.start(async ({ decide, page, outcome }) =>
+    [await outcome(decide()), await outcome(decide()), await outcome(page("page"))]);
+  assert.equal(first, "ok");
+  assert.equal(guard, "ok");
+  const row = await f.ledger();
+  if (absorbed) {
+    assert.equal(second, "ok");
+    assert.equal(row?.settled ?? 0, 0);
+    assert.equal(row?.charges, undefined);
+  } else {
+    assert.match(second.message, /cap|budget/i);
+    assert.equal(row.by.typesafe, 5);
+    assert.equal(row.settled, 5);
+    assert.deepEqual(row.turn, { id: "one", settled: 5 });
+    assert.deepEqual(Object.values(row.charges), [{ turnId: "one", micros: 5 }]);
+  }
+  assert.equal(f.gw.requests.length, absorbed ? 3 : 2);
+  assert.equal((await f.operator()).spent, absorbed ? 18 : 12);
+});
 
 test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
   const f = await fixture(t, { ceiling: String(hold / 1e6) });
