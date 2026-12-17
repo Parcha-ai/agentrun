@@ -249,7 +249,7 @@ test("turns go by the worker's time: another workspace's quick checks, come in w
   const quick = proseListing(3 * 2 ** 10, 4);
   assert.deepEqual([slow, quick].map((listed) => pathOf(listed)), ["light", "light"]);
   // The worker's time a check takes is the pool's clock from taking it to its answer, read on this thread. m1's is made
-  // HOLD_MS at least, whatever the host's load: this thread is held that long once the worker has taken it (a check
+  // HOLD_MS at least, whatever the host's load: this thread sleeps that long once the worker has taken it (a check
   // reaches the pool with no wait: unechoedOff awaits nothing before it), so its answer is read no sooner. ws-n's five
   // quick checks then run at the host's own pace, each its fifth of HOLD_MS: on a host loaded past 300 on 48 cores, one
   // took 231 ms at most. The longest one check runs is raised past the hold, so m1 is never cut for it.
@@ -259,8 +259,8 @@ test("turns go by the worker's time: another workspace's quick checks, come in w
   const done = [];
   const check = (workspace, listed, name) => inWorkspace(workspace, () => unechoedOff(listed, SENT, undefined, LEFT)).then(() => done.push(name));
   const all = [check("ws-m", slow, "m1"), check("ws-m", slow, "m2"), ...[1, 2, 3, 4, 5].map((n) => check("ws-n", quick, `n${n}`))];
-  const until = performance.now() + HOLD_MS;
-  while (performance.now() < until);
+  // Asleep (Atomics.wait), not spinning: the hold adds no load of its own to the host.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLD_MS);
   await Promise.all(all);
   assert.deepEqual(done, ["m1", "n1", "n2", "n3", "n4", "n5", "m2"]);
 });
