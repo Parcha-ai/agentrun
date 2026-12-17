@@ -2509,6 +2509,63 @@ test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP d
   assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
 });
 
+test("a workspace pane whose repository is checked out already: its mirror keep, fetching with the run's operator token, is cut and settled before the claim's holds go at a stop", { timeout: 90_000 }, async (t) => {
+  const { createServer: httpServer } = await import("node:http");
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  // The agent's workspace holds a repository already: the pane clones nothing, so nothing waits on the mirror's keep.
+  const at = `agents/${agentDirName("agent-1")}/workspace/.git`;
+  for (const dir of ["agents", `agents/${agentDirName("agent-1")}`, `agents/${agentDirName("agent-1")}/workspace`, at]) disk.dirs.add(dir);
+  disk.files.set(`${at}/HEAD`, Buffer.from("ref: refs/heads/main\n"));
+  // GitHub as the keep reaches it: it takes the fetch and never answers, so the keep is still under way at the stop.
+  const asked = [];
+  const sockets = new Set();
+  const github = httpServer((req) => void asked.push(req.url));
+  github.on("connection", (socket) => (sockets.add(socket), socket.on("close", () => sockets.delete(socket))));
+  await new Promise((resolve) => github.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { for (const socket of sockets) socket.destroy(); github.close(resolve); }));
+  const token = `not-a-secret-${"pane-mirror-keep-token-01"}`;
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() })));
+  // What happened, in order: the keep's end (its line in the runner's log) and the operator token's revoke at GitHub's
+  // API (a hold of the claim, let go at its end).
+  const order = [];
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const api = httpServer((req, res) => {
+    if (req.method === "DELETE" && req.url === "/installation/token") order.push("revoke");
+    res.writeHead(204).end();
+  });
+  await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => api.close(resolve)));
+  const lines = [];
+  const log = (line) => {
+    lines.push(line);
+    if (/no mirror kept|repos\/acme\/private\.git (?:not kept|made|fetched)/.test(line)) order.push("keep ended");
+  };
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY };
+  const { server } = await paneRun(t, {
+    workspace: "team:acme",
+    hostEnv,
+    launched: { repo: "acme/private", github: "operator", archil_disk: { kind: "workspace", disk_id: disk.id, region } },
+    hosted: { makeArchilDisk: () => disk, mountControl: { fetch: control.fetch }, githubWeb: `http://127.0.0.1:${github.address().port}`, githubApi: `http://127.0.0.1:${api.address().port}`, log },
+    setup: async (stored, data) => {
+      await stored.settings.put(workspaceDiskKey("team:acme"), { diskId: disk.id, region, scope: { kind: "workspace", id: "team:acme" } });
+      await writeLearningJudge(stored.settings, { judged: false, relay: true });
+      t.after(besideLearningJudge(data, { url: hook.url, secret: mintSecret() }));
+    },
+  });
+  const said = () => lines.join("\n");
+  await until(() => asked.some((url) => url.includes("/acme/private.git/")), `the keep's fetch reached GitHub: ${said()}`);
+  assert.ok(hook.got.some((ask) => ask.sent.kind === "github_token"), "the keep fetched with the run's operator token");
+  assert.deepEqual(order, [], "the keep is still under way, and no hold has gone");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  await until(() => order.includes("revoke"), `the claim's holds went (the operator token revoked): ${said()}`);
+  assert.equal(order[0], "keep ended", `the keep was cut and settled before any hold went: ${JSON.stringify(order)}; ${said()}`);
+});
+
 test("a slow agent disk claim in the pane loop leaves the next runner's workspace pin intact", { timeout: 60_000 }, async t => {
   const disk = new FakeArchilDisk(), region = "aws-us-east-1";
   const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });

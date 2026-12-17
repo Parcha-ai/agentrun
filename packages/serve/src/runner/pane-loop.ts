@@ -340,6 +340,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let scratchHome: string | undefined;
           let codexSlot: CodexSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
+          // The repository's mirror keep (keepMirrors, below), which may run on behind the pane with the run's token: its own
+          // signal, cut with the claim's, and cut and waited out before the claim's holds go (finally), so it never fetches
+          // or removes a generation after the token is revoked or the disk let go.
+          const keeping = new AbortController();
+          const keepCut = () => keeping.abort(held.signal.reason);
+          held.signal.addEventListener("abort", keepCut, { once: true });
+          let mirrored: Promise<string | undefined> | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
@@ -588,11 +595,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // region with none, no mirror is kept (no computer is started for it). The pane waits for it only when its
             // workspace has no .git yet: then the clone borrows from the generation this keep fetched with the run's own token
             // (agent-repo.ts), and from none when the keep failed.
-            let mirrored: Promise<string | undefined> | undefined;
             if (paneDisk !== undefined && archil !== undefined && !noExec && launch.repo !== undefined && mirrorKey(launch.repo) !== undefined) {
               const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
               const open = (key: string) => archilWorkspace(archil.disk, key, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
-              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: held.signal }).then(
+              mirrored = keepMirrors({ ...repoAccess, open, repo: launch.repo, signal: keeping.signal }).then(
                 (kept) => (kept.said.forEach(say), kept.current),
                 (error: unknown) => (say(`no mirror kept: ${(error as Error)?.message ?? error}`), undefined),
               );
@@ -1182,6 +1188,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
+            // A mirror keep still under way stops now, and is waited out, before the token and the disk it uses go. A fetch cut
+            // short updates no ref; the next keep removes its half-written pack (repo-mirror.ts).
+            keeping.abort(new Error("the pane's claim is ending"));
+            held.signal.removeEventListener("abort", keepCut);
+            await mirrored?.catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
             // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
             holds.releasePassed();
