@@ -1523,7 +1523,10 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const paidBy = launch.keyed && launch.handed_from ? { paidBy: launch.handed_from } : {};
   // Its start, and its deadline from it (learning-work.ts LEARNING_CHILD_MS): its runner cancels it there.
   const at = (deps.now ?? Date.now)();
-  const replay: RunLaunch = { ...base, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
+  // Its egress is the replayed run's own, never the shared launch's (the claimed run's): a listed run's input is replayed
+  // on the list, an open run's open (run-egress.ts).
+  const { egress: _claimed, ...shared } = base;
+  const replay: RunLaunch = { ...shared, ...(from.egress ? { egress: from.egress } : {}), input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that
   // its run's learning_work does not list; the same write moves that run's learning deadline to this one's.

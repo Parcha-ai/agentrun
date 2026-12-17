@@ -152,7 +152,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -343,9 +343,10 @@ import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 import { BODY_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
-/** The routes that drive a run (its agent's next turn, its computer): on a run whose computer has open egress, a server
- *  token's alone (routeOf). */
-const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "answerApproval", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
+/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run whose computer has
+ *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
+ *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. */
+const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -4345,9 +4346,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/agents\\/([^/]+)") && (await agentOutOfScope(id))) throw new ApiError("not_found", `no agent ${id}`);
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
-    // A run whose computer has open egress (RunCreate `egress`) is driven by a server token alone: a follow-up, a resume or
-    // start, an approval, a take-over or viewer, or a call into its computer from any other caller is refused 409, as its
-    // start and join are (runs-over-store.ts refuseOpenRun). Reading it, stopping it and releasing its computer are not.
+    // A run whose computer has open egress (RunCreate `egress`) is driven by a server token alone: a follow-up, a resume,
+    // start or raise, a take-over or viewer, or a call into its computer from any other caller is refused 409, as its start
+    // and join are (runs-over-store.ts refuseOpenRun). Reading it, answering its approvals, stopping it and releasing its
+    // computer are not.
     if (OPEN_RUN_DRIVES.has(found.name) && id && ID.test(id) && !byServerToken(req)) await refuseOpenRun(store.runs, id);
     // The live read uses the retained cut even after purge. Never share a cached answer.
     if (found.name === "getLiveRunUsage") {
@@ -5065,6 +5067,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ownerSignedIn: (req) => !!owner && signedIn(req, owner),
     sessionValid: (value) => owner!.valid(value),
     runOver: (id) => runOver(store, id),
+    openRunStatus: (id) => openRunStatus(store.runs, id),
     moment: (id) => momentOverStore(store, id, viewDepsFor(ownOriginOf())),
     viewerFor: (id, rest) => liveViewerFor(store, sealKey, id, rest),
     viewerById: (id, viewer) => liveViewerById(store, sealKey, id, viewer),

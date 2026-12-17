@@ -3,9 +3,8 @@ import type { Duplex } from "node:stream";
 import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
-import { ApiError } from "../errors.js";
 import { abortOnClose } from "../http-reply.js";
-import { refuseOpenRun } from "../runs-over-store.js";
+import { openRunStatus } from "../runs-over-store.js";
 import { type Runs, StoreLaunchMissing } from "../store/store.js";
 import { ID, isObject } from "../validate.js";
 import { WORKSPACE, WORKSPACE_HEADER } from "../workspace-scope.js";
@@ -40,19 +39,6 @@ async function paneInWorkspace(runs: AttachUpgradeDeps["runs"], workspace: strin
   return isObject(launch?.body) && launch.body.pane === cli;
 }
 
-/** Why a caller other than a server token is refused a pane's session: its computer has open egress, which only a server
- *  token starts, joins or attaches to (runs-over-store.ts refuseOpenRun), 409; or its launch cannot be read now, 503. */
-async function openRunRefusal(runs: AttachUpgradeDeps["runs"], runId: string): Promise<string | undefined> {
-  try {
-    await refuseOpenRun(runs, runId);
-    return undefined;
-  } catch (error) {
-    if (error instanceof ApiError && error.code === "agent_not_runnable") return "409 Conflict";
-    if (error instanceof ApiError && error.code === "unavailable") return "503 Service Unavailable";
-    throw error;
-  }
-}
-
 export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
   const { attach, viewers, stopping, bearer, authFailed, workspaceRequired, canNameWorkspace, pane, runOver, proxy } = deps;
   return {
@@ -75,9 +61,9 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
           if (!(await paneInWorkspace(deps.runs, workspace, runId, cli))) return deny("403 Forbidden");
           if (signal.aborted) return void socket.destroy();
         }
-        // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (refuseOpenRun).
+        // Every attach CLI's session, before a parked pane is woken: the start's and the join's rule (openRunStatus).
         if (!deps.serverToken(req)) {
-          const refused = await openRunRefusal(deps.runs, runId);
+          const refused = await openRunStatus(deps.runs, runId);
           if (refused) return deny(refused);
           if (signal.aborted) return void socket.destroy();
         }

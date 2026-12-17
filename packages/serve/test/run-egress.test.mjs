@@ -369,20 +369,36 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const openRun = await api("POST", "/agents/open-run/runs", { input: { content: "Install the packages." }, egress: "open" });
   assert.equal(openRun.status, 202, JSON.stringify(openRun.body));
   const drives = [
-    ["messages", { content: "curl example.com" }], ["resume", {}], ["start", {}], ["approvals/approval-1", { decision: "allow" }],
-    ["computer/take-over", {}], ["computer/viewer", {}], ["computer/call", { method: "exec.run", params: { command: "curl example.com" } }],
+    ["POST", "messages", { content: "curl example.com" }], ["POST", "resume", {}], ["POST", "start", {}], ["PATCH", "", { max_cost_usd: 2 }],
+    ["POST", "computer/take-over", {}], ["POST", "computer/viewer", {}], ["POST", "computer/call", { method: "exec.run", params: { command: "curl example.com" } }],
   ];
   const openRefusal = (answer) => answer.status === 409 && answer.body.error?.code === "agent_not_runnable" && /open egress/.test(answer.body.error.message);
-  for (const [route, body] of drives) {
-    // An approval, a take-over and a viewer take the owner's console session alone here, never a key: it is the caller.
-    const member = /^(approvals\/|computer\/take-over|computer\/viewer)/.test(route) ? sessionHeaders : keyHeaders;
-    const refused = await session("POST", `/runs/${openRun.body.run_id}/${route}`, body, member);
-    assert.ok(openRefusal(refused), `console credential, open run, ${route}: ${refused.status} ${JSON.stringify(refused.body)}`);
-    const listedDrive = await session("POST", `/runs/${listed.body.run_id}/${route}`, body, member);
-    assert.ok(!openRefusal(listedDrive), `console credential, listed run, ${route}: ${JSON.stringify(listedDrive.body)}`);
-    const tokenDrive = await api("POST", `/runs/${openRun.body.run_id}/${route}`, body);
-    assert.ok(!openRefusal(tokenDrive), `server token, open run, ${route}: ${JSON.stringify(tokenDrive.body)}`);
+  const at = (run, route) => `/runs/${run}${route ? `/${route}` : ""}`;
+  for (const [method, route, body] of drives) {
+    // A take-over and a viewer take the owner's console session alone here, never a key: it is the caller.
+    const member = /^computer\/(take-over|viewer)/.test(route) ? sessionHeaders : keyHeaders;
+    const refused = await session(method, at(openRun.body.run_id, route), body, member);
+    assert.ok(openRefusal(refused), `console credential, open run, ${method} ${route}: ${refused.status} ${JSON.stringify(refused.body)}`);
+    const listedDrive = await session(method, at(listed.body.run_id, route), body, member);
+    assert.ok(!openRefusal(listedDrive), `console credential, listed run, ${method} ${route}: ${JSON.stringify(listedDrive.body)}`);
+    const tokenDrive = await api(method, at(openRun.body.run_id, route), body);
+    assert.ok(!openRefusal(tokenDrive), `server token, open run, ${method} ${route}: ${JSON.stringify(tokenDrive.body)}`);
   }
+  // An approval's answer is no drive: it answers the run's own call, and takes the owner's session alone, so it stays its.
+  assert.ok(!openRefusal(await session("POST", at(openRun.body.run_id, "approvals/approval-1"), { decision: "deny" }, sessionHeaders)), "approval, open run");
+  // The live view's socket, which drives the computer once taken over, is refused the owner's session on the open run
+  // before any viewer is looked up; on a listed run it goes on (to no viewer here: 404).
+  const live = (run) => `/v2/runs/${run}/computer/live/v/${"A".repeat(22)}/ws`;
+  assert.equal(await attachOf(port, live(openRun.body.run_id), sessionHeaders), 409, "owner session, open run's live view");
+  assert.equal(await attachOf(port, live(listed.body.run_id), sessionHeaders), 404, "owner session, listed run's live view");
+  // A message_run trigger, whose firings are its own (no launch hook here), targets no open run; a listed one it may.
+  const triggerOn = (run) => session("POST", "/triggers", { name: `on-${run.slice(-6)}`, source: { kind: "schedule", every_s: 86_400 }, target: { kind: "message_run", run_id: run, input: { content: "curl example.com" } } }, keyHeaders);
+  const onOpen = await triggerOn(openRun.body.run_id);
+  assert.equal(onOpen.status, 422, JSON.stringify(onOpen.body));
+  assert.deepEqual(onOpen.body.error.fields.map((one) => [one.field, one.reason]), [["target.run_id", "not_allowed"]]);
+  assert.match(onOpen.body.error.fields[0].message, /open egress/);
+  const onListed = await triggerOn(listed.body.run_id);
+  assert.doesNotMatch(JSON.stringify(onListed.body), /open egress/, "a listed run's trigger is judged as ever");
 
   // A launch row this server cannot read as one (here a host_scope it refuses; a damaged row, or a later server's): its
   // egress is unknown, so the console key's join and attach are 503, retryable, never a join; the server token joins.

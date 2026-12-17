@@ -949,6 +949,19 @@ export async function refuseOpenRun(runs: Pick<Store["runs"], "launch">, runId: 
   if (held === RUN_EGRESS_OPEN) throw new ApiError("agent_not_runnable", openRunRefusal(runId));
 }
 
+/** refuseOpenRun as an upgrade's HTTP status line, for a socket that takes no JSON answer: "409 Conflict" for a run whose
+ *  computer has open egress, "503 Service Unavailable" while its launch cannot be read, undefined otherwise. */
+export async function openRunStatus(runs: Pick<Store["runs"], "launch">, runId: string): Promise<string | undefined> {
+  try {
+    await refuseOpenRun(runs, runId);
+    return undefined;
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "agent_not_runnable") return "409 Conflict";
+    if (error instanceof ApiError && error.code === "unavailable") return "503 Service Unavailable";
+    throw error;
+  }
+}
+
 /** A replayed answer to a run create (`idempotent-replayed`: a key's kept answer, the run the store started under the key,
  *  or a replay-only read of either) handed to a caller other than a server token: refused when the run it names has open
  *  egress (refuseOpenRun), since under the same key it is a server token's start or join, which this caller could not
