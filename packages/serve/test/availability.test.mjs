@@ -35,7 +35,7 @@ function setup(reads, blocked = [], registry = PROVIDERS) {
   const list = async (query = {}) => (await heldComputersRoute("listComputerProviders", call, deps, { query: new URLSearchParams({ kind: "sandbox", ...query }) })).body;
   const start = (provider = "auto", order = [gpu("H100"), gpu("A10")]) => heldComputersRoute("startHeldComputer", call, deps,
     { query: new URLSearchParams(), body: { kind: "sandbox", provider, wait: false, needs: { gpu: order } } });
-  return { list, start, calls, runs, walks };
+  return { list, start, calls, runs, walks, deps };
 }
 
 test("ordinary discovery stays local, live checks only eligible providers, declared picks make no stock claim", async () => {
@@ -73,6 +73,27 @@ test("a failed read is unknown, a confirmed zero names alternatives and a declar
   assert.ok(!JSON.stringify(result).includes("not-a-secret"));
   await f.start("auto", [gpu("H100")]);
   assert.equal(f.runs[0].definition.computer.provider, "modal");
+});
+
+for (const action of ["discovery", "auto", "lambda"]) test(action + " starts the capacity budget after slow readiness checks", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const budgets = [];
+  const f = setup({ lambda: async ({ deadline }) => {
+    budgets.push(deadline - Date.now());
+    return [row("A10")];
+  } });
+  f.deps.ready = async () => {
+    t.mock.timers.tick(3500);
+    return { ok: true };
+  };
+  if (action === "discovery") {
+    const result = await f.list({ live: "true", gpu_type: "A10", gpu_count: "1" });
+    assert.deepEqual(result.picks.map((pick) => pick.provider), ["lambda"]);
+  } else {
+    await f.start(action);
+    assert.deepEqual(f.runs.map((run) => run.definition.computer.gpu), [gpu("A10")]);
+  }
+  assert.deepEqual(budgets, [2500]);
 });
 
 test("live machine discovery checks the exact dimensions the held router selected for a partial ask", async () => {
@@ -156,7 +177,8 @@ test("the shared three-second budget and an earlier caller deadline bound late v
   const entry = PROVIDERS.find((p) => p.id === "lambda");
   for (const budget of [3000, 700]) {
     let release;
-    const resolve = capacityResolver(() => new Promise((done) => { release = done; }), {}, Date.now() + (budget === 3000 ? 9000 : budget));
+    const resolve = capacityResolver(async (id) => id === "fly" ? { available: async () => [] } : new Promise((done) => { release = done; }), {}, Date.now() + (budget === 3000 ? 9000 : budget));
+    await resolve(PROVIDERS.find((p) => p.id === "fly"));
     t.mock.timers.tick(budget - 50);
     let done = false;
     const pending = resolve(entry).then((r) => { done = true; return r; });

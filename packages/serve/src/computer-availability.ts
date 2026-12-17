@@ -64,14 +64,16 @@ async function read(provider: CapacityProvider, id: string, needs: Needs, end: n
 }
 
 export function capacityResolver(provider: CapacityProvider | undefined, needs: Needs, callerDeadline = Infinity) {
-  const end = Math.min(Date.now() + 3000, callerDeadline);
+  // Readiness and declared offers do not spend the shared three seconds of vendor I/O.
+  // The caller's absolute deadline always applies, including during setup.
+  let end: number | undefined;
   const pending = new Map<string, Promise<Availability>>();
   return (entry: ProviderEntry, ask = needs): Promise<Availability> => {
     const key = entry.availability === "machine" ? JSON.stringify([entry.id, ask.size, ask.cpus, ask.memoryGb]) : entry.id;
     const had = pending.get(key);
     if (had) return had;
     const reading = provider && (entry.availability === "gpu" || entry.availability === "machine")
-      ? read(provider, entry.id, ask, end)
+      ? read(provider, entry.id, ask, end ??= Math.min(Date.now() + 3000, callerDeadline))
       : Promise.resolve(declared(entry));
     pending.set(key, reading);
     return reading;
