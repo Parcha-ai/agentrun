@@ -16,6 +16,8 @@ import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
 import type { LeftOut } from "./default-tools.js";
+import type { McpPin } from "./mcp-gateway.js";
+import { MCP_SERVER_NAME, MCP_TOOL_NAME } from "./tool-names.js";
 import type { ToolQuota } from "./tool-quotas.js";
 import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
@@ -193,6 +195,8 @@ export interface RunLaunch {
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
   readonly pane?: AttachCli;
+  /** The pane's extra MCP servers as pinned at start. Credentials stay in the launch seal. */
+  readonly paneMcpPin?: McpPin;
   /** The region the pane's computer check used when the launch disk does not record it. */
   readonly paneDiskRegion?: string;
 }
@@ -365,6 +369,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
     ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
 }
@@ -400,6 +405,15 @@ export function launchOnItsDisk(launch: RunLaunch): RunLaunch {
 export const personStarted = (launch: Pick<RunLaunch, "trigger" | "audit" | "replay">): boolean =>
   launch.trigger === undefined && launch.audit === undefined && launch.replay === undefined;
 
+/** A malformed pin cannot become a wider grant or a request to list a server again. */
+function panePin(value: unknown): value is McpPin {
+  return isObject(value) && Object.entries(value).every(([name, pin]) =>
+    MCP_SERVER_NAME.test(name) && isObject(pin) && typeof pin.url === "string" && pin.url.length > 0 &&
+    (pin.prices === undefined || (isObject(pin.prices) && Object.values(pin.prices).every((price) => typeof price === "number" && Number.isFinite(price) && price >= 0))) &&
+    Array.isArray(pin.tools) && pin.tools.length > 0 && pin.tools.every((tool) =>
+      isObject(tool) && typeof tool.name === "string" && MCP_TOOL_NAME.test(tool.name) && isObject(tool.inputSchema)));
+}
+
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
@@ -430,6 +444,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  const paneMcpPin = stored.pane_mcp_pin;
+  if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   return {
     input: stored.input,
     ...(hostScope ? { hostScope } : {}),
@@ -477,6 +493,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(paneMcpPin ? { paneMcpPin } : {}),
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
