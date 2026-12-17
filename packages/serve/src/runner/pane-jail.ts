@@ -66,6 +66,7 @@ export type PaneAccount = { readonly helper: string; readonly slot: number; read
  *  jail lets it reach. */
 export type PaneJailed = {
   readonly account?: PaneAccount;
+  readonly terminalSession?: string;
   readonly program: string;
   readonly args: readonly string[];
   readonly cwd: string;
@@ -106,6 +107,7 @@ export function portOf(url: string): number {
  *  launch carries the uid from the successful version probe. */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false, uid?: number): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
+  if (cli.terminalSession && uid !== undefined && !networkOnly) args.splice(1, 0, "--terminal-session", cli.terminalSession);
   if (uid !== undefined) args.push("--pane-uid", String(uid));
   if (cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
@@ -207,7 +209,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "account" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 

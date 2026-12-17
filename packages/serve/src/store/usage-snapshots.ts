@@ -27,6 +27,7 @@ export interface UsageTimeLine {
 }
 
 export interface UsageTimeSample {
+  readonly openBrowsers?: number;
   readonly claimEpoch: number;
   readonly runId: string;
   readonly turnId: string;

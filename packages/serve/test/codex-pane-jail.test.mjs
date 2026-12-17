@@ -46,6 +46,14 @@ test("a pane without an installed jail still runs under its assigned account, wh
   assert.deepEqual(await once(child, "close"), [0, null]);
   assert.deepEqual(child.spawnargs, [helper, "run", "7", "--", "/bin/true"]);
 
+  // A jail that predates terminal sessions accepts the account alone.
+  writeFileSync(jail, `#!/bin/sh
+if [ "$2" = "--terminal-session" ]; then echo "unknown terminal option" >&2; exit 1; fi
+echo "agentrun-jail: pane: tier A: a uid of its own (1008)" >&2
+`, { mode: 0o755 });
+  assert.deepEqual(await paneIsolation(jail, cli), { tier: "A", uid: 1008 });
+  await assert.rejects(paneIsolation(jail, { ...cli, terminalSession: "term-1" }), /unknown terminal option/);
+
   writeFileSync(jail, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   await assert.rejects(paneIsolation(jail, cli), /failed its probe.*exit 1/);
   await assert.rejects(paneNetwork(jail, cli), /failed its probe.*exit 1/);

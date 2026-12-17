@@ -993,14 +993,57 @@ test("a stop closes the session's attached clients as the run ends, with a close
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
-test("a Claude Code pane on the same loop: its CLI started by a person's terminal, its conversation mirrored into the run's journal; parked, an attach wakes it and the next terminal goes on with that conversation, restored", { timeout: 120_000 }, async (t) => {
+// Record the account boundary without changing OS users. Each wake gets a different
+// home and its only copy of the previous conversation comes from the journal.
+function terminalAccounts(t) {
+  const dir = scratch(t, "terminal-helper");
+  const helper = join(dir, "runas");
+  const events = join(dir, "starts");
+  writeFileSync(helper, `#!/bin/sh
+set -eu
+[ "$1 $2 $3" = "run 7 --" ]
+shift 3
+echo "$HOME" >> "${events}"
+exec "$@"
+`, { mode: 0o755 });
+  const homes = [];
+  const takePaneSlot = async () => {
+    const root = mkdtempSync(join(dir, "claim-"));
+    homes.push(root);
+    let stopped = false;
+    return {
+      root, uid: process.getuid(),
+      prepare: async () => ({ helper, uid: process.getuid(), slot: 7 }),
+      share: async () => false,
+      stopProcesses: async () => { stopped = true; },
+      release: async () => {
+        assert.ok(stopped, "stop the terminals before returning the account");
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  };
+  return {
+    takePaneSlot,
+    check(claims) {
+      assert.equal(homes.length, claims);
+      const starts = readFileSync(events, "utf8").trim().split("\n");
+      for (const home of homes) {
+        assert.ok(starts.some((path) => path.startsWith(home + "/")), "the helper started a terminal in this claim's home");
+        assert.ok(!existsSync(home), "release before publishing the stop");
+      }
+    },
+  };
+}
+
+for (const assigned of [false, true]) test((assigned ? "reserved account: " : "") + "a Claude Code pane on the same loop: its CLI started by a person's terminal, its conversation mirrored into the run's journal; parked, an attach wakes it and the next terminal goes on with that conversation, restored", { timeout: 120_000 }, async (t) => {
+  const accounts = assigned ? terminalAccounts(t) : undefined;
   const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
   const { WebSocket } = await import("ws");
   const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
   const { server, logged, entries } = await paneRun(t, {
     idleMs: 1_500,
     launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
-    hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+    hosted: { ...(accounts ? { takePaneSlot: accounts.takePaneSlot } : {}), routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
   });
   const said = () => logged.join("\n");
   const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
@@ -1034,6 +1077,7 @@ test("a Claude Code pane on the same loop: its CLI started by a person's termina
 
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  accounts?.check(2);
 });
 
 for (const [given, bound, why] of [
@@ -1065,7 +1109,8 @@ for (const [given, bound, why] of [
   });
 }
 
-test("an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
+for (const assigned of [false, true]) test((assigned ? "reserved account: " : "") + "an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
+  const accounts = assigned ? terminalAccounts(t) : undefined;
   const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
   const { WebSocket } = await import("ws");
   const { PANE_STATE } = await import("../dist/runner/pane-drivers.js");
@@ -1079,7 +1124,7 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
     idleMs: 1_500,
     revised,
     launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
-    hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
+    hosted: { ...(accounts ? { takePaneSlot: accounts.takePaneSlot } : {}), paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
   });
   const said = () => logged.join("\n");
   const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
@@ -1114,8 +1159,18 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
   assert.equal(brain, "yes", "its brain folder restored with it");
 
+  if (assigned) {
+    const [, newer] = await terminal(woken, { pty: "new" }, /NEW ([0-9a-f-]+) MCP/);
+    assert.notEqual(newer, id);
+    await until(async () => (await server.runs.get(RUN)).state === "parked", "the second claim parks");
+    const third = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
+    const [, resumed] = await terminal(third, {}, /RESUMED (\S+) BYTES/);
+    assert.equal(resumed, newer, "a fresh home resumes the second claim's new conversation");
+  }
+
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  accounts?.check(3);
 });
 
 test("an agy pane whose conversation grows past the state's budget over two claims keeps it across two redeploys: each claim's budget counts from its own base, and the third claim goes on with the conversation the person had", { timeout: 180_000 }, async (t) => {
@@ -2273,7 +2328,7 @@ test("a dedicated Codex session stops waiting when its CLI ignores EOF and the a
     runId: RUN, home: join(root, "home"), dir: join(root, "private"), path: process.env.PATH,
     claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
     binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL,
-    codexSlot: { root, prepare: async () => ({ helper, slot: 0, uid: 1001, kill: async () => { kills++; } }), release: async () => {} },
+    paneSlot: { root, prepare: async () => ({ helper, slot: 0, uid: 1001, kill: async () => { kills++; } }), release: async () => {} },
     makeBox: async () => { throw new Error("no sandbox needed"); },
     model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
