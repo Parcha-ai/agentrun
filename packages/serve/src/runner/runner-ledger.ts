@@ -67,7 +67,10 @@ export interface RunnerLedger {
    *  the bound ran out first, said on the log. The claim's release asks it before the run is given back, so the run's next
    *  claim reads what this claim settled: a write still on its way then would be refused under the next claim, and a
    *  receipt it carried lost. One the bound cuts leaves the store as a crash does: the step open at its hold, which the
-   *  next claim counts. No timer when nothing is waiting. */
+   *  next claim counts. No timer when nothing is waiting. While an amend waits on the run's process (its report's charge,
+   *  `amend`), only the writes asked so far are waited for: what that amend holds lands only through the process's next
+   *  commit, which may be the very commit a flush holds (run-child-host.ts journalTarget), so neither it nor the changes
+   *  queued behind it are. */
   flush(boundMs: number): Promise<boolean>;
 }
 
@@ -108,6 +111,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   /** How many changes and writes are asked for and not yet done (flush). */
   let pending = 0;
   const done = () => void (pending -= 1);
+  /** Amends waiting on the run's process (child.amend), and each flush to tell when one begins (flush). */
+  let amending = 0;
+  const amendBegun = new Set<() => void>();
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
     pending += 1;
     const next = queue.then(work, work);
@@ -293,6 +299,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           let misdirected = false;
           let usd: number | undefined;
           let writing: Promise<void> | undefined;
+          amending += 1;
+          for (const begun of amendBegun) begun();
+          let waiting = true;
           try {
             const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
               if (!live || matched !== undefined) return;
@@ -320,6 +329,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             })).catch((error: unknown) => {
               if (!misdirected) throw error;
               return undefined;
+            }).finally(() => {
+              waiting = false;
+              amending -= 1;
             });
             if (misdirected) {
               // Written under the claim's fence though nothing changed: a claim that lost the run gets its loss, as a
@@ -343,6 +355,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
             return usd;
           } finally {
+            if (waiting) {
+              waiting = false;
+              amending -= 1;
+            }
             live = false;
             await writing;
           }
@@ -410,12 +426,18 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       });
       try {
         // A change in its turn may ask for a write, and a write's answer may come after the change is done: wait until
-        // none is left.
+        // none is left. An amend waiting on the run's process is not waited for, nor what is queued behind it (`flush`):
+        // the writes asked so far are, and an amend that begins while the queue is waited for ends that wait.
         while (pending > 0) {
-          if (!(await Promise.race([Promise.all([queue, writes]).then(() => true), cut]))) {
+          let begun: () => void = () => undefined;
+          const amend = new Promise<"amend">((resolve) => amendBegun.add((begun = () => resolve("amend"))));
+          const landed = amending > 0 ? writes : Promise.all([queue, writes]);
+          const outcome = await Promise.race([landed.then(() => true as const), cut, amend]).finally(() => amendBegun.delete(begun));
+          if (outcome === false) {
             log(`level=error event=runner_ledger_unflushed run=${claim.runId} epoch=${claim.epoch} pending=${pending} bound_ms=${boundMs}`);
             return false;
           }
+          if (outcome === true && amending > 0) return true;
         }
         return true;
       } finally {

@@ -15,6 +15,7 @@ import { mock, test } from "node:test";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { runUsageOverStore } from "../dist/run-usage.js";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const host = await import("../dist/runner/run-child-host.js");
@@ -270,6 +271,118 @@ test("a run's process that ends its run with a settle in flight has the settle w
   assert.deepEqual({ awaiting: row?.awaiting?.[A]?.usd, settled: row?.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
   assert.deepEqual(lines.filter((line) => /could not write|unflushed/.test(line)), []);
 });
+
+/** The bound of the end commit's flush in the amend rows below: one the rows never wait out, and no other timer of theirs
+ *  is armed with (the kernel's charge waits are 10 s). */
+const AMEND_FLUSH_MS = 8_765;
+
+/** The run's process's paid booking as its cap keeps it (runCap), its tool session's records committed through `journal`
+ *  (the claim's journal as its channel exposes it) as entries of a session conversation, as the process's sessions append
+ *  them (sessions.ts). A runner.charge append waits for `charge.let` when `charge.held`. */
+async function journalCap(journal) {
+  await commit(journal, { type: "conversation", value: { id: 1 } });
+  const conversation = await journal("mintId", []);
+  const { result } = await journal("commit", [[[{ type: "conversation", value: { id: conversation } }, { type: "entry", value: { id: await journal("mintId", []), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }]]]);
+  assert.equal(result.kind, "stored");
+  const memory = memorySessionStore();
+  const charge = { held: false };
+  charge.asked = new Promise((resolve) => (charge.reached = resolve));
+  charge.lets = new Promise((resolve) => (charge.let = resolve));
+  const sessions = {
+    read: memory.read,
+    keys: memory.keys,
+    async open(key) {
+      const writer = await memory.open(key);
+      return {
+        ...writer,
+        async append(records) {
+          if (charge.held && records.some((record) => record.kind === "runner.charge")) {
+            charge.reached();
+            await charge.lets;
+          }
+          const writes = [];
+          for (const record of records) writes.push({ type: "entry", value: { id: await journal("mintId", []), conversationId: conversation, ...record } });
+          const { result: stored } = await journal("commit", [[writes]]);
+          if (stored.kind !== "stored") throw new Error(`the journal refused the session's records: ${JSON.stringify(stored)}`);
+          return writer.append(records);
+        },
+      };
+    },
+  };
+  const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  return { paid, charge, records: () => memory.read(TOOL_SESSION) };
+}
+
+// A report's charge amended while the run's process ends its run: the runner's amend waits on the process, whose charge
+// record lands only through its own next commit. The end commit's flush does not wait on that amend (it could be the very
+// commit the amend's record waits behind), so neither commit waits for the flush's bound. Nor when the amend begins only
+// once that flush waits: queued behind a change, its write held until the flush has armed its bound.
+for (const order of ["charge first", "end first", "end first, the amend queued"]) {
+  test(`an amend open as the run's end is staged holds no commit for the flush's bound (${order})`, { timeout: 60_000 }, async (t) => {
+    const { store } = await storeOn(t);
+    await queued(store, RUN);
+    const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+    const lines = [];
+    const queuedAmend = order.endsWith("queued");
+    // The queued order's change ahead of the amend: a receipt remembered on open step B, its write held.
+    const { gated, gate } = gatedStore(store, { guard: false, carries: (value) => value.open?.B?.receipt !== undefined });
+    t.after(() => gate.open());
+    const side = claimSide(t, queuedAmend ? gated : store, first, lines, { ledgerFlushMs: AMEND_FLUSH_MS });
+    const journal = processJournal(store, first, side, AMEND_FLUSH_MS);
+    const cap = await journalCap(journal);
+    const booking = side.ledger.over(cap.paid);
+    await booking.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+    await booking.settle(A, null, { awaitingCharge: { key: A } });
+    assert.equal(await side.ledger.flush(5_000), true);
+    const end = await journal("mintId", []);
+    const endCommit = () => journal("commit", [[[{ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } }]]]);
+    let amended;
+    let ended;
+    if (order === "charge first") {
+      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+      amended = await booking.amend(A, () => 1.5);
+      assert.equal((await store.runs.get(RUN)).state, "running", "the charge landed before the end");
+      ended = await endCommit();
+    } else {
+      let remembering;
+      if (queuedAmend) {
+        await booking.admit({ id: "B", name: "render", basis: "estimate", holdUsd: 1, chargedBy: "fal", reported: true });
+        remembering = booking.rememberCharge("B", { key: "B" });
+        await gate.reached;
+        // The end commit's flush lets the held write go once it waits (its bound armed): only then does the amend begin.
+        const realSetTimeout = globalThis.setTimeout;
+        const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+          if (ms === AMEND_FLUSH_MS) gate.open();
+          return realSetTimeout(fn, ms, ...rest);
+        });
+        t.after(() => timers.mock.restore());
+      }
+      cap.charge.held = true;
+      const amending = booking.amend(A, () => 1.5).then((usd) => ({ usd }), (error) => ({ error: String(error?.message ?? error) }));
+      if (!queuedAmend) await cap.charge.asked;
+      await journal("stage", [{ run: { state: "ended" }, effect: end }]);
+      ended = await endCommit();
+      await remembering;
+      cap.charge.let();
+      amended = await amending;
+    }
+    assert.equal(ended.result.kind, "stored");
+    assert.equal((await store.runs.get(RUN)).state, "ended");
+    assert.deepEqual(lines.filter((line) => /unflushed/.test(line)), [], "no commit waited out the flush's bound");
+    const usage = await runUsageOverStore(store, RUN);
+    if (order === "charge first") {
+      assert.equal(amended, 1.5, "the report's charge is delivered");
+      assert.deepEqual((await cap.records()).map((record) => record.kind), ["runner.request", "runner.turn", "runner.charge"]);
+      assert.deepEqual({ usd: usage.total.usd, billable: usage.lines[0].billable }, { usd: 1.5, billable: true }, "and billed");
+    } else {
+      // The end left the process before the charge could: the charge's commit is refused under the run's end, as it is
+      // where the end's commit waits for nothing. What the process does about a charge still to come is its own.
+      assert.match(amended.error, /no longer the run's/);
+      assert.ok(!(await cap.records()).some((record) => record.kind === "runner.charge"));
+      if (!queuedAmend) assert.deepEqual({ usd: usage.total.usd, absorbed: usage.lines[0].absorbed }, { usd: null, absorbed: "cut_unpriced" });
+    }
+  });
+}
 
 // A hang guard: a release that waited with no bound would never answer.
 test("a claim's release waits no longer than its bound for a write that never answers: said, and the next claim counts the step at its hold", { timeout: 60_000 }, async (t) => {
