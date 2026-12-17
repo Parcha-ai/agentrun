@@ -106,6 +106,7 @@ function decisionTurn({ store, env }, claim, cap) {
   const ledger = runnerLedger(store, claim, cap, undefined, undefined, () => store.runs.turnBudget(claim));
   const held = heldJev(hostedJev(env), store, claim, env, ledger, () => {}, async () => true);
   return {
+    ledger,
     async decide() {
       await held.child.provider.decide(ask, { decisionId: "ask", signal: new AbortController().signal, deadlineMs: 5000 });
       await ledger.flush(5000);
@@ -159,11 +160,28 @@ for (const cap of [undefined, 0.05]) {
     assert.equal(await next.spent(), cap ? 40_000 : 10_000);
     if (cap) {
       await next.decide();
-      await assert.rejects(next.decide(), { code: "payment_required" });
+      await assert.rejects(next.decide(), { code: "spend_cap_reached" });
     }
     assert.equal(f.gw.requests.length, cap ? 5 : 4);
   });
 }
+
+test("alternating operator decisions and journal charges preserve both settled credits", async t => {
+  const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+  const claim = await f.firstClaim();
+  const turn = decisionTurn(f, claim, 1);
+  const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const tools = turn.ledger.over(paid);
+  for (const id of ["first", "second"]) {
+    await turn.decide();
+    await sampleDecision(f.store);
+    await tools.admit(toolStep(id, 0.25));
+    await tools.settle(id, 0.25);
+    await sampleDecision(f.store);
+  }
+  assert.equal(await turn.spent(), 520_000);
+});
 
 for (const live of [false, true]) {
   test(`a second operator decision fits the ${live ? "run cap" : "turn guard"} after the first is sampled`, async t => {
