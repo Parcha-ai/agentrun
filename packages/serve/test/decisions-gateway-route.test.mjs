@@ -370,10 +370,18 @@ for (const exhaustedStatus of [400, 429]) test(`a ${exhaustedStatus} gateway bud
   clearEnv(t);
   const gw = await gatewayFor(t, { exhausted: [OPERATOR], exhaustedStatus });
   const doc = "a".repeat(64000);
-  const { journal } = await workflowRuns(t, { gw, env: hosted(gw), runs: [{ id: "run-1", doc }] });
+  const { runWorkflow, judgeFromProvider } = await import("@parcha/agentrun-dsl");
+  const decisionProviders = await decisionProvidersIn(hosted(gw));
+  const receipts = [];
+  await assert.rejects(runWorkflow(FLOW, { doc }, {
+    decisionProviders, runJudge: judgeFromProvider(decisionProviders.providers.jev),
+    recordDecision: async receipt => { receipts.push(receipt); },
+  }));
   assert.equal(gw.requests.length, 1);
   assert.ok(gw.requests[0].doc.length < doc.length);
-  assert.ok(JSON.stringify(journal).includes('"state_cut"'));
+  assert.equal(receipts[0].status, "failed");
+  assert.equal(receipts[0].state_cut[0].bytes, doc.length);
+  assert.equal(receipts[0].state_cut[0].sent_bytes, gw.requests[0].doc.length);
 });
 
 test("hosted Jev: the run's own account can select another workflow model", async t => {
