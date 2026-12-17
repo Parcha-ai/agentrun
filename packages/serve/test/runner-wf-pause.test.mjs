@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { SessionFenced } from "@parcha/agentrun-kernel";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -259,7 +260,8 @@ const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATIO
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
 
-for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding during " + phase, async t => {
+for (const phase of ["spec", "start", "ready-pause", "ready-release", "uninterrupted"]) test("workflow funding during " + phase, async t => {
+  let interrupted = false;
   const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
   const { turnScope } = await import("../dist/store/mutation-receipt.js");
   const origin = scriptedOrigin();
@@ -273,7 +275,15 @@ for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding d
     } };
   } };
   const { server } = await worldWith(t, origin, twoNodes(), options, build => async (...args) => {
-    if (phase !== "start") await gate();
+    if (phase.startsWith("ready-") && !interrupted) {
+      const spec = await build(...args);
+      return { ...spec, async harnessReady() {
+        await gate();
+        interrupted = true;
+        throw new SessionFenced(WORKFLOW_SESSION);
+      } };
+    }
+    if (phase === "spec" || phase === "uninterrupted") await gate();
     return build(...args);
   }, stopped);
   const runId = "run-1", turnId = "first";
@@ -281,6 +291,9 @@ for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding d
   try {
     await reached.promise;
     const claimEpoch = (await server.runs.get(runId)).epoch;
+    // Wait for both opening observations before publishing the fixture's cut.
+    const { until } = await import("./runner-support.mjs");
+    await until(async () => (await server.usageSnapshots.head(runId)).sequence >= 2, "opening time samples");
     for (const source of ["gateway", "journal", "tools", "browser_time", "compute_time"]) {
       const sample = { runId, turnId, claimEpoch, source, observedThrough: new Date().toISOString(),
         complete: true, lines: [], unmatched: [], revision: (await server.usageSnapshots.head(runId)).sequence + 1 };
@@ -288,18 +301,26 @@ for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding d
       assert.equal(await (source.endsWith("_time") ? usage.recordTimeSample(sample) : usage.recordSource(sample)), "stored");
     }
     if (phase !== "uninterrupted") {
-      const pause = await pauseForBalance(server, host, { runId, turnId, stopId: "wait" });
+      const release = phase === "ready-release";
+      const pause = release ? await server.command(runId, { kind: "resource_release",
+        body: { turn_id: turnId, release_id: "local:deadline", resources: [], startedAt: Date.now() } })
+        : await pauseForBalance(server, host, { runId, turnId, stopId: "wait" });
       await stopped.promise;
       proceed.resolve();
       await rowWhen(server, pausedRow, "park before sending");
       assert.deepEqual(Object.values(origin.counts), [0, 0, 0]);
-      if (phase === "spec") {
+      if (phase === "spec" || phase.startsWith("ready-")) {
         const root = await server.readJournal(runId).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT);
         assert.deepEqual(root.items, []);
       } else assert.deepEqual(await bookedTurns(server), []);
-      const resumed = await fundedResume(server, host, runId, turnId, pause.pause_id,
-        { scope: turnScope(runId), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => server.runs.get(runId));
-      assert.equal(resumed.status, 200);
+      if (release) {
+        assert.equal((await server.commands(runId, 0))[0].body.finished, true);
+        await send(server, "resume");
+      } else {
+        const resumed = await fundedResume(server, host, runId, turnId, pause.pause_id,
+          { scope: turnScope(runId), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => server.runs.get(runId));
+        assert.equal(resumed.status, 200);
+      }
     }
   } finally { proceed.resolve(); }
   const end = await rowWhen(server, endedRow, "the funded workflow finishes");
@@ -307,6 +328,15 @@ for (const phase of ["spec", "start", "uninterrupted"]) test("workflow funding d
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
   assert.equal(eight(end.costUsd), 0.003);
   assert.deepEqual(await bookedTurns(server), [1, 2, 3]);
+});
+
+test("a workflow setup failure without a stop still fails the run", async t => {
+  const origin = scriptedOrigin();
+  const { server } = await worldWith(t, origin, twoNodes(), {}, build => async (...args) => ({
+    ...await build(...args), harnessReady() { throw new SessionFenced(WORKFLOW_SESSION); },
+  }));
+  assert.equal((await rowWhen(server, endedRow, "setup fails")).state, "failed");
+  assert.deepEqual(Object.values(origin.counts), [0, 0, 0]);
 });
 
 test("the control: a run never paused ends with each request sent once, its cost three requests'", async (t) => {
