@@ -384,7 +384,7 @@ test("a park for a person's approval keeps its desktop as before, its gap booked
   const end = await ended(run.server);
   assert.equal(end.state, "ended", JSON.stringify(end));
   assert.deepEqual(creates(run.vendor), ["d1"], "the same desktop");
-  const [interval] = await run.server.computerIntervals.forRun(RUN);
+  const interval = await until(async () => (await run.server.computerIntervals.forRun(RUN)).find(row => row.endedAt !== null), "the desktop interval closes");
   const { unheldS } = timeOf(interval);
   assert.ok(unheldS >= 58, `the minute it waited is unheld: ${unheldS} s`);
 });
