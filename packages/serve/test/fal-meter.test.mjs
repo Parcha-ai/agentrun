@@ -21,6 +21,8 @@ import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
 import { claimMetering } from "../dist/runner/mcp-run.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
@@ -77,7 +79,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs, turnBudget, capped } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs, turnBudget, capped, runnerCapUsd } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -138,6 +140,16 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
       return tools.settle(id, usd, options);
     },
   };
+  // `runnerCapUsd`: the claim's runner ledger over the run's (runner-ledger.ts), as a claim holds a step first at its own
+  // cap, then the run's.
+  let booking = paid;
+  let runner;
+  if (runnerCapUsd !== undefined) {
+    const { store: served } = await storeOn(t);
+    await queued(served, "jobs");
+    runner = runnerLedger(served, await served.claim("jobs", "runner", { leaseMs: 60_000 }), runnerCapUsd);
+    booking = runner.over(paid);
+  }
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
@@ -173,7 +185,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
   const call = (tool, args, sending) => {
     const callId = `c${(calls += 1)}`;
     const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
-    return ledger ? bookedIn({ call: callId, paid }, send) : send();
+    return ledger ? bookedIn({ call: callId, paid: booking }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
   const turns = async () => (await records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
@@ -181,7 +193,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), runnerSpent: async () => runner?.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -2909,6 +2921,38 @@ test("MCP, unpriced, what claimMetering gives each launch: a guard or a cap figu
   await capped.call("submit_job", unknownJob);
   await capped.call("wait_for_jobs", { request_ids: ["job-1"] });
   assert.deepEqual([capped.admits.map((a) => a.holdUsd), await capped.turns()], [[3], [2.5]], "a cap figure: held $3, booked its units, as before");
+});
+
+test("MCP, unpriced, the claim's runner ledger with $1 of room under a run's $8 cap: the job is held at the runner's $1, its receipt too, so 200 units ($2) stay unknown and 100 units ($1) book", async (t) => {
+  for (const [units, booked] of [[200, null], [100, 1]]) {
+    const lines = overHoldLines(t);
+    const run = await setup(t, { runId: "jobs", capUsd: 8, runnerCapUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", units)) });
+    await run.call("submit_job", unknownJob);
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await run.turns(), [booked], `${units} units: within the $1 the runner held, or unknown`);
+    if (booked === null) assert.deepEqual((await receiptsOf(run)).map((r) => r.limitUsd), [1], "its receipt keeps the runner's $1, not the run's $3");
+    const spent = await run.runnerSpent();
+    assert.ok(spent <= 1 + 1e-9, `${units} units: the runner's ledger stays within its $1 cap: ${spent}`);
+    assert.equal(lines.length, booked === null ? 1 : 0, `${units} units: ${JSON.stringify(lines)}`);
+  }
+});
+
+test("MCP submit_jobs, unpriced, the claim's runner ledger with $1 of room under a run's $8 cap: each job's share comes out of the runner's $1, its receipt keeps that share, and a report past it stays unknown", async (t) => {
+  for (const past of [true, false]) {
+    const lines = overHoldLines(t);
+    let limits;
+    const run = await setup(t, { runId: "jobs", capUsd: 8, runnerCapUsd: 1, pricing: heldPricing, run: submittedBatch, ends: ({ request_ids }) => waitedReply(...request_ids.map((id, at) => heldEntry(id, Math.round(limits[at] * 100) + (past ? 1 : 0)))) });
+    await run.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+    // A batch job is left open at its submit: its receipt rides its pending record until its wait settles it.
+    limits = (await run.records()).filter((r) => r.kind === "runner.pending" && r.data.awaitingCharge).map((r) => r.data.awaitingCharge.limitUsd);
+    assert.equal(limits.length, 2, "both jobs held, each with its receipt");
+    assert.ok(limits.every((usd) => usd > 0 && usd < 3) && limits.reduce((a, b) => a + b, 0) <= 1 + 1e-9, `the shares come out of the runner's $1, not the run's $3 each: ${limits}`);
+    await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+    assert.deepEqual(await run.turns(), past ? [null, null] : limits, past ? "a cent past each share: unknown" : "each at its share: booked");
+    const spent = await run.runnerSpent();
+    assert.ok(spent <= 1 + 1e-9, `the runner's ledger stays within its $1 cap: ${spent}`);
+    assert.equal(lines.length, past ? 2 : 0, JSON.stringify(lines));
+  }
 });
 
 test("MCP, unpriced, on a capped run whose host absorbs fal: no hold bounds its report, 999999 units book at fal's word, as on a run with no cap", async (t) => {

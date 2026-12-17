@@ -15,6 +15,8 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, forgetGatewayPrices } from "../dist/fal-gateway.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { queued, storeOn } from "./store-helpers.mjs";
 
 const REQ = "5c1e2f3a-4b5c-4d6e-8f7a-9b0c1d2e3f4b";
 const MODEL = "fal-ai/whisper";
@@ -133,6 +135,27 @@ test("built-in fal, unpriced in a reduced room (the cap has $1 left): its receip
     near(later.spentUsd(), booked ?? 1, `${units} units: spent`);
   }
   assert.equal(lines.length, 2);
+});
+
+test("built-in fal, unpriced, the claim's runner ledger with $1 of room under a run's $8 cap: its receipt keeps the runner's $1, not the run's $3; 200 units stay unknown, 100 book $1; with no runner ledger, as before", async (t) => {
+  const lines = overLines(t);
+  for (const [runnerCap, units, booked, limit] of [[1, 200, null, 1], [1, 100, 1, 1], [undefined, 200, 2, 3]]) {
+    let runner;
+    if (runnerCap !== undefined) {
+      const { store: served } = await storeOn(t);
+      await queued(served, "jobs");
+      runner = runnerLedger(served, await served.claim("jobs", "runner", { leaseMs: 60_000 }), runnerCap);
+    }
+    const run = await sent({ wrap: (paid) => (runner ? runner.over(paid) : paid) });
+    assert.equal((await run.turn()).awaitingCharge.limitUsd, limit, `held at ${limit}`);
+    await run.collect(units);
+    assert.deepEqual(await run.charges(), booked === null ? [] : [booked], `${units} units`);
+    if (runner) {
+      const spent = await runner.spentUsd();
+      assert.ok(spent <= runnerCap + 1e-9, `the runner's ledger stays within its $${runnerCap} cap: ${spent}`);
+    }
+  }
+  assert.equal(lines.length, 1, JSON.stringify(lines));
 });
 
 test("built-in fal, unpriced on a run whose payer rate is twice fal's: the hold is kept in provider dollars and the rate applied once, downstream", async (t) => {

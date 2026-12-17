@@ -267,7 +267,9 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
   const heldUsd = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, fee.holdUsd) : fee.holdUsd;
   const { heldUsd: held, uncapped } = (admitted ?? {}) as { heldUsd?: unknown; uncapped?: unknown };
-  const admittedUsd = uncapped !== true && typeof held === "number" && Number.isFinite(held) && held >= 0 ? held : undefined;
+  // What the step was actually held at: the run's cap's hold, or less where a ledger before it held less and said so (the
+  // claim's runner ledger answers the run's hold beside its own smaller one as `fitUsd`, runner-ledger.ts admit).
+  const admittedUsd = uncapped !== true && typeof held === "number" && Number.isFinite(held) && held >= 0 ? Math.min(held, heldUsd) : undefined;
   let outcome: { result: T } | { thrown: unknown };
   try {
     outcome = { result: await run(heldUsd, admittedUsd) };
