@@ -654,6 +654,8 @@ export interface RunMoment {
   readonly steers: boolean;
   /** The run's cap as it stands now (its launch cap folded with any raise rows), or undefined when it is uncapped. */
   readonly maxCostUsd?: number;
+  /** A pane's current ceiling, if it has one. raiseCap also checks ceilings on raises still waiting for the runner. */
+  readonly paneCeilingUsd?: number;
   /** The budgets that cap is split into, as they stand (RunViewMeta.limits), or undefined for a run started without. */
   readonly limits?: RunLimits;
   /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which

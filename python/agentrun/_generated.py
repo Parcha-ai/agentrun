@@ -11564,6 +11564,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    pane_ceiling: bool
     rates: bool
     cap_pricing: bool
     raises: bool

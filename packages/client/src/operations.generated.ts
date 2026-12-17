@@ -1556,6 +1556,7 @@ export type Capabilities = {
   budgets: {
     limits: boolean;
     ceiling?: boolean;
+    pane_ceiling?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;

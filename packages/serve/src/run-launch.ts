@@ -95,7 +95,7 @@ export interface RunLaunch {
   readonly github?: "operator";
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
-   *  Absent: the cap alone, as ever. */
+   *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
