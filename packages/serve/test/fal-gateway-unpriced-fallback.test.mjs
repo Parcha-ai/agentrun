@@ -224,6 +224,54 @@ test("a reclaim reads the same figure: a collect after it books the job once, an
   assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
 });
 
+/** An unpriced job whose units fal's rate prices (whisper's compute seconds: no input states them), on the gateway with no
+ *  cost header: its receipt carries the rate, so units its result states are booked at it while it is unknown. `first`:
+ *  its first result's answer, read in the quoting call; `later(units)`: a collection by its request id with `units` billed. */
+async function ratedJob(first) {
+  const base = baseOf();
+  const model = "fal-ai/whisper";
+  const result = `${base}/fal-requests/${model}/requests/${REQ}`;
+  const routes = {
+    [`GET ${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(model)}`]: json({ prices: [{ endpoint_id: model, unit_price: 0.01, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
+    [`POST ${base}/fal-submit/${model}`]: json({ request_id: REQ }),
+    [`GET ${result}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${result}`]: first,
+  };
+  const fetch = async (input, init = {}) => (routes[`${init.method ?? "GET"} ${String(input)}`] ?? json({ detail: "no such route" }, 404))();
+  const store = memorySessionStore();
+  const cap = await capOver(store, 8);
+  const jobDeps = { base, key: () => KEY, wait: async () => {}, fetch, work: work(), models: [model], lengths: NO_DEFAULT };
+  const answer = await bookedIn({ call: "call-1", paid: cap.paid }, () => falJob({ model, input: { audio_url: "https://media.example/a.mp3" } }, jobDeps));
+  const later = async (units) => {
+    routes[`GET ${result}`] = json({ text: "x" }, 200, { "x-fal-billable-units": String(units) });
+    return bookedIn({ call: "collect", paid: cap.paid }, () => falJob({ model, request_id: REQ }, jobDeps));
+  };
+  return { answer, cap, store, later };
+}
+
+test("a $0 booked on a completed result with no price evidence is final: units a later read states never raise it", async () => {
+  const job = await ratedJob(json({ text: "x" }));
+  assert.equal(job.answer.ok, true, JSON.stringify(job.answer));
+  assert.deepEqual(job.cap.settled, [null], "unknown at its submit, its receipt carrying fal's rate");
+  assert.equal(job.answer.usd, 0);
+  await job.later(90);
+  await job.later(300);
+  assert.equal(job.cap.paid.spentUsd(), 0, "not the $0.90 or $3 those units would price at");
+  assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0]);
+});
+
+test("a first read that does not complete leaves it unknown: units a later read states are booked at fal's rate, once", async () => {
+  const job = await ratedJob(json({ detail: "upstream down" }, 500));
+  assert.equal(job.answer.ok, false, JSON.stringify(job.answer));
+  assert.equal((await charges(job.store)).length, 0, "an unread result books nothing, $0 included");
+  const later = await job.later(90);
+  assert.equal(later.ok, true, JSON.stringify(later));
+  near(job.cap.paid.spentUsd(), 0.9, "90 units at $0.01");
+  await job.later(300);
+  near(job.cap.paid.spentUsd(), 0.9, "once");
+  assert.equal((await charges(job.store)).length, 1);
+});
+
 /** One run whose model calls fal once for MODEL on the gateway, through the adapter loop, the runner, the store and the
  *  fal tool. `submit`: the submit's headers; `result`: its result's body; `collects`: collects by request id after it. */
 async function falRun(t, { submit = {}, result = { seed: 7 }, collects = 0 }) {
