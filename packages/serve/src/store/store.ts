@@ -493,9 +493,18 @@ export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Ar
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
 }
+export interface TurnReopen {
+  readonly expectedTurnId: string;
+  readonly acknowledge: (cut: import("./usage-snapshots.js").PinnedUsageCut) => CommandReceipt["answer"];
+}
+export class TurnConflict extends Error {}
+
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  /** The run view version read before checking the pending question. */
+  readonly questionMark?: number;
+  readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
   readonly after?: { readonly kind: string; readonly id: number };
 }
@@ -1337,6 +1346,7 @@ export interface Triggers {
 }
 
 export interface Runs {
+  turnBudget(claim: Pick<Claim, "runId" | "epoch">): ReturnType<typeof import("./turn-limits.js").readClaimBudget>;
   /** A queued run of `revisionId`, its row's only writer until a runner claims it. With `origin`, the origin row is written
    *  in the same transaction, so a retry under the same key finds this run (runOfOrigin); a key already used is refused
    *  (StoreConstraint), and nothing is written. With `launch`, its launch row is written in the same transaction too (all
@@ -1534,7 +1544,7 @@ export interface Runs {
    *  connection holds back keeps the marker for the next start's scrub. Postgres keeps old row versions until its
    *  VACUUM. The run's learning rows go in the same transaction (Learning.purgeRun): its saves' words, its notes and
    *  workflow files, its records. */
-  purge(runId: string, kept: PurgeKept): Promise<void>;
+  purge(runId: string, kept: PurgeKept, apiOnly?: boolean): Promise<void>;
   /** The run's rows gone, in one transaction: its journal, commands, origin, launch, live view and viewers, its channel
    *  posts with their tries and what each channel was told of it, its kept learning, its changes in the run-change feed,
    *  a trigger's conversation that names it, and the run (a firing or trigger that names it keeps no run: ON DELETE SET
@@ -1556,7 +1566,7 @@ export interface Runs {
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring }): Promise<Command>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2477,6 +2487,8 @@ export interface Store {
   readonly templates: Templates;
   readonly triggers: Triggers;
   readonly runs: Runs;
+  readonly usageSnapshots: ReturnType<typeof import("./usage-snapshots.js").usageSnapshots>;
+  readonly toolAdmissions: ReturnType<typeof import("./tool-admission.js").toolAdmissions>;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
@@ -2597,7 +2609,7 @@ export interface Store {
   flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void>;
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
-  command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
+  command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */

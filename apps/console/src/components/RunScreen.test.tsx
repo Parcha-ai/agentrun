@@ -519,9 +519,9 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     await settle(60);
     expect(p.panel()!.textContent).toContain(`Waiting for you to raise the spend cap. The desktop is kept until ${at}.`);
     // Its time passed: not kept, and a new one starts when the run goes on.
-    read = { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: UNTIL, why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." } };
+    read = { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: UNTIL, why: "The time to keep the desktop has expired. A new one starts when the run goes on." } };
     await settle(100);
-    expect(p.panel()!.textContent).toContain("The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on.");
+    expect(p.panel()!.textContent).toContain("The time to keep the desktop has expired. A new one starts when the run goes on.");
     expect(p.panel()!.textContent).not.toContain("released");
   });
 

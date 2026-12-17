@@ -1,8 +1,8 @@
-// A fal job billed in a unit no input counts exactly is held at a bounded maximum read from its input and booked at
-// the cost fal reports for it, up to that maximum, or at the maximum when fal reports none. Seedance 2.0 and 2.5 (per
-// 1,000 tokens of output video) are held at their bound (a duration of "auto" at the longest they take: see
-// fal-auto-duration.test.mjs) and, reporting no usage, booked at it; Nano Banana 3 reports
-// usage.cost in its output and is booked at it. get_pricing is faked; no live fal call.
+// Seedance 2.0 and 2.5 (per 1,000 tokens of output video) are held at their bound: the widest frame at their resolution,
+// for the duration named or the longest they take ("auto": see fal-auto-duration.test.mjs). The tokens fal bills follow
+// the frame it renders, which no input states, so even a named duration's hold is an estimate: charged at it, lowered once
+// to the cost fal states ($0 included). Nano Banana 3 reports usage.cost in its output and is booked at it. get_pricing
+// is faked; no live fal call.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -89,7 +89,7 @@ const held = [
 ];
 
 for (const [endpoint, input, unitPrice, usd] of held) {
-  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, and booked at it: fal reports no usage`, async () => {
+  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, an estimate: charged at it, lowered to a stated cost`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, { ...TOKENS, unitPrice });
     assert.ok("usd" in quote, JSON.stringify(quote));
@@ -98,7 +98,13 @@ for (const [endpoint, input, unitPrice, usd] of held) {
     assert.equal(metered.unpriceable, undefined, metered.unpriceable);
     assert.equal(metered.holdUsd, usd);
     const done = text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1 } });
-    assert.equal(metered.chargeOf(done), usd, "booked at its hold");
+    assert.match(quote.words, /^estimated:/);
+    assert.equal(metered.estimatedLengths, 1);
+    assert.equal(metered.chargeOf(done), usd, "no cost stated: charged its estimate");
+    const stated = (cost) => text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1, usage: { cost } } });
+    assert.equal(metered.chargeOf(stated(0)), 0, "a stated $0 lowers it");
+    assert.equal(metered.chargeOf(stated(0.01)), 0.01, "a stated cost lowers it");
+    assert.equal(metered.chargeOf(stated(usd + 1)), usd, "a stated cost over it: never raised");
   });
 }
 
@@ -138,7 +144,7 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  // The rate tables, 15 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
+  // The rate tables, 17 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
   // (fal-vidu.test.mjs), 10 talking heads, lip-syncs and subtitles (fal-avatar.test.mjs), 3 LTX 2.5 and H3 Max
   // endpoints billed by their media's length (fal-ltx-minimax.test.mjs), and Gemini Omni Flash's 4, Recast Pro and Happy
   // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), H3 Max and H3 Max Turbo reference-to-video
@@ -147,13 +153,18 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 9 image models fal states in its
   // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 2 text-to-image, MAI Image 2.7's 2, Moondream 3 segment, Bria upscale
   // exact and Kandinsky image-sr (fal-unit-images.test.mjs).
-  assert.equal(bounded.length, 418);
+  assert.equal(bounded.length, 420);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images", "megapixels", "processed megapixels"]));
+  for (const path of ["image-to-video", "reference-to-video"]) {
+    const entry = bounded.find((row) => row.endpoint === `${S25}/${path}`);
+    assert.deepEqual(entry.units, ["1000 tokens"]);
+    assert.equal(entry.base, 0.0214);
+  }
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 418);
+  assert.equal(decidedRates().bounded.length, 420);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
@@ -186,7 +197,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 9 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 17 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 9 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);

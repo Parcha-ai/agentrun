@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { logRecordOf } from "../dist/otel/logs.js";
+import { guardResult } from "../dist/result-guard.js";
+
+const ask = { surface: "mcp", server: "example", tool: "mcp:example/list", runId: "run-a", agentId: "agent-a", labels: { team: "blue" }, arguments: { query: "ARG-A" }, text: "RESULT-A" };
+const unavailable = "this tool result was withheld: result moderation is unavailable right now. The call itself already ran; run it again only if it only reads data mcp:example/list";
+const allow = async () => ({ verdict: "allow" });
+const score = (injection) => ({ guard: async () => ({ wall: null, injection }) });
+
+test("gate starts both checks together and records only result moderation metadata", async () => {
+  const host = Promise.withResolvers(), page = Promise.withResolvers(), logs = [];
+  const requests = [];
+  const result = guardResult(ask, {
+    mode: "gate", check(q) { requests.push(q); return host.promise; },
+    decider: { guard(_url, _status, text) { requests.push(text); return page.promise; } }, log: line => logs.push(line),
+  });
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.find(r => typeof r === "object"), {
+    kind: "connector_result", run_id: ask.runId, agent_id: ask.agentId, labels: ask.labels, tool: ask.tool,
+    arguments: ask.arguments, result_text: ask.text, result_chars: ask.text.length,
+  });
+  page.resolve({ wall: null, injection: 0.1 });
+  host.resolve({ verdict: "refuse", text: "LINE-A", reason_class: "sample" });
+  const got = await result;
+  assert.equal(got.action, "withhold");
+  assert.equal(got.text, "LINE-A");
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0], /RESULT-A|ARG-A|LINE-A/);
+  const { eventName, attributes } = logRecordOf(logs[0], "info");
+  assert.equal(eventName, "result_guard");
+  const { "agentrun.latency_ms": latency, ...fields } = attributes;
+  assert.ok(typeof latency === "number" && latency >= 0);
+  assert.deepEqual(fields, {
+    "agentrun.mode": "gate", "agentrun.surface": "agentrun_mcp", "agentrun.server": "example", "agentrun.tool": ask.tool,
+    "agentrun.run_id": "run-a", "agentrun.route": "host+direct", "agentrun.judged_chars": "8",
+    "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.injection": "0.1",
+    "agentrun.harm": "refuse", "agentrun.reason_class": "sample", "agentrun.action": "withhold",
+  });
+});
+
+test("a later window at the page threshold withholds the whole result", async () => {
+  const parts = [];
+  const result = await guardResult({ ...ask, text: "a".repeat(15999) + "🌱b" }, {
+    mode: "gate", check: allow, decider: { async guard(_url, _status, text) {
+      parts.push(text);
+      return { wall: null, injection: parts.length === 2 ? 0.75 : 0.74 };
+    } },
+  });
+  assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
+  assert.equal(result.action, "withhold");
+  assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
+  assert.equal(result.injection, 0.75);
+});
+
+test("gate delivers exactly the prefix both checks saw and clips JSON arguments without splitting pairs", async () => {
+  let question;
+  const seen = [];
+  const text = "b".repeat(63999) + "🌱end";
+  const result = await guardResult({ ...ask, text, arguments: { q: "c".repeat(3993) + "🌱more" } }, {
+    mode: "gate", check(q) { question = q; return allow(); },
+    decider: { async guard(_url, _status, part) { seen.push(part); return { wall: null, injection: 0.74 }; } },
+  });
+  assert.equal(question.result_chars, text.length);
+  assert.equal(question.result_text, text.slice(0, 63999));
+  assert.equal(question.arguments, '{"q":"' + "c".repeat(3993));
+  assert.equal(seen.join(""), question.result_text);
+  assert.equal(result.action, "deliver");
+  assert.equal(result.sentChars, 63999);
+  assert.equal(result.text, question.result_text + "\nThe rest of this result was not read.");
+});
+
+test("web can ask only the host and off or unconfigured delivery asks nothing", async () => {
+  let count = 0;
+  const check = async () => { count++; return allow(); };
+  for (const deps of [{ mode: "off", check, decider: score(1) }, { mode: "gate" }, { mode: "gate", check }]) {
+    const answer = await guardResult({ ...ask, surface: "web", text: "  PAGE-A\n" }, deps);
+    assert.equal(answer.action, "deliver");
+    assert.equal(answer.text, "  PAGE-A\n");
+  }
+  assert.equal(count, 1);
+});
+
+for (const verdict of ["refuse", "timeout"]) test(`shadow returns before the ${verdict} and logs the decision later`, async () => {
+  const waiting = Promise.withResolvers(), recorded = Promise.withResolvers();
+  let calls = 0;
+  const text = "d".repeat(64001);
+  const checking = guardResult({ ...ask, text }, { mode: "shadow", check() { calls++; return waiting.promise; }, log: recorded.resolve });
+  const answer = await Promise.race([checking, new Promise(resolve => setImmediate(resolve))]);
+  assert.ok(answer, "delivery completes while the judge is still pending");
+  assert.equal(calls, 1);
+  assert.equal(answer.action, "deliver");
+  assert.equal(answer.text, text);
+  if (verdict === "timeout") waiting.reject(new Error("RESULT-A"));
+  else waiting.resolve({ verdict, text: "LINE-A" });
+  const line = await recorded.promise;
+  assert.equal(logRecordOf(line, "info").attributes["agentrun.action"], "would_withhold");
+  assert.doesNotMatch(line, /RESULT-A|LINE-A/);
+});
+
+test("missing scores and unavailable host answers withhold retryably in gate", async () => {
+  for (const deps of [{ check: async () => { throw Error("RESULT-A"); }, decider: score(0) }, { decider: score(null) },
+    { decider: score(NaN) }]) {
+    const result = await guardResult(ask, { mode: "gate", ...deps });
+    assert.equal(result.action, "withhold");
+    assert.equal(result.retryable, true);
+    assert.equal(result.text, unavailable);
+  }
+  const refused = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse", retryable: true, text: "LINE-B" }) });
+  assert.equal(refused.text, "LINE-B");
+  assert.equal(refused.retryable, true);
+});
+
+test("disabled result moderation stays silent", async () => {
+  const logs = [];
+  await guardResult(ask, { mode: "off", check: allow, log: line => logs.push(line) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(logs, []);
+});
+
+test("a refusal without a line stays a refusal without suggesting a retry", async () => {
+  const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse" }) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, false);
+  assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
+  assert.doesNotMatch(result.text, /Retry/);
+});
+
+test("a long web result ends with the same delivery note", async () => {
+  const text = "e".repeat(64001);
+  const result = await guardResult({ ...ask, surface: "web", text }, { mode: "gate", check: allow });
+  assert.equal(result.text, text.slice(0, 64000) + "\nThe rest of this result was not read.");
+});
+
+for (const mode of ["gate", "shadow"]) {
+  for (const [name, deps, harm, injection, action] of [
+    ["host allows", { check: allow }, "allow", undefined, "deliver"],
+    ["neither judge is present", {}, undefined, undefined, "deliver"],
+    ["page judge allows", { decider: score(0) }, undefined, "0", "deliver"],
+    ["page judge fails", { decider: { guard: async () => { throw Error("CHECK-A"); } } }, undefined, "unjudged", "withhold"],
+    ["host refuses", { check: async () => ({ verdict: "refuse", text: "LINE-A" }) }, "refuse", undefined, "withhold"],
+  ]) test(`MCP result moderation in ${mode} when ${name}`, async () => {
+    const logs = [];
+    const text = deps.check || deps.decider ? ask.text : "A".repeat(64001);
+    const result = await guardResult({ ...ask, text }, { mode, ...deps, log: line => logs.push(line) });
+    if (mode === "shadow" || action === "deliver") {
+      assert.equal(result.action, "deliver");
+      assert.equal(result.text, text);
+    } else {
+      assert.equal(result.action, "withhold");
+      assert.equal(result.retryable, injection === "unjudged");
+      assert.equal(result.text, harm === "refuse" ? "LINE-A" : unavailable);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(logs.length, 1);
+    const { attributes } = logRecordOf(logs[0], "info");
+    assert.equal(attributes["agentrun.harm"], harm);
+    assert.equal(attributes["agentrun.injection"], injection);
+    if (!deps.check && !deps.decider) {
+      assert.equal(attributes["agentrun.judge"], "none");
+      assert.equal(attributes["agentrun.judged_chars"], "0");
+    }
+    assert.ok(attributes["agentrun.reason_class"]);
+    assert.ok(attributes["agentrun.route"]);
+    assert.equal(attributes["agentrun.action"], mode === "shadow" && action === "withhold" ? "would_withhold" : action);
+  });
+}
+
+test("the operator result mode defaults to shadow and reaches children", async () => {
+  const { resultGuardFrom } = await import("../dist/env-switch.js");
+  const { forRun, runEnv } = await import("../dist/runner/run-env.js");
+  assert.equal(resultGuardFrom({}), "shadow");
+  for (const mode of ["gate", "off", "shadow"]) {
+    assert.equal(forRun("AGENTRUN_RESULT_GUARD", mode), true);
+    const env = runEnv({ AGENTRUN_RESULT_GUARD: " " + mode + " " });
+    assert.equal(resultGuardFrom(env), mode);
+  }
+});
+
+test("invalid result moderation settings fall back to shadow and warn once per setting without echoing input", async t => {
+  const { resultGuardFrom, webResultGuardFrom } = await import("../dist/env-switch.js");
+  const lines = [];
+  t.mock.method(process.stderr, "write", line => { lines.push(String(line)); return true; });
+  for (const [name, read] of [["AGENTRUN_RESULT_GUARD", resultGuardFrom], ["AGENTRUN_WEB_RESULT_GUARD", webResultGuardFrom]]) {
+    for (const value of ["MODE-A", "MODE-B"]) assert.equal(read({ [name]: value }), "shadow");
+    const warnings = lines.filter(line => line.includes(name));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /level=warn/);
+    assert.match(warnings[0], /shadow/);
+    assert.doesNotMatch(warnings[0], /MODE-/);
+  }
+});
+
+test("a stop bounds both pending checks and an unavailable host cannot pass on a good page score", async () => {
+  const stop = new AbortController();
+  const pending = () => new Promise(() => {});
+  const checking = guardResult(ask, { mode: "gate", signal: stop.signal, check: pending, decider: { guard: pending } });
+  stop.abort();
+  const result = await Promise.race([checking, new Promise(resolve => setImmediate(resolve))]);
+  assert.ok(result, "a stopped check releases delivery without waiting for either judge");
+  assert.equal(result.harm.verdict, "unjudged");
+  assert.equal(result.injection, "unjudged");
+  assert.equal(result.retryable, true);
+  for (const deps of [{ check: async () => ({ verdict: "unjudged" }), decider: score(0) }, { check: allow, decider: score("0") }]) {
+    const answer = await guardResult(ask, { mode: "gate", ...deps });
+    assert.equal(answer.action, "withhold");
+    assert.equal(answer.retryable, true);
+  }
+});
+
+test("a retryable refusal without host text tells the model to retry", async () => {
+  const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse", retryable: true }) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, true);
+  assert.equal(result.text, unavailable);
+  const web = await guardResult({ ...ask, surface: "web" }, { mode: "gate", check: async () => ({ verdict: "unjudged" }) });
+  assert.match(web.text, /Retry the read/);
+});
+
+test("a full shadow pool skips both checks and logs only busy for that result", async () => {
+  const waiting = Promise.withResolvers(), lines = [];
+  let calls = 0;
+  const deps = { mode: "shadow", check: () => { calls++; return waiting.promise; },
+    decider: { guard: async () => { calls++; return { wall: null, injection: 0 }; } }, log: line => lines.push(line) };
+  try {
+    for (let i = 0; i < 9; i++) assert.equal((await guardResult(ask, deps)).text, ask.text);
+    assert.equal(calls, 16);
+    assert.equal(lines.length, 1);
+    assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
+  } finally {
+    waiting.resolve({ verdict: "allow" });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(lines.length, 9);
+});
+
+test("a busy relay releases a pending shadow page check and gate withholds retryably", async () => {
+  const check = async () => ({ verdict: "unjudged", skipped: "busy" });
+  const lines = [];
+  const decider = { guard: () => new Promise(() => {}) };
+  assert.equal((await guardResult(ask, { mode: "shadow", check, decider, log: line => lines.push(line) })).text, ask.text);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lines.length, 1);
+  assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
+  const result = await guardResult(ask, { mode: "gate", check, decider: score(0), log: line => lines.push(line) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, true);
+  const { attributes } = logRecordOf(lines[1], "info");
+  assert.equal(attributes["agentrun.action"], "withhold");
+  assert.equal(attributes["agentrun.harm"], "unjudged");
+  assert.equal(attributes["agentrun.skipped"], "busy");
+});

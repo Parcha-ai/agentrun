@@ -10,6 +10,7 @@ import { TOOL_VALUE } from "../dist/result.js";
 import { handsJevWeb, TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { webOf } from "../dist/web-run.js";
+import { logRecordOf } from "../dist/otel/logs.js";
 
 import { TOOLS } from "../dist/tools.js";
 import { paneFetch } from "../dist/runner/pane-web.js";
@@ -50,7 +51,23 @@ test("serve defaults to shadow on a plain fetch and warns without withholding", 
   assert.match(answer.output[0].text, /addressed to an AI reader/);
   assert.equal(events.length, 1);
   for (const field of ["mode=shadow", "action=would_withhold", "host=public.example", "path=/notes.txt", "score=0.92", "chars=12"]) assert.ok(events[0].includes(field), field);
+  assert.match(events[0], /url_host=public\.example url_path=\/notes\.txt/);
   assert.ok(!events[0].includes(CANARY));
+});
+
+test("direct page refusal logs a public location without page text, URL extras or non-web content", async () => {
+  for (const mode of ["shadow", "gate"]) {
+    const web = webOf(run({ AGENTRUN_PAGE_GUARD: mode }));
+    const { events } = await logged(async () => {
+      for (const url of ["https://PROFILE@public.example/notes?q=EXTRA#FRAGMENT", "data:text/plain,EXTRA"]) {
+        await web.guardRead({ url, text: "PAGE-A" });
+      }
+    });
+    assert.equal(events.length, 2);
+    assert.match(events[0], /url_host=public\.example url_path=\/notes(?:\s|$)/);
+    assert.doesNotMatch(events[1], /url_host|url_path/);
+    assert.doesNotMatch(events.join(" "), /EXTRA|FRAGMENT|PAGE-A|PROFILE/);
+  }
 });
 
 test("serve gate applies to the model and nested calls and respects the operator threshold", async () => {
@@ -202,6 +219,10 @@ for (const [route, mode] of [["direct", "gate"], ["unavailable", "shadow"]]) {
     const { api } = await serve(t, { runner: false, log: (line) => lines.push(line) });
     const caps = (await api("GET", "/capabilities")).body;
     assert.deepEqual(caps.page_guard, { mode, route });
+    assert.deepEqual(caps.result_guard, { mode: "off", injection: "off" });
+    const resultStarts = lines.filter(line => line.includes("event=result_guard_config "));
+    assert.equal(resultStarts.length, 1);
+    assert.match(resultStarts[0], /mode=off .*hook=absent/);
     const starts = lines.filter((line) => line.includes("event=page_guard_config "));
     assert.equal(starts.length, 1);
     assert.ok(starts[0].includes("route=" + route) && starts[0].includes("mode=" + mode));
@@ -219,8 +240,13 @@ test("four browser windows cost the operator four reads, a cache hit logs again,
   assert.equal(usage.length, 4);
   assert.equal(reads.length, 2);
   for (const [i, line] of reads.entries()) {
-    for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);
+    for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "guard_error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);
     assert.match(line, /latency_ms=\d+/);
+    // The production "logged failures" alert matches any record with an agentrun.error attribute.
+    const { attributes, severityText } = logRecordOf(line, "info");
+    assert.equal(attributes["agentrun.guard_error"], "none");
+    assert.equal("agentrun.error" in attributes, false);
+    assert.doesNotMatch(severityText, /error|fatal/i);
   }
 });
 

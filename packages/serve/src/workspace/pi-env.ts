@@ -24,6 +24,7 @@ import {
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { portPath, relativePath } from "./paths.js";
+import type { CommandEnv } from "../runner/operator-github.js";
 import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** The most names a read of a folder lists (fileAt). */
@@ -67,6 +68,9 @@ export type PiEnvOptions = {
   readonly defaultTimeoutS: number;
   /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */
   readonly network?: "deny";
+  /** Each command's environment from `env`, asked as the command starts (a run's GitHub token from its operator:
+   *  runner/operator-github.ts). None: `env` as it is. */
+  readonly commandEnv?: CommandEnv;
 };
 
 const CODES: Partial<Record<WorkspaceError["code"], FileErrorCode>> = { NOT_FOUND: "not_found", REFUSED: "permission_denied", ESCAPE: "permission_denied", TOO_LARGE: "invalid", EXISTS: "invalid" };
@@ -257,8 +261,11 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       }
       if (heldBytes >= SPILL_FLUSH_BYTES) flush();
     };
+    // The command's environment, asked once as it starts (a fallback to sh runs with the same).
+    const fixed = { ...options.env, ...(given?.env ?? {}) };
+    const env = options.commandEnv ? await options.commandEnv(fixed) : fixed;
     const run = (argv: readonly string[]) => workspace.exec(argv, {
-      cwd: where.value, env: { ...options.env, ...(given?.env ?? {}) }, timeoutMs: Math.max(1, Math.round(timeoutS * 1000)), maxOutput: 0,
+      cwd: where.value, env, timeoutMs: Math.max(1, Math.round(timeoutS * 1000)), maxOutput: 0,
       ...(context.abortSignal ? { signal: context.abortSignal } : {}), ...(options.network ? { network: options.network } : {}),
       onOutput: ({ stream, data }) => {
         emit(decoders[stream].decode(data), stream);

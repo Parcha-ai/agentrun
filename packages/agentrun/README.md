@@ -8,7 +8,7 @@ tokens with every run. Start it on your machine with one command:
 npx @parcha/agentrun
 ```
 
-To report existing Codex and Claude Code sessions to a workspace, run `agentrun connect`.
+To report existing coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, or Copilot) to a workspace, run `agentrun connect`.
 On your first interactive connection, a server that offers device sign-in gives you a code to approve in your browser.
 Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
 starts its bundled observer and sends newly reported input and output tokens when the server

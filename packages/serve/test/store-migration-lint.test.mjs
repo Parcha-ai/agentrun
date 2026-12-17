@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
-import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { concurrentIndex } from "../dist/store/postgres/concurrent-index.js";
+import { breakingStatements, statements } from "../dist/store/postgres/migration-lint.js";
 import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
@@ -12,6 +13,29 @@ const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
 test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
   assert.deepEqual(migrationFindings(migrationsIn()), []);
+});
+
+function checkVersion(m) {
+  // Only an isolated concurrent index is recorded by the runner after catalog verification.
+  if (concurrentIndex(m)) return;
+  const last = statements(m.sql).at(-1);
+  assert.equal(last?.words.join(" ").toLowerCase(), `update store_meta set schema_version = ${m.version} where singleton = 1`, name(m));
+}
+
+test("every PostgreSQL upgrade records its own version in store_meta", () => {
+  for (const m of migrationsIn().slice(1)) checkVersion(m);
+});
+
+test("only the complete concurrent index form can omit the final version update", () => {
+  const version = migrationsIn().length + 1;
+  const check = (sql) => checkVersion({ version, name: "candidate", sql });
+  const index = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch);";
+  check(index);
+  for (const sql of [
+    "SELECT 1", `UPDATE store_meta SET schema_version = ${version - 1} WHERE singleton = 1`,
+    "-- index: concurrent\nSELECT 1", index.replace("CONCURRENTLY ", ""), index.replace("concurrent", "concurrent extra"),
+    index.replace("INDEX", "UNIQUE INDEX"), index + " SELECT 1",
+  ]) assert.throws(() => check(sql), assert.AssertionError, sql);
 });
 
 // From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the
@@ -160,7 +184,7 @@ function notRunnableTwice(sql) {
   const statements = outside.split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   const bad = [];
   for (const statement of statements) {
-    if (/\bCREATE (UNIQUE )?INDEX\b(?! IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
+    if (/\bCREATE (UNIQUE )?INDEX\b(?! (?:CONCURRENTLY )?IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
     if (/\bADD COLUMN\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`a column added with no IF NOT EXISTS: ${statement}`);
     if (/\bDROP (TABLE|INDEX|COLUMN|TRIGGER|FUNCTION|CONSTRAINT)\b(?! IF EXISTS)/i.test(statement)) bad.push(`dropped with no IF EXISTS: ${statement}`);
     if (/\bCREATE SEQUENCE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
@@ -194,11 +218,11 @@ test("the run-again check finds a read of a dropped column outside its guard, ea
   assert.equal(notRunnableTwice(unchecked).length, 1, unchecked);
   const guarded = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE column_name = 'epoch') THEN EXECUTE $q$DELETE FROM learning_ledger WHERE epoch <> 0$q$; END IF; END $$;\nALTER TABLE learning_ledger DROP COLUMN IF EXISTS epoch;";
   assert.deepEqual(notRunnableTwice(guarded), [], guarded);
-  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
+  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE INDEX CONCURRENTLY i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
     "ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> '');", "CREATE TYPE k AS ENUM ('a');", "CREATE SEQUENCE s;", "CREATE VIEW v AS SELECT 1;", "INSERT INTO t (c) VALUES ('a');"]) {
     assert.ok(notRunnableTwice(sql).length > 0, sql);
   }
-  for (const sql of ["INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
+  for (const sql of ["CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (c);", "INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
     "CREATE SEQUENCE IF NOT EXISTS s;", "CREATE OR REPLACE VIEW v AS SELECT 1;", "DROP TRIGGER IF EXISTS x ON t;\nCREATE TRIGGER x BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();"]) {
     assert.deepEqual(notRunnableTwice(sql), [], sql);
   }

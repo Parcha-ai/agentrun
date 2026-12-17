@@ -82,7 +82,7 @@ test("the stored token is printed on the boot that made it, and on no later one"
   assert.equal(second.seen.out.includes(token) || second.seen.out.includes(token.slice(0, 12)), false, "the second boot prints no token value");
 });
 
-const LINE = /^at=\S+ event=(boxes|harness_offers|harness_links_clean|page_guard_config|cost_heal|run_listing_relist|scrubber_check|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
+const LINE = /^at=\S+ event=(boxes|harness_offers|harness_links_clean|page_guard_config|result_guard_config|cost_heal|run_listing_relist|scrubber_check|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
 const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** Waits for a line of `event`: the runner says a run's end after the run is final, so a test that saw it complete reads the log after. */
@@ -221,7 +221,7 @@ test("AGENTRUN_LOG=quiet keeps the boxes, harness offers, page guard, start reli
   // The start's scrubber check (scrubber-check.ts) runs after the start, so its line lands wherever it finishes: once, ok.
   assert.deepEqual(lines.filter((line) => fields(line).event === "scrubber_check").map((line) => fields(line).ok), ["true"], "one scrubber check, ok");
   assert.deepEqual(lines.map(fields).filter((row) => row.event === "harness_links_clean").map((row) => row.harness).sort(), ["claude-agent", "codex"]);
-  assert.deepEqual(events.filter((event) => event !== "run_listing_relist" && event !== "scrubber_check" && event !== "harness_links_clean"), ["boxes", "harness_offers", "page_guard_config", "step", "step", "run_started", "run_ended", "auth_failed"]);
+  assert.deepEqual(events.filter((event) => event !== "run_listing_relist" && event !== "scrubber_check" && event !== "harness_links_clean"), ["boxes", "harness_offers", "page_guard_config", "result_guard_config", "step", "step", "run_started", "run_ended", "auth_failed"]);
 });
 
 test("the bin writes the log lines to stdout", { timeout: 60_000 }, async (t) => {
