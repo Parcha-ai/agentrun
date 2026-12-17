@@ -23,6 +23,7 @@ import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
+import { archilRegionsEnabled } from "../archil-settings.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
@@ -436,10 +437,16 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     spec: computerSpecOf(env),
     check: { readBackOf },
     keyOf: keyReader(store, sealKey, env),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        // The original faux table has no settings. A regional box needs the disk's account.
+        ...(archilRegionsEnabled(env) ? { settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings } } : {}),
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),

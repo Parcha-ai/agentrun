@@ -64,9 +64,10 @@ For existing local sessions, use `agentrun-connector discover`, then ordinary `a
 projects or harness subscriptions you want. This polling mode runs the existing observer daemon. OTLP mode uses
 the externally supervised Collector instead; `daemon stop` does not stop that Collector.
 
-Receivers advertise token support per harness. `agentrun connect` automatically reads reported Codex and
-Claude Code usage for the approved sessions, projects or harnesses, including native sessions that finish between
-polls. This works with ordinary local session recording. It requires no Collector, hooks or harness restart.
+Receivers advertise token support per harness. `agentrun connect` automatically reads reported usage for the
+approved coding-agent sessions, projects or harnesses (Claude Code, Codex, pi, OpenCode, Goose, Cursor, Antigravity,
+and Copilot), including native sessions that finish between polls. This works with ordinary local session recording.
+It requires no Collector, hooks or harness restart.
 
 Accounting starts at pairing. Existing Codex cumulative counters establish a baseline. Claude Code can repeat
 an API request on several content blocks, and only increases to that request's counters contribute. Input totals
@@ -86,7 +87,7 @@ ID suffix. An idle session's renamed title is refreshed without waiting for its 
 continue receiving the original activity metadata, without these additional fields.
 
 To share conversations with the workspace, run `agentrun connect --share-session-details` and select the
-Codex or Claude Code sessions, projects, or harnesses to share. On a compatible destination, the polling
+coding-agent sessions, projects, or harnesses to share. On a compatible destination, the polling
 connector sends retained user and assistant text plus tool calls, arguments and results for those selections.
 A project or harness selection also covers future matching sessions. Long entries are marked as truncated.
 The connector redacts recognized credential values and patterns; other sensitive content in messages and

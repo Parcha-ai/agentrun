@@ -30,7 +30,7 @@ const SOURCES = {
   anthropic: { model: "anthropic/claude-sonnet-5-5", env: (url) => ({ ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: url }), wire: "anthropic-messages", path: "/v1/messages", calls: true },
   openai: { model: "openai/gpt-6.1-sol", env: () => ({ OPENAI_API_KEY: KEY }), wire: "openai-responses", path: "/v1/responses", calls: true },
   openrouter: { model: "openrouter/openai/gpt-6.1-sol", env: () => ({ OPENROUTER_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
-  particle: { model: "particle/particle-1", env: () => ({ PARTICLE_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
+  particle: { model: "particle/particle-1", env: () => ({ PARTICLE_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true, toolsAsText: true },
   // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: none is a wire pi's session speaks to a
   // vendor of its own, so each goes through the route's translation, pi-ai speaking the vendor's API.
   google: { model: "google/gemini-4-neon", env: () => ({ GEMINI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", calls: false, translated: true },
@@ -53,6 +53,11 @@ const countingGateway = (url, paths) => (target, init) => {
 };
 /** The tool names a request body offers, on its path's API. */
 const toolsOf = (request) => (request.body?.tools ?? []).flatMap((tool) => tool.functionDeclarations ?? [tool]).map((tool) => tool.name ?? tool.function?.name).sort();
+/** Whether `request` offers the tool `name` as text: in its tools section (runner/text-tools.ts toolsSection). */
+const offeredAsText = (request, name) => {
+  const said = JSON.stringify(request.body ?? {});
+  return said.includes("<functions>") && said.includes(`{\\"name\\":\\"${name}\\"`);
+};
 /** The session's tool, sorted: the session's tool and the host's codemode (no catalog tools: no search or call). */
 const OFFERED = ["codemode", "note"];
 /** What the run booked: each runner.turn record of its sessions, read under a reader's claim. */
@@ -129,7 +134,8 @@ test("every source main's pi takes opens on the runner on its wire, offers the s
       // No origin is asked for a count before an answer request, straight to OpenAI included: each request goes alone.
       assert.ok(!paths.includes(COUNT_PATH), JSON.stringify(paths));
       assert.ok(asked.length === gateway.requests.length && asked.every(({ request }) => request.inputTokensMax !== COUNTED), JSON.stringify(asked.map(({ request }) => request.inputTokensMax)));
-      assert.deepEqual(toolsOf(gateway.requests[0]), OFFERED, "the session's tool is offered");
+      if (source.toolsAsText) assert.deepEqual([gateway.requests[0].body.tools, OFFERED.every((name) => offeredAsText(gateway.requests[0], name))], [undefined, true], "the session's tools offered as text, no tools parameter");
+      else assert.deepEqual(toolsOf(gateway.requests[0]), OFFERED, "the session's tool is offered");
       assert.ok((await bookedUsd(store)) > 0, "booked on the run's ledger");
     });
   }
@@ -158,4 +164,64 @@ test("a host tool's image reaches the model on either wire, as that wire carries
       assert.ok(gateway.requests.some((request) => carries(request.body)), `a request carries the tool's image: ${JSON.stringify(gateway.requests.map((request) => request.body?.input ?? request.body?.messages)).slice(0, 2000)}`);
     });
   }
+});
+
+// particle-1 through serve's gateway: a native tool call lost every field its schema gives no shape (fal's run_model
+// `input`, an object with no properties) on the way from the model to the tool, so the tool was called with `input: {}`
+// over and over. The gateway here answers as that path did: a request carrying `tools` gets the model's call with each
+// shapeless field emptied, one carrying none gets the call the model writes as DSML text, whole.
+/** fal's run_model schema, as fal's MCP server offers it: `input` has no properties. */
+const RUN_MODEL = { type: "object", properties: { model: { type: "string", description: "The fal model id." }, input: { type: "object", description: "The model's input fields.", propertyNames: { type: "string" }, additionalProperties: {} } }, required: ["model", "input"] };
+const INTENDED = { model: "fal-ai/flux/schnell", input: { prompt: "a red apple on a white table, studio photo", image_size: "square", num_images: 1, num_inference_steps: 4 } };
+/** `args` as particle-1's native tool calls arrived: each field the offered schema gives no shape, emptied. */
+const nativeArrival = (args, schema) => Object.fromEntries(Object.entries(args).map(([key, value]) => {
+  const field = schema?.properties?.[key] ?? {};
+  const shapeless = (field.type === "object" && !field.properties) || (field.type === "array" && !field.items);
+  return [key, shapeless ? (Array.isArray(value) ? [] : {}) : value];
+}));
+/** The gateway's answer: until the tool's result is back, the call, natively or as text as the request asks; then text. */
+const particleGateway = () => startFauxGateway({
+  call: (request) => {
+    if (JSON.stringify(request.body).includes("image made")) return undefined;
+    const tool = request.body.tools?.find((offered) => offered.name === "run_model");
+    return tool ? { name: "run_model", input: nativeArrival(INTENDED, tool.parameters) } : undefined;
+  },
+  text: (request) => (JSON.stringify(request.body).includes("image made") ? "Done." : ["<function_calls>", '<invoke name="run_model">', `<parameter name="model" string="true">${INTENDED.model}</parameter>`, `<parameter name="input" string="false">${JSON.stringify(INTENDED.input)}</parameter>`, "</invoke>", "</function_calls>"].join("\n")),
+  usage: { input: 10, output: 2 },
+});
+
+test("particle-1 through serve's gateway takes its tools as text, so a tool's shapeless field (fal's run_model input) reaches the tool whole, on the gateway's own Responses route and key", async (t) => {
+  const runOn = async (route) => {
+    const gateway = await particleGateway();
+    t.after(() => gateway.close());
+    const received = [];
+    const runModel = { name: "run_model", description: "Run a fal model.", inputSchema: RUN_MODEL, replay: "never", call: async (args) => (received.push(args), { text: "image made" }) };
+    const at = { ...route, provider: { ...route.provider, origin: gateway.url } };
+    const spec = (_claim, run) => ({
+      adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: at.model, provider: at.provider, ...(at.like ? { like: at.like } : {}), price: at.price }),
+      session: { key: "root", label: "root", system: ["Make the image."], tools: [runModel], context: "fresh" },
+      input: "Make the image.",
+      hooks: quiet,
+      gate: () => "allow",
+    });
+    const { row, store } = await capRun(t, { specOf: () => spec, runCap: { capUsd: () => undefined, modelOf: () => undefined } });
+    assert.equal(row.state, "ended", JSON.stringify(row));
+    return { received, requests: gateway.requests, store };
+  };
+  const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_API_KEY: KEY, AGENT_MODEL: "particle-1", AGENT_MODEL_PRICE: "1,1" };
+  const route = await routeOf(undefined, env, "default", PI_WIRES);
+  assert.deepEqual([route.provider.api, route.model, route.fetch, route.like?.toolsAsText], ["openai-responses", "particle-1", undefined, true], "the gateway's own Responses route, its tools as text");
+
+  // The route as it was, tools sent natively: the gateway reproduces the fault, the tool gets `input: {}`.
+  const { toolsAsText: _text, ...native } = route.like;
+  const before = await runOn({ ...route, like: native });
+  assert.deepEqual(before.received, [{ model: INTENDED.model, input: {} }], "natively, input arrives empty");
+
+  // Tools as text: the same model's call reaches the tool whole, and no request carries a tools parameter.
+  const after = await runOn(route);
+  assert.deepEqual(after.received, [INTENDED], "as text, input arrives whole");
+  assert.deepEqual(after.requests.map((request) => [request.path, request.headers.authorization, request.body.tools]), [["/v1/responses", `Bearer ${KEY}`, undefined], ["/v1/responses", `Bearer ${KEY}`, undefined]], "both on the gateway's Responses route, under its key, no tools parameter");
+  assert.ok(offeredAsText(after.requests[0], "run_model"), "run_model offered in the tools section");
+  assert.match(JSON.stringify(after.requests[1].body), /<function_results>[\s\S]*image made/, "the tool's result went back as text");
+  assert.ok((await bookedUsd(after.store)) > 0, "booked on the run's ledger");
 });

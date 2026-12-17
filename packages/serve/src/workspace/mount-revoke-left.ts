@@ -21,18 +21,20 @@ export const mountRevokeKeyOf = (runId: string): string => `${MOUNT_REVOKE_PREFI
 // Keep the first disk in the original slot. An older janitor must not see the extra rows and mistake their keys
 // for run ids. Encode the pair together so separators in either name never collide.
 const DISK_PREFIX = "archil_revoke_disk:";
-const diskKeyOf = (run: string, disk: string): string => DISK_PREFIX + JSON.stringify([run, disk]);
+const diskKeyOf = (run: string, { disk, region }: LeftRevoke): string =>
+  DISK_PREFIX + JSON.stringify(region === undefined ? [run, disk] : [run, disk, region]);
 
 /** A remove left: the claim epoch it reaches up to, the disk its credentials are on, and when it was left (ms, the
  *  store's clock), which the janitor reads as a kept row's `until`. */
-export type LeftRevoke = { readonly epoch: number; readonly disk: string; readonly until: number };
+export type LeftRevoke = { readonly epoch: number; readonly disk: string; readonly region?: string; readonly until: number };
 
 /** A row's value as a LeftRevoke, or undefined for anything else. */
 export function leftRevokeOf(value: unknown): LeftRevoke | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { epoch, disk, until } = value as Record<string, unknown>;
+  const { epoch, disk, region, until } = value as Record<string, unknown>;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof disk !== "string" || disk === "" || typeof until !== "number" || !Number.isFinite(until)) return undefined;
-  return { epoch, disk, until };
+  if (region !== undefined && (typeof region !== "string" || !region.trim())) return undefined;
+  return { epoch, disk, ...(typeof region === "string" ? { region } : {}), until };
 }
 
 /** Extra rows carry their run. Check the pair before asking for a remove on that run's behalf. */
@@ -41,7 +43,7 @@ function revokeOf(key: string, value: unknown): { run: string; left: LeftRevoke 
   if (!left) return undefined;
   if (key.startsWith(MOUNT_REVOKE_PREFIX)) return { run: key.slice(MOUNT_REVOKE_PREFIX.length), left };
   const { run } = value as Record<string, unknown>;
-  return typeof run === "string" && key === diskKeyOf(run, left.disk) ? { run, left } : undefined;
+  return typeof run === "string" && key === diskKeyOf(run, left) ? { run, left } : undefined;
 }
 
 const LEAVE_TRIES = 3;
@@ -49,7 +51,7 @@ const LEAVE_TRIES = 3;
 /** An epoch only covers earlier credentials on the same disk. If the run slot later becomes free, a disk can be
  *  left there as well as in its own row. Each remove is idempotent through its epoch and clears only its own row. */
 export async function leaveMountRevoke(settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, runId: string, left: LeftRevoke): Promise<void> {
-  const row: LeftRevoke = { epoch: left.epoch, disk: left.disk, until: left.until };
+  const row: LeftRevoke = { epoch: left.epoch, disk: left.disk, ...(left.region ? { region: left.region } : {}), until: left.until };
 
   // Return false only if another disk holds the run slot, including when it just won the insert.
   async function leaveAt(key: string, value: LeftRevoke & { run?: string }): Promise<boolean> {
@@ -57,7 +59,7 @@ export async function leaveMountRevoke(settings: Pick<Settings, "get" | "putIfAb
       const was = await settings.get(key);
       const saved = was === undefined ? await settings.putIfAbsent(key, value) : was;
       const other = revokeOf(key, saved)?.left;
-      if (other && other.disk !== row.disk) return false;
+      if (other && (other.disk !== row.disk || other.region !== row.region)) return false;
       if (other && other.epoch >= row.epoch) return true;
       if (was !== undefined && await settings.replaceIf(key, was, value)) return true;
     }
@@ -65,7 +67,7 @@ export async function leaveMountRevoke(settings: Pick<Settings, "get" | "putIfAb
   }
 
   if (await leaveAt(mountRevokeKeyOf(runId), row)) return;
-  await leaveAt(diskKeyOf(runId, row.disk), { run: runId, ...row });
+  await leaveAt(diskKeyOf(runId, row), { run: runId, ...row });
 }
 
 /** Where the janitor's next pass over the left removes starts: at the first row, by key, after `after` (the last row a

@@ -959,6 +959,142 @@ class CliProcessTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["error"], code)
             self.assertNotIn("SECRET", result.stdout + result.stderr)
 
+    def test_cloudflare_style_403_before_signin_reports_request_blocked_and_sends_user_agent(self):
+        recorded = []
+
+        class EdgeBlockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                recorded.append((self.path, dict(self.headers)))
+                body = b"error code: 1010 SECRET-PROXY-DETAIL"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=UTF-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), EdgeBlockHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        edge_origin = f"http://127.0.0.1:{server.server_port}"
+
+        for flag in ("--allow-remote-commands", "--share-session-details"):
+            with self.subTest(flag=flag):
+                before = len(recorded)
+                result = self.cli("connect", "--origin", edge_origin, flag)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["error"], "request_blocked")
+                self.assertEqual(payload["http_status"], 403)
+                self.assertIn("blocked before it reached AgentRun", payload["message"])
+                self.assertNotIn("SECRET", result.stdout + result.stderr)
+                self.assertEqual(len(recorded), before + 1)
+                path, headers = recorded[-1]
+                self.assertEqual(path, "/api/v2/control/connectors/capabilities?usage_ids=true")
+                self.assertTrue(headers.get("User-Agent", "").startswith("agentrun-cli/"))
+                self.assertIsNone(headers.get("Authorization"))
+
+    def test_disconnect_keeps_revocation_pending_status_on_blocked_403(self):
+        peer = self.peer()
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        connected = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
+                             "--credential-file", self.credential(peer.origin), "--select", selected["id"], "--yes", "--no-start")
+        self.assertEqual(connected.returncode, 0, connected.stdout + connected.stderr)
+        original_respond = peer.respond
+        peer.respond = lambda method, path, body, headers=None: (
+            (403, b"error code: 1010 SECRET-BLOCK") if method == "DELETE" else original_respond(method, path, body, headers)
+        )
+        result = self.cli("disconnect", "--origin", peer.origin, "--credential-file", self.credential(peer.origin))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "revocation_pending")
+        self.assertEqual(payload["error"], "request_blocked")
+        self.assertEqual(payload["http_status"], 403)
+        self.assertNotIn("SECRET", result.stdout + result.stderr)
+
+    def test_device_signin_connect_and_daemon_send_cli_user_agent_on_every_request(self):
+        from agentrun_connector import __version__
+
+        expected_ua = "agentrun-cli/" + __version__
+        peer = self.device_peer()
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        connected = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
+                             "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+        self.assertEqual(connected.returncode, 0, connected.stdout + connected.stderr)
+        daemon = self.cli("daemon", "start", "--foreground", "--once")
+        self.assertEqual(daemon.returncode, 0, daemon.stdout + daemon.stderr)
+        seen_paths = [(method, path.partition("?")[0]) for method, path, *_ in peer.requests]
+        for required in [
+            ("GET", "/api/v2/control/auth/device"),
+            ("POST", "/oauth/device"),
+            ("POST", "/oauth/token"),
+            ("GET", "/api/v2/control/identity"),
+            ("GET", "/api/v2/control/connectors/capabilities"),
+            ("POST", "/api/v2/control/connectors"),
+            ("POST", "/api/v2/control/connectors/connector-test/heartbeat"),
+            ("POST", "/api/v2/control/connectors/connector-test/events"),
+        ]:
+            self.assertIn(required, seen_paths)
+        self.assertEqual(len(peer.requests), len(peer.request_headers))
+        for (method, path, *_), headers in zip(peer.requests, peer.request_headers):
+            self.assertEqual(headers.get("User-Agent"), expected_ua, f"{method} {path} sent {headers.get('User-Agent')!r}")
+
+    def test_connect_after_device_signin_distinguishes_blocked_403_and_api_403_codes(self):
+        from agentrun_connector import __version__
+
+        expected_ua = "agentrun-cli/" + __version__
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        cases = [
+            ("cloudflare_1010_after_signin", b"error code: 1010 SECRET-EDGE", "request_blocked", None, 403),
+            (
+                "scope_denied_v2",
+                {"error": {"code": "scope_denied", "message": "SECRET", "details": {"required_scope": "runs:write"}}},
+                "scope_denied",
+                "runs:write",
+                None,
+            ),
+            (
+                "workspace_denied_v2",
+                {"error": {"code": "workspace_denied", "message": "SECRET"}},
+                "workspace_denied",
+                None,
+                None,
+            ),
+            (
+                "role_denied_v2",
+                {"error": {"code": "role_denied", "message": "SECRET"}},
+                "role_denied",
+                None,
+                None,
+            ),
+        ]
+        for label, response_body, expected_error, expected_scope, expected_http_status in cases:
+            with self.subTest(case=label):
+                peer = self.device_peer()
+                original_respond = peer.respond
+                peer.respond = lambda method, path, body, headers=None, rb=response_body, orig=original_respond: (
+                    (403, rb) if path.endswith("/identity") else orig(method, path, body, headers)
+                )
+                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
+                                  "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                lines = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(lines[0]["status"], "device_authorization_pending")
+                payload = lines[-1]
+                self.assertEqual(payload["error"], expected_error)
+                if expected_scope is not None:
+                    self.assertEqual(payload.get("required_scope"), expected_scope)
+                    self.assertIn(expected_scope, payload["message"])
+                if expected_http_status is not None:
+                    self.assertEqual(payload.get("http_status"), expected_http_status)
+                self.assertNotIn("SECRET", result.stdout + result.stderr)
+                identity_headers = [h for (m, p, *_), h in zip(peer.requests, peer.request_headers) if p.endswith("/identity")]
+                self.assertEqual(len(identity_headers), 1)
+                self.assertEqual(identity_headers[0].get("User-Agent"), expected_ua)
+
     def test_explicit_enrollment_sends_only_selected_metadata_and_does_not_retain_broad_key(self):
         # No existing enrollment test: HTTP wire and persisted files expose privacy failures.
         peer = self.peer()
