@@ -551,8 +551,19 @@ test("a turn at its third lost runner whose learning deadlines cannot be read st
   assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
 });
 
+// runner-b's claims lapse on a clock the test moves: past the lease once each claim's read has failed, never while the
+// guard's end is in flight. On the real clock a loaded box could hold the end's renews past the short lease, and runner-b
+// would take the run once more, one more lost runner (4, not the 3 the test drives).
 test("a turn short of the bound whose learning deadlines cannot be read is not given back: its claim lapses, each one more lost runner, until the guard ends it", async (t) => {
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b"], {}, {}, deadlinesUnread);
+  const clock = fakeClock();
+  const { server, loops, events, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b"], {}, { clock }, deadlinesUnread);
+  const unread = () => events.filter((event) => event.type === "error" && event.step === "learning deadline").length;
+  // runner-a's crash, then runner-b's own two claims: each read fails, and each claim runs out unrenewed.
+  for (let n = 1; n < MAX_LOST_RUNNERS; n++) {
+    await until(() => unread() === n, `runner-b's claim ${n} failed its read`);
+    clock.advance(short.leaseMs + 1);
+  }
+  await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
   const row = await failedRun(server);
   assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
   assert.equal(row.summary, lostTooOftenWords(3), "runner-b's own lapsed claims counted on");
@@ -664,7 +675,8 @@ test("a claim whose renew was refused while its batch was read starts no loop an
 
 test("a turn that lost its runner twice is resumed by the third: the guard counts lost runners, not claims", async (t) => {
   const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"]);
-  await until(() => loops.claims.length === 3, "runner-c resumed the turn");
+  // runner-c's claim and first booking can take several seconds on a loaded box: wait as long as a failed run is waited.
+  await until(() => loops.claims.length === 3, "runner-c resumed the turn", 20_000);
   assert.equal((await server.runs.get(RUN)).state, "running");
 });
 

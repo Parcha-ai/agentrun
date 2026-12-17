@@ -672,6 +672,7 @@ def _discover_opencode(root, since):
                         "path": str(db_path),
                         "title": r["title"] or None,
                         "activity": act,
+                        "updated_at": ts,
                     }
             if "session" in tables:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(session)")}
@@ -694,6 +695,7 @@ def _discover_opencode(root, since):
                         "path": str(db_path),
                         "title": r["title"] or None,
                         "activity": "working" if ts and time.time() - ts < 30 else "idle",
+                        "updated_at": ts,
                     }
         except sqlite3.Error:
             pass
@@ -761,6 +763,7 @@ def _discover_goose(root, since):
                             "path": str(db_path),
                             "title": r["title"] or None,
                             "activity": "working" if dt and time.time() - dt.timestamp() < 30 else "idle",
+                            "updated_at": dt.timestamp() if dt else None,
                         }
             except sqlite3.Error:
                 pass

@@ -25,6 +25,7 @@ interface AgentReadDeps {
   };
   readonly triggers: Pick<Triggers, "list">;
   readonly registry: Pick<TemplateRegistry, "get">;
+  readonly harnesses?: readonly string[];
   metaPackaged(): ExportInput["servers"];
   packageNow(): number;
   list(options: { archived: boolean }): Promise<AgentEntry[]>;
@@ -42,7 +43,7 @@ interface AgentReadDeps {
 export function agentReadRoutes({
   store, list, settings, getEnv, getCaps, needAgent,
   linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
-  triggers, registry, metaPackaged, packageNow,
+  triggers, registry, harnesses, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
     const { limit, offset } = pageOf(url);
@@ -113,6 +114,7 @@ export function agentReadRoutes({
       triggers: views,
       signIns: await store.signIns.list(id),
       now: packageNow(),
+      ...(harnesses ? { harnesses } : {}),
     });
     return send(res, 200, answer);
   }
