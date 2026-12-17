@@ -47,6 +47,7 @@ export const lastUploads = ['serve'];
 export const noticeAppendices = {
   'pi-browser': "Stagehand's Chrome flags, facade and extension-worker rewrite, and code adapted from Browser Use Pi (MIT, each text in full)",
   computer: 'code from E2B envd, Kubernetes sandboxd and scrcpy (Apache-2.0)',
+  wrapped: 'the bundled Geist fonts (SIL Open Font License 1.1)',
   'run-adapters': 'code from vercel-labs/durable-harness (Apache-2.0) and the o200k vocabulary (MIT)',
   'run-adapters-claude-agent': 'code from vercel-labs/durable-harness (Apache-2.0)',
   'run-adapters-codex': 'code from vercel-labs/durable-harness (Apache-2.0)',
