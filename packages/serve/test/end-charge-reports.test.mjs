@@ -257,6 +257,8 @@ async function retryEnd(t, live, mode) {
     await paid.rememberCharge("C", { key: "estimate", ceilingUsd: 1 });
     await paid.admit({ ...job("D", "mismatch", 1), pending: true });
     await paid.rememberCharge("D", { key: "different ceiling", ceilingUsd: 2 });
+    // The newest session key can belong to another session.
+    await sessions.open("later");
     await paid.admit(bareHold);
     await paid.admit({ id: "E", name: "lookup", basis: "estimate", chargedBy: "bare", holdUsd: 1 });
   }
@@ -331,3 +333,30 @@ for (const live of [true, false]) for (const mode of ["settle", "reopen"]) {
 test("retry stop preserves a previously committed figure", { timeout: 20_000 }, t => retryEnd(t, true, "committed"));
 test("retry stop books only priced receipts and leaves bare holds unknown",
   { timeout: 20_000 }, t => retryEnd(t, true, "mixed"));
+
+test("a retried stop with only an unrelated session reads no launch", { timeout: 20_000 }, async t => {
+  const { store } = await queued(t, false);
+  const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    await journalSessions(harness, ctx, store).open("other");
+  } finally {
+    await harness.close(ctx);
+  }
+  const stop = await store.command(runId, { kind: "stop" });
+  await store.retry(claim, stop.id);
+  await store.release(claim, { state: "running" });
+  const launch = t.mock.method(store.runs, "launch");
+  const ended = Promise.withResolvers();
+  const runner = startRunner({ store, name: "second", pollMs: 20,
+    createLoop() { throw new Error("unexpected loop"); },
+    onEvent(event) {
+      if (event.type === "error") ended.reject(new Error(event.message));
+      if (event.type === "ended") ended.resolve();
+    },
+  });
+  t.after(() => runner.close());
+  await ended.promise;
+  assert.equal((await store.runs.get(runId)).state, "stopped");
+  assert.equal(launch.mock.callCount(), 0);
+});

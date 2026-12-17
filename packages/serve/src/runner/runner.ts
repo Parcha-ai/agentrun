@@ -19,7 +19,8 @@ import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js"
 import { HELD_COMMANDS } from "../computer-held.js";
 import { HAND_BACK } from "./hand-back.js";
 import { KINDS, withdrawnAnswers } from "./journal-kinds.js";
-import { journalEntries } from "./journal-reader.js";
+import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
@@ -1467,7 +1468,11 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
-      const launch = await store.runs.launch?.(claim.runId).catch(error => {
+      // An unstarted claim (including an expired learning child) has no tool
+      // receipts. Only read a launch when the root names a paid session.
+      const tools = await newestRootEntryOf(store.journal(claim), [KINDS.sessionKey], BACKGROUND_CONTEXT,
+        entry => (entry.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
+      const launch = tools && await store.runs.launch?.(claim.runId).catch(error => {
         if (!(error instanceof StoreLaunchMissing)) throw error;
         return undefined;
       });
