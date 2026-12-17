@@ -465,14 +465,17 @@ if (process.argv[2] === "check-harness") {
 // it holds as one JSON line and 0, or each problem and 1. Nothing in the package runs.
 if (process.argv[2] === "validate-template") {
   const { checkWorkflowPackage, PackageError, readPackage } = await import("./templates.js");
-  const { positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
+  const { harnessModulesEnv, harnessRecipesEnv, tableIds } = await import("./harness-table.js");
+  const { values, positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
   if (positionals.length !== 1) {
     console.error(`agentrun-serve validate-template takes one folder.\n\n${USAGE}`);
     process.exit(2);
   }
   try {
     const dir = resolve(positionals[0]!);
-    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir), dir);
+    const data = resolve(values.data ?? defaultData());
+    const harnesses = tableIds({ ...process.env, ...harnessModulesEnv(harnessModulesOf(undefined, process.env), data), ...harnessRecipesEnv(harnessRecipesOf(undefined, process.env), data) });
+    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir, { harnesses }), dir);
     console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals, ...(workflowFile ? { workflow: workflowFile } : {}) }));
     process.exit(0);
   } catch (error) {
