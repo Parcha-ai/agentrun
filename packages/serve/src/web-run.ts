@@ -20,6 +20,7 @@ import { held } from "./runner/held.js";
 import { digest, DirectRefusal, dispatchTool, observation, type Direct } from "./direct-tools.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
+import { until } from "./until.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { type HeldView, heldViewOf, webHoldOptions } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
@@ -239,34 +240,51 @@ export function bindDirectWeb(env: NodeJS.ProcessEnv, tools: Direct) {
 
 // One approved tool invocation can use several providers. Keep the approval
 // local to that invocation, never on the shared Web or its environment.
-const webApproval = new AsyncLocalStorage<{ claim(): Promise<void>; sends: number; blocked: boolean }>();
+const webApproval = new AsyncLocalStorage<{ claim(signal?: AbortSignal): Promise<void>; sends: number; blocked: boolean }>();
 export async function withWebApproval<T>(check: { spend?: () => Promise<string | undefined>; release?: () => Promise<void> },
     run: () => Promise<T>): Promise<T> {
   const { spend, release } = check;
   if (!spend) return run();
   let spent: Promise<string | undefined> | undefined;
+  let interrupted = false;
   const approval = {
     sends: 0,
     blocked: false,
-    async claim() {
+    async claim(signal?: AbortSignal) {
       if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
-      const refusal = await (spent ??= spend());
-      if (refusal !== undefined) throw new PaidRefused(refusal);
+      try {
+        signal?.throwIfAborted();
+        spent ??= spend();
+        const refusal = await (signal ? until(spent, signal) : spent);
+        signal?.throwIfAborted();
+        if (refusal !== undefined) throw new PaidRefused(refusal);
+      } catch (error) {
+        approval.blocked = true;
+        interrupted = signal?.aborted === true;
+        throw error;
+      }
     },
   };
   try { return await webApproval.run(approval, run); }
   finally {
     approval.blocked = true;
-    if (spent && await spent === undefined && !approval.sends) await release?.();
+    if (spent && !approval.sends) {
+      // The store write may still commit after the caller stops. Give back
+      // only a successful spend, without extending the cancelled request.
+      const cleanup = spent.then(refusal => refusal === undefined ? release?.() : undefined);
+      if (interrupted) void cleanup.catch(() => serverLog(logLine("web_approval_release_failed", {})));
+      else await cleanup;
+    }
   }
 }
 
 // Direct fetch and keyless providers have no paid claim.
 // Check at dispatch so an unused fallback cannot consume the approval.
-async function claimWebSend() {
+async function claimWebSend(signal?: AbortSignal) {
   const approval = webApproval.getStore();
   if (!approval) return;
-  await approval.claim();
+  await approval.claim(signal);
+  signal?.throwIfAborted();
   if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
   approval.sends++;
 }
@@ -295,16 +313,17 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
     const { call, ordinal, paid } = webSlot();
     const call_id = "web-" + digest([call, ordinal]);
     const signal = request.signal ?? new AbortController().signal;
-    const snapshot = digest([request.path, request.body]);
-    const body = replayBody(fee.by, request.path, request.body);
-    const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
-      input_digest: body === request.body ? snapshot : digest([request.path, body]) };
-    const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
     const approval = webApproval.getStore();
     try {
+      if (approval?.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+      const snapshot = digest([request.path, request.body]);
+      const body = replayBody(fee.by, request.path, request.body);
+      const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
+        input_digest: body === request.body ? snapshot : digest([request.path, body]) };
+      const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
       const direct: typeof tools = approval ? { ...tools, beforeClaim: async (...args) => {
         await tools.beforeClaim?.(...args);
-        await approval.claim();
+        await approval.claim(signal);
       } } : tools;
       return await dispatchTool(direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
@@ -403,7 +422,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     guard: { ...GUARD, async fetch(url, options) {
       // A failed admission must not fall through to a direct fetch and cache
       // its answer while the approved call is waiting to resume.
-      await claimWebSend();
+      await claimWebSend(options.signal);
       return GUARD.fetch(url, options);
     } },
     pay: webPay(env, firecrawlProxy !== undefined),

@@ -649,6 +649,49 @@ test("a refused approval prevents even the keyless provider handshake", async t 
   assert.deepEqual(provider.got, []);
 });
 
+test("a stopped keyless search returns before a delayed spend and gives it back when it commits", async t => {
+  const { webOf, withWebApproval, FAUX_FIRECRAWL_ENV } = await import("../dist/web-run.js");
+  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+  const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
+  const provider = await firecrawlServer(t);
+  const web = webOf({ [FAUX_ENV]: "1", [FAUX_FIRECRAWL_ENV]: provider.url,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "firecrawl-keyless" }) });
+  const started = Promise.withResolvers(), spent = Promise.withResolvers();
+  const stop = new AbortController();
+  const steps = [];
+  const check = {
+    spend() { started.resolve(); return spent.promise; },
+    async release() { steps.push("released"); },
+  };
+  const search = withWebApproval(check, () => web.search({ objective: "example" }, { signal: stop.signal }));
+  const stopped = assert.rejects(search, { name: "AbortError" }).then(() => steps.push("stopped"));
+  await started.promise;
+  stop.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  steps.push("committed");
+  spent.resolve();
+  await stopped;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(steps, ["stopped", "committed", "released"]);
+  assert.deepEqual(provider.got, []);
+});
+
+test("a malformed Parallel snapshot blocks fallback without spending approval", async t => {
+  const { direct, paid, assessed } = await fixture(t);
+  const { bindDirectWeb, webPay, withWebApproval } = await import("../dist/web-run.js");
+  const web = {}, steps = [];
+  bindDirectWeb(web, direct);
+  const pay = webPay(web, false);
+  const attempt = body => pay({ by: "parallel", name: "search", basis: "catalog", usd: 0.01 },
+    async () => { steps.push("sent"); return { billed: false }; }, { path: "/v1/search", body });
+  await bookedIn({ call: "malformed", paid }, () => withWebApproval({ async spend() { steps.push("spent"); } }, async () => {
+    await assert.rejects(attempt("{"), /could not be confirmed/);
+    await assert.rejects(attempt("{}"), /stopped before dispatch/);
+  }));
+  assert.deepEqual(steps, []);
+  assert.deepEqual(assessed, []);
+});
+
 for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) for (const first of [
   "send", "pause", "lost claim", "firecrawl-keyless", ...(tool === "web_search" ? ["exa-keyless"] : []),
 ]) {
@@ -659,7 +702,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const { Channel } = await import("../dist/runner/run-channel.js");
     const { setHeld } = await import("../dist/runner/held.js");
     const { carriedLedger } = await import("../dist/paid-calls.js");
-    const { toolLedger } = await import("./support.mjs");
+    const { toolLedger, scratch, withEnv } = await import("./support.mjs");
     const { approvalCardDigest } = await import("../dist/approval-card.js");
     const { TOOLS } = await import("../dist/tools.js");
     const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
@@ -681,6 +724,8 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const card = approvalCardDigest(tool, args);
     const commands = async () => [{ id: 1, kind: "approve", body: { approval, card }, refused: null }];
     const keyless = first.endsWith("-keyless");
+    const exaCalls = first === "exa-keyless" ? (await scratch(t)) + "/exa.jsonl" : undefined;
+    if (exaCalls) withEnv(t, { AGENTRUN_TEST_FAUX_EXA_CALLS: exaCalls });
     const firecrawl = first === "firecrawl-keyless" ? await (await import("./fixtures/fake-firecrawl.mjs")).firecrawlServer(t) : undefined;
     const fakes = {
       ...(firecrawl ? { AGENTRUN_SERVE_FAUX_FIRECRAWL: firecrawl.url } : {}),
@@ -738,6 +783,11 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     if (keyless) {
       assert.deepEqual(assessed, []);
       if (firecrawl) assert.equal(firecrawl.toolCalls().length, 1);
+      if (exaCalls) {
+        const { readFile } = await import("node:fs/promises");
+        const calls = (await readFile(exaCalls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        assert.equal(calls.filter(c => c.method === "tools/call").length, 1);
+      }
       return;
     }
     assert.equal(assessed.length, retry ? 2 : 1);

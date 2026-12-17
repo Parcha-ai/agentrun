@@ -56,7 +56,7 @@ export type WebConfig = {
   guard?: Guard;
   pay?: Pay;
   /** Checked immediately before a keyless provider searches or reads. A rejection prevents dispatch. */
-  beforeKeyless?: () => Promise<void>;
+  beforeKeyless?: (signal?: AbortSignal) => Promise<void>;
   endpoints?: Partial<Record<ProviderId, string>>;
   send?: Partial<Record<ProviderId, typeof fetch>>;
   words?: Words;
@@ -378,8 +378,8 @@ export function createWeb(config: WebConfig): Web {
       const check = config.beforeKeyless;
       if (provider.keyless && check) {
         const { search, read } = run;
-        if (search) run.search = async call => { await check(); return search(call); };
-        if (read) run.read = async (url, options) => { await check(); return read(url, options); };
+        if (search) run.search = async call => { await check(call.deadline); return search(call); };
+        if (read) run.read = async (url, options) => { await check(options.signal); return read(url, options); };
       }
       runs.set(id, run);
     }
