@@ -339,6 +339,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // paid-tools session is written through, once a paid request opened it.
           let panePaid: PaidBooking | undefined;
           let paidHarness: Harness | undefined;
+          // The claim's MCP for the agent's own servers (below, once opened): its jobs a submit left running are settled at
+          // the run's end (settlePaid).
+          let agentMcp: { settleOpen(): Promise<void> } | undefined;
           // The pane's sandboxes' time on the same ledger (paneBoxLedger), once the cap's rule is set (panePaid). The session's
           // sandbox's loss, told in the cap's words when the cap has no room for its next stretch: it is let go, as a sandbox
           // its provider lost is, and the next need's sandbox is refused in the cap's words until a raise gives it room
@@ -354,7 +357,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // The pane's web calls and agent's MCP calls under way, and the paid requests admitted on the ledger and not yet
           // settled (by id, at what each was sent for). The run's end stops the calls and waits for them to settle, then
           // settles any request still open at its hold (the most it may have cost), before it books the run's cost: a stop
-          // never leaves a paid request out of that cost, nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
+          // never leaves a paid request out of that cost, nor one whose provider answers after the end, when the paid-tools
+          // session is closed and nothing is booked.
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
@@ -384,6 +388,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await Promise.race([Promise.allSettled([...webCalls]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
               clearTimeout(timer);
             }
+            // Each job an agent's MCP call left running (a submit's) that no answer said had ended, at its hold or at an
+            // unknown charge, as a headless run's end settles them (mcp-gateway.ts settleOpen): before the fallback below,
+            // which knows only a number.
+            await agentMcp?.settleOpen().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its MCP calls' open jobs could not be settled: ${(error as Error)?.message ?? error}`));
             // At its hold, as a request that threw after it was sent is settled (paidRequest).
             for (const [id, heldUsd] of [...openPaid]) {
               await panePaid?.settle(id, heldUsd).then(
@@ -602,6 +610,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 })
               : undefined;
             holds.hold({ passed: claimMcp });
+            agentMcp = claimMcp;
             // Each served tool by the name the pane's journal records it under (<server>.<tool>), to its catalog name.
             const servedCatalog = new Map<string, string>();
             const agentServers = new Map<string, PaneServerTool[]>();
