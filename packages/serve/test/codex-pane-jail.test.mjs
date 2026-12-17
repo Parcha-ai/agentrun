@@ -31,6 +31,28 @@ test("the jail's arguments: --parent the caller, each read, write and port once,
   assert.equal(paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [] })[2], String(process.pid), "the caller is this process by default");
 });
 
+test("a pane without an installed jail still runs under its assigned account, while a broken jail or helper fails", async (t) => {
+  const cwd = scratch(t, "pane-account");
+  const helper = join(cwd, "runas");
+  const jail = join(cwd, "jail");
+  writeFileSync(helper, '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
+  const account = { helper, slot: 7, uid: 1008, kill: async () => {} };
+  const cli = { account, program: "/bin/true", args: [], cwd, env: {}, read: [], write: [], connect: [] };
+  const isolation = await holdNetwork(await paneIsolation(jail, cli), jail, cli);
+  assert.equal(isolation.tier, "none");
+  assert.equal(isolation.network.held, false);
+  assert.match(isolation.network.why, /no jail at .*\(ENOENT\)/);
+  const child = spawnPane(cli, isolation, jail);
+  assert.deepEqual(await once(child, "close"), [0, null]);
+  assert.deepEqual(child.spawnargs, [helper, "run", "7", "--", "/bin/true"]);
+
+  writeFileSync(jail, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(paneIsolation(jail, cli), /failed its probe.*exit 1/);
+  await assert.rejects(paneNetwork(jail, cli), /failed its probe.*exit 1/);
+  rmSync(helper);
+  await assert.rejects(paneIsolation(jail, cli), /failed its probe.*ENOENT/);
+});
+
 test("a dedicated pane keeps the account named at startup for the program it spawns", async (t) => {
   const cwd = scratch(t, "pane-account");
   const jail = join(cwd, "jail");

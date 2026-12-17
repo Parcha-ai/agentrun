@@ -39,6 +39,7 @@ import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings,
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
+import { paneRaiseIssue } from "../run-limits.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -58,7 +59,8 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
@@ -72,6 +74,7 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import type { CodexSlot } from "./run-child-host.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -119,19 +122,30 @@ const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): No
 /** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
  *  adapter loop books a headless run's host tool calls: `ledgerOf(callId)` is the call's ledger, undefined before the
  *  pane's cap is set, where a paid request is refused unsent. */
-export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => {
-  const run = <T>(tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, callId: string): Promise<T> => {
-    if (!under) return bookedIn(ledgerOf(callId), () => tool(signal));
-    if (under.ending.aborted) return Promise.reject(new Error("The run is ending: no web request is sent."));
-    const call = bookedIn(ledgerOf(callId), () => tool(AbortSignal.any([signal, under.ending])));
-    under.calls.add(call);
-    void call.finally(() => under.calls.delete(call)).catch(() => undefined);
-    return call;
-  };
-  return {
-    web_search: (args, signal, callId) => run((each) => web.web_search(args, each, callId), signal, callId),
-    web_fetch: (args, signal, callId) => run((each) => web.web_fetch(args, each, callId), signal, callId),
-  };
+export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => ({
+  web_search: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "web request", (each) => web.web_search(args, each, callId), signal),
+  web_fetch: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "web request", (each) => web.web_fetch(args, each, callId), signal),
+});
+
+/** The agent's MCP servers served on the pane with each call booked on the run's one ledger under that call, as bookedWeb
+ *  books the web tools: the claim's gateway holds a priced tool's price there before it leaves and settles it once it
+ *  left, a price of 0 included, as it does for a headless run. `ledgerOf(callId)` undefined (before the pane's cap is
+ *  set): a priced tool is refused unsent, an unpriced one runs as before. */
+export const bookedServers = (servers: readonly PaneServer[], ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): PaneServer[] =>
+  servers.map((server) => ({
+    ...server,
+    tools: server.tools.map((tool) => ({ ...tool, call: (args, signal, callId) => bookedCall(ledgerOf(callId), under, "MCP call", (each) => tool.call(args, each, callId), signal) })),
+  }));
+
+/** One call of the pane's on `ledger` (paid-calls.ts bookedIn). With `under`: refused unsent once the run is ending, and
+ *  stopped by it and waited for while under way. */
+const bookedCall = <T>(ledger: Ledger | undefined, under: WebUnder | undefined, what: string, tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> => {
+  if (!under) return bookedIn(ledger, () => tool(signal));
+  if (under.ending.aborted) return Promise.reject(new Error(`The run is ending: no ${what} is sent.`));
+  const call = bookedIn(ledger, () => tool(AbortSignal.any([signal, under.ending])));
+  under.calls.add(call);
+  void call.finally(() => under.calls.delete(call)).catch(() => undefined);
+  return call;
 };
 
 /** The run's hold on the pane's web calls (bookedWeb): `ending` stops each under way (its provider's request aborted, so
@@ -277,19 +291,27 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(RUNNER_RECORDS.turn, data);
             bookedOne(RUNNER_RECORDS.turn, data);
           }
-          // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
-          const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
-          let capUsd = lastRaise ?? launch.maxCostUsd;
-          let raisedTo = lastRaise;
-          // A raise, by the cap's one rule (checkRaise): taken by its entry's commit, and held from the next request on.
+          // Only the committed cap is spendable. A ceiling bounds raises but grants no room on its own.
+          let { capUsd, ceilingUsd } = paneBudgetNowOf(launch, previous);
+          let lastRaise = foldCapRaiseState(previous).lastRaise;
           raiseOn = async (command) => {
-            const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
-            const answer = checkRaise({ capUsd, ...(raisedTo !== undefined ? { lastRaise: { to: raisedTo } } : {}) }, typeof usd === "number" ? usd : Number.NaN);
+            const body = command.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
+            const usd = typeof body?.capUsd === "number" ? body.capUsd : Number.NaN;
+            const answer = checkRaise({ capUsd, ...(lastRaise ? { lastRaise } : {}) }, usd);
             if (answer.refused !== undefined) return { refused: answer.refused };
+            let nextCeiling = ceilingUsd;
+            if (ceilingUsd !== undefined) {
+              const issue = paneRaiseIssue(ceilingUsd, usd, body?.ceilingUsd);
+              if (issue) return { refused: issue.message };
+              if (answer.raised && typeof body?.ceilingUsd === "number") nextCeiling = body.ceilingUsd;
+            }
+            // Take the row and journal the two figures together. In-flight requests keep their original holds.
+            await append(KINDS.raise, { capUsd: answer.raised ? usd : capUsd, takes: [command.id], ...(nextCeiling !== undefined ? { ceilingUsd: nextCeiling } : {}) }, undefined, command.id);
             if (answer.raised) {
-              await append(KINDS.raise, { capUsd: usd, takes: [command.id] }, undefined, command.id);
-              capUsd = raisedTo = usd as number;
-            } else await append(KINDS.raise, { capUsd, takes: [command.id] }, undefined, command.id);
+              capUsd = usd;
+              ceilingUsd = nextCeiling;
+              lastRaise = { to: usd };
+            }
             return { taken: true };
           };
 
@@ -315,7 +337,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stopTelling = undefined;
             clearTimeout(settling);
           };
-          const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+          let scratchHome: string | undefined;
+          let codexSlot: CodexSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
@@ -330,6 +353,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // paid-tools session is written through, once a paid request opened it.
           let panePaid: PaidBooking | undefined;
           let paidHarness: Harness | undefined;
+          // The claim's MCP for the agent's own servers (below, once opened): its jobs a submit left running are settled at
+          // the run's end (settlePaid).
+          let agentMcp: { settleOpen(): Promise<void> } | undefined;
           // The pane's sandboxes' time on the same ledger (paneBoxLedger), once the cap's rule is set (panePaid). The session's
           // sandbox's loss, told in the cap's words when the cap has no room for its next stretch: it is let go, as a sandbox
           // its provider lost is, and the next need's sandbox is refused in the cap's words until a raise gives it room
@@ -342,11 +368,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Each sandbox's claim, whose settle books its time since its last stretch and lets its hold go: run before the
           // run's cost is read (settlePaid), so the end's cost holds the sandboxes' time, as a headless run's beforeRelease.
           const boxClaims: { readonly settle?: () => Promise<void> }[] = [];
-          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at what
-          // each was sent for). The
-          // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
-          // most it may have cost), before it books the run's cost: a stop never leaves a paid request out of that cost,
-          // nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
+          // The pane's web calls and agent's MCP calls under way, and the paid requests admitted on the ledger and not yet
+          // settled (by id, at what each was sent for). The run's end stops the calls and waits for them to settle, then
+          // settles any request still open at its hold (the most it may have cost), before it books the run's cost: a stop
+          // never leaves a paid request out of that cost, nor one whose provider answers after the end, when the paid-tools
+          // session is closed and nothing is booked.
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
@@ -376,6 +402,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await Promise.race([Promise.allSettled([...webCalls]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
               clearTimeout(timer);
             }
+            // Each job an agent's MCP call left running (a submit's) that no answer said had ended, at its hold or at an
+            // unknown charge, as a headless run's end settles them (mcp-gateway.ts settleOpen): before the fallback below,
+            // which knows only a number.
+            await agentMcp?.settleOpen().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its MCP calls' open jobs could not be settled: ${(error as Error)?.message ?? error}`));
             // At its hold, as a request that threw after it was sent is settled (paidRequest).
             for (const [id, heldUsd] of [...openPaid]) {
               await panePaid?.settle(id, heldUsd).then(
@@ -386,7 +416,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
-            await rm(home, { recursive: true, force: true });
+            let home: string;
+            if (driver.claimSlot && host.takeCodexSlot) {
+              codexSlot = await host.takeCodexSlot();
+              if (!codexSlot) return { state: "interrupted", unstarted: true } as const;
+              home = codexSlot.root;
+            } else {
+              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              home = scratchHome;
+              await rm(home, { recursive: true, force: true });
+            }
             const sessionHome = join(home, driver.home);
             const paneRun = { agentId: run.agentId, runId: claim.runId };
             const sessions = driver.sessionsOf?.(host, paneRun) ?? driver.sessions;
@@ -566,7 +605,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
             // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
@@ -578,6 +617,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   store: host.store,
                   sealKey: host.sealKey,
                   grants,
+                  ...(launch.paneMcpPin ? { paneMcpPin: launch.paneMcpPin } : {}),
                   // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
                   harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
                   toolSettings: body0.toolSettings,
@@ -594,6 +634,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 })
               : undefined;
             holds.hold({ passed: claimMcp });
+            agentMcp = claimMcp;
             // Each served tool by the name the pane's journal records it under (<server>.<tool>), to its catalog name.
             const servedCatalog = new Map<string, string>();
             const agentServers = new Map<string, PaneServerTool[]>();
@@ -649,6 +690,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // server, a person's command) and its TUIs attached. The sandbox goes once nothing has worked for its idle time;
             // the pane parks once, besides, no TUI has been attached for idleMs.
             const clock = activityClock();
+            // A web call's and an agent's MCP call's ledger: the run's one, under that call, once the pane's cap is set.
+            const paneLedger = (callId: string): Ledger | undefined => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined);
+            const paneUnder: WebUnder = { ending: webEnding.signal, calls: webCalls };
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
               // In Mode 2 the session's sandbox mounts the agent's disk exclusively while it lives: a command on the disk waits
@@ -659,9 +703,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, mountCheckOf(live)), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
+              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), paneLedger, paneUnder),
               gate: paneGated,
-              ...(servers.length ? { servers } : {}),
+              ...(servers.length ? { servers: bookedServers(servers, paneLedger, paneUnder) } : {}),
               // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
               // read-only (workspace/desk-write.ts).
               ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
@@ -935,6 +979,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
+              ...(codexSlot ? { codexSlot } : {}),
               hooks,
               // A request its proxy refused unsent, journaled as such: the CLI's error for it is no request and no cost.
               refused: ({ status, message }: { readonly status: number; readonly message: string }) => {
@@ -1074,6 +1119,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               return { state: "interrupted" as const };
             }
             await mirror(true);
+            // A parked or stopped row can be observed immediately. Finish the slot cleanup
+            // before publishing it, so a wake can take even a runner's only account.
+            await codexSlot?.release();
             await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
@@ -1099,6 +1147,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await codexSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
@@ -1118,6 +1167,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
             // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
             // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // Interrupted claims return above without publishing an end. Release is idempotent.
+            await codexSlot?.release();
             await boxGoing;
             boxPaid.never();
             deps.signal.removeEventListener("abort", cut);
@@ -1133,7 +1184,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             holds.releasePassed();
             await holds.release();
             drop();
-            await rm(home, { recursive: true, force: true }).catch(() => undefined);
+            if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
         const running = work();

@@ -14,7 +14,7 @@
 // next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -94,7 +94,9 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import type { PaneAccount } from "./pane-jail.js";
+import type { PaneHost } from "./pane-drivers.js";
+import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -425,6 +427,52 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
     }
   }
   return reaped.code === 0 && back;
+}
+
+/** A Codex app-server has one process tree per claim. The runner keeps the journal and the
+ *  workspace, and gives only the freshly restored session and its working folder to the CLI. */
+export type CodexSlot = {
+  readonly root: string;
+  prepare(): Promise<PaneAccount>;
+  release(): Promise<void>;
+};
+
+export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<CodexSlot | undefined> {
+  const slot = await slots.take();
+  if (slot === undefined) return undefined;
+  if (!(await reapSlot(isolation, slot, [], log))) {
+    slots.retire(slot);
+    return undefined;
+  }
+  // A direct child of /tmp (one of SWEPT): even a runner crash leaves the next holder's
+  // initial reap able to remove this home, before a pane or an ordinary job reuses the uid.
+  let root: string;
+  try {
+    root = await mkdtemp("/tmp/agentrun-pane-");
+  } catch (error) {
+    await slots.give(slot);
+    throw error;
+  }
+  const hold = new SlotHold(slot, isolation.helper, log);
+  let given = false;
+  let releasing: Promise<void> | undefined;
+  const release = async () => {
+    await hold.settle();
+    if (!given) await rm(root, { recursive: true, force: true }).catch(() => undefined);
+    if (await reapSlot(isolation, slot, [], log)) await slots.give(slot);
+    else slots.retire(slot);
+  };
+  return {
+    root,
+    async prepare() {
+      if (releasing || given) throw new Error("the pane's slot is no longer awaiting its home");
+      const owned = await execText(isolation.helper, ["own", String(slot), root], 120_000);
+      if (owned.code !== 0) throw new Error(`the pane's home could not be given to its slot: ${owned.stderr.trim()}`);
+      given = true;
+      return { slot, uid: slotId(slot), helper: isolation.helper, kill: () => hold.kill() };
+    },
+    release: () => (releasing ??= release()),
+  };
 }
 
 /** Before the run's process starts: its scratch folder swept whole and its claim's folder laid, as a claim's start in the
@@ -1820,7 +1868,11 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
   // Each run's deaths on this runner: a run whose process died is handed back to resume, its budget counted here.
   const deaths = new RunDeaths(options.deathResumes);
-  const here = resolveRunnerLoop(options.deps);
+  const { isolation } = options;
+  const host: PaneHost = isolation.kind === "uid" && slots
+    ? { ...options.deps, takeCodexSlot: () => takeCodexSlot(isolation, slots, options.log) }
+    : options.deps;
+  const here = resolveRunnerLoop(host);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
   // The image's installs checked against their seals now, off the claim path, so a first claim's look (held.ts
   // harnessLook) reads only what changed since.
@@ -2170,6 +2222,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
+        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, launch, revisionRow as unknown as Revision);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.

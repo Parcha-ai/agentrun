@@ -8,7 +8,7 @@
 
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
-//	agentrun-jail pane --parent PID [--pane-uid UID] [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
+//	agentrun-jail pane [--terminal-session ID] --parent PID [--pane-uid UID] [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
 //	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
@@ -18,13 +18,13 @@
 //
 // What a pane has that a script doesn't, and what holds each:
 //   - processes: fork, vfork and clone, never with a namespace flag, CLONE_PARENT or CLONE_NEWTIME. Every descendant
-//     stays the jail's (it is their subreaper), and at the pane's end the jail sends SIGKILL to every process it may
-//     signal (kill -1), which the gate below confines to the pane's own. A process may set its parent-death signal
+//     stays the jail's (it is their subreaper). A terminal in a group kills only its descendants. A single terminal
+//     can kill the pane's whole signal domain (kill -1). A process may set its parent-death signal
 //     (Codex sets one on every child it spawns); clearing it holds nothing back, as a forked child has none anyway.
 //   - files: read and execute beneath --read; read, write, make, remove, rename (REFER) and truncate beneath --write,
 //     never execute (a speed bump, not a boundary: a program it wrote runs from a memfd, or under an interpreter in
 //     its read set, still inside every layer here); the few devices a terminal program opens, and the /dev/pts tree
-//     only under a uid of its own (each other terminal is another uid's, and its mode keeps the pane out). Under its
+//     only under a uid of its own (each other pane is another uid's, and its mode keeps the pane out). Under its
 //     caller's uid, its own terminal alone, and no new terminal: openpty and forkpty fail (TIOCGPTPEER opens the
 //     other end through the same Landlock check as a path), so Codex's tty sessions, node-pty and `script` need tier
 //     A, or no tty. FSIZE is capped, not zero.
@@ -43,8 +43,8 @@
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
 //     under a uid of its own (none of its caller's three uids is any of its own, and the kernel refuses a signal to
 //     another uid), or Landlock scopes signals to its domain (ABI 6, Linux 6.12). Neither: no pane. A uid of its own
-//     means its alone: the gate refuses one that any other process runs as (its real or saved uid), and the caller's
-//     contract is one pane per slot, nothing else started in it, and the slot reaped after (agentrun-runas reap).
+//     means one pane per slot, nothing else started in it, and the slot reaped after (agentrun-runas reap). Only
+//     --terminal-session admits other terminals of that pane, all launched by the same caller (terminal.go).
 //   - environment: the --keep-env names alone, their values from the caller's environment (a value on argv shows in
 //     /proc/<pid>/cmdline).
 //   - descriptors: stdio and the --keep-fd ones.
@@ -93,7 +93,8 @@ type panePolicy struct {
 	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
 	networkOnly bool
 	// The assigned uid to verify before exec. Zero leaves account selection to the existing signal gate.
-	paneUID int
+	paneUID         int
+	terminalSession string
 	// listens: how many listening sockets the jail makes for a pane's CLI (--listen N, pane_listen.go).
 	listens int
 }
@@ -132,6 +133,13 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 		say(stderr, format+"; nothing ran", a...)
 		return p, nil, exitRefused
 	}
+	// The leading pair is also how another terminal of this pane recognizes this jail.
+	if len(args) >= 2 && args[0] == "--terminal-session" {
+		if !validTerminalSession(args[1]) {
+			return refuse("invalid --terminal-session")
+		}
+		p.terminalSession, args = args[1], args[2:]
+	}
 	for {
 		if len(args) == 0 {
 			return p, nil, usage(stderr)
@@ -151,6 +159,8 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 		flag, value := args[0], args[1]
 		args = args[2:]
 		switch flag {
+		case "--terminal-session":
+			return refuse("--terminal-session must appear once at the start")
 		case "--read", "--write":
 			if !filepath.IsAbs(value) {
 				return refuse("%s %q must be an absolute path", flag, value)
@@ -224,6 +234,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if p.fsize == 0 {
 		return refuse("--fsize 0 leaves the CLI no file to write")
 	}
+	if p.terminalSession != "" && p.paneUID == 0 {
+		return refuse("--terminal-session requires --pane-uid")
+	}
 	if p.networkOnly && p.paneUID != 0 {
 		return refuse("--pane-uid requires a tiered pane")
 	}
@@ -284,8 +297,8 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	kill := func() error { return killPane(callerFd) }
-	if net.networkOnly() {
-		// No signal tier: kill -1 would reach every process of the runner's uid. Its own descendants alone.
+	if net.networkOnly() || p.terminalSession != "" {
+		// A uid-wide signal would also reach the runner or the other terminals of this pane.
 		kill = killDescendants
 	}
 	return reapPane(child, kill, sigs, died, stderr)
@@ -671,9 +684,9 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, liste
 			if err != nil {
 				return "", err
 			}
-			// A uid of its own is its alone: kill -1 at the pane's end, and the CLI's own kills, reach all of it.
+			// A dedicated uid belongs to this pane alone.
 			if ownUID = strings.HasPrefix(tier, "A"); ownUID {
-				others, err := otherProcessesOf(uids[0], os.Getpid())
+				others, err := p.outsidePane(uids[0])
 				if err != nil {
 					return "", fmt.Errorf("the processes of uid %d: %w", uids[0], err)
 				}
