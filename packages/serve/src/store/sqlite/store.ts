@@ -1899,8 +1899,8 @@ class SqliteStore implements Store, LeaseStore {
           // other finds it. The pane of the name asked (none: the newest live one's, else main): a row whose run has ended
           // is stale, and this pane takes its place. One with a stop or a cancel asked of it is ending, never joined, and
           // its name is refused until it has ended (PaneStopping), queued, parked or running alike: its row is never
-          // replaced while its run has not ended, so the agent's panes (livePanes) always list it. The agent's other panes
-          // that hold something count against `max`.
+          // replaced while its run has not ended, so the agent's panes (livePanes) always list it. Every other pane of the
+          // agent that has not ended counts against `max`, a stopping one too: the listing never holds more than `max`.
           let paneName: string | undefined;
           let adopt: string | undefined;
           if (pane) {
@@ -1910,7 +1910,7 @@ class SqliteStore implements Store, LeaseStore {
             paneName = asked ?? (live.find((one) => !one.stopping) ?? live[0])?.name ?? PANE_MAIN;
             const same = live.find((one) => one.name === paneName);
             if (same) throw same.stopping ? new PaneStopping(agentId, same.runId) : new PaneLive(agentId, same.runId);
-            const others = live.filter((one) => one.name !== paneName && (!one.stopping || one.state === "running"));
+            const others = live.filter((one) => one.name !== paneName);
             if (others.length >= max) {
               if (others.every((one) => one.stopping)) throw new PaneStopping(agentId, others[0]!.runId);
               throw new PaneLimit(agentId, max, others.map((one) => one.runId));

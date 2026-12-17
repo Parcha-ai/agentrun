@@ -2906,8 +2906,8 @@ export class ConversationMoved extends Error {
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
 /** Runs.create with `pane`: agent `agentId`'s pane, run `runId`, has a stop or a cancel asked of it and has not ended: no
- *  pane of its name is made until it ends (nor, past the agent's maximum, one of another name beside it while it still
- *  runs). Nothing was written. */
+ *  pane of its name is made until it ends, nor one of another name while the agent's panes that have not ended, all of
+ *  them stopping, fill its maximum. Nothing was written. */
 export class PaneStopping extends Error {
   constructor(readonly agentId: string, readonly runId: string) {
     super(`agent ${agentId}'s pane, run ${runId}, is still stopping: no second is started beside it`);

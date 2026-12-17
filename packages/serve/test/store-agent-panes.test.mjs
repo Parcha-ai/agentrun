@@ -108,6 +108,38 @@ test("a named pane asked to stop keeps its name until it has ended: a start of t
   assert.deepEqual(await rows(), [{ name: "feat-x", run_id: "q-3" }, { name: "feat-y", run_id: "p-3" }, { name: "feat-z", run_id: "r-3" }]);
 });
 
+test("a stopping pane counts against the maximum until it has ended: with max 1 a start of another name beside a queued or parked stopping pane is refused (PaneStopping), the listing never past max; with room, another name starts beside it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  // Queued, then asked to stop.
+  await named(store, "s-1", "main");
+  await store.command("s-1", { kind: "stop", body: {} });
+  await assert.rejects(named(store, "s-2", "feat-x"), (error) => error instanceof PaneStopping && error.runId === "s-1");
+  assert.equal(await store.runs.get("s-2"), undefined, "the refused start wrote no run");
+  assert.deepEqual(await listed(store), [["main", "s-1"]], "one pane listed, the maximum");
+  // A live pane beside a stopping one past the maximum is PaneLimit, naming both.
+  await named(store, "s-3", "feat-x", 2);
+  await assert.rejects(named(store, "s-4", "feat-y", 2), (error) => error instanceof PaneLimit && [...error.runIds].sort().join() === "s-1,s-3");
+  await end(store, "s-1");
+  await end(store, "s-3");
+  // Parked, then asked to cancel.
+  await named(store, "s-5", "main");
+  const claim = await store.claim("s-5", "runner-a");
+  assert.ok(claim, "s-5 claimed");
+  await store.runs.update(claim, { state: "parked" });
+  await store.release(claim);
+  await store.command("s-5", { kind: "cancel", body: {} });
+  await assert.rejects(named(store, "s-6", "feat-x"), (error) => error instanceof PaneStopping && error.runId === "s-5");
+  assert.equal((await store.runs.livePanes("agent-1")).length, 1);
+  // Room under a higher maximum: another name starts beside the stopping pane.
+  await named(store, "s-7", "feat-x", 2);
+  assert.deepEqual((await listed(store)).map(([name]) => name).sort(), ["feat-x", "main"]);
+  // Ended, it frees its place.
+  await end(store, "s-5");
+  await named(store, "s-8", "feat-y", 2);
+  assert.deepEqual((await listed(store)).map(([name]) => name).sort(), ["feat-x", "feat-y"]);
+});
+
 test("by default, pane starts at once, from two stores of one store, make one pane: every other is refused naming it", async (t) => {
   const first = await storeOn(t);
   // The second a runner's (one server holds a store; its runners open it beside it).
