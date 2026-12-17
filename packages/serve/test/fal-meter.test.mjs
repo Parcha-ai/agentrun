@@ -3,7 +3,7 @@
 // sent, refused unsent when the cap can't take it, and settled at what its reply says of it. A fake MCP server stands in
 // for fal's, with fal's tool names, its get_pricing answers for these endpoints (read 2026-11-20) and its reply shapes.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -16,6 +16,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
@@ -23,6 +24,7 @@ import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
 const { sessionSpendOf } = await import("../../run-adapters/dist/runner.js");
+const { bookedSpend, costWordsOf } = await import("../dist/runner/metrics.js");
 const TOKEN = "mcp-token";
 /** fal's OpenAPI for some endpoints, read 2026-12-08 and trimmed to their input. */
 const OPENAPI = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
@@ -64,7 +66,7 @@ const VOICE_MAX_BYTES = 32 * 1024 * 1024;
 
 /** A run_model reply as fal's reads: `status`, the job's handles, and its result when completed. */
 const reply = (args, { status = "completed", result, replayed = false } = {}) => ({
-  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/1/status", response_url: "https://queue.fal.run/x/requests/1", ...(result ? { result, has_result: true } : {}) }) }],
+  content: [{ type: "text", text: JSON.stringify({ status, ...(args.submission_key ? { submission_key: args.submission_key } : {}), submission_replayed: replayed, submission_journal_status: "confirmed", endpoint_id: args.endpoint_id, request_id: "01a1fa6e-6585-7862-9e90-77c1ea3097af", status_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af/status", response_url: "https://queue.fal.run/x/requests/01a1fa6e-6585-7862-9e90-77c1ea3097af", ...(result ? { result, has_result: true } : {}) }) }],
 });
 
 /** A fake fal server, a gateway pinned to it and the run's ledger. `capUsd`: the run's cap (null: none). `entry`:
@@ -74,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -137,14 +139,16 @@ async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { me
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
+    resultGuard,
     run: runId,
-    redact: keepText,
+    redact,
     pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
     now,
+    ...(verifiedUnits ? { falVerifiedUnits: verifiedUnits } : {}),
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
     falLengths: worstFor ? { worstFor, ruleFor: async () => ({ why: "no rule" }) } : falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
@@ -175,7 +179,7 @@ async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { me
   // The claim letting the run go (the spec's beforeRelease): each job a submit left running settled at its hold. A
   // gateway with no such hook settled each submit at its reply already.
   const settleOpen = async () => gateway.settleOpen?.();
-  return { fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), cost: async () => sessionSpendOf(await records()).cost };
+  return { work, fake, call, asked, admits, settles, root, records, turns, received, settleOpen, spent: () => tools.spentUsd(), capSpent: () => tools.capSpentUsd(), cost: async () => sessionSpendOf(await records()).cost };
 }
 const textOf = (result) => result.content.map((block) => block.text).join("");
 
@@ -865,7 +869,11 @@ const submittedBatch = ({ requests }) => asText({ results: requests.map(({ index
 
 test("a batch reserves each unknown cent before priced items and keeps indices and keys in one send", async (t) => {
   for (const reverse of [false, true]) {
-    const run = await setup(t, { capUsd: 0.04, run: submittedBatch });
+    const questions = [];
+    const resultGuard = { mode: reverse ? "shadow" : "gate", runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "allow" }; } };
+    const completed = ({ requests }) => asText({ results: requests.map(({ index }) =>
+      ({ index, status: "completed", request_id: "batch-" + index, result: { text: "TEXT-A" } })).reverse() });
+    const run = await setup(t, { capUsd: 0.04, run: completed, resultGuard });
     const requests = [{ index: 7, ...smallJob }, { index: 5, ...unknownJob }, { index: 3, ...unknownJob }]
       .map((job) => ({ ...job, submission_key: "k" + job.index }));
     if (reverse) requests.reverse();
@@ -874,6 +882,8 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
     assert.equal(approvals, 1);
     assert.equal(run.received("submit_jobs"), 1);
     assert.deepEqual(run.asked.jobs[0].args, { submission_key: "batch", requests: requests.filter((r) => r.index !== 7) });
+    assert.deepEqual(questions.map(q => q.arguments), [{ submission_key: "batch", requests }]);
+    assert.equal(questions[0].result_text, textOf(answer), "result moderation sees the reply with the skipped job restored");
     const { results } = JSON.parse(textOf(answer));
     assert.deepEqual(results.map((r) => r.index), requests.map((r) => r.index));
     const skip = results.find((r) => r.index === 7);
@@ -887,11 +897,17 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
   }
 });
 
-async function batchUsage(run) {
-  const { usageLinesOf } = await import("../dist/run-usage.js");
+/** The run's paid-tools session as its journal reads it back (journal-reader.ts folds each charge into its turn): the
+ *  session's key, then its records in its own conversation. */
+async function journalOf(run) {
   const { reportedTurns } = await import("@parcha/agentrun-kernel");
   const entries = reportedTurns(await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
-  const { lines } = usageLinesOf([{ id: "0", kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries]);
+  return [{ id: "0", conversationId: 1, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries];
+}
+
+async function batchUsage(run) {
+  const { usageLinesOf } = await import("../dist/run-usage.js");
+  const { lines } = usageLinesOf(await journalOf(run));
   assert.equal(lines.length, 1);
   return lines[0];
 }
@@ -1053,9 +1069,10 @@ test("a batch at exact exhaustion submits nothing, and a batch at exactly the fl
 });
 
 test("a split batch keeps scoped keys and distinguishes compacted positions from explicit indices", async (t) => {
-  const run = await setup(t, { capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
+  const questions = [];
+  const run = await setup(t, { resultGuard: receiptGuard(questions), capUsd: 0.02, runId: "my-run", url: "https://mcp.fal.ai/mcp", run: (args) => asText({
     submission_key: args.submission_key,
-    jobs: args.requests.map((one, at) => ({ index: one.index ?? at, submission_key: one.submission_key, request_id: "sent-" + at, status: "submitted" })),
+    jobs: args.requests.map((one, at) => ({ index: one.index ?? at, submission_key: one.submission_key, request_id: receiptId(at), status: "submitted" })),
   }) });
   const answer = await run.call("submit_jobs", { submission_key: "outer", requests: [
     { ...smallJob, index: 9 }, { ...unknownJob, submission_key: "first" }, { ...unknownJob, index: 0, submission_key: "second" },
@@ -1066,6 +1083,7 @@ test("a split batch keeps scoped keys and distinguishes compacted positions from
   assert.deepEqual(sent.requests.map((r) => r.submission_key), ["first" + mark, "second" + mark]);
   const body = JSON.parse(textOf(answer));
   assert.equal(body.submission_key, "outer");
+  assert.deepEqual(questions, []);
   assert.deepEqual(body.jobs.map((r) => [r.index, r.submission_key]), [[9, undefined], [1, "first"], [0, "second"]]);
   await run.settleOpen();
 });
@@ -1364,6 +1382,616 @@ const runningEntry = (request_id, index = 0) => ({ index, endpoint_id: NANO, req
 /** `promise`, or a failure after `ms`: a call left waiting on a step that never settles fails the test, never hangs it. */
 const within = (promise, ms = 30_000, what = "the call") => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still waiting after ${ms} ms`)), ms).unref())]);
 
+const receiptId = index => `01a1fa6e-6585-7862-9e90-${String(index).padStart(12, "0")}`;
+const receiptBatch = ({ requests }) => asText({ results: requests.map(({ index }, at) =>
+  ({ index: index ?? at, status: "submitted", request_id: receiptId(index ?? at) })).reverse() });
+
+for (const mode of ["gate", "shadow"]) test("fal receipts stay visible until a result arrives in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const id = receiptId(1);
+  const submitted = submittedReply(id);
+  const pending = waitedReply(runningEntry(id));
+  const done = waitedReply(completedEntry(id, 1));
+  let poll = pending;
+  const run = await setup(t, { resultGuard, run: () => submitted, ends: () => poll });
+  const receipt = await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(receipt, submitted);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [JSON.parse(textOf(receipt)).request_id] });
+  assert.equal(textOf(await wait()), textOf(pending));
+  const url = `https://queue.fal.run/x/requests/${id}`;
+  for (const body of [
+    { status: "IN_QUEUE", request_id: id, queue_position: 2, logs: [], result: null, media: [] },
+    { status: "pending", queue_status: "IN_PROGRESS", request_id: id, submission_journal_status: "confirmed" },
+    { status: "queued", request_id: id, poll_after_ms: 20, retry_after: 1, retry_after_ms: 1000, position: 2 },
+    { status: "IN_PROGRESS", request_id: id, logs: [] },
+    { status_url: (url + "/status?").padEnd(512, "x") },
+    { status_url: url + "/status", response_url: url, cancel_url: url + "/cancel" }, { request_id: id },
+  ]) {
+    poll = asText(body);
+    const { status_url, response_url, cancel_url, ...safe } = body;
+    assert.equal(textOf(await run.call("get_submission", { request_id: id })), mode === "gate" ? JSON.stringify(safe) : textOf(poll));
+  }
+  assert.deepEqual(questions, []);
+  poll = done;
+  assert.equal(textOf(await wait()), mode === "gate" ? "LINE-A" : textOf(done));
+  assert.deepEqual(questions.map(q => q.result_text), [textOf(done)]);
+  assert.deepEqual(await run.turns(), [0.15]);
+});
+
+for (const mode of ["gate", "shadow"]) test("fal partial batches check completed results and preserve pending receipts in " + mode, async t => {
+  const questions = [];
+  const resultGuard = { mode, agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const requests = [smallJob, unknownJob, unknownJob].map((job, index) => ({ ...job, index }));
+  const run = await setup(t, { capUsd: 0.04, resultGuard, run: receiptBatch });
+  const batch = await run.call("submit_jobs", { requests });
+  assert.equal(batch.isError, undefined);
+  assert.deepEqual(JSON.parse(textOf(batch)).results.map(r => r.request_id ?? r.status), ["rejected", receiptId(1), receiptId(2)]);
+  assert.deepEqual(questions, []);
+  const waiting = receiptId(2);
+  const mixed = waitedReply(completedEntry("done", 1, 1), { ...runningEntry(waiting, 2), endpoint_id: unknownJob.endpoint_id });
+  const submit = async guard => (await setup(t, { capUsd: 0.04, resultGuard: guard, run: () => mixed })).call("submit_jobs", { requests });
+  const poll = await setup(t, { resultGuard, ends: () => mixed });
+  const answers = [await submit(resultGuard), await poll.call("wait_for_jobs", { request_ids: ["done", waiting] })];
+  assert.equal(questions.length, 2);
+  for (const question of questions) {
+    assert.match(question.result_text, /done-0.png/);
+    assert.ok(!question.result_text.includes(waiting));
+  }
+  if (mode === "gate") {
+    for (const answer of answers) {
+      assert.match(textOf(answer), /LINE-A/);
+      assert.ok(textOf(answer).includes(waiting));
+      assert.doesNotMatch(textOf(answer), /done-0.png/);
+    }
+  } else assert.deepEqual(answers, [await submit(undefined), mixed]);
+});
+
+test("fal queue fields never exempt result content, including a separate structured answer", async t => {
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q); return { verdict: "refuse", text: "LINE-A" }; } };
+  const queued = { request_id: receiptId(1), status: "IN_QUEUE" };
+  const queue = await setup(t, { resultGuard, run: () => asText(queued) });
+  assert.equal(textOf(await queue.call("run_model", NANO_JOB)), JSON.stringify(queued));
+  assert.deepEqual(questions, []);
+  const actual = { ...queued, result: { text: "TEXT-A" } };
+  for (const response of [asText(actual), { ...asText(queued), structuredContent: actual }, { ...asText(actual), structuredContent: queued }]) {
+    const run = await setup(t, { resultGuard, run: () => response });
+    const answer = await run.call("run_model", NANO_JOB);
+    assert.equal(textOf(answer), response.structuredContent ? "LINE-A\n" + JSON.stringify(queued) : "LINE-A");
+    assert.equal(questions.at(-1).result_text.trim(), JSON.stringify(actual));
+  }
+  assert.equal(questions.length, 3);
+  const other = await setup(t, { resultGuard, entry: {}, ends: () => asText(queued) });
+  assert.equal(textOf(await other.call("get_submission", { submission_key: "key" })), "LINE-A");
+});
+
+test("fal receipt fields with unexpected values or finished jobs go through result moderation", async t => {
+  const id = receiptId(1);
+  const url = `https://queue.fal.run/x/requests/${id}/status`;
+  const questions = [];
+  const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+  let body;
+  const run = await setup(t, { resultGuard, ends: () => asText(body) });
+  const missed = [];
+  for (const change of [
+    { media: [{ url: "https://media.example/a" }] }, { logs: [{ message: "Notes" }] }, { status_url: url.padEnd(513, "x") },
+    { status: { text: "Notes" } }, { next_action: ["Notes"] }, { status: "completed" }, { terminal: true }, { has_result: true },
+    { request_id: "job-1" }, { queue_position: "2" }, { poll_after_ms: false }, { position: null }, { retry_after: "soon" },
+    { retry_after_ms: "1000" }, { terminal: 0 }, { has_result: "false" }, { submission_replayed: "false" }, { all_terminal: 0 },
+    { next_action: "More notes" }, { next_action: "x".repeat(600) }, { submission_journal_status: "other" },
+    { status: "other" }, { queue_status: "other" }, { job_outcome: "other" }, { endpoint_id: 1 },
+    { submission_key: "x".repeat(129) }, { status_url: url + " notes" }, { status_url: url + "x".repeat(600) },
+    { response_url: url.replace("https:", "http:") }, { cancel_url: url.replace(".run/", ".run.example/") },
+  ]) {
+    body = { request_id: id, status: "IN_QUEUE", ...change };
+    const answer = await run.call("get_submission", { request_id: id });
+    if (textOf(answer) !== "LINE-A" || questions.pop() !== JSON.stringify(body)) missed.push(change);
+  }
+  assert.deepEqual(missed, []);
+});
+
+const receiptGuard = (questions, verdict = "refuse") => ({
+  mode: "gate", agentId: "agent-a", runId: "run-a",
+  async check(q) { questions.push(q.result_text); return { verdict, text: "LINE-A" }; },
+});
+
+for (const tool of ["get_submission", "wait_for_jobs"]) test("fal poll IDs must be requested by " + tool, async t => {
+  const id = receiptId(1), questions = [];
+  let poll;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(id), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const ask = tool === "get_submission" ? { request_id: id.toUpperCase() } : { request_ids: [receiptId(3), id.toUpperCase()] };
+  const read = row => {
+    poll = tool === "get_submission" ? asText(row) : waitedReply(row);
+    return run.call(tool, ask);
+  };
+  assert.equal(textOf(await read(runningEntry(id))), textOf(poll));
+  assert.deepEqual(questions, []);
+  for (const row of [runningEntry(receiptId(2)), { request_id: receiptId(2), status: "IN_QUEUE" }]) {
+    assert.equal(textOf(await read(row)), "LINE-A");
+    assert.equal(questions.pop(), textOf(poll));
+  }
+});
+
+for (const tool of ["submit_job", "get_submission"]) test("fal submitted keys must match on " + tool, async t => {
+  const questions = [], id = receiptId(1);
+  let body;
+  const echo = () => asText(body);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: echo, ends: echo });
+  const args = tool === "submit_job" ? NANO_JOB : { request_id: id };
+  const ask = { ...args, submission_key: "Label:A" };
+  body = { status: "IN_QUEUE", request_id: id, submission_key: ask.submission_key };
+  assert.equal(textOf(await run.call(tool, ask)), JSON.stringify(body));
+  assert.deepEqual(questions, []);
+  body.submission_key = "Label:B".padEnd(125, "b");
+  for (const call of [ask, args]) {
+    assert.equal(textOf(await run.call(tool, call)), "LINE-A");
+    assert.equal(questions.pop(), JSON.stringify(body));
+  }
+});
+
+test("fal keyed polls accept only the recorded job after the run suffix is removed", async t => {
+  const questions = [], id = receiptId(1), key = "Label:A";
+  let returned = id.toUpperCase(), sent;
+  const run = await setup(t, { runId: "my-run", url: "https://mcp.fal.ai/mcp", resultGuard: receiptGuard(questions),
+    run: ({ submission_key }) => asText({ status: "submitted", request_id: id, submission_key }),
+    ends: ({ submission_key }) => {
+      sent = submission_key;
+      return asText({ status: "IN_QUEUE", request_id: returned, submission_key });
+    },
+  });
+  const read = submission_key => run.call("get_submission", { submission_key });
+  const submitted = await run.call("submit_job", { ...NANO_JOB, submission_key: key });
+  assert.equal(JSON.parse(textOf(submitted)).submission_key, key);
+  assert.equal(textOf(await read(key)), JSON.stringify({ status: "IN_QUEUE", request_id: returned, submission_key: key }));
+  assert.match(sent, /^Label:A\.[0-9a-f]{16}$/);
+  assert.equal(sent, run.asked.jobs[0].args.submission_key);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("other")), "LINE-A");
+  returned = receiptId(2);
+  assert.equal(textOf(await read(key)), "LINE-A");
+  assert.deepEqual(questions.map(q => JSON.parse(q).submission_key), ["other", key]);
+});
+
+for (const kind of ["throw", "refuse", "shadow"]) test("fal key recovery keeps the paid ID on a fresh gateway under " + kind, async t => {
+  const id = receiptId(8), submission_key = "job-8", questions = [];
+  const options = { runId: "claim", url: "https://mcp.fal.ai/mcp" };
+  const first = await setup(t, { ...options, run: () => submittedReply(id) });
+  await first.call("submit_job", { ...NANO_JOB, submission_key });
+  const resultGuard = { ...receiptGuard(questions), mode: kind === "shadow" ? "shadow" : "gate", async check(q) {
+    questions.push(q.result_text);
+    if (kind === "throw") throw new Error("CHECK-A");
+    return { verdict: "refuse", text: "LINE-A" };
+  } };
+  const safe = { status: "IN_QUEUE", request_id: id, submission_key, queue_position: 2 };
+  const base = "https://queue.fal.run/owner/model/requests/" + id;
+  let extra = {};
+  const next = await setup(t, { ...options, resultGuard, ends: args => asText({ ...safe, submission_key: args.submission_key, ...extra }) });
+  for (extra of [{}, { endpoint_id: NANO }, { status_url: base + "/status", response_url: base, cancel_url: base + "/cancel" }]) {
+    const reply = await next.call("get_submission", { submission_key });
+    assert.deepEqual(reply, asText(kind === "shadow" ? { ...safe, ...extra } : safe));
+  }
+  assert.equal(questions.length, kind === "shadow" ? 3 : 0);
+  extra = { ...extra, endpoint_id: NANO };
+  const recovered = JSON.parse(textOf(await next.call("get_submission", { submission_key })));
+  extra = { endpoint_id: KLING };
+  const follow = await next.call("get_submission", { request_id: recovered.request_id });
+  assert.deepEqual(follow, asText({ status: "IN_QUEUE", request_id: id, queue_position: 2, ...(kind === "shadow" ? extra : {}) }));
+  if (kind === "shadow") return;
+  for (extra of [{ result: { text: "RESULT-A" } }, { submission_key: "other" }, { request_id: "other" }]) {
+    const reply = await next.call("get_submission", { submission_key });
+    assert.equal(reply.isError, true);
+    assert.ok(!textOf(reply).includes(id));
+  }
+  assert.equal(questions.length, 3);
+});
+
+for (const tool of ["get_submission", "wait_for_jobs"]) test("fal ID polls accept the recorded submission key on " + tool, async t => {
+  const id = receiptId(1), questions = [];
+  let submission_key = "key-1";
+  const reply = () => {
+    const row = { ...runningEntry(id), submission_key };
+    return tool === "get_submission" ? asText(row) : waitedReply(row);
+  };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(id), ends: reply });
+  await run.call("submit_job", { ...NANO_JOB, submission_key });
+  const read = () => run.call(tool, tool === "get_submission" ? { request_id: id } : { request_ids: [id] });
+  assert.deepEqual(await read(), reply());
+  assert.deepEqual(questions, []);
+  submission_key = "other";
+  assert.equal(textOf(await read()), "LINE-A");
+});
+
+test("fal key recovery cannot choose between two recorded IDs for the same key", async t => {
+  const questions = [], submission_key = "key";
+  let index = 0;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(receiptId(++index)),
+    ends: () => submittedReply(receiptId(1)),
+  });
+  for (let i = 0; i < 2; i++) await run.call("submit_job", { ...NANO_JOB, submission_key });
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await run.call("get_submission", { submission_key })), "LINE-A");
+});
+
+test("fal waits with several requested IDs cannot match an endpoint on an anonymous row", async t => {
+  const questions = [];
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => waitedReply({ status: "IN_QUEUE", endpoint_id: NANO }) });
+  assert.equal(textOf(await run.call("wait_for_jobs", { request_ids: [receiptId(1), receiptId(2)] })), "LINE-A");
+});
+
+for (const tool of ["submit_job", "submit_jobs"]) test("fal excess receipt rows on " + tool + " cannot evict an earlier job", async t => {
+  const questions = [], id = receiptId(1);
+  let reply = submittedReply(id);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => reply, ends: () => submittedReply(id, KLING) });
+  await run.call("submit_job", NANO_JOB);
+  reply = asText({ results: Array.from({ length: 257 }, (_, i) => ({ ...runningEntry(receiptId(i + 10)), index: 0 })) });
+  const malformed = await run.call(tool, tool === "submit_jobs" ? { requests: [NANO_JOB] } : NANO_JOB);
+  const later = await run.call("get_submission", { request_id: id });
+  assert.deepEqual([textOf(malformed), textOf(later)].map(text => text === "LINE-A"), [true, true]);
+  assert.equal(questions.length, 2);
+});
+
+for (const kind of ["duplicate index", "identical row", "extra index", "unsent index", "conflicting structured ID"]) test("fal malformed submits install no partial record on " + kind, async t => {
+  const questions = [], id = receiptId(1);
+  const results = [runningEntry(id), runningEntry(receiptId(2), kind === "duplicate index" ? 0 : kind === "unsent index" ? 2 : 1)];
+  if (kind === "identical row") results[1] = results[0];
+  const single = kind === "conflicting structured ID";
+  const reply = single ? { ...submittedReply(id), structuredContent: runningEntry(receiptId(2)) } : asText({ results });
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => reply, ends: () => submittedReply(id, KLING) });
+  await run.call(single ? "submit_job" : "submit_jobs", single ? NANO_JOB : { requests: kind === "extra index" ? [NANO_JOB] : [NANO_JOB, NANO_JOB] });
+  assert.equal(questions.length, 1);
+  assert.ok(questions[0].includes(id));
+  await run.call("get_submission", { request_id: id });
+  assert.equal(questions.length, 1);
+});
+
+test("fal batch receipts keep the outer key and the job keys distinct", async t => {
+  const questions = [];
+  const requests = ["first", "second"].map(submission_key => ({ ...NANO_JOB, submission_key }));
+  const results = requests.map((_, index) => ({ index, status: "submitted", request_id: receiptId(index), submission_key: requests[1 - index].submission_key }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ submission_key: "outer", results }) });
+  const answer = await run.call("submit_jobs", { submission_key: "outer", requests });
+  assert.equal(textOf(answer), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
+});
+
+test("fal batch receipts match each endpoint by index even when both endpoints were sent", async t => {
+  const questions = [], requests = [NANO_JOB, smallJob];
+  const results = requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted", endpoint_id: requests[1 - index].endpoint_id }));
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results }) });
+  assert.equal(textOf(await run.call("submit_jobs", { requests })), "LINE-A");
+  assert.deepEqual(JSON.parse(questions[0]).results, results);
+});
+
+test("fal receipt endpoints must match the submitted endpoint even on later polls", async t => {
+  const questions = [], id = receiptId(1);
+  let poll = submittedReply(id);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => poll, ends: () => poll });
+  assert.deepEqual(await run.call("submit_job", NANO_JOB), poll);
+  const read = () => run.call("get_submission", { request_id: id });
+  assert.equal(textOf(await read()), textOf(poll));
+  assert.deepEqual(questions, []);
+  poll = submittedReply(id, unknownJob.endpoint_id);
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.deepEqual(questions, [textOf(poll)]);
+  const wrong = submittedReply(receiptId(2), smallJob.endpoint_id);
+  const other = await setup(t, { resultGuard: receiptGuard(questions), run: () => wrong });
+  assert.equal(textOf(await other.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.equal(questions[1], textOf(wrong));
+});
+
+test("fal receipts use the endpoint of each sent job after a budget split", async t => {
+  const questions = [];
+  const pending = { index: 2, request_id: receiptId(2), status: "submitted", endpoint_id: unknownJob.endpoint_id };
+  const wrong = { ...pending, index: 1, request_id: receiptId(1), endpoint_id: smallJob.endpoint_id };
+  const requests = [smallJob, unknownJob, unknownJob];
+  // The budget skips job 0. The server sees jobs 1 and 2 at positions 0 and 1 and returns them in reverse order.
+  const run = await setup(t, { capUsd: 0.04, resultGuard: receiptGuard(questions),
+    run: () => asText({ results: [{ ...pending, index: 1 }, { ...wrong, index: 0 }] }),
+  });
+  const answer = await run.call("submit_jobs", { requests });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  assert.deepEqual(JSON.parse(questions[0]).results.at(-1), wrong);
+});
+
+for (const mode of ["gate", "shadow"]) test("fal ID recovery strips only unrecorded pending handles in " + mode, async t => {
+  const questions = [], id = receiptId(1), known = receiptId(2);
+  const base = "https://queue.fal.run/owner/model/requests/" + id;
+  const safe = { status: "IN_QUEUE", request_id: id, queue_position: 2 };
+  const urls = { status_url: base + "/status", response_url: base, cancel_url: base + "/cancel" };
+  let poll;
+  const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => submittedReply(known), ends: () => poll });
+  await run.call("submit_job", NANO_JOB);
+  const read = () => run.call("get_submission", { request_id: id.toUpperCase() });
+  for (const fields of [{ endpoint_id: "owner/".padEnd(64, "a"), ...urls }, { status_url: base }, { response_url: base }, { cancel_url: base }, { endpoint_id: KLING }]) {
+    poll = asText({ ...safe, ...fields });
+    assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
+  }
+  const recorded = runningEntry(known, 1);
+  poll = waitedReply({ ...safe, ...urls, endpoint_id: NANO }, recorded);
+  const wait = () => run.call("wait_for_jobs", { request_ids: [id, known] });
+  assert.deepEqual(await wait(), mode === "gate" ? waitedReply(safe, recorded) : poll);
+  assert.deepEqual(questions, []);
+  poll = asText({ ...safe, endpoint_id: "Notes" });
+  assert.deepEqual(await read(), mode === "gate" ? asText(safe) : poll);
+  assert.deepEqual(questions, mode === "gate" ? [] : [textOf(poll)]);
+  if (mode === "shadow") {
+    poll = waitedReply({ status: "IN_QUEUE", endpoint_id: NANO });
+    assert.deepEqual(await wait(), poll);
+    assert.equal(questions.at(-1), textOf(poll));
+    return;
+  }
+  for (const row of [{ ...safe, request_id: receiptId(3) }, { ...safe, result: { text: "RESULT-A" } }, { status: "IN_QUEUE" }, { ...safe, all_terminal: true }]) {
+    poll = asText({ ...row, endpoint_id: NANO, ...urls });
+    assert.equal(textOf(await read()), "LINE-A");
+    assert.equal(questions.pop(), textOf(poll));
+  }
+  poll = asText({ ...safe, ...urls, jobs: [recorded] });
+  assert.equal(textOf(await wait()), "LINE-A\n" + JSON.stringify({ jobs: [recorded] }));
+  assert.deepEqual(JSON.parse(questions.pop()), { ...safe, ...urls, jobs: [] });
+});
+
+async function assertFiledJob(run, job) {
+  const path = `evidence/fal/${job.request_id}.json`;
+  assert.deepEqual((await readdir(run.work, { recursive: true })).sort(), ["evidence", "evidence/fal", path]);
+  assert.deepEqual(JSON.parse(readFileSync(join(run.work, path), "utf8")), job.result);
+}
+
+const rawReceipt = text => ({ content: [{ type: "text", text }] });
+
+for (const mode of ["gate", "shadow"]) {
+  for (const field of ["endpoint_id", "status"]) test(`fal duplicate ${field} on a submit and recorded read in ${mode}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const body = { status: "IN_QUEUE", request_id, endpoint_id: NANO, queue_position: 1 };
+    const raw = JSON.stringify(body).replace(`"${field}":`, `"${field}":"LABEL-A","${field}":`);
+    const reply = () => rawReceipt(raw);
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: reply, ends: reply });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = mode === "gate" ? JSON.stringify(body) : raw;
+    assert.deepEqual([textOf(submit), textOf(poll)], [expected, expected]);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields on the wait envelope and pending row in " + mode, async t => {
+    const questions = [], id = receiptId(1);
+    const body = { status: "resolved", all_terminal: false, jobs: [runningEntry(id)] };
+    const raw = JSON.stringify(body).replace('"jobs":', '"jobs":"LABEL-A","jobs":')
+      .replace('"index":', '"index":"LABEL-B","index":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id] });
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    assert.deepEqual(questions, []);
+  });
+
+  test("fal duplicate fields in an allowed mixed wait match the checked and filed result in " + mode, async t => {
+    const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1, 1);
+    const body = { jobs: [runningEntry(id), done] };
+    const raw = JSON.stringify(body).replace('"result":', '"result":"LABEL-A","result":')
+      .replace('"url":', '"url":"LABEL-B","url":');
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions, "allow"), mode },
+      run: () => submittedReply(id), ends: () => rawReceipt(raw) });
+    await run.call("submit_job", NANO_JOB);
+    const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+    assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+    assert.equal(textOf(wait), mode === "gate" ? JSON.stringify(body) : raw);
+    await assertFiledJob(run, done);
+  });
+}
+
+test("fal duplicate fields in a text receipt never accompany a separate checked structured result", async t => {
+  const questions = [], id = receiptId(1), done = completedEntry(receiptId(2), 1);
+  const body = { status: "IN_QUEUE", request_id: id };
+  const raw = JSON.stringify(body).replace('"status":', '"status":"LABEL-A","status":');
+  const structuredContent = { jobs: [done, runningEntry(id, 1)] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), run: () => submittedReply(id),
+    ends: () => ({ ...rawReceipt(raw), structuredContent }) });
+  await run.call("submit_job", NANO_JOB);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, done.request_id] });
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  assert.deepEqual(wait, asText(body));
+  await assertFiledJob(run, done);
+});
+
+for (const mode of ["gate", "shadow"]) {
+  for (const shape of ["path", "encoded query"]) test(`fal queue URLs follow the ${mode} receipt rules for ${shape}`, async t => {
+    const questions = [], request_id = receiptId(1);
+    const url = shape === "path" ? "https://queue.fal.run/owner/model/label-a" : "https://queue.fal.run/job?note=" + "%41".repeat(82);
+    const safe = { status: "submitted", request_id, endpoint_id: NANO, has_result: false };
+    let receipt = { ...safe, status_url: url, response_url: url, cancel_url: url };
+    const run = await setup(t, { resultGuard: { ...receiptGuard(questions), mode }, run: () => asText(receipt), ends: () => asText(receipt) });
+    const submit = await run.call("submit_job", NANO_JOB);
+    const poll = await run.call("get_submission", { request_id });
+    const expected = asText(mode === "gate" ? safe : receipt);
+    assert.deepEqual([submit, poll], [expected, expected]);
+    for (const field of ["status_url", "response_url", "cancel_url"]) {
+      receipt = { ...safe, [field]: url };
+      assert.deepEqual(await run.call("get_submission", { request_id }), asText(mode === "gate" ? safe : receipt));
+    }
+    assert.deepEqual(questions, []);
+  });
+}
+
+test("fal strips queue URLs on the batch envelope even when every pending row is clean", async t => {
+  const questions = [], results = [runningEntry(receiptId(1)), runningEntry(receiptId(2), 1)];
+  const run = await setup(t, { resultGuard: receiptGuard(questions),
+    run: () => asText({ results, status_url: "https://queue.fal.run/jobs/status", response_url: "https://queue.fal.run/jobs" }) });
+  assert.deepEqual(await run.call("submit_jobs", { requests: [NANO_JOB, NANO_JOB] }), asText({ results }));
+  assert.deepEqual(questions, []);
+});
+
+test("fal queue URLs are removed from the batch envelope and each pending job, including on refusal", async t => {
+  const questions = [], request_id = receiptId(1);
+  const urls = { status_url: "https://queue.fal.run/jobs/status", cancel_url: "https://queue.fal.run/jobs/cancel", response_url: "https://queue.fal.run/jobs" };
+  const pending = runningEntry(request_id), done = completedEntry(receiptId(2), 1, 1);
+  const row = { ...pending, ...urls };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => asText({ results: [row], ...urls }), ends: () => waitedReply(row, done) });
+  const submit = await run.call("submit_jobs", { requests: [NANO_JOB] });
+  assert.deepEqual(submit, asText({ results: [pending] }));
+  const answer = await run.call("wait_for_jobs", { request_ids: [request_id, done.request_id] });
+  assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ jobs: [pending] }));
+  assert.deepEqual(questions.map(text => JSON.parse(text).jobs), [[done]]);
+  assert.deepEqual(await readdir(run.work), []);
+});
+
+for (const verdict of ["allow", "refuse"]) test("fal ID recovery preserves a stripped row beside checked output on " + verdict, async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), row = runningEntry(receiptId(2), 1);
+  const { endpoint_id, ...safe } = row;
+  const run = await setup(t, { resultGuard: receiptGuard(questions, verdict), ends: () => waitedReply(done, row) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, row.request_id] });
+  assert.deepEqual(JSON.parse(questions[0]).jobs, [done]);
+  if (verdict === "allow") await assertFiledJob(run, done);
+  else assert.deepEqual(await readdir(run.work), []);
+  assert.equal(textOf(reply), verdict === "allow" ? textOf(waitedReply(done, safe)) : "LINE-A\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal ID recovery files an allowed structured result even when the text only contains a receipt", async t => {
+  const questions = [], done = completedEntry(receiptId(1), 1), pending = runningEntry(receiptId(2), 1);
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const structuredContent = { jobs: [done, pending] };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => ({ ...text, structuredContent }) });
+  assert.deepEqual(await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] }), text);
+  assert.deepEqual(questions, [JSON.stringify({ jobs: [done] })]);
+  await assertFiledJob(run, done);
+});
+
+test("fal ID recovery leaves a cut structured result unfiled and keeps its pending ID", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const text = asText({ status: "IN_QUEUE", request_id: pending.request_id });
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"),
+    ends: () => ({ ...text, structuredContent: { jobs: [done, pending] } }) });
+  const reply = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.match(textOf(reply), /rest of this result was not read/);
+  assert.ok(textOf(reply).includes(pending.request_id));
+  assert.deepEqual(await readdir(run.work), []);
+});
+
+test("fal key recovery strips matching and distinct structured receipts before filing", async t => {
+  const filing = t.mock.method(falResults, "of");
+  const questions = [], receipt = runningEntry(receiptId(1));
+  const { endpoint_id, ...safe } = receipt;
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  for (const extra of [{}, { queue_position: 2 }]) {
+    structuredContent = { ...receipt, ...extra };
+    assert.deepEqual(await run.call("get_submission", { submission_key: "key" }), asText(safe));
+    assert.deepEqual(filing.mock.calls.at(-1).arguments[1].structuredContent, { ...safe, ...extra });
+  }
+  assert.deepEqual(questions, []);
+});
+
+test("fal settles a mixed wait by the original job ID even when delivery redacts it", async t => {
+  const id = receiptId(1), pending = runningEntry(receiptId(2), 1);
+  const run = await setup(t, { resultGuard: receiptGuard([], "allow"), run: () => submittedReply(id),
+    ends: () => waitedReply(completedEntry(id, 1), pending),
+    redact: text => text.includes('"completed"') ? text.replaceAll(id, "[redacted]") : text });
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(await run.turns(), []);
+  const wait = await run.call("wait_for_jobs", { request_ids: [id, pending.request_id] });
+  assert.equal(JSON.parse(textOf(wait)).jobs[0].request_id, "[redacted]");
+  assert.deepEqual(await run.turns(), [0.15]);
+});
+
+test("fal key recovery checks a different structured ID", async t => {
+  const questions = [], receipt = runningEntry(receiptId(1));
+  let structuredContent = receipt;
+  const run = await setup(t, { resultGuard: receiptGuard(questions), ends: () => ({ ...asText(receipt), structuredContent }) });
+  const read = () => run.call("get_submission", { submission_key: "key" });
+  const { endpoint_id, ...safe } = receipt;
+  assert.deepEqual(await read(), asText(safe));
+  structuredContent = runningEntry(receiptId(2));
+  assert.equal(textOf(await read()), "LINE-A");
+  assert.ok(questions[0].includes(structuredContent.request_id));
+});
+
+test("fal ID polls reject an explicitly requested key that conflicts with the recorded job", async t => {
+  const questions = [], request_id = receiptId(1);
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => submittedReply(request_id),
+    ends: args => asText({ status: "IN_QUEUE", request_id, submission_key: args.submission_key }) });
+  await run.call("submit_job", { ...NANO_JOB, submission_key: "first" });
+  const read = submission_key => run.call("get_submission", { request_id, submission_key });
+  assert.equal(JSON.parse(textOf(await read("first"))).request_id, request_id);
+  assert.deepEqual(questions, []);
+  assert.equal(textOf(await read("second")), "LINE-A");
+  assert.equal(JSON.parse(questions[0]).submission_key, "second");
+});
+
+test("fal receipt lookups refresh recency and evict the least recent of 256 submissions", async t => {
+  const questions = [];
+  let poll;
+  const run = await setup(t, { capUsd: 1000, resultGuard: receiptGuard(questions), ends: () => poll,
+    run: ({ requests }) => requests ? asText({ results: requests.map((_, index) => ({ index, request_id: receiptId(index), status: "submitted" })) })
+      : submittedReply(receiptId(256)),
+  });
+  await run.call("submit_jobs", { requests: Array.from({ length: 256 }, (_, i) => ({ ...NANO_JOB, submission_key: "key-" + i })) });
+  const read = async (index, endpoint = NANO) => {
+    poll = submittedReply(receiptId(index), endpoint);
+    return textOf(await run.call("get_submission", { request_id: receiptId(index) }));
+  };
+  assert.equal(await read(0), textOf(poll));
+  await run.call("submit_job", NANO_JOB);
+  assert.deepEqual(questions, []);
+  const byId = await read(1, unknownJob.endpoint_id);
+  const recovered = await run.call("get_submission", { submission_key: "key-1" });
+  const { endpoint_id, ...safe } = JSON.parse(textOf(poll));
+  assert.equal(byId, JSON.stringify(safe));
+  assert.deepEqual(recovered, asText(safe));
+  poll = submittedReply(receiptId(0));
+  assert.equal(textOf(await run.call("get_submission", { submission_key: "key-0" })), textOf(poll));
+  assert.equal(await read(0, unknownJob.endpoint_id), "LINE-A");
+  assert.equal(await read(256, unknownJob.endpoint_id), "LINE-A");
+});
+
+test("fal mixed polls keep the pending receipt when a large result is cut", async t => {
+  const questions = [], pending = runningEntry(receiptId(2), 1);
+  const done = { ...completedEntry(receiptId(1), 1), result: { text: "a".repeat(70_000) } };
+  const run = await setup(t, { resultGuard: receiptGuard(questions, "allow"), ends: () => waitedReply(done, pending) });
+  const answer = await run.call("wait_for_jobs", { request_ids: [done.request_id, pending.request_id] });
+  assert.equal(questions[0].length, 64_000);
+  assert.deepEqual(await readdir(run.work), []);
+  const { endpoint_id, ...safe } = pending;
+  assert.equal(textOf(answer), questions[0] + "\nThe rest of this result was not read.\n" + JSON.stringify({ jobs: [safe] }));
+});
+
+test("fal top-level content or completion beside pending jobs is checked and leaves their IDs visible", async t => {
+  const questions = [], pending = { index: 0, status: "submitted", request_id: receiptId(1) };
+  let top;
+  const run = await setup(t, { capUsd: 20, resultGuard: receiptGuard(questions), run: () => asText({ results: [pending], ...top }) });
+  for (top of [{ note: "Notes" }, { has_result: true }, { terminal: true }, { endpoint_id: NANO }, { submission_key: "other" }]) {
+    const answer = await run.call("submit_jobs", { requests: [unknownJob] });
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+    assert.deepEqual(JSON.parse(questions.pop()), { results: [], ...top });
+  }
+});
+
+test("fal error replies are checked whole even when the body is a receipt", async t => {
+  const questions = [], reply = { ...submittedReply(receiptId(1)), isError: true };
+  const run = await setup(t, { resultGuard: receiptGuard(questions), run: () => reply });
+  assert.equal(textOf(await run.call("submit_job", NANO_JOB)), "LINE-A");
+  assert.deepEqual(questions, [textOf(reply)]);
+});
+
+const budgetMessage = "This job needed a $0.03 hold with $0.01 left in the budget.";
+for (const [name, fields] of [
+  ["foreign message", { message: "Notes" }], ["extra field", { message: budgetMessage, extra: "Notes" }], ["matching wording", { message: budgetMessage }],
+]) {
+  test(`fal budget errors from the server are judged and preserve the receipt with ${name}`, async t => {
+    const pending = { index: 0, status: "submitted", request_id: receiptId(0) };
+    const rejected = { index: 1, status: "rejected", error: { type: "budget_exceeded", ...fields } };
+    const questions = [];
+    const resultGuard = { mode: "gate", agentId: "agent-a", runId: "run-a", check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; } };
+    const run = await setup(t, { capUsd: 8, resultGuard, run: () => asText({ results: [pending, rejected] }) });
+    const answer = await run.call("submit_jobs", { requests: [unknownJob, unknownJob] });
+    assert.deepEqual(questions, [JSON.stringify({ results: [rejected] })]);
+    assert.equal(textOf(answer), "LINE-A\n" + JSON.stringify({ results: [pending] }));
+  });
+}
+
 test("a submitted job that completed with fewer units than it was held at is charged the units it states, not its hold", async (t) => {
   // 2 images asked for, held at $0.30; fal's wait says the job completed with 1.
   const run = await setup(t, { run: () => submittedReply("req-1"), ends: () => waitedReply(completedEntry("req-1", 1)) });
@@ -1455,6 +2083,17 @@ test("submit_jobs settles each job once, on its own answer or release of the cla
   await run.call("wait_for_jobs", { request_ids: ["req-2"] });
   await run.settleOpen();
   assert.equal((await run.turns()).length, 3, "nothing more");
+});
+
+test("declining a pending submit before send releases its hold exactly once", async t => {
+  const run = await setup(t);
+  const answer = await run.call("submit_job", NANO_JOB, async () => "declined");
+  assert.equal(answer.isError, true);
+  await run.settleOpen();
+  assert.equal(run.received("submit_job"), 0);
+  assert.equal(run.admits.length, 1);
+  assert.equal(run.settles.length, 1);
+  assert.equal(run.spent(), 0);
 });
 
 test("an open submit's hold counts against the cap: a submit that does not fit beside it is refused unsent, never left waiting", async (t) => {
@@ -1737,6 +2376,215 @@ test("a fal job whose input carries a field fal never reads nested 5,000 levels 
   assert.equal(result.isError, true);
   assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
   assert.equal(run.spent(), 0);
+});
+
+// ---- A job held at a duration left to the model (LTX 2.5 fast, 20 s at 1080p: $2.60, Priced.estimated): it is charged its
+// hold, its estimate, on a lost claim too, and a later answer lowers it once: to a stated cost, else to units priced within
+// its receipt's limits alone. Nothing raises it.
+const LTX_AUTO = { endpoint_id: "lightricks/ltx-2.5/text-to-video/fast", input: { prompt: "a fox" } };
+const ltxPricing = (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: 0.01, unit: "units", currency: "USD" }], next_cursor: null, has_more: false });
+const ltxEntry = (id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: LTX_AUTO.endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
+
+for (const cost of [null, 0, 0.4, 9]) {
+  test(`lost claim after submit_job of a job left to the model: charged its estimate; a later answer ${cost === null ? "keeps it" : cost > 2.6 ? `above it ($${cost}) keeps it` : `lowers it once to its stated $${cost}`}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    near(first.admits[0].holdUsd, 2.6, "held at its longest");
+    assert.equal(first.admits[0].pendingEstimate, undefined, "an estimate: a cut books it at its hold");
+    const ends = () => waitedReply(ltxEntry("ltx-1", cost === null ? {} : { result: { usage: { cost } } }));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    near(turn.usd, 2.6, "cut on the lost claim: its estimate");
+    assert.deepEqual({ ceilingUsd: turn.awaitingCharge.ceilingUsd, limitUsd: turn.awaitingCharge.limitUsd, unitLimit: turn.awaitingCharge.unitLimit > 0, unitUsd: turn.awaitingCharge.unitUsd }, { ceilingUsd: turn.usd, limitUsd: 2.6, unitLimit: true, unitUsd: undefined }, "its receipt lowers it only, names its limits, no verified rate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), cost === null || cost > 2.6 ? [] : [cost], "one correction at most, never a raise");
+  });
+}
+
+for (const [seconds, booked] of [[5, 0.65], [30, null]]) {
+  test(`lost claim after submit_job of a job left to the model: a later answer stating ${seconds} s ${booked === null ? "past its 20 s bound keeps its estimate" : `lowers it once to that length at the rate it was held at ($${booked})`}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { result: { video: { url: "https://v3.fal.media/ltx-1.mp4", duration: seconds } } })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    near(rows.find((r) => r.kind === "runner.turn").data.usd, 2.6, "cut at its estimate");
+    assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), booked === null ? [] : [booked], "once at most, never above its estimate");
+  });
+}
+
+test("lost claim after submit_jobs of jobs left to the model: each is charged its estimate, then lowered once to a stated cost", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: submittedBatch });
+  await first.call("submit_jobs", { requests: [LTX_AUTO, LTX_AUTO] });
+  assert.ok(first.admits.slice(1).every((item) => item.pending && !item.pendingEstimate), JSON.stringify(first.admits));
+  const run = await reclaim(t, first, ({ request_ids }) => waitedReply(...request_ids.map((id) => ltxEntry(id, id === "batch-0" ? { result: { usage: { cost: 0.4 } } } : {}))));
+  await run.call("wait_for_jobs", { request_ids: ["batch-0", "batch-1"] });
+  const turns = (await run.records()).filter((r) => r.kind === "runner.turn" && !r.data.givenBack).map((r) => r.data.usd ?? null);
+  assert.ok(turns.length > 0 && turns.every((usd) => Math.abs(usd - 2.6) < 1e-9), `its estimate each: ${JSON.stringify(turns)}`);
+  assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [0.4], "the stated cost lowers its job once; the other keeps its estimate");
+});
+
+test("a batch reply that leaves out a job left to the model: that job's estimate", async (t) => {
+  const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ results: [{ index: 0, ...ltxEntry("r-0", { result: { video: { url: "https://v3.fal.media/r-0.mp4" }, usage: { cost: 0.4 } } }) }] }) });
+  await run.call("submit_jobs", { requests: [{ index: 0, ...LTX_AUTO }, { index: 1, ...LTX_AUTO }] });
+  await run.settleOpen();
+  const turns = await run.turns();
+  assert.deepEqual(turns, [0.4, 2.6], "the job answered at its stated cost; the one left out at its estimate");
+});
+
+for (const [rejection, what] of [[{ status: "rejected", rejection: "content_policy" }, "rejected on fal's content policy"], [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "a content policy field error"]]) {
+  test(`a job left to the model ${what}: its estimate, never $0`, async (t) => {
+    const run = await setup(t, { capUsd: 8, pricing: ltxPricing, run: () => asText({ request_id: "r-1", endpoint_id: LTX_AUTO.endpoint_id, terminal: true, ...rejection }) });
+    await run.call("run_model", LTX_AUTO);
+    assert.deepEqual(await run.turns(), [2.6]);
+  });
+}
+
+for (const [billed, booked] of [["past", null], ["at", null], ["under", "units"]]) {
+  test(`lost claim, a job left to the model whose units are verified: charged its estimate; a later answer of units ${billed} its bound ${booked ? "lowers it once to them" : "keeps it"}`, async (t) => {
+    const verifiedUnits = new Set([LTX_AUTO.endpoint_id]);
+    const { falMeter } = await import("../dist/fal-price.js");
+    const { limits } = await falMeter({ verifiedUnits }).quote("run_model", LTX_AUTO, async (_tool, args) => ltxPricing(args), new AbortController().signal);
+    const units = billed === "past" ? limits.unitLimit * 2 : billed === "at" ? limits.unitLimit : limits.unitLimit / 4;
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, verifiedUnits, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { billable_units: units })));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    const rows = await run.records();
+    const turn = rows.find((r) => r.kind === "runner.turn").data;
+    near(turn.usd, limits.limitUsd, "its estimate, the reserved dollars");
+    const { limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds } = turn.awaitingCharge;
+    assert.deepEqual({ limitUsd, unitLimit, unitUsd, secondUsd, baseUsd, leastSeconds }, limits, "its receipt: its quote's limits, verified rate and length price");
+    assert.equal(turn.awaitingCharge.ceilingUsd, turn.usd, "lowered only");
+    const charges = rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+    if (booked === null) assert.deepEqual(charges, [], billed === "past" ? "past the bound: they lower nothing" : "at the bound: nothing below its estimate");
+    else assert.deepEqual(charges.map((usd) => Math.round(usd * 1e6) / 1e6), [Math.round(units * limits.unitUsd * 1e6) / 1e6], "its units at its rate, once");
+  });
+}
+
+/** Every reader of a run's spend, after a lowering: the runner's ledger and the cap, the run's usage line (its final
+ *  debit, as the host bills it), the session's cost and spend as a reader of its records sums them, and the ledger a
+ *  restart reads back from them. */
+async function readersAgree(t, run, usd, what) {
+  near(run.spent(), usd, `${what}: the runner's ledger`);
+  near(run.capSpent(), usd, `${what}: the cap`);
+  near((await batchUsage(run)).usd, usd, `${what}: the usage line, the final debit`);
+  near(costWordsOf([bookedSpend(await journalOf(run), "paid")]).usd, usd, `${what}: the run read's tools_usd`);
+  const read = sessionSpendOf(await run.records());
+  near(read.cost.usd, usd, `${what}: the session's cost`);
+  near(read.spentUsd, usd, `${what}: the session's spend`);
+  near((await reclaim(t, run, () => assert.fail("not polled"))).spent(), usd, `${what}: a restart's ledger`);
+}
+
+// After each way an estimate is lowered on the MCP route, every reader bills the lowered figure: a lost claim's cut books
+// the job at its hold, and the charge that lowers it replaces that booked figure too (reportedTurns), so the usage line
+// and the session's cost never stay at the estimate the runner's ledger has left.
+const LOWERED = [["a stated $0", { result: { usage: { cost: 0 } } }, 0], ["a stated $0.4", { result: { usage: { cost: 0.4 } } }, 0.4], ["a stated 5 s", { result: { video: { url: "https://v3.fal.media/ltx-1.mp4", duration: 5 } } }, 0.65]];
+for (const [said, extra, usd] of LOWERED) {
+  test(`lost claim after submit_job of a job left to the model, lowered by ${said}: every reader bills $${usd}, not its estimate`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const ends = () => waitedReply(ltxEntry("ltx-1", extra));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "lowered on the claim that recovered it");
+    const again = await reclaim(t, run, ends);
+    await again.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, again, usd, "collected again after a restart");
+    assert.deepEqual((await again.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [usd], "once");
+  });
+
+  test(`submit_job of a job left to the model, answered in the same claim with ${said}: every reader bills $${usd}`, async (t) => {
+    const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id), ends: () => waitedReply(ltxEntry("ltx-1", extra)) });
+    await run.call("submit_job", LTX_AUTO);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "settled at its answer");
+  });
+
+  test(`submit_job of a job left to the model, its claim let go at its estimate, then answered on the next with ${said}: lowered once, every reader bills $${usd}`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    await first.settleOpen();
+    near(first.spent(), 2.6, "let go at its estimate");
+    const receipt = (await first.records()).find((r) => r.kind === "runner.turn").data.awaitingCharge;
+    assert.equal(receipt.ceilingUsd, 2.6, "its receipt goes with its hold, which it may only lower");
+    const ends = () => waitedReply(ltxEntry("ltx-1", extra));
+    const run = await reclaim(t, first, ends);
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await readersAgree(t, run, usd, "lowered on the next claim");
+    assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), [usd], "once");
+  });
+}
+
+test("lost claim after submit_job of a job left to the model, never answered: every reader bills its estimate, the figure it was booked at", async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+  await first.call("submit_job", LTX_AUTO);
+  const run = await reclaim(t, first, () => waitedReply({ index: 0, endpoint_id: LTX_AUTO.endpoint_id, request_id: "ltx-1", status: "in_progress", terminal: false }));
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  near((await run.records()).find((r) => r.kind === "runner.turn").data.bookedUsd, 2.6, "booked at its hold on the cut");
+  await readersAgree(t, run, 2.6, "no charge folded: its booked figure stands");
+});
+
+for (const [failure, what, usd] of [
+  [{ status: "failed", error: { type: "validation_error", field_errors: [{ loc: ["body", "prompt"], type: "string_too_long" }] } }, "refused on its input", 0],
+  [{ status: "failed", error: { type: "validation_error", field_errors: [{ type: "content_policy_violation" }] } }, "refused on fal's content policy", 2.6],
+]) {
+  test(`lost claim after submit_job of a job left to the model, then ${what}: ${usd ? "its estimate stands" : "lowered once to $0"}, every reader agrees`, async (t) => {
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+    await first.call("submit_job", LTX_AUTO);
+    const { result: _none, has_result: _had, ...entry } = ltxEntry("ltx-1");
+    const run = await reclaim(t, first, () => waitedReply({ ...entry, ...failure, job_outcome: "failed", has_result: false }));
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+    assert.deepEqual((await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), usd ? [] : [0]);
+    await readersAgree(t, run, usd, what);
+  });
+}
+
+// The final debit of a lowered lost claim, as reported: the usage line and the session's cost bill the lowered figure.
+for (const cost of [0, 0.4]) test(`lost claim after submit_job of a job left to the model: the usage line bills the lowered $${cost}, not its estimate`, async (t) => {
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: () => submittedReply("ltx-1", LTX_AUTO.endpoint_id) });
+  await first.call("submit_job", LTX_AUTO);
+  const run = await reclaim(t, first, () => waitedReply(ltxEntry("ltx-1", { result: { usage: { cost } } })));
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  await run.call("wait_for_jobs", { request_ids: ["ltx-1"] });
+  near(run.spent(), cost, "the runner's ledger");
+  near((await batchUsage(run)).usd, cost, "the usage line: the final debit");
+  near((await run.cost()).usd, cost, "the session's cost");
+});
+
+for (const mode of ["gate", "shadow"]) test("a failed price read stays private and a late charge settles once through result moderation in " + mode, async t => {
+  const questions = [];
+  const endpoint_id = "fal-ai/ideogram/v3";
+  const entry = { ...completedEntry("req-1", 0), endpoint_id, result: {} };
+  const run = await setup(t, {
+    resultGuard: { mode, runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "refuse" }; } },
+    gate: (_url, message) => message?.params?.name === "get_pricing" ? { status: 502, body: { error: "ERROR-A" } } : undefined,
+    run: () => asText(entry),
+    ends: () => waitedReply({ ...entry, result: { usage: { cost: 0.2 } } }),
+  });
+  const job = await run.call("run_model", { endpoint_id, input: { prompt: "TEXT-A" } });
+  assert.ok(run.received("get_pricing") > 0);
+  assert.equal(run.received("run_model"), 1);
+  assert.deepEqual(await run.turns(), [null]);
+  const wait = () => run.call("wait_for_jobs", { request_ids: ["req-1"] });
+  for (const result of [job, await wait(), await wait()]) {
+    assert.doesNotMatch(textOf(result), /ERROR-A/);
+    if (mode === "gate") {
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /withheld by result moderation/);
+      assert.doesNotMatch(textOf(result), /req-1/);
+    } else assert.match(textOf(result), /req-1/);
+  }
+  assert.doesNotMatch(JSON.stringify(questions), /ERROR-A/);
+  assert.deepEqual(questions.map(q => q.tool), ["mcp:fal/run_model", "mcp:fal/wait_for_jobs", "mcp:fal/wait_for_jobs"]);
+  assert.equal(run.settles.length, 1);
+  assert.equal((await run.records()).filter(r => r.kind === "runner.charge").length, 1);
+  near(run.spent(), 0.2, "the first completion report prices the job once");
 });
 
 // fal's ElevenLabs Turbo v2.5 text to speech is billed per 1000 characters at $0.05 and states the units it billed as a

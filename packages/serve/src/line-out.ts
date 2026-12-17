@@ -9,7 +9,11 @@
 // its own bound (flushLines).
 //
 // A terminal or a pipe keeps Node's own stream, looked up at each line (console.log, console.error): a pipe's writes
-// are already asynchronous, and a test in this process that reads console or the stream sees every line as before.
+// are already asynchronous, and a test in this process that reads console or the stream sees every line as before. A
+// pipe's writes wait in its stream while its reader is slow. A writer that can wait (a run's output, read by its runner:
+// runner/output-lines.ts) asks errRoom first, and waits while a pipe holds LINE_QUEUE_BYTES of lines unwritten, or a
+// file's queue holds OUTPUT_ROOM_BYTES: the rest of a file's queue is the runner's own lines', which never wait and so
+// are never the ones a run's output pushes out.
 //
 // With OTLP logs on (otel/logs-on.ts: an OTLP endpoint is set), each line is also a log record at the level its caller
 // says (LineLevel; a line its caller says is no log record, the runner's gauge, is not one), handed to otel/logs.ts,
@@ -23,6 +27,9 @@ import { logLine } from "./print.js";
 
 /** The most bytes a fd's queue holds, the write in flight included. */
 export const LINE_QUEUE_BYTES = 4 * 1024 * 1024;
+/** The most bytes of a file's queue a writer that can wait fills (errRoom): half of it, the other half kept for the lines
+ *  that never wait. */
+export const OUTPUT_ROOM_BYTES = LINE_QUEUE_BYTES / 2;
 /** The most bytes one write takes from the queue. */
 const BATCH_BYTES = 64 * 1024;
 /** How long a close waits for the lines still queued to be written (flushLines): a runner's, before its caller goes on
@@ -51,6 +58,9 @@ export interface LineWriter {
   drainSync(): void;
   /** Lines dropped and not said yet. */
   readonly dropped: number;
+  /** Undefined while fewer than `limit` bytes are queued (or the fd is gone); else a promise that resolves once fewer
+   *  are, the same one for every caller while it waits. */
+  room(limit: number): Promise<void> | undefined;
 }
 
 /** A writer of lines to `fd` off the event loop (see the top of this file). `writes` and `maxBytes`: a test's. */
@@ -63,7 +73,14 @@ export function lineWriter(fd: number, { writes = FS_WRITES, maxBytes = LINE_QUE
   /** The fd refused for good (closed, its reader gone): every line from then is dropped unsaid. */
   let broken = false;
   let emptied: (() => void)[] = [];
+  /** Each limit a caller waits under (room), and its one wait. */
+  const rooms = new Map<number, { wait: Promise<void>; resolve: () => void }>();
   const settle = () => {
+    for (const [limit, { resolve }] of rooms) {
+      if (bytes >= limit && !broken) continue;
+      rooms.delete(limit);
+      resolve();
+    }
     if (bytes > 0) return;
     const waiting = emptied;
     emptied = [];
@@ -161,6 +178,16 @@ export function lineWriter(fd: number, { writes = FS_WRITES, maxBytes = LINE_QUE
     get dropped() {
       return dropped;
     },
+    room(limit) {
+      if (bytes < limit || broken) return undefined;
+      let waiting = rooms.get(limit);
+      if (!waiting) {
+        let resolve!: () => void;
+        const wait = new Promise<void>((done) => (resolve = done));
+        rooms.set(limit, (waiting = { wait, resolve }));
+      }
+      return waiting.wait;
+    },
   };
 }
 
@@ -213,6 +240,40 @@ export function errLine(line: string, level: LineLevel | null = "info", run?: st
   if (writer) writer.line(line);
   else console.error(line);
   if (level) ship(line, level, run);
+}
+
+/** Each stream's wait for room (errRoom): one at a time, however many writers wait on it. */
+const roomWaits = new WeakMap<NodeJS.WritableStream, Promise<void>>();
+
+/** Undefined when stderr can take more lines now; else a promise that resolves once it can. A pipe or a terminal (Node's
+ *  stream) has none while LINE_QUEUE_BYTES or more of its lines are unwritten, and has it again when the stream drains or
+ *  ends; a file has none while its queue holds OUTPUT_ROOM_BYTES, and has it again once the queue is written below that
+ *  (or the fd is gone). Every writer that asks while it waits gets the same promise, so the stream holds one wait's
+ *  listeners alone. */
+export function errRoom(stream: NodeJS.WriteStream = process.stderr): Promise<void> | undefined {
+  const file = stream === process.stderr ? writerFor(2) : null;
+  if (file) return file.room(OUTPUT_ROOM_BYTES);
+  if (stream.writableLength < LINE_QUEUE_BYTES || stream.destroyed) return undefined;
+  const waiting = roomWaits.get(stream);
+  if (waiting) return waiting;
+  const wait = new Promise<void>((resolve) => {
+    const done = () => {
+      for (const event of ["drain", "close", "error"]) stream.off(event, done);
+      roomWaits.delete(stream);
+      resolve();
+    };
+    for (const event of ["drain", "close", "error"]) stream.once(event, done);
+  });
+  roomWaits.set(stream, wait);
+  return wait;
+}
+
+/** A line of the runner's log (`agentrun-serve runner: <line>`) on stderr, a log record at info, as errLine writes it
+ *  (`write`; a test hands its own). `run`: the run the line is of (a run's own words, posted or written to its stdout or
+ *  stderr: run-child-host.ts childLoop), so its record is in that run's trace whatever the line says. Every runner's
+ *  log a run's process loop is handed (runner/main.ts, runner/beside.ts) is this one. */
+export function runnerLine(line: string, run?: string, write: typeof errLine = errLine): void {
+  write(`agentrun-serve runner: ${line}`, "info", run);
 }
 
 /** The most log lines that wait for the logs exporter to load at a process's first line: past it a line is left out of
@@ -275,9 +336,57 @@ export async function flushLogRecords(boundMs: number): Promise<boolean> {
   }
 }
 
+/** How often a wait for a stream's buffer to empty looks again (streamWritten): Node says `drain` only after a write
+ *  that found the buffer past its high-water mark, so a buffer under it empties without a word. */
+const STREAM_LOOK_MS = 10;
+
+/** Resolves true once `stream` (Node's stream: a pipe or a terminal) holds no bytes unwritten, or it closed or failed;
+ *  false `boundMs` from now if it still holds some. A process that exits drops what its stream still holds. */
+export function streamWritten(stream: NodeJS.WritableStream & { writableLength: number; destroyed: boolean }, boundMs: number): Promise<boolean> {
+  if (stream.writableLength === 0 || stream.destroyed) return Promise.resolve(true);
+  const deadline = Date.now() + boundMs;
+  return new Promise((resolve) => {
+    let look: NodeJS.Timeout | undefined;
+    const done = (written: boolean) => {
+      clearTimeout(look);
+      for (const event of ["drain", "close", "error"]) stream.off(event, ended);
+      resolve(written);
+    };
+    const ended = () => done(true);
+    const again = () => {
+      if (stream.writableLength === 0 || stream.destroyed) return done(true);
+      const left = deadline - Date.now();
+      if (left <= 0) return done(false);
+      look = setTimeout(again, Math.min(STREAM_LOOK_MS, left));
+    };
+    for (const event of ["drain", "close", "error"]) stream.once(event, ended);
+    again();
+  });
+}
+
+/** The part of a close's bound (flushLines) a pipe's or a terminal's lines may take to be written: the rest is the
+ *  note's, a log record of what was let go, so it is sent within the same bound. */
+const STREAM_SHARE = 0.75;
+
 /** Resolves once every line queued for stdout and stderr is written and every log record shipped is sent
- *  (flushLogRecords), or `boundMs` from now (false) if some still wait. */
+ *  (flushLogRecords), or `boundMs` from now (false) if some still wait. A stdout or stderr that is a pipe or a terminal
+ *  holds its lines in Node's stream, whoever wrote them (errLine, a run's output read through output-lines.ts): those
+ *  are waited for too (streamWritten), within STREAM_SHARE of the bound, so a process.exit after this does not drop
+ *  them. Those its reader has not taken by then are let go with the process, and said in a log record at warn (as
+ *  "up to": the count is the stream's at the end of its share, and the reader may take more of it before the exit)
+ *  (shipLine, never to the stream that holds them: it has no room), sent within the rest of the bound. */
 export async function flushLines(boundMs: number): Promise<boolean> {
-  const flushed = await Promise.all([...[...writers.values()].map((writer) => writer?.flush(boundMs) ?? true), flushLogRecords(boundMs)]);
-  return flushed.every(Boolean);
+  const deadline = Date.now() + boundMs;
+  const streams = ([[1, "stdout", process.stdout], [2, "stderr", process.stderr]] as const).filter(([fd]) => writerFor(fd) === null);
+  const records = flushLogRecords(boundMs);
+  // A file's queue has the whole bound, beside the streams' waits: the note waits for the streams alone, so a file
+  // whose write never returns does not take the note's part of the bound.
+  const filesWritten = Promise.all([...writers.values()].map((writer) => writer?.flush(boundMs) ?? true));
+  const streamsWritten = await Promise.all(streams.map(([, , stream]) => streamWritten(stream, boundMs * STREAM_SHARE)));
+  const held = streams.filter(([, , stream]) => stream.writableLength > 0 && !stream.destroyed);
+  if (held.length === 0) return [...(await filesWritten), ...streamsWritten, await records].every(Boolean);
+  const bytes = held.map(([, name, stream]) => `${stream.writableLength} bytes of ${name}`).join(" and ");
+  shipLine(`agentrun-serve runner: up to ${bytes} unwritten at the close are let go: its reader had not taken them within ${Math.round(boundMs * STREAM_SHARE)} ms, and what it takes before the exit is still written`, "warn");
+  const sent = flushLogRecords(Math.max(0, deadline - Date.now()));
+  return [...(await filesWritten), ...streamsWritten, await records, await sent].every(Boolean);
 }

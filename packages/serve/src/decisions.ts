@@ -12,7 +12,8 @@
 // other. The runner's claim reads them from the store and lays them on the claim's own environment
 // (runner/claim-secrets.ts claimSecrets), the `ToolHost.env` its tools and providers read (parallelKeyOf,
 // decisionProvidersIn, web-run.ts jevWebOf), a fresh object per claim, so no run sees another's. The run's shell is
-// never given it (workspace/hands.ts shellEnv is fixed). On the OpenRouter route the Jev key is also the model
+// never given it (workspace/hands.ts shellEnv is fixed; the one variable set a command is handed beside it is the run's
+// operator GitHub token, runner/operator-github.ts, never a decision key). On the OpenRouter route the Jev key is also the model
 // gateway's key, which the claim holds for its model nodes.
 import { pathToFileURL } from "node:url";
 import { httpsBase } from "@parcha/agentrun-computer";
