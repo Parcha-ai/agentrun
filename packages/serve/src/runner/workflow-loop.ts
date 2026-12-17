@@ -27,6 +27,7 @@ import { readWorkflowRun, reservedNamesNote, startWorkflowRevision, workflowCarr
 import { HOST_PHASE } from "../timeline/index.js";
 import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
+import { type EndCost, endCloseOf } from "./metrics.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Command, type CommandOutcome, type EndRepair, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
@@ -85,7 +86,7 @@ export interface WorkflowRunSpec {
   readonly cap?: WorkflowCapRule;
   /** The end's cost and metrics beside its state, read when the end is written (the pi loop's endPatch, bounded the same).
    *  The outcome (completed or escalated) is the workflow's own, read from the journal, not this. */
-  readonly endPatch?: (end: EndData) => Promise<Pick<EndData, "costUsd" | "costUpperBound" | "metrics">>;
+  readonly endPatch?: (end: EndData) => Promise<Pick<EndData, "costUsd" | "costUpperBound" | "keyMetered" | "metrics">>;
   /** pi-durable's restart limit for the run's Harness. Absent: pi's own default. */
   readonly restartLimit?: number;
   /** Called once the run's Harness is open, before the workflow runs: the spec wires anything that needs the Harness here
@@ -434,7 +435,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   /** The end's cost and metrics from the spec, bounded as the adapter loop's (END_PATCH_MS): late or failing, the end
    *  says both are unknown (END_PATCH_UNKNOWN), and its runner reads the cost again after the end (end-repair.ts). The
    *  spec's patch is its cost alone (workflow-spec.ts endPatchOf), so only the cost is read again. */
-  const endPatchOf = async (spec: WorkflowRunSpec, data: EndData): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "metrics"> & { readonly repair?: EndRepair }> => {
+  const endPatchOf = async (spec: WorkflowRunSpec, data: EndData): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "keyMetered" | "metrics"> & { readonly repair?: EndRepair }> => {
     if (!spec.endPatch) return {};
     const repair: EndRepair = { cost: true, metrics: false };
     const endPatch = spec.endPatch;
@@ -629,7 +630,13 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // stop before it is: the run ends stopped whatever the workflow's own outcome, never completed with the stop taken.
     const carry: Carry = stop.snapshot.reason?.kind === "command" && ended.state !== "stopped" ? stopEnd(stop.snapshot.reason.cancel) : ended;
     const { state, outcome, base } = endOf(carry);
-    const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
+    // Its mark (EndData.keyMetered) with the cost it was read with, never beside a cost written unknown for want of a read.
+    // A person's stop keeps none, with the cost read with none (metrics.ts endCloseOf).
+    const kept = patch.costUsd !== undefined && patch.keyMetered && !patch.repair
+      ? endCloseOf({ costUsd: patch.costUsd, costUpperBound: patch.costUpperBound === true, keyMetered: patch.keyMetered, unmarked: (patch as { readonly unmarked?: EndCost }).unmarked }, base)
+      : undefined;
+    const cost = kept ?? { costUsd: patch.costUsd, costUpperBound: patch.costUpperBound };
+    const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: cost.costUsd, ...(cost.costUpperBound ? { costUpperBound: true } : {}), ...(kept?.keyMetered ? { keyMetered: kept.keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
     // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts), its repair's
     // mark pending in the end's own commit (RunPatch.endRepair).
     const repair = patch.repair && data.costUsd === null ? patch.repair : undefined;

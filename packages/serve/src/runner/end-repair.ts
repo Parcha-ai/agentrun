@@ -25,7 +25,7 @@ import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { journalEntries } from "./journal-reader.js";
 import type { EndRepair } from "./loop-contract.js";
 import { type BoundTimer, END_PATCH_MS, END_REPAIR_DELAYS_MS, endRepairMs, REAL_TIMER } from "./loop.js";
-import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
+import { cliModelWorked, type EndCost, endCostOf, keyMeteredOf, runCostOf } from "./metrics.js";
 import type { RunnerStore } from "./store-port.js";
 import { RUNNER_STALE_MS, type Settings } from "../store/store.js";
 import { END_REPAIR_PREFIX, endRepairKey, type EndRepairMark, endRepairMarkOf, pendingEndRepairMark } from "../store/end-repair-mark.js";
@@ -168,7 +168,9 @@ export function endRepairs(deps: EndRepairDeps): EndRepairs {
    *  the end did that before it was written). */
   const costOf = async (runId: string, epoch: number): Promise<EndCost> => {
     const entries = inLogOrder(await journalEntries(store.journal({ runId, runner, epoch, until: 0, from: "ended" }), BACKGROUND_CONTEXT));
-    return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) }));
+    // By what the end it repairs decided (keyMeteredOf), never a new decision: an end written with its cost unknown kept
+    // no mark, so its repair reads every key-metered job unknown, as before the rule.
+    return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries), keyMetered: keyMeteredOf(entries) }));
   };
 
   const repair = async (runId: string, epoch: number, wanted: EndRepair, first: readonly number[], signal: AbortSignal, gone?: string): Promise<void> => {

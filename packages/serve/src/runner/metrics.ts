@@ -12,6 +12,7 @@ import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
 import { servedProviderOfHost } from "../model-charger.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
+import { FAL_TOOL } from "../fal-gateway-models.js";
 
 /** What a run's booking says one of its sessions spent: its requests (a hold given back unused is none), its cost's parts
  *  (the kernel's CostParts: `known`, the sum of the requests' own figures; `bounded` and `atMost`, the sum and count of
@@ -35,7 +36,7 @@ import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
  *  cancel or stop, the cap) and the sum of their figures, in `usd`: each its estimate of what streamed (its input, its
  *  output so far) at its price, or its hold. A provider's meter keeps no usage for such a request on some routes, so a
  *  host that bills by its meter reads these to bill what the meter lacks. Absent when there is none. */
-export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number } };
+export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number }; readonly keyMetered?: number };
 
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
@@ -129,8 +130,9 @@ function sessionConversations(entries: readonly EntryLike[]): Map<string, number
  *  (null), its known part kept, as sessionSpendOf counts it. A CLI harness's own record carries no per-request cost, nor do
  *  a workflow's model nodes (pi-ai's $0 for a model it has no price for): their model requests' cost is this, the
  *  booking's. `side`: of the model requests, those booked as side calls (another model than the session's, or the host's
- *  own, as a learned workflow's node is: the proxy's `side`/`host`), which no answer of a pi run carries. */
-export function bookedSpend(entries: readonly EntryLike[], which: "model" | "paid" | "decisions" | "side"): BookedSpend {
+ *  own, as a learned workflow's node is: the proxy's `side`/`host`), which no answer of a pi run carries. `keyMetered`:
+ *  the turns a run's close marked, at $0 where no cost is known (BookedOptions). */
+export function bookedSpend(entries: readonly EntryLike[], which: "model" | "paid" | "decisions" | "side", { keyMetered: marked }: BookedOptions = {}): BookedSpend {
   const keyed = sessionConversations(entries);
   const paidConv = keyed.get(TOOL_SESSION);
   const decisionsConv = keyed.get(DECISION_SESSION);
@@ -140,6 +142,9 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   const sides = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && model(e) && ((e.data as { side?: unknown; host?: unknown } | undefined)?.side === true || typeof (e.data as { host?: unknown } | undefined)?.host === "string")).map(turnOf));
   const chosen = (e: EntryLike) => (which === "paid" ? conv(e) === paidConv : which === "decisions" ? conv(e) === decisionsConv : which === "side" ? model(e) && sides.has(turnOf(e)) : model(e));
   const answered = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn && chosen(e)).map(turnOf));
+  // Of the paid calls its close marked (BookedOptions.keyMetered), those the built-in fal tool sent on the model gateway.
+  const metered = marked?.size && which === "paid" ? new Set([...keyMeteredTurns(entries, chosen)].filter((turn) => marked.has(turn))) : undefined;
+  let keyMetered = 0;
   // The model each request was sent on, by its turn (its runner.request's `model`).
   const sentOn = new Map(entries.filter((e) => e.kind === RUNNER_RECORDS.request && chosen(e)).map((e) => [turnOf(e), (e.data as { model?: unknown } | undefined)?.model]));
   const models: Record<string, number> = {};
@@ -186,7 +191,8 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     // was booked at for the cap; a request cut with no answer booked at its hold counts that figure, the most it can cost,
     // kept apart from the requests' own figures.
     const own = turnCostOf(d);
-    if (own.usd === null) unpriced += 1;
+    if (own.usd === null && metered?.has(turnOf(e))) keyMetered += 1;
+    else if (own.usd === null) unpriced += 1;
     else if (own.atMost) (bounded += own.usd), (atMost += 1);
     else known += own.usd;
     // One our side stopped part way, at a figure: counted apart too (BookedSpend.stopped). A plan's costs the run nothing.
@@ -208,7 +214,26 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
       if (d.billing === "plan") plan.tokens += d.usage[key] as number;
     }
   }
-  return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}), ...(stopped.requests > 0 ? { stopped } : {}) };
+  return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}), ...(stopped.requests > 0 ? { stopped } : {}), ...(keyMetered > 0 ? { keyMetered } : {}) };
+}
+
+/** How bookedSpend reads a run's booking. `keyMetered`: the turns its close marked (KeyMeteredMark, read by keyMeteredOf
+ *  off the run's final end): each that is a paid call the built-in fal tool sent on the model gateway (keyMeteredTurns)
+ *  and is still booked with no known cost adds $0 to the sum and is counted in `keyMetered`, never in `unpriced`: the
+ *  gateway billed the run's key for whatever it took, and the key's own meter carries it. A turn no close marked (every
+ *  turn of a live or parked run, of a run closed before the rule or with its switch off) is unknown, so the cap holds it
+ *  and the run's cost stays unknown. A request with no booking at all stays unknown either way. */
+export type BookedOptions = { readonly keyMetered?: ReadonlySet<string> };
+
+/** The turns of the paid calls (`chosen`) the built-in fal tool sent on the model gateway: a runner.request whose `tool`
+ *  is FAL_TOOL and that says `on_model_key` (fal-gateway.ts). A gateway decision's items (paid-calls.ts
+ *  bookToolDecision) say `on_model_key` with no tool, and fal's own queue says no `on_model_key`: neither is one. */
+function keyMeteredTurns(entries: readonly EntryLike[], chosen: (e: EntryLike) => boolean): Set<string> {
+  return new Set(entries.filter((e) => {
+    if (e.kind !== RUNNER_RECORDS.request || !chosen(e)) return false;
+    const d = (e.data ?? {}) as { tool?: unknown; on_model_key?: unknown };
+    return d.tool === FAL_TOOL && d.on_model_key === true;
+  }).map(turnOf));
 }
 
 /** The run's decisions whose ids are in `ids` (each booked as `decision:<id>`), as bookedSpend reads its decisions, with
@@ -296,10 +321,12 @@ export function usageParts(usage: { readonly usd: number | null; readonly so_far
  *  included) beside it. `atMost`, while `usd` is known: how many of its figures are a cut request's hold, so the cost is at
  *  most `usd`. `requests`: how many requests the run booked (0: it booked none, and its cost is not this booking's to say).
  *  `unbooked`: a CLI harness's model worked with no request booked (cliModelWorked: its requests went past its model
- *  proxy), one charge with no price, so the cost is unknown, never the $0 an empty booking sums to. */
+ *  proxy), one charge with no price, so the cost is unknown, never the $0 an empty booking sums to. `keyMetered`: the
+ *  turns its close marked (BookedOptions), which only a close (closeCostOf) or a read of a closed run (keyMeteredOf)
+ *  passes; every other reader (a cap's) reads them unknown. */
 export type RunCost = CostParts & { readonly usd: number | null; readonly requests: number };
-export function runCostOf(entries: readonly EntryLike[], { unbooked = false }: { readonly unbooked?: boolean } = {}): RunCost {
-  const parts = [bookedSpend(entries, "model"), bookedSpend(entries, "paid"), bookedSpend(entries, "decisions")];
+export function runCostOf(entries: readonly EntryLike[], { unbooked = false, keyMetered }: { readonly unbooked?: boolean } & BookedOptions = {}): RunCost {
+  const parts = [bookedSpend(entries, "model"), bookedSpend(entries, "paid", { keyMetered }), bookedSpend(entries, "decisions")];
   const cost = costOfParts([...parts, { known: 0, bounded: 0, atMost: 0, unpriced: unbooked && parts[0]!.requests === 0 ? 1 : 0 }]);
   const round = floatNoiseOff;
   // Its parts as one (CostParts, so its words are costWordsOf([cost])): `known` the requests' own figures alone, a hold
@@ -341,6 +368,102 @@ export function runCostApart(entries: readonly EntryLike[], from: number): CostA
  *  it can have cost (a request cut at its hold counted in it). An unknown cost is never a bound. */
 export type EndCost = { readonly costUsd: number | null; readonly costUpperBound: boolean };
 export const endCostOf = (cost: RunCost): EndCost => ({ costUsd: cost.usd, costUpperBound: cost.usd !== null && cost.atMost > 0 });
+
+/** The server's switch for the key-metered close (closeCostOf): off unless it is `on`. It decides only what a close
+ *  marks from now on: a close it marked reads the same with it off (keyMeteredOf reads the mark, never the switch). */
+export const KEY_METERED_CLOSE_ENV = "AGENTRUN_FAL_GATEWAY_METERED_CLOSE";
+/** Whether a server whose settings are `env` marks a closing run's key-metered fal jobs (closeCostOf). */
+export const keyMeteredClosing = (env: NodeJS.ProcessEnv): boolean => env[KEY_METERED_CLOSE_ENV]?.trim().toLowerCase() === "on";
+
+/** The rule a close marks by, its version: a mark of any other is read as none. */
+export const KEY_METERED_RULE = "key-metered/1";
+/** What a run's close decided under KEY_METERED_RULE, kept on its end (EndData.keyMetered) in the same commit as the cost it
+ *  stored by it: the turns (`<conversation>:<turn>`) of the built-in fal jobs on the model gateway it read at $0, each
+ *  booked with no known cost when the run closed. */
+export type KeyMeteredMark = { readonly rule: typeof KEY_METERED_RULE; readonly turns: readonly string[] };
+
+/** A mark as an end kept it, or undefined: no mark, another rule's, or one that does not read. */
+function markOf(value: unknown): KeyMeteredMark | undefined {
+  const mark = value as { rule?: unknown; turns?: unknown } | null | undefined;
+  if (mark?.rule !== KEY_METERED_RULE || !Array.isArray(mark.turns) || !mark.turns.every((turn) => typeof turn === "string")) return undefined;
+  return { rule: KEY_METERED_RULE, turns: mark.turns as string[] };
+}
+
+/** Where an entry is in its journal's commit order, by its id: one with none is a booking its claim holds and has not
+ *  stored yet (pane-loop.ts bookedOne), newer than any stored. */
+const placeOf = (e: EntryLike): number => (e.id === undefined ? Infinity : Number(e.id));
+
+/** The run's newest end over `entries` (every conversation of its journal), by its place in commit order (placeOf). */
+function newestEnd(entries: readonly EntryLike[], counts: (e: EntryLike) => boolean = () => true): EntryLike | undefined {
+  let newest: EntryLike | undefined;
+  for (const e of entries) if (e.kind === KINDS.end && counts(e) && (newest === undefined || placeOf(e) > placeOf(newest))) newest = e;
+  return newest;
+}
+
+/** Whether an end's data is a person's stop (loop-contract.ts stopEnd(false)): a message opens the run again, and its run
+ *  reads as one still going (store/run-life.ts idle: its view reads it live), so under the key-metered rule its close is
+ *  no final one. It keeps no mark (endCloseOf) and stores the cost with none, and a later close carries what the final
+ *  close before it marked (closeCostOf). */
+export function personStopEnd(data: unknown): boolean {
+  const end = data as { state?: unknown; outcome?: unknown } | null | undefined;
+  return end?.state === "stopped" && end.outcome === "stopped";
+}
+
+/** The turns a closed run's final end marked (KeyMeteredMark), for a reader of the run once it rests in a final state:
+ *  its view, usage, timeline and heals. Undefined (legacy: every one unknown) when its newest end keeps no mark of
+ *  KEY_METERED_RULE, or a request was admitted after that end (a run a follow-up opened again: that end is not its
+ *  final one). Never the server's switch: a run reads by what its close decided. */
+export function keyMeteredOf(entries: readonly EntryLike[]): ReadonlySet<string> | undefined {
+  const end = newestEnd(entries);
+  const mark = markOf((end?.data as { keyMetered?: unknown } | undefined)?.keyMetered);
+  if (!mark || entries.some((e) => e.kind === RUNNER_RECORDS.request && placeOf(e) > placeOf(end!))) return undefined;
+  return new Set(mark.turns);
+}
+
+/** A run's cost as its close stores it (endCostOf), with what it marked (KeyMeteredMark) when it marked any. `on`: the
+ *  server's switch (keyMeteredClosing). The turns it marks: those an earlier end of the run marked, and, with the switch
+ *  on, each built-in fal job on the model gateway admitted since the run's newest earlier end (every one, with none) and
+ *  each still booked with no known cost. A turn an earlier end left unmarked stays so: a run a follow-up opened again is
+ *  never marked back. `unbooked`: runCostOf's. A writer that keeps the cost with no end to keep the mark on stores
+ *  unmarkedCostOf's instead: the cost and its mark are one decision, written in one commit or not at all. */
+export type CloseCost = EndCost & { readonly keyMetered?: KeyMeteredMark; readonly unmarked?: EndCost };
+export function closeCostOf(entries: readonly EntryLike[], { unbooked = false, on }: { readonly unbooked?: boolean; readonly on: boolean }): CloseCost {
+  // The final close before this one: a person's stop's end is none (personStopEnd), and kept no mark.
+  const prior = newestEnd(entries, (e) => !personStopEnd(e.data));
+  const carried = markOf((prior?.data as { keyMetered?: unknown } | undefined)?.keyMetered)?.turns ?? [];
+  const since = prior === undefined ? -Infinity : placeOf(prior);
+  const keyed = sessionConversations(entries).get(TOOL_SESSION);
+  const paid = (e: EntryLike) => Number(e.conversationId) === keyed;
+  // Each paid call booked with no known cost, by its first booking as bookedSpend reads it (a second is no booking again;
+  // reportedTurns has folded any amendment into the first).
+  const booked = new Set<string>();
+  const unknown = new Set<string>();
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.turn || !paid(e) || booked.has(turnOf(e))) continue;
+    booked.add(turnOf(e));
+    const d = (e.data ?? {}) as Parameters<typeof turnCostOf>[0] & { givenBack?: unknown; unsent?: unknown };
+    if (d.givenBack !== true && d.unsent !== true && turnCostOf(d).usd === null) unknown.add(turnOf(e));
+  }
+  const fresh = on ? entries.filter((e) => e.kind === RUNNER_RECORDS.request && paid(e) && placeOf(e) > since).map(turnOf) : [];
+  const eligible = keyMeteredTurns(entries, paid);
+  const turns = [...new Set([...carried, ...fresh])].filter((turn) => eligible.has(turn) && unknown.has(turn));
+  const keyMetered = turns.length ? new Set(turns) : undefined;
+  const cost = endCostOf(runCostOf(entries, { unbooked, keyMetered }));
+  return keyMetered ? { ...cost, keyMetered: { rule: KEY_METERED_RULE, turns }, unmarked: endCostOf(runCostOf(entries, { unbooked })) } : cost;
+}
+
+/** What an end whose data is `data` writes of its close's cost: the figure and its mark, one decision; a person's stop
+ *  (personStopEnd), the figure with no mark, as every reader of it reads it live. */
+export function endCloseOf(cost: CloseCost, data: unknown): EndCost & { readonly keyMetered?: KeyMeteredMark } {
+  if (!cost.keyMetered) return rowCostOf(cost);
+  return personStopEnd(data) ? rowCostOf(cost.unmarked ?? cost) : { ...rowCostOf(cost), keyMetered: cost.keyMetered };
+}
+
+/** The run's cost with no mark (endCostOf over runCostOf), for a close that writes its row with no end (closeCostOf). */
+export const unmarkedCostOf = (entries: readonly EntryLike[], { unbooked = false }: { readonly unbooked?: boolean } = {}): EndCost => endCostOf(runCostOf(entries, { unbooked }));
+
+/** A close's cost as its run's row stores it: the figure alone, its mark kept on its end (EndData.keyMetered). */
+export const rowCostOf = (cost: EndCost): EndCost => ({ costUsd: cost.costUsd, costUpperBound: cost.costUpperBound });
 
 /** Whether a CLI harness's record (`entries`, its root's) shows the model at work: a model message, a tool call it made, or
  *  its end-of-run turn's answer. Each took a model request, so a run that shows one and booked none (its requests went

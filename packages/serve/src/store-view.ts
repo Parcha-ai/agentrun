@@ -62,7 +62,7 @@ import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, keyMeteredOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -1030,7 +1030,9 @@ function tokensOfView(run: StoreRun): Record<string, number> | undefined {
  *  going (a pane's, `pane`, read all along), a native run (its end reads its own), or an imported one. */
 function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[], pane = false): RunCost | undefined {
   if ((row.state === "running" && !pane) || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
-  return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never) });
+  // Once it rests in a final state (read as completed, escalated, failed or stopped), by what its final end decided
+  // (metrics.ts keyMeteredOf); a pane read while it goes on or parked (read as running) marks nothing.
+  return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never), keyMetered: row.state !== "running" ? keyMeteredOf(entries as never) : undefined });
 }
 
 /** What an ended run's stored cost heals to (Runs.healCost), at the end it was read at: what its end would have stored

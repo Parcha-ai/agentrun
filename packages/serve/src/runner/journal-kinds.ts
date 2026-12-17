@@ -10,6 +10,7 @@ import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import type { FailureCause } from "./failure-cause.js";
+import type { KeyMeteredMark } from "./metrics.js";
 
 /** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
  *  person's command), `{busy: false}` once nothing has worked for the pane's settle time. The run's view reads the newest
@@ -521,6 +522,10 @@ export interface EndData {
    *  as RunRow.costAtMostUsd, its costUsd then null): it counts a
    *  request cut with no answer at what its cap held for it. Written with the cost; absent, false. */
   readonly costUpperBound?: boolean;
+  /** What its close decided under the key-metered rule (metrics.ts closeCostOf), written with `costUsd` by it: the turns
+   *  of its built-in fal jobs on the model gateway that cost was read with at $0. Every reader of the closed run reads
+   *  them so (keyMeteredOf). Absent: none, every such job unknown (an end before the rule, or its switch off). */
+  readonly keyMetered?: KeyMeteredMark;
   /** The run's metrics (the old StoredMetrics JSON). */
   readonly metrics?: unknown;
   /** A completed workflow run's output: the value at its workflow's output path (readWorkflowRun's `output`, null when it

@@ -20,7 +20,7 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems } from "../runner/metrics.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, keyMeteredOf } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -458,7 +458,8 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
 function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
-  const paid = bookedSpend(entries, "paid");
+  // An ended run's by what its final end marked (metrics.ts keyMeteredOf).
+  const paid = bookedSpend(entries, "paid", { keyMetered: options.ended === true ? keyMeteredOf(entries) : undefined });
   const at = rows.findIndex((row) => row.kind === "usage");
   const kept = rows.filter((row) => row.kind !== "usage");
   const unbooked = !model.requests && isCliRecord(entries) && cliModelWorked(entries);

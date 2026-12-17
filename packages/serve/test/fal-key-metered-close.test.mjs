@@ -1,0 +1,560 @@
+// A built-in fal job on the model gateway (the run's own key) whose charge stays unknown (a lost submit answer, priced or
+// not) holds the run's cap while the run is live, as before. With the server's switch on (AGENTRUN_FAL_GATEWAY_METERED_CLOSE),
+// the run's close marks it (its end's keyMetered, key-metered/1) and reads it at $0 to the run's tool debit: the gateway
+// bills the run's key for whatever it took, and the key's meter carries it. Every reader of the closed run (its stored
+// cost, GET /runs/{id}, /usage, the timeline, both heals) reads by that mark, never by the switch: a run closed with the
+// switch off, or before it, reads as it did, and a follow-up never marks an older turn. The usage line says how many
+// (key_metered_unknown_calls) beside its known dollars, and its provider measurement stays unknown. fal's own queue
+// (direct) is unchanged. The harness rows run the server's own adapter spec, runner, store and fal tool.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { runUsageOverStore, usageJournalSample } = await import("../dist/run-usage.js");
+const { turnBudget } = await import("../dist/turn-budget.js");
+const { billableUsdOf, runCostOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { healEndedCosts } = await import("../dist/cost-heal.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { END_PATCH_MS } = await import("../dist/runner/loop.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf } = await import("../dist/runner/metrics.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { localWorkspace } = await import("../dist/workspace/index.js");
+const { FAL_COST_HEADER, FAL_PRICING_PATH, falTool } = await import("../dist/fal-gateway.js");
+
+after(closeOpenSessions);
+
+const FAL_MODEL = "fal-ai/flux/schnell";
+const REQ = "7a1e2f30-2b5c-4e7d-9f80-9b0c1d2e3f41";
+const INPUT = { prompt: "a pine tree" };
+const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }), worstFor: async () => ({ why: "is not read in this test" }) };
+const DEPS = { origin: "", serverSecrets: () => [], sealKey: undefined };
+const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
+const KEY = `not-a-secret-${"k"}`;
+const MODEL = "claude-sonnet-5-5";
+// Each model request is booked at this, so a run's model part is known and its tool part decides its total.
+const REQUEST_USD = 0.125;
+const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+let bases = 0;
+
+/** run-1, a pi run on the server's own adapter spec (its cap, its booking, its end and the cost its end stores), whose
+ *  model calls the built-in fal tool for FAL_MODEL once per entry of `submits`, then says "done". Each submit is
+ *  "lost-503", "lost-thrown", or the cost header the gateway states. `price`: the operator's price for FAL_MODEL (a priced
+ *  job), else none (unpriced). `route`: "gateway" (the model gateway, on the run's key) or "direct" (fal's own queue).
+ *  `cap`: the run's max_cost_usd. Returns the run's row once it rests, its view, its usage and its tools lines. */
+async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 } }) {
+  setSwitch(t, on);
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-close-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Follow the script.", tools: [] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: MODEL }, ...(cap === undefined ? {} : { max_cost_usd: cap }), ...launch } });
+  const script = turns.flatMap((one) => [...one.map(() => ({ call: "fal" })), { say: "done" }]);
+  const all = turns.flat();
+  const routeOf = {
+    model: MODEL, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
+    fetch: scriptedOrigin(script), price: () => REQUEST_USD,
+    cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 64_000,
+  };
+  const base = `https://gateway-close-${(bases += 1)}.invalid`;
+  const calls = [];
+  let posts = 0;
+  // A "collect" entry of `turns` collects the job before it by its request id; until one runs, its job is still running.
+  let collecting = false;
+  let asked = 0;
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => routeOf, computerForClaim: async () => ({ release: async () => {} }) };
+  const withFal = (spec, run) => {
+    const falDeps = {
+      runId: "run-1", base, route, key: () => "fixture", models: [FAL_MODEL], prices: { prices: new Map(price === undefined ? [] : [[FAL_MODEL, price]]) }, lengths: NO_DEFAULT,
+      work: localWorkspace(dir), workspace: "original", wait: async () => {}, ...(all.includes("collect") ? { deadlineMs: 0 } : {}),
+      fetch: async (url, init = {}) => {
+        const { method = "GET", signal } = init;
+        signal?.throwIfAborted();
+        calls.push({ method, url: String(url) });
+        if (String(url).includes(FAL_PRICING_PATH)) return Response.json({ error: { message: "key not allowed to access this route" } }, { status: 403 });
+        if (method === "POST") {
+          const submit = all[posts++];
+          if (submit === "lost-503") return new Response("upstream unavailable", { status: 503 });
+          if (submit === "lost-thrown") throw new Error("socket hang up");
+          if (submit === "taken") return Response.json({ request_id: REQ });
+          return Response.json({ request_id: REQ }, { headers: { [FAL_COST_HEADER]: submit } });
+        }
+        if (String(url).endsWith("/status")) return Response.json({ status: all.includes("collect") && !collecting ? "IN_PROGRESS" : "COMPLETED" });
+        return Response.json(result);
+      },
+    };
+    const tool = falTool(() => falDeps, [FAL_MODEL], route, falDeps.prices, undefined, false, false, run.falDelivery);
+    const fal = {
+      name: "fal", description: "The built-in fal tool.", inputSchema: { type: "object", properties: {} }, replay: "never",
+      call: async (_, context) => {
+        const collect = all[asked++] === "collect";
+        if (collect) collecting = true;
+        const args = collect ? { model: FAL_MODEL, request_id: REQ } : { model: FAL_MODEL, input: INPUT };
+        return { text: JSON.stringify((await tool.execute(args, { callId: context.callId }, { abortSignal: context.signal })).details) };
+      },
+    };
+    const withTool = { ...spec, session: { ...spec.session, tools: [...(spec.session.tools ?? []), fal] } };
+    return stall ? stalledEnd(withTool, stall) : withTool;
+  };
+  runner = startRunner({
+    store, name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => withFal(await adapterRunSpecFromLaunch(given, run, deps, claim), run)) }),
+  });
+  const rest = async () => {
+    for (const from = Date.now(); ; ) {
+      const row = await server.runs.get("run-1");
+      if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) return row;
+      if (Date.now() - from > 60_000) assert.fail(`the run never rested: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const read = async () => readRun(server, await rest(), calls);
+  const reopen = async (text = "Go on.") => {
+    const { endedAt } = await server.runs.get("run-1");
+    await server.runs.reopen("run-1", { kind: "steer", body: { text } }, { endedAt });
+    for (const from = Date.now(); (await server.runs.get("run-1")).endedAt === endedAt; ) {
+      if (Date.now() - from > 60_000) assert.fail("the follow-up never ended");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return read();
+  };
+  // A command to the resting run (a cancel, a raise), then its next rest in another state or a later end.
+  const command = async (kind, body = {}) => {
+    const before = await server.runs.get("run-1");
+    await sendCommand(server, "run-1", { kind, body });
+    for (const from = Date.now(); ; ) {
+      const row = await server.runs.get("run-1");
+      if (row.runner === null && (row.state !== before.state || row.endedAt !== before.endedAt) && ["ended", "failed", "stopped", "parked"].includes(row.state)) break;
+      if (Date.now() - from > 60_000) assert.fail(`the ${kind} never landed`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return read();
+  };
+  return { ...(await read()), read, reopen, command };
+}
+
+/** A cost read the case holds (`release()`), and the clock the end's bound runs out on once the read is under way. */
+function endStall() {
+  const timers = new Map();
+  let next = 0;
+  const clock = {
+    setTimeout: (fn, ms) => (timers.set(++next, { fn, ms }), next),
+    clearTimeout: (id) => void timers.delete(id),
+    runOut: () => { for (const [id, { fn, ms }] of [...timers]) if (ms >= END_PATCH_MS) (timers.delete(id), fn()); },
+  };
+  const stall = { clock };
+  stall.promise = new Promise((resolve) => (stall.release = resolve));
+  return stall;
+}
+/** The spec of a run whose end reads its cost past the end's bound (run-end-repair.test.mjs stalledEnd): the end is
+ *  written with its cost unknown and no mark, and its repair reads the cost again once the case lets the read go. */
+const stalledEnd = (spec, stall) => ({
+  ...spec,
+  endPatchTimer: stall.clock,
+  endCost: async () => {
+    setImmediate(() => stall.clock.runOut());
+    await stall.promise;
+    return spec.endCost();
+  },
+});
+
+/** The switch, set for test `t` (process.env, which the in-process runner's closes read): on, else unset. */
+function setSwitch(t, on) {
+  const saved = process.env[KEY_METERED_CLOSE_ENV];
+  if (!t.keyMeteredRestore) t.after((t.keyMeteredRestore = () => (saved === undefined ? delete process.env[KEY_METERED_CLOSE_ENV] : (process.env[KEY_METERED_CLOSE_ENV] = saved))));
+  if (on) process.env[KEY_METERED_CLOSE_ENV] = "on";
+  else delete process.env[KEY_METERED_CLOSE_ENV];
+}
+
+/** Everything a reader of run-1 reads, now: its row (the close's write), its newest end's mark, its view, its usage and its
+ *  tools lines, and what GET /runs/{id} adds to its view (routes/run-read.ts allInViewOf). */
+async function readRun(server, row, calls) {
+  const view = await viewOverStore(server, "run-1", DEPS);
+  const usage = await runUsageOverStore(server, "run-1");
+  const lines = (usage?.lines ?? []).filter((l) => l.meter === "tools");
+  const own = typeof view.cost.usd === "number" && view.cost.upper_bound !== true ? view.cost.usd : null;
+  const { all, tools_usd, absorbed_usd } = await runCostOverStore(server, "run-1", own);
+  const journal = server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state });
+  const entries = await journalEntries(journal, ctx);
+  const ends = entries.filter((e) => e.kind === "agentrun.end");
+  const mark = ends.sort((a, b) => Number(a.id) - Number(b.id)).at(-1)?.data?.keyMetered;
+  const paidTurns = entries.filter((e) => e.kind === "runner.request" && e.data?.tool === "fal").map((e) => `${e.conversationId}:${e.data.turn}`);
+  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
+}
+/** A closed run's figures, every reader agreeing: its stored cost, its view, its usage total and its run read. */
+function agreed(run, usd, what) {
+  if (usd === null) {
+    assert.equal(run.stored, null, `${what}: the close`);
+    assert.equal(run.view.cost.usd, null, `${what}: the view`);
+    assert.equal(run.usage.total.usd, null, `${what}: the usage total`);
+    assert.equal(run.runRead.billable_usd, null, `${what}: billable`);
+    return;
+  }
+  near(run.stored, usd, `${what}: the close`);
+  near(run.view.cost.usd, usd, `${what}: the view`);
+  near(run.usage.total.usd, usd, `${what}: the usage total`);
+  near(run.runRead.usd, usd, `${what}: the run read`);
+  near(run.runRead.billable_usd, usd, `${what}: billable`);
+}
+
+for (const [what, submit, price] of [["a priced job's lost answer (503)", "lost-503", 0.35], ["an unpriced job's lost answer (thrown)", "lost-thrown", undefined], ["a priced job's lost answer (thrown, no request id)", "lost-thrown", 0.35]]) {
+  test(`switch on: ${what} on the model key is marked at its close and adds $0 to the run's tool debit; every reader agrees`, async (t) => {
+    const run = await falRun(t, { submits: [submit], price });
+    assert.equal(run.posts, 1, "sent once, never again");
+    assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns }, "its end keeps the decision");
+    assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
+    const [line] = run.lines;
+    assert.equal(line.on_model_key, true);
+    assert.equal(line.key_metered_unknown_calls, 1, "one call with no known cost, metered by the key");
+    assert.equal(line.usd, 0, "it adds $0 to the tool debit");
+    agreed(run, 2 * REQUEST_USD, "its model's two requests, and $0 for the job");
+    assert.equal(run.runRead.tools_usd, 0, "never in tools_usd: the key's");
+    assert.equal(run.runRead.absorbed_usd, 0);
+  });
+}
+
+test("switch off (the default): the same lost answer closes unmarked and its run's cost stays unknown, as before", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, on: false });
+  assert.equal(run.mark, undefined);
+  assert.equal(run.lines[0].key_metered_unknown_calls, undefined);
+  assert.equal(run.lines[0].usd, null);
+  agreed(run, null, "unknown");
+});
+
+test("switch on: a mixed line keeps its known dollars beside the marked call", async (t) => {
+  const run = await falRun(t, { submits: ["0.42", "lost-503"], price: 0.35 });
+  assert.equal(run.posts, 2);
+  assert.equal(run.mark.turns.length, 1, "only the lost one is marked");
+  assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
+  near(run.lines[0].usd, 0.42, "the known subtotal");
+  assert.equal(run.lines[0].key_metered_unknown_calls, 1);
+  agreed(run, 3 * REQUEST_USD + 0.42, "3 model requests and the stated job");
+});
+
+test("control, switch on: a job whose charge the gateway states is booked at it; nothing is marked", async (t) => {
+  const run = await falRun(t, { submits: ["0.42"], price: 0.35 });
+  assert.equal(run.mark, undefined);
+  near(run.lines[0].usd, 0.42, "its line");
+  assert.equal(run.lines[0].key_metered_unknown_calls, undefined);
+});
+
+for (const on of [false, true]) test(`control, switch ${on ? "on" : "off"}: an unpriced job taken with no charge stated is amended by its collected result's cost, once; nothing is marked`, async (t) => {
+  const run = await falRun(t, { submits: ["taken"], on, result: { seed: 7, usage: { cost: 0.3 } } });
+  assert.equal(run.mark, undefined);
+  const amendments = (await journalEntries(run.server.journal({ runId: "run-1", runner: "reader", epoch: run.row.epoch, until: 0, from: run.row.state }), ctx)).filter((e) => e.kind === "runner.charge");
+  assert.equal(amendments.length, 1, "its receipt's one amendment");
+  near(run.lines[0].usd, 0.3, "its line, at the result's cost");
+  assert.equal(run.lines[0].key_metered_unknown_calls, undefined);
+  agreed(run, 2 * REQUEST_USD + 0.3, "known by its amendment");
+});
+
+for (const on of [false, true]) test(`control, switch ${on ? "on" : "off"}: a job still running when its parked run is stopped by a person (no final close: unmarked, unknown on every read), collected by a follow-up whose result states its cost, is amended once`, async (t) => {
+  const parked = await falRun(t, { turns: [["taken"], ["collect"]], on, result: { seed: 7, usage: { cost: 0.3 } } });
+  assert.equal(parked.row.state, "parked", "waiting on the job's output, its charge held");
+  assert.equal(parked.view.cost.usd, null, "parked: unknown, held");
+  const stopped = await parked.command("stop");
+  assert.equal(stopped.view.status, "input_required", "a person's stop: a message opens it again");
+  assert.equal(stopped.mark, undefined, "a person's stop keeps no mark");
+  agreed(stopped, null, "the stop's close: unknown on every read, the switch on or off");
+  const again = await parked.reopen("Collect it.");
+  assert.equal(again.posts, 1, "collected, never sent again");
+  const amendments = (await journalEntries(again.server.journal({ runId: "run-1", runner: "reader", epoch: again.row.epoch, until: 0, from: again.row.state }), ctx)).filter((e) => e.kind === "runner.charge");
+  assert.equal(amendments.length, 1, "its receipt's one amendment");
+  assert.equal(again.mark, undefined, "known now: nothing to mark");
+  near(again.lines[0].usd, 0.3, "its line, at the result's cost");
+  assert.equal(again.lines[0].key_metered_unknown_calls, undefined);
+  agreed(again, 4 * REQUEST_USD + 0.3, "four model requests and the job's stated cost, once");
+});
+
+test("switch on: a run closed marked, opened again and stopped by a person, reads unknown while stopped; its next close marks the earlier job again", async (t) => {
+  const run = await falRun(t, { turns: [["lost-503"], ["taken"], ["collect"]], result: { seed: 7, usage: { cost: 0.3 } } });
+  agreed(run, 2 * REQUEST_USD, "closed marked");
+  const firstTurn = run.paidTurns[0];
+  // Its follow-up's job parks the run on its output; a person's stop closes it with no mark.
+  const { endedAt } = await run.server.runs.get("run-1");
+  await run.server.runs.reopen("run-1", { kind: "steer", body: { text: "Again." } }, { endedAt });
+  for (const from = Date.now(); (await run.server.runs.get("run-1")).state !== "parked"; ) {
+    if (Date.now() - from > 60_000) assert.fail("the follow-up never parked");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const stopped = await run.command("stop");
+  assert.equal(stopped.mark, undefined);
+  agreed(stopped, null, "stopped by a person: read live, unknown");
+  // A message opens it again; its close (the follow-up's job collected at its cost) carries the first close's mark.
+  const again = await run.reopen("Go on.");
+  assert.deepEqual(again.mark?.turns, [firstTurn], "the earlier job, marked by the final close before the stop");
+  assert.equal(again.lines.length, 1, JSON.stringify(again.usage?.lines));
+  near(again.lines[0].usd, 0.3, "the lost job at $0, the collected one at its cost");
+  assert.equal(again.lines[0].key_metered_unknown_calls, 1);
+  assert.ok(typeof again.stored === "number", `known: ${again.stored}`);
+  agreed(again, again.stored, "every reader agrees");
+});
+
+test("control, switch on: fal's own queue (direct) is unchanged: a lost answer is unmarked and the run's cost unknown", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, route: "direct" });
+  assert.equal(run.mark, undefined);
+  assert.equal(run.lines[0]?.key_metered_unknown_calls, undefined);
+  agreed(run, null, "unknown");
+});
+
+test("history: a run closed unmarked stays unknown on every read and both heals, with the switch turned on after", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, on: false });
+  agreed(run, null, "closed with the switch off");
+  setSwitch(t, true);
+  const again = await run.read();
+  agreed(again, null, "GET with the switch on");
+  assert.deepEqual(await healEndedCosts(run.server), { read: 1, healed: 0, failed: 0 }, "the start sweep reads it and heals nothing");
+  agreed(await run.read(), null, "after the start sweep");
+  assert.equal((await run.read()).mark, undefined, "no read marks it");
+});
+
+test("rollback: a run closed marked reads the same once the switch is off, on every read and the start sweep", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35 });
+  agreed(run, 2 * REQUEST_USD, "closed marked");
+  setSwitch(t, false);
+  const after = await run.read();
+  agreed(after, 2 * REQUEST_USD, "read with the switch off");
+  assert.equal(after.lines[0].key_metered_unknown_calls, 1);
+  assert.deepEqual(await healEndedCosts(run.server), { read: 0, healed: 0, failed: 0 }, "nothing for the sweep: its cost is known");
+});
+
+test("off then on: a follow-up reclosing a run closed unmarked marks only its own turn; the older one stays unknown", async (t) => {
+  const run = await falRun(t, { turns: [["lost-503"], ["lost-thrown"]], price: 0.35, on: false });
+  agreed(run, null, "the first close, unmarked");
+  setSwitch(t, true);
+  const again = await run.reopen();
+  assert.equal(again.posts, 2);
+  assert.equal(again.paidTurns.length, 2);
+  assert.deepEqual(again.mark, { rule: KEY_METERED_RULE, turns: [again.paidTurns[1]] }, "the follow-up's own job alone");
+  assert.equal(again.lines[0].key_metered_unknown_calls, 1, "one marked");
+  assert.equal(again.lines[0].unpriced, 1, "the older one still unknown");
+  agreed(again, null, "unknown while the older one is");
+});
+
+test("on then off: a follow-up reclosing a run closed marked keeps its marked turn; its own new one stays unknown", async (t) => {
+  const run = await falRun(t, { turns: [["lost-503"], ["lost-thrown"]], price: 0.35 });
+  agreed(run, 2 * REQUEST_USD, "the first close, marked");
+  setSwitch(t, false);
+  const again = await run.reopen();
+  assert.deepEqual(again.mark, { rule: KEY_METERED_RULE, turns: [again.paidTurns[0]] }, "the earlier decision is kept, nothing new is marked");
+  assert.equal(again.lines[0].key_metered_unknown_calls, 1);
+  assert.equal(again.lines[0].unpriced, 1);
+  agreed(again, null, "unknown while the new one is");
+});
+
+test("on throughout: a follow-up's reclose marks its own lost job beside the earlier one", async (t) => {
+  const run = await falRun(t, { turns: [["lost-503"], ["lost-thrown"]], price: 0.35 });
+  const again = await run.reopen();
+  assert.deepEqual(again.mark, { rule: KEY_METERED_RULE, turns: again.paidTurns });
+  assert.equal(again.lines[0].key_metered_unknown_calls, 2);
+  agreed(again, 4 * REQUEST_USD, "4 model requests, $0 for both jobs");
+});
+
+for (const [what, submit, usd] of [["a lost job, unmarked at an end written unknown, stays unknown", "lost-503", null], ["control: a stated job is repaired to its figure", "0.42", 2 * REQUEST_USD + 0.42]]) {
+  test(`end repair, switch on: ${what}; a repair never marks`, async (t) => {
+    const stall = endStall();
+    const run = await falRun(t, { submits: [submit], price: 0.35, stall });
+    assert.equal(run.stored, null, "the end is written with its cost unknown");
+    assert.equal(run.mark, undefined, "and no mark");
+    stall.release();
+    for (const from = Date.now(); ; ) {
+      const left = await run.server.settings.get("end_repair:run-1");
+      if (left === undefined || left === null || (usd !== null && (await run.server.runs.get("run-1")).costUsd !== null)) break;
+      if (Date.now() - from > 20_000) assert.fail(`the repair never finished: ${JSON.stringify(left)}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const repaired = await run.read();
+    assert.equal(repaired.mark, undefined, "the repair writes no mark");
+    agreed(repaired, usd, "after the repair");
+  });
+}
+
+test("near the cap, switch on: the lost job still holds the cap while live, so the next job is never sent; the close reads it at $0", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.65 });
+  assert.equal(run.posts, 1, "the second job was refused: the first one's $0.35 still held");
+  assert.equal(run.row.state, "failed");
+  assert.match(run.row.summary, /spend_cap_reached: The run cost \$0\.73/, "the live figure held the job at $0.35");
+  assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns });
+  agreed(run, 3 * REQUEST_USD, "its close: 3 model requests and $0 for the job");
+});
+
+test("park, switch on: parked at the cap with the lost job held, it reads unknown; a cancel closes it marked at $0", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.8 });
+  assert.equal(run.row.state, "parked");
+  assert.match(run.row.summary, /has spent \$0\.60 of its \$0\.80 cap/, "the lost job held at $0.35");
+  assert.equal(run.view.cost.usd, null, "parked: unknown, its hold kept");
+  assert.equal(run.usage.total, null, "no usage of a run not closed");
+  assert.equal(run.mark, undefined, "a park is no close");
+  const cancelled = await run.command("cancel");
+  assert.equal(cancelled.row.state, "stopped");
+  assert.deepEqual(cancelled.mark, { rule: KEY_METERED_RULE, turns: cancelled.paidTurns });
+  agreed(cancelled, 2 * REQUEST_USD, "its close: 2 model requests and $0 for the job");
+});
+
+test("park across a change: parked with the switch off, then on, a cancel closes it marked", async (t) => {
+  const offOn = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.8, on: false });
+  assert.equal(offOn.row.state, "parked");
+  setSwitch(t, true);
+  const cancelled = await offOn.command("cancel");
+  assert.deepEqual(cancelled.mark, { rule: KEY_METERED_RULE, turns: cancelled.paidTurns }, "the close decides, by the switch then");
+  agreed(cancelled, 2 * REQUEST_USD, "marked at its close");
+});
+
+test("park across a change: parked with the switch on, then off, a raise resumes it and its close is unmarked, the job unknown", async (t) => {
+  const onOff = await falRun(t, { submits: ["lost-503", "0.42"], price: 0.35, cap: 0.8 });
+  assert.equal(onOff.row.state, "parked");
+  setSwitch(t, false);
+  const raised = await onOff.command("raise", { capUsd: 2 });
+  assert.equal(raised.row.state, "ended");
+  assert.equal(raised.mark, undefined);
+  agreed(raised, null, "unknown: closed with the switch off");
+});
+
+// A host that bills by turn (turn_budget_v1, live usage) reads the run's usage cut: the journal's lines as the host's
+// coverage samples them (usageJournalSample), each billable line's provider cost in micros. A marked call measured no
+// provider cost, so its line's stays unknown (null), mixed lines included, and the cut is not complete.
+const HOST = { host_scope: { source: "example", kind: "session", id: "a-01", version: "01" }, features: { live_usage_v1: true } };
+async function coverageOf(server) {
+  const sample = await usageJournalSample(server, "run-1");
+  await server.usageSnapshots.recordSource(sample);
+  const head = await server.usageSnapshots.head("run-1");
+  const cut = await server.usageSnapshots.cut("run-1", head.sequence).catch((error) => error);
+  let budget;
+  try {
+    budget = cut instanceof Error ? cut : turnBudget(cut, undefined, undefined);
+  } catch (error) {
+    budget = error;
+  }
+  return { sample, cut, budget, tools: sample.lines.filter((line) => line.meter === "tools") };
+}
+
+for (const [what, submits, on, provider] of [
+  ["switch on, a lost job's marked line", ["lost-503"], true, [null]],
+  ["switch on, a mixed line (0.42 known beside a marked call)", ["0.42", "lost-503"], true, [null]],
+  ["switch off, the same lost job, unmarked (as on main)", ["lost-503"], false, [null]],
+  ["control: a stated job", ["0.42"], true, [420000]],
+]) {
+  test(`host coverage, ${what}: its provider measurement`, async (t) => {
+    const run = await falRun(t, { submits, price: 0.35, on, launch: HOST });
+    const coverage = await coverageOf(run.server);
+    assert.deepEqual(coverage.tools.map((line) => line.providerMicros), provider, JSON.stringify(coverage.tools));
+    const unknown = provider.includes(null);
+    assert.equal(coverage.sample.complete, !unknown, "complete only when every billable line measured its provider cost");
+    if (unknown) assert.equal(coverage.budget?.name, "UsageCutUnavailable", `the host's turn budget is unavailable: ${coverage.budget}`);
+    else assert.equal(coverage.budget.turn_budget?.turn_spent_micros, 250000 + 420000, `the host's turn budget: ${JSON.stringify(coverage.budget)}`);
+  });
+}
+
+// The rule itself, over journals no harness writes: a request with no booking, a gateway decision's item, a mark of
+// another version, an end a later request makes stale.
+const PAID = 9;
+const journal = (...rest) => [
+  { id: 1, kind: "agentrun.session.key", conversationId: 1, data: { key: "paid-tools", conversation: PAID } },
+  ...rest,
+];
+const falRequest = (id, turn, extra = {}) => ({ id, kind: "runner.request", conversationId: PAID, data: { turn, model: "paid:fal x", paid: true, tool: "fal", on_model_key: true, ...extra } });
+const unknownTurn = (id, turn) => ({ id, kind: "runner.turn", conversationId: PAID, data: { turn, usd: null } });
+const end = (id, keyMetered) => ({ id, kind: "agentrun.end", conversationId: 1, data: { state: "ended", ...(keyMetered ? { keyMetered } : {}) } });
+
+test("rule: a request with no booking at all is never marked, and stays unknown", () => {
+  const entries = journal(falRequest(2, 1));
+  const closed = closeCostOf(entries, { on: true });
+  assert.equal(closed.keyMetered, undefined);
+  assert.equal(closed.costUsd, null);
+});
+
+test("rule: a gateway decision's item (on_model_key, no fal tool) is never marked", () => {
+  const entries = journal({ id: 2, kind: "runner.request", conversationId: PAID, data: { turn: 1, model: "paid:x", paid: true, on_model_key: true } }, unknownTurn(3, 1));
+  assert.equal(closeCostOf(entries, { on: true }).keyMetered, undefined);
+});
+
+test("rule: a mark of another version, or one a later request makes stale, reads as none; the reader never reads the switch", () => {
+  const booked = [falRequest(2, 1), unknownTurn(3, 1)];
+  assert.deepEqual([...keyMeteredOf(journal(...booked, end(4, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] })))], [`${PAID}:1`]);
+  assert.equal(keyMeteredOf(journal(...booked, end(4, { rule: "key-metered/2", turns: [`${PAID}:1`] }))), undefined, "another version");
+  assert.equal(keyMeteredOf(journal(...booked, end(4, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] }), falRequest(5, 2))), undefined, "a request after it");
+  assert.equal(keyMeteredOf(journal(...booked, end(4))), undefined, "no mark");
+  const marked = keyMeteredOf(journal(...booked, end(4, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] })));
+  assert.equal(runCostOf(journal(...booked), { keyMetered: marked }).usd, 0);
+  assert.equal(runCostOf(journal(...booked)).usd, null, "unmarked, unknown");
+});
+
+test("rule: the switch off marks nothing new, and keeps what an earlier end marked", () => {
+  const entries = journal(falRequest(2, 1), unknownTurn(3, 1), end(4, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] }), falRequest(5, 2), unknownTurn(6, 2));
+  assert.deepEqual(closeCostOf(entries, { on: false }).keyMetered, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`] });
+  assert.deepEqual(closeCostOf(entries, { on: true }).keyMetered, { rule: KEY_METERED_RULE, turns: [`${PAID}:1`, `${PAID}:2`] });
+  const legacy = journal(falRequest(2, 1), unknownTurn(3, 1), end(4), falRequest(5, 2), unknownTurn(6, 2));
+  assert.deepEqual(closeCostOf(legacy, { on: true }).keyMetered, { rule: KEY_METERED_RULE, turns: [`${PAID}:2`] }, "an older unmarked turn is never marked back");
+});
+
+/** A claude-agent run (a CLI run: its cost is its booking's) whose journal books one model request at $0.01 and one
+ *  built-in fal job on the model gateway with its answer lost, ended with `mark` on its end (or none). `ended`: its row
+ *  ended, else left running under its claim, as a follow-up reopened it before its first request. Returns every reader. */
+async function seededCli(t, { mark, ended = true, pane }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-cli-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent" } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Hi" }, title: "t", place: { mode: "runner" }, ...(pane ? { pane } : {}) } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const ROOT = 1;
+  const HARNESS = await journal.mintId();
+  const TOOLS = await journal.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, ...(data ? { data } : {}) } });
+  const usd = mark ? 0.01 : null;
+  const writes = [
+    { type: "conversation", value: { id: ROOT } }, { type: "conversation", value: { id: HARNESS } }, { type: "conversation", value: { id: TOOLS } },
+    await entry(ROOT, "agentrun.session.key", { key: "harness", conversation: HARNESS }),
+    await entry(ROOT, "agentrun.session.key", { key: "paid-tools", conversation: TOOLS }),
+    await entry(ROOT, "agentrun.message", { role: "person", text: "Hi" }),
+    await entry(HARNESS, "runner.request", { turn: 1, model: "m", heldUsd: 0.04 }),
+    await entry(HARNESS, "runner.turn", { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" }),
+    await entry(TOOLS, "runner.request", { turn: 1, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal", on_model_key: true }),
+    await entry(TOOLS, "runner.turn", { turn: 1, usd: null }),
+    await entry(ROOT, "agentrun.message", { role: "model", text: "Done." }),
+    await entry(ROOT, "agentrun.end", { state: "ended", summary: "done", costUsd: usd, ...(mark ? { keyMetered: { rule: KEY_METERED_RULE, turns: [`${TOOLS}:1`] } } : {}) }),
+  ];
+  await commitWrites(journal, writes, ctx);
+  if (ended) await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd: usd, endedAt: Date.now() });
+  const view = await viewOverStore(store, "run-1", DEPS);
+  const rows = await runTimeline(store, "run-1", ctx, { settled: true, ended });
+  return { view, timeline: rows.findLast((row) => row.kind === "usage")?.usage };
+}
+
+test("a CLI run closed marked: its view and its timeline's usage row read the job at $0; closed unmarked, both unknown", async (t) => {
+  const marked = await seededCli(t, { mark: true });
+  near(marked.view.cost.usd, 0.01, "the view");
+  near(marked.timeline?.usd, 0.01, "the timeline's usage row");
+  const unmarked = await seededCli(t, { mark: false });
+  assert.equal(unmarked.view.cost.usd, null, "the view");
+  assert.equal(unmarked.timeline?.usd, null, "the timeline's usage row");
+});
+
+test("a pane a follow-up reopened, before its first request: read all along, its newest end's mark is not read while it runs; the job holds", async (t) => {
+  const live = await seededCli(t, { mark: true, ended: false, pane: "claude" });
+  assert.equal(live.view.cost.usd, null, `the view: ${JSON.stringify(live.view.cost)}`);
+  near(live.view.cost.so_far_usd, 0.01, "what is known so far");
+  const ended = await seededCli(t, { mark: true, pane: "claude" });
+  near(ended.view.cost.usd, 0.01, "once it rests, by its mark");
+});

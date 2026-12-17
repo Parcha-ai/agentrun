@@ -54,7 +54,7 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, usageParts } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -115,6 +115,10 @@ export type RunUsageLine = {
    *  `cost.usd`, left out of `cost.tools_usd`, on a line of its own beside the same charger's other calls. A caller that
    *  bills the key's spend at its gateway has billed them already. Absent on every other line. */
   on_model_key?: true;
+  /** On an `on_model_key` line of a closed run: how many of its calls (built-in fal jobs on the model gateway) have no known
+   *  cost and add $0 to the run's tool debit at its close, the gateway having billed the run's key for whatever they took;
+   *  the line's `usd` is its other calls' known figures. Absent at none, and while the run is live (each is then unknown). */
+  key_metered_unknown_calls?: number;
   /** On `compute_time`: the resource (vcpu, memory, gpu, disk), a GPU's type, the part of `quantity` no claim held (in
    *  no cost), and how many of its computers are still open, their time counted up to `measured_to`. */
   resource?: ComputeResource;
@@ -550,13 +554,16 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     else turnsOf.set(key, [turn]);
   }
   const lines: RunUsageLine[] = [];
+  // An ended run's lines and total read the built-in fal jobs on the model gateway its final end marked at $0 to its tool
+  // debit (metrics.ts keyMeteredOf), as that end's cost did; a run's journal is `all`, its end among it.
+  const keyMetered = options.ended === true ? keyMeteredOf(all) : undefined;
   /** What the ledger booked for each computer provider and resource (computeLinesOf), by its line's key. */
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
   for (const group of found.values()) {
     const key = keyOf(group);
     const part = [...sessionKeys, ...(booking.get(key) ?? [])];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
-    const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid"), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
+    const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid", { keyMetered }), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
     if (group.meter === "compute_time") {
       // A hold for a stretch names no resource (no tag) and books nothing: it is given back.
       if (group.tag !== null && group.tag !== undefined) computeBooked.set(computeKey(group.name ?? "", group.tag, group.at), { booked, at: group.at });
@@ -581,7 +588,10 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
       // Parallel decision's list price).
-      const basis = priced <= 0 ? "unpriced" : turns.every((turn) => reported.has(turn)) ? "reported" : "estimate";
+      // Its calls with no known cost its final end marked at $0, metered by the run's key (BookedOptions): no figure of
+      // their own, so no basis either.
+      const keyMetered = booked.parts.reduce((sum, p) => sum + (p.keyMetered ?? 0), 0);
+      const basis = priced - keyMetered <= 0 ? "unpriced" : turns.every((turn) => reported.has(turn)) ? "reported" : "estimate";
       // Calls that ran unpriced only: none booked, so nothing is charged on the line, by its owner's choice of no price.
       const words: CostWords = booked.requests === 0 ? { usd: 0 } : costWordsOf(booked.parts);
       // Its calls' holds beside an absorbed line: the most its cap let them spend, never what they cost.
@@ -604,7 +614,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           left -= providerMicros;
         }
       }
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}), ...(keyMetered > 0 ? { key_metered_unknown_calls: keyMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -631,7 +641,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   lines.sort((a, b) => ORDER[a.meter] - ORDER[b.meter] || (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) || attemptOrder(a) - attemptOrder(b));
   // The join over the whole booking, never the lines' rounded figures: the same figure cost.usd is. A browser line whose
   // time no charge booked is unknown beside it: the total is too, with the booking's figure as what is known.
-  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(entries, "paid"), bookedSpend(entries, "decisions")]);
+  const total = costWordsOf([bookedSpend(entries, "model"), bookedSpend(entries, "paid", { keyMetered }), bookedSpend(entries, "decisions")]);
   const unbooked = lines.filter((line) => line.usd === null && line.meter === "browser_time" && line.so_far_usd === undefined).length;
   if (!unbooked) return { lines, total };
   const known = total.usd ?? total.so_far_usd ?? 0;
@@ -1046,7 +1056,9 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       const attributed = (line as RunUsageLine & { turnId?: string }).turnId;
       if (!attributed && boundaries.length > 1) complete = false;
       const turnId = attributed ?? head.initialTurnId;
-      const providerMicros = line.upper_bound || line.usd === null ? null : actualMicros(line.usd);
+      // A line with calls its close marked at $0 to the run's debit (key_metered_unknown_calls) measured no provider cost
+      // for them: its known subtotal is no complete measurement, so it certifies none.
+      const providerMicros = line.upper_bound || line.usd === null || (line.key_metered_unknown_calls ?? 0) > 0 ? null : actualMicros(line.usd);
       if (billable && providerMicros === null) complete = false;
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
       const sourceLineId = createHash("sha256").update(JSON.stringify(group)).digest("hex");

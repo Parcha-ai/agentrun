@@ -7653,6 +7653,19 @@ for its calls, summed (null for a run with no cap). A hold is the most the cap l
 provider charge read back later (a fal job's receipt) books on the call's own line as before, and the call is no longer
 absorbed. While the run is at work a call still out stays on its provider's line.
 
+A built-in `fal` job on the model gateway whose charge stays unknown (its submit's answer was lost, priced or not) holds
+the run's cap while the run works or is parked, as any unknown charge does. With `AGENTRUN_FAL_GATEWAY_METERED_CLOSE=on`
+(off by default), the run's close marks each such job on its end (the key-metered rule, `key-metered/1`) and reads it at
+$0 to the run's tool debit (`runusage/13`): the gateway billed the run's own key for whatever it took, and that key's
+meter carries it. Its `on_model_key` line counts them in `key_metered_unknown_calls`, beside the known `usd` of its other
+calls, and `total` and `cost.usd` are known when nothing else is unknown. Their provider cost stays unmeasured: a host's
+usage coverage reads that line's provider amount as unknown, never $0. Every reader of the closed run (its stored cost,
+GET /runs/{run_id}, this route, its timeline, the cost heals) reads by the mark its close wrote, never by the switch: a run
+closed with the switch off, or before it, reads as it did, the switch turned off later leaves a marked run as it reads,
+and a follow-up's close never marks a job an earlier close left unmarked. A person's stop is no final close (a message
+opens the run again, and it reads as one still going): it keeps no mark and stores the cost with none, and the run's next
+close keeps what the close before the stop marked. Turn readers out first, then the switch on.
+
 ```json
 { "meter": "tools", "model": null, "provider": "monid", "charged_by": "monid", "quantity": 1, "unit": "call",
   "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "cut_unpriced", "held_usd": 0.003, "usd": null }

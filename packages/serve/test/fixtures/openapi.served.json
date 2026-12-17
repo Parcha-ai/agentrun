@@ -7756,13 +7756,19 @@
                             "description": "On `tools`: these charges were sent through the model gateway on the run's own model key (`model_key`): a job of the built-in `fal` tool, held at fal's list price for its input (or the operator's price for its model where AGENT_FAL_PRICES names one) and booked at what the gateway's answer says it charged the key (x-litellm-response-cost), else at that hold. The gateway bills that key for them beside the run's model requests, so a caller that bills the key's spend at its gateway has billed them already. Booked on the run's ledger (its cap holds them) and in `total` and `cost.usd`, never in `cost.tools_usd`; a line of its own beside the same charger's other calls. Absent on every other line.",
                             "x-agentrun-serve": "runusage/9"
                           },
+                          "key_metered_unknown_calls": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "On an `on_model_key` line of an ended run: how many of its calls (built-in `fal` jobs on the model gateway) have no known cost and add $0 to the run's tool debit, because the run's close marked them under the key-metered rule: the gateway billed the run's own key for whatever they took, and that key's meter carries it. `usd` is the line's other calls' known figures; their provider cost is unmeasured, never $0. Marked only by a close on a server with AGENTRUN_FAL_GATEWAY_METERED_CLOSE on, and read by that mark ever after: absent on a run closed without it, at none, and while the run works or is parked (each such call is then unknown, and its hold stays on the cap).",
+                            "x-agentrun-serve": "runusage/13"
+                          },
                           "usd": {
                             "type": [
                               "number",
                               "null"
                             ],
                             "minimum": 0,
-                            "description": "The line's cost on this server, as booked, joined by the rule `cost.usd` is (float noise rounded off at 1e-12). Null when a charge of it is unknown: never $0 for unknown."
+                            "description": "The line's cost on this server, as booked, joined by the rule `cost.usd` is (float noise rounded off at 1e-12). Null when a charge of it is unknown: never $0 for unknown. A call its run's close marked key-metered (`key_metered_unknown_calls`) adds $0 to it."
                           },
                           "so_far_usd": {
                             "type": "number",

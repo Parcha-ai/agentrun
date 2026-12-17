@@ -74,7 +74,7 @@ import { type DecisionDriver, type NodeToolBinding, type PauseDriver, type PollD
 import type { Claim, Journal, Store } from "../store/store.js";
 import type { WorkflowBody } from "../store/agent-body.js";
 import { SUBMIT_TOOL } from "../workflow/host-tools.js";
-import { endCostOf, runCostOf } from "./metrics.js";
+import { closeCostOf, keyMeteredClosing } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
 import { type KeyHeard, keyWatchOf } from "../key-refusals.js";
@@ -1215,11 +1215,12 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
  *  at what it was booked at, never the cap's figure for it (an answer with no price of its own is unknown, never its
  *  hold). Unknown once any one is, written as null, never left out (an end that says nothing leaves the $0 the run read
  *  before a response). With no journal to read, unknown. */
-async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | undefined, journalOf: (() => Journal) | undefined): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "metrics">> {
+async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | undefined, journalOf: (() => Journal) | undefined): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "keyMetered" | "metrics">> {
   if (!booking) return {};
   if (!journalOf) return { costUsd: null };
   // With whether the figure is the most it can have cost (a request cut at its hold counted in it), stored beside it.
-  return endCostOf(runCostOf((await journalEntries(journalOf(), BACKGROUND_CONTEXT)) as never));
+  // Marked by the server's switch (closeCostOf), kept on the end with the cost.
+  return closeCostOf((await journalEntries(journalOf(), BACKGROUND_CONTEXT)) as never, { on: keyMeteredClosing(process.env) });
 }
 
 /** The run's one cap as a WorkflowCap: model nodes and call nodes pass through (their money is on the proxy), and a

@@ -185,3 +185,39 @@ test("the host can scope two media runs independently of their shared definition
   await answered(inFirst("POST", path, { ...one, host_scope: two.host_scope }, key), 409);
   assert.equal((await answered(inFirst("POST", path, {}, replay), 202)).body.run_id, one.run_id);
 });
+
+// A media program's fal job on the model gateway whose submit answer was lost (its charge unknown): with the server's
+// switch on (AGENTRUN_FAL_GATEWAY_METERED_CLOSE) its close marks it and reads it at $0 to the run's tool debit, the
+// gateway billing the run's key; off (the default), the run's cost stays unknown, as before.
+for (const on of [true, false]) test(`a media run's lost fal job on the model gateway: ${on ? "the switch on, its close reads it at $0, its line says it is the key's" : "the switch off, its cost stays unknown"}`, async (t) => {
+  withEnv(t, on ? { AGENTRUN_FAL_GATEWAY_METERED_CLOSE: "on" } : {}, on ? [] : ["AGENTRUN_FAL_GATEWAY_METERED_CLOSE"]);
+  const { inFirst } = await ready(t, false);
+  let posts = 0;
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname } = new URL(url);
+    if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit" }] });
+    if (pathname === "/fal-submit/demo/edit") return (posts += 1, new Response("upstream unavailable", { status: 503 }));
+    return new Response(null, { status: 404 });
+  });
+  const request = make();
+  request.media_program.code = 'return (await media.run({model:"demo/edit",input:{prompt:"first"}})).data.text';
+  const id = (await answered(inFirst("POST", path, request, { "idempotency-key": request.run_id }), 202)).body.run_id;
+  await follow(inFirst, id, ["completed", "failed"]);
+  const { body: result } = await answered(inFirst("GET", "/runs/" + id), 200);
+  const { body: usage } = await answered(inFirst("GET", "/runs/" + id + "/usage"), 200);
+  const lines = usage.lines.filter((line) => line.meter === "tools");
+  assert.equal(posts, 1, "sent once");
+  assert.equal(lines.length, 1, JSON.stringify(usage.lines));
+  assert.equal(lines[0].on_model_key, true);
+  if (on) {
+    assert.equal(result.cost.usd, 0, JSON.stringify(result.cost));
+    assert.deepEqual([lines[0].usd, lines[0].key_metered_unknown_calls], [0, 1]);
+  } else {
+    assert.equal(result.cost.usd, null, JSON.stringify(result.cost));
+    assert.deepEqual([lines[0].usd, lines[0].key_metered_unknown_calls], [null, undefined]);
+  }
+});
