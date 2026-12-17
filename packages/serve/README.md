@@ -1401,10 +1401,17 @@ bridge and its MCP server on the server's loopback (each behind a key of its own
 the environment its driver names and none of the server's, and can signal its own processes alone. Its commands run in
 the run's sandbox, never in the jail.
 
-That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
+On runners with `run_isolation: "uid"`, a Codex pane reserves one of the runner's existing accounts. The version
+check and app-server run under that account. All attached clients share the same app-server. The runner restores
+the session in a fresh temporary folder and journals its threads. Parking or stopping the pane releases the account
+after the final journal update and cleanup. Waking a pane restores the conversation under the next available account.
+A runner configured with `AGENTRUN_RUN_USER=same` keeps its existing behavior.
+
+The signal rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
 Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
-does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
+does, the CLI runs in the jail. Where the kernel lacks the required features, a Codex pane with a reserved account
+keeps that account. On a host with neither a dedicated account nor a usable jail, the CLI runs as the server's own
+user. The server's log then says
 `pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
 the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
 it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
