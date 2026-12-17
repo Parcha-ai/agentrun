@@ -1,10 +1,11 @@
 // Only the trusted resolver can quote a resolved operation or certify its receipt.
 // No price, route, hold or outcome comes from the model's arguments.
 import { createHash, randomUUID } from "node:crypto";
+import { recoverToolBooking } from "./paid-calls.js";
 import { readUsageHead } from "./store/usage-snapshots.js";
 import { canonical } from "./store/agent-body.js";
 import { itemsOf, type Candidate, type Observation, type ToolItem, type ToolKey, type ToolDecision } from "./store/tool-admission.js";
-import { admitTool, deliverToolOutcomes, flushToolOutcomes, recoverToolBooking, type Admission } from "./tool-admission.js";
+import { admitTool, deliverToolOutcomes, flushToolOutcomes, type Admission } from "./tool-admission.js";
 
 type Row = Record<string, unknown>;
 type Binding = Pick<ToolItem, "call_id" | "input_digest">;

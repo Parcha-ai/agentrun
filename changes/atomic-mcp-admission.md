@@ -8,6 +8,6 @@ The runner rechecks the server credential after assessment and approval, before 
 
 When an MCP call has no advance price or costs more than its hold, the runner applies the rate recorded at admission to its measured cost. Positive charges count for at least one microdollar and retain any higher admitted floor. Before admitting another step, the runner recovers metered charges left open by an interrupted settlement. An unpriced call or unsettled meter keeps usage open. A media program can resume an accepted job even if its agent also grants tools the program cannot use.
 
-The optional `pendingReceiptKey` on `RunTools.admit` records a pending receipt with the request. Protected MCP calls use it to correct an earlier claim’s charge after the host confirms that the call was never sent. An uncertain dispatch keeps its hold.
+The optional `pendingReceiptKey` on `RunTools.admit` records a pending receipt with the request. Protected tools use it to recover an interrupted booking. The hold still counts against the cap, but contributes no billable charge without a receipt. Confirmed nonexecution releases the hold after host acknowledgement. An unknown outcome keeps usage open without a time limit.
 
 New launches stay disabled until compatible runners and adapters cover the tool grants. Existing protected calls keep their checks during drain. A missing bridge, unsupported operation or missing call identity prevents dispatch.

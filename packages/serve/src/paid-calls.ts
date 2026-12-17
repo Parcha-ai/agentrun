@@ -19,7 +19,7 @@
 // tool books without the ledger passed down to it.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
-import { itemsOf, type Candidate, type ToolDecision } from "./store/tool-admission.js";
+import { itemsOf, type Candidate, type ToolAdmissions, type ToolDecision } from "./store/tool-admission.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AmendCharge, AwaitingCharge, Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
@@ -285,6 +285,34 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
 }
 
 export const toolReceiptKey = (step: string) => "tool-booking:" + step;
+
+/** Correct an earlier claim's cut on the original child turn. A receipt
+ * is bound to a decision and ordinal, never just to a reusable call id. */
+export async function recoverToolBooking(options: { journal: ToolAdmissions; paid: PaidBooking; runner: RunnerLedger },
+  c: Candidate, epoch: number, unsent: boolean) {
+  if (c.claim_epoch >= epoch) return;
+  const { journal, paid, runner } = options;
+  if (unsent) {
+    for (const id of await journal.acknowledgedUnused(c, epoch)) {
+      for (const i of itemsOf(c).keys()) {
+        const step = id + ":" + i;
+        await runner.releaseUnusedTool?.(step);
+        await paid.amend?.(toolReceiptKey(step), () => 0);
+      }
+    }
+    return;
+  }
+  if (!paid.amend) return;
+  for (const [i, item] of itemsOf(c).entries()) {
+    const receipt = (await journal.history({ ...c, call_id: item.call_id })).find(e =>
+      e.decision_id === c.decision_id && e.quote_id === item.quote_id && e.input_digest === item.input_digest &&
+      ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
+        (item.route === "gateway" && e.outcome === "accepted")));
+    if (!receipt) continue;
+    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
+    await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
+  }
+}
 
 /** Project one kernel decision into the runner's rated ledger and the run's provider
  * ledger. Both are local records. Only the admission journal can authorize dispatch. */

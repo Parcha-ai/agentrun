@@ -381,7 +381,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   entries = entries.map(e => {
     if (e.kind !== RUNNER_RECORDS.turn) return e;
     const d = e.data as { usd?: number; awaitingCharge?: { key?: string } } | undefined;
-    return d?.usd === 0 && d.awaitingCharge?.key?.startsWith("tool-booking:")
+    return d?.usd === 0 && typeof d.awaitingCharge?.key === "string" && d.awaitingCharge.key.startsWith("tool-booking:")
       ? { ...e, data: { ...d, givenBack: true } } : e;
   });
   const conversation = (key: string) => entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === key)?.data as { conversation?: unknown } | undefined;

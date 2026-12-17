@@ -1,6 +1,6 @@
 import type { Amounts, Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
 import { admitTool, deliverToolOutcomes, flushToolOutcomes, permanentDeliveryFailure, type Admission } from "./tool-admission.js";
-import type { PaidBooking } from "./paid-calls.js";
+import { recoverToolBooking, type PaidBooking } from "./paid-calls.js";
 
 export type MediaToolKey = ToolKey & { call_id: string; claim_epoch: number };
 export type MediaCandidate = Candidate & ToolItem;
@@ -125,7 +125,9 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
       await deliver(tools, signal, key.call_id);
     } else if (saved.state !== "unsent") {
       try {
-        return await lookupMedia(tools, model, step, signal);
+        const receipt = await lookupMedia(tools, model, step, signal);
+        await recoverToolBooking({ ...tools, paid }, saved.candidate, key.claim_epoch, false);
+        return receipt;
       } catch (error) {
         if (!(error instanceof Retired)) throw error;
       }
@@ -133,7 +135,9 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
       throw new Error(saved.decision.decision);
     }
     replace = saved.candidate.decision_id;
-    if (saved.decision?.decision === "allow") await tools.runner.releaseUnusedTool?.(replace + ":0");
+    if (saved.candidate.claim_epoch < key.claim_epoch) {
+      await recoverToolBooking({ ...tools, paid }, saved.candidate, key.claim_epoch, true);
+    } else if (saved.decision?.decision === "allow") await tools.runner.releaseUnusedTool?.(replace + ":0");
   }
   signal.throwIfAborted();
   const payload = await input();
