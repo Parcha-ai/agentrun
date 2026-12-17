@@ -16205,6 +16205,12 @@
                                   }
                                 }
                               }
+                            },
+                            "region": {
+                              "type": "string",
+                              "minLength": 1,
+                              "readOnly": true,
+                              "description": "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions."
                             }
                           }
                         },
@@ -16316,6 +16322,12 @@
                                   }
                                 }
                               }
+                            },
+                            "region": {
+                              "type": "string",
+                              "minLength": 1,
+                              "readOnly": true,
+                              "description": "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions."
                             }
                           }
                         },
