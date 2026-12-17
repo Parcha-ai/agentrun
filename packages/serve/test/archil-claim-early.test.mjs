@@ -9,7 +9,7 @@
 // machine.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -239,7 +239,7 @@ test("a runner that closes while a Mode 2 run's first disk is still being made h
 for (const [model, placement] of [
   ["fal-ai/flux/schnell", ""],
   ["kling/v4.5-preview/image-to-video", "workspace=aws-us-east-1,agent=aws-us-east-1"],
-]) test(`an isolated fal call on a legacy agent disk uses the configured default region for ${model}`, { timeout: 120_000 }, async (t) => {
+]) test(`an isolated fal call on a legacy agent disk reads only the disk id for ${model}`, { timeout: 120_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "archil-fal-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -292,6 +292,8 @@ for (const [model, placement] of [
     PATH: process.env.PATH, TMPDIR: dir, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TELEMETRY: "0",
     AGENTRUN_ARCHIL_REGION: DISK.region, ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: placement } : {}),
     AGENT_MODEL_BASE_URL: origin, AGENT_MODEL: "claude-sonnet-5-5", AGENT_FAL_PRICES: JSON.stringify({ [model]: 0.35 }),
+    // The run's process reads fal's input schema from a fixed answer, never fal.ai.
+    NODE_OPTIONS: `--import=${new URL("./fixtures/fal-openapi-offline.mjs", import.meta.url).href}`,
   };
   await server.agents.create({ id: AGENT, name: "Picture" }, { id: "rev-1", kind: "agentic", body: {
     instructions: "Draw.", tools: ["fal"], toolSettings: { fal: { models: [model], only_listed: true } },
@@ -317,5 +319,6 @@ for (const [model, placement] of [
   }, "the run rests");
   assert.equal(row.state, "ended", lines.slice(-30).join("\n"));
   assert.ok(asked);
+  assert.ok(readFileSync(join(dir, "fal-openapi-reads"), "utf8").split("\n").includes(model), "fal's schema came from the fixed answer");
   assert.deepEqual(calls, [["POST", "/fal-submit/" + model], ["GET", result + "/status"], ["GET", result]], JSON.stringify(gw.requests.at(-1)?.body?.messages).slice(-560));
 });
