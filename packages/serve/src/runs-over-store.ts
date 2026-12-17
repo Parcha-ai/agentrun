@@ -370,7 +370,14 @@ export async function message(
       });
       return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
-      if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+      if (error instanceof UsageCutUnavailable) {
+        if (error.reason === "fal_cost_unknown") {
+          throw new ApiError("not_continuable",
+            "This run cannot continue while its fal cost is unknown. Start a new run or wait for the cost to be confirmed.",
+            { details: { reason: error.reason } });
+        }
+        throw usageUnavailable();
+      }
       if (error instanceof TurnConflict || (completed.expectedTurnId && error instanceof RunFinal)) throw staleTurn();
       if (error instanceof RunFinal) throw modeNotExpected(mode);
       throw error;

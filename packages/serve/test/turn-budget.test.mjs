@@ -43,12 +43,12 @@ const receipt = {
   answer: { status: 202, body: { message_id: "m", mode: "follow_up" } },
 };
 
-async function launch(store) {
+async function launch(store, features = {}) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
     body: {
       input: { content: "Start." }, title: "First", place: { mode: "runner" },
-      host_scope: scope, turn_id: "one", max_cost_usd: 8, features: { turn_budget_v1: true },
+      host_scope: scope, turn_id: "one", max_cost_usd: 8, features: { turn_budget_v1: true, ...features },
     },
   });
   return store.claim(id, "runner", { leaseMs: 30_000 });
@@ -261,3 +261,182 @@ test("a scoped read retries if usage advances between reading its head and retur
   assert.equal(retry.body.turn_budget.usage_sequence, 6);
   assert.equal(retry.body.turn_budget.turn_spent_micros, 6_000_000);
 });
+
+const fal = {
+  sourceLineId: "fal", turnId: "one", meter: "tools", model: null, provider: "fal", charged_by: "fal",
+  unit: "call", basis: "unpriced", attempt: 1, billable: true, on_model_key: true, quantity: "1", providerMicros: null,
+};
+
+async function journal(store, line, revision) {
+  const { epoch } = await store.runs.get(id);
+  assert.equal(await store.usageSnapshots.recordSource({
+    runId: id, turnId: "one", claimEpoch: epoch, source: "journal", revision,
+    observedThrough: "2100-01-01T00:00:00.000Z", complete: line.providerMicros !== null, lines: [line], unmatched: [],
+  }), "stored");
+}
+
+for (const prior of [false, true]) test(`an ended run with an unknown fal cost on its model key stays readable (${prior ? "earlier sample" : "first sample"})`, async t => {
+  const { api, store } = await serve(t, { runner: false });
+  await finish(store);
+  if (prior) await evidence(store, id, 5);
+  const sequence = prior ? 6 : 1;
+  await journal(store, fal, sequence);
+  const before = await store.usageSnapshots.cut(id, sequence);
+  assert.equal(before.complete, false);
+  const answer = await api("GET", "/runs/" + id);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.host_scope, scope);
+  assert.equal(answer.body.poll_after_ms, 0);
+  assert.equal(answer.body.turn_budget, undefined);
+  assert.deepEqual(answer.body.turn_budget_unavailable, { reason: "fal_cost_unknown", turn_id: "one", usage_sequence: sequence });
+  assert.deepEqual(await store.usageSnapshots.cut(id, sequence), before);
+  const delegated = await api("GET", "/runs/" + id, undefined, { "agentrun-caller": "reader" });
+  assert.equal(delegated.status, 200);
+  assert.equal(delegated.body.host_scope, undefined);
+  assert.equal(delegated.body.turn_budget_unavailable, undefined);
+});
+
+test("an unknown fal cost prevents a follow-up until the journal measures it, then counts exactly once", async t => {
+  const { api, store } = await serve(t, { runner: false });
+  const end = await finish(store);
+  await evidence(store, id, 5);
+  await journal(store, fal, 6);
+  const before = await store.runs.get(id);
+  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt };
+  const send = () => api("POST", "/runs/" + id + "/messages", body, request.headers);
+  const refusal = await send();
+  assert.equal(refusal.status, 409, JSON.stringify(refusal.body));
+  assert.equal(refusal.body.error.code, "not_continuable");
+  assert.equal(refusal.body.error.details.reason, "fal_cost_unknown");
+  assert.equal(refusal.body.error.retryable, false);
+  assert.match(refusal.body.error.message, /start a new run/i);
+  assert.deepEqual(await store.runs.get(id), before);
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 6);
+  assert.deepEqual(await store.commands(id, 0), []);
+  await journal(store, { ...fal, providerMicros: 420_000, basis: "reported" }, 7);
+  const read = await api("GET", "/runs/" + id);
+  assert.equal(read.body.turn_budget_unavailable, undefined);
+  assert.equal(read.body.turn_budget.turn_spent_micros, 5_420_000);
+  const accepted = await send();
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.turn_budget.cap_remaining_micros, 2_580_000);
+  assert.deepEqual((await send()).body, accepted.body);
+  assert.equal((await store.commands(id, 0)).length, 1);
+});
+
+test("an unknown fal cost leaves a live read on its usual retry path", async t => {
+  const { api, store } = await serve(t, { runner: false });
+  await launch(store);
+  await journal(store, fal, 1);
+  const answer = await api("GET", "/runs/" + id);
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.turn_budget_unavailable, undefined);
+});
+
+for (const fields of [{ on_model_key: undefined }, { charged_by: "other", provider: "other" }, { meter: "tokens" }]) {
+  test(`an unrelated unknown cost keeps its retryable response (${Object.keys(fields)[0]})`, async t => {
+    const { api, store } = await serve(t, { runner: false });
+    const end = await finish(store);
+    await journal(store, { ...fal, ...fields }, 1);
+    const read = await api("GET", "/runs/" + id);
+    assert.equal(read.status, 503);
+    const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt };
+    const response = await api("POST", "/runs/" + id + "/messages", body, request.headers);
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error.retryable, true);
+  });
+}
+
+test("a measurement racing the unavailable budget response requires a fresh read", async t => {
+  const { openStore } = await import("../dist/store/index.js");
+  let server;
+  const { api, store } = await serve(t, { runner: false,
+    openStore: async options => (server = await openStore(options)),
+  });
+  await finish(store);
+  await journal(store, fal, 1);
+  const cut = server.usageSnapshots.cut;
+  const pin = t.mock.method(server.usageSnapshots, "cut", async (...args) => {
+    const prior = await cut(...args);
+    await journal(store, { ...fal, providerMicros: 0, basis: "reported" }, 2);
+    return prior;
+  });
+  const path = "/runs/" + id;
+  const raced = await api("GET", path);
+  pin.mock.restore();
+  assert.equal(raced.status, 503);
+  const known = await api("GET", path);
+  assert.equal(known.body.turn_budget_unavailable, undefined);
+  assert.equal(known.body.turn_budget.turn_spent_micros, 0);
+});
+
+test("only a matching fal receipt measures an unresolved call, once", async t => {
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { store } = await storeOn(t);
+  const claim = await launch(store);
+  const log = store.journal(claim);
+  const paid = await log.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await log.mintId(), conversationId, kind, data } });
+  const charge = (key, usd) => entry(paid, "runner.charge", { turn: 1, key, usd });
+  await commitWrites(log, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: paid } },
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation: paid }),
+    await entry(paid, "runner.request", { turn: 1, heldUsd: 1, model: "paid:fal", paid: true, charged_by: "fal", tool: "fal", on_model_key: true }),
+    await entry(paid, "runner.turn", { turn: 1, usd: null, awaitingCharge: { key: "receipt" } }),
+    await charge("wrong", 0.99),
+  ], BACKGROUND_CONTEXT);
+  const sample = async () => {
+    const observation = await usageJournalSample(store, id);
+    assert.equal(await store.usageSnapshots.recordSource(observation), "stored");
+    return store.usageSnapshots.cut(id, observation.revision);
+  };
+  const unknown = await sample();
+  assert.equal(unknown.lines[0].providerMicros, null);
+  assert.equal(unknown.complete, false);
+  assert.equal(unknown.falCostUnknown, true);
+  await commitWrites(log, [await charge("receipt", 0.42), await charge("receipt", 0.84)], BACKGROUND_CONTEXT);
+  const known = await sample();
+  assert.equal(known.falCostUnknown, undefined);
+  assert.deepEqual(known.lines.map(line => line.providerMicros), [420_000]);
+});
+
+test("a different missing measurement does not retain the old fal reason", async t => {
+  const { api, store } = await serve(t, { runner: false });
+  const end = await finish(store);
+  await journal(store, fal, 1);
+  await journal(store, { ...fal, provider: "other", charged_by: "other" }, 2);
+  const cut = await store.usageSnapshots.cut(id, 2);
+  assert.equal(cut.complete, false);
+  assert.equal(cut.falCostUnknown, undefined);
+  const body = { ...input, follow_up_after: end.epoch + "." + end.endedAt };
+  const response = await api("POST", "/runs/" + id + "/messages", body, request.headers);
+  assert.equal(response.status, 503);
+  assert.equal(response.body.error.retryable, true);
+});
+
+test("repeating the same missing fal measurement at the end keeps the sequence stable", async t => {
+  const { store } = await storeOn(t);
+  const claim = await launch(store, { live_usage_v1: true });
+  await store.runs.update(claim, { state: "ended", summary: "Answer." });
+  await journal(store, fal, 1);
+  const result = await store.usageSnapshots.recordSource({
+    runId: id, turnId: "one", claimEpoch: (await store.runs.get(id)).epoch, source: "journal", revision: 2,
+    observedThrough: "2100-01-01T00:00:01.000Z", complete: false, lines: [fal], unmatched: [],
+  });
+  assert.equal(result, "duplicate");
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 1);
+});
+
+for (const fields of [{ billable: false }, { absorbed: "cut_unpriced" }]) {
+  test(`a fal line excluded from the budget has no missing-cost refusal (${Object.keys(fields)[0]})`, async t => {
+    const { api, store } = await serve(t, { runner: false });
+    await finish(store);
+    await journal(store, { ...fal, ...fields }, 1);
+    const read = await api("GET", "/runs/" + id);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.turn_budget_unavailable, undefined);
+    assert.equal(read.body.turn_budget.guard_remaining_micros, 0);
+  });
+}
