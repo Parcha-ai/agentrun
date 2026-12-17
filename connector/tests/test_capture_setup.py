@@ -236,6 +236,33 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             self.assertIn("Newer repo instructions.", bundle["instructions"], cid)
             self.assertEqual([s["name"] for s in bundle["skills"]], ["new-skill"], cid)
 
+        # A later poll can return only an older cached session. Merging that subset must
+        # not move the older session after the newer one for harness-level setup capture.
+        saved_locations = state.data["session_locations"]
+        older_codex = next(
+            (sid, loc) for sid, loc in saved_locations.items()
+            if loc["harness"] == "codex" and loc["native_id"] == "codex-old"
+        )
+        self.assertTrue(state.apply_connection_epoch(
+            state.heartbeat_epoch(),
+            lambda latest: daemon._merge_session_locations(latest, {older_codex[0]: older_codex[1]}),
+        ))
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            _, later_completions = self._run_commands(
+                state,
+                queue,
+                [{
+                    "command_id": "cmd-codex-after-partial-poll",
+                    "lease_id": "l-codex-later",
+                    "kind": "capture_setup",
+                    "harness": "codex",
+                    "external_session_id": None,
+                }],
+            )
+        later_bundle = later_completions["cmd-codex-after-partial-poll"]["setup_bundle"]
+        self.assertEqual(later_bundle["project_name"], "newer-repo")
+        self.assertEqual([s["name"] for s in later_bundle["skills"]], ["new-skill"])
+
     def test_early_capture_setup_loaded_codex_sessions_prefer_newer_recency_over_sorted_id_order(self):
         older_proj = _write_project(
             self.root,

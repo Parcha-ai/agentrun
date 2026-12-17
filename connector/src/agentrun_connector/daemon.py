@@ -338,8 +338,11 @@ def _session_locations_from_candidates(candidates):
     now = time.time()
     # Order oldest-to-newest by actual session recency (falling back to adapter order) so
     # reversed() resolves the most recent session first and the 512-entry cap evicts oldest.
-    ordered = sorted(enumerate(candidates), key=lambda item: _candidate_recency_key(item[0], item[1], now))
-    for _, candidate in ordered:
+    ordered = sorted(
+        ((_candidate_recency_key(index, candidate, now), candidate) for index, candidate in enumerate(candidates)),
+        key=lambda item: item[0],
+    )
+    for recency, candidate in ordered:
         native_id = getattr(candidate, "native_id", None)
         project_path = getattr(candidate, "project_path", None)
         usage_path = getattr(candidate, "usage_path", None)
@@ -352,6 +355,7 @@ def _session_locations_from_candidates(candidates):
                 "usage_path": usage_path,
                 "model": getattr(candidate, "model", None),
                 "display_name": getattr(candidate, "display_name", None),
+                "updated_at": recency[0],
             }
     return locations
 
@@ -364,6 +368,18 @@ def _merge_session_locations(latest, session_locations):
     for sid, loc in session_locations.items():
         merged.pop(sid, None)
         merged[sid] = loc
+    # A poll may observe only a subset of cached sessions. Re-sort the complete cache so
+    # re-observing an older session cannot move it after a newer session and make it win.
+    merged = dict(sorted(
+        merged.items(),
+        key=lambda item: (
+            float(item[1].get("updated_at"))
+            if isinstance(item[1], dict)
+            and isinstance(item[1].get("updated_at"), (int, float))
+            and not isinstance(item[1].get("updated_at"), bool)
+            else -1.0
+        ),
+    ))
     if len(merged) > 512:
         for stale_key in list(merged.keys())[:-512]:
             merged.pop(stale_key, None)
