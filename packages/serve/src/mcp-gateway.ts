@@ -36,7 +36,7 @@ import { until } from "./until.js";
 import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -95,6 +95,12 @@ export type McpQuote = {
   listedUnit?: string;
   /** Holds based on estimated settings. A final charge still needs a report. */
   estimates?: number;
+  /** Jobs held at a length no one read (an unread audio, a video's length, or one the model picks): each is charged its
+   *  hold, its estimate, lowered to a cost reported, a length stated (one the model picked), or units fal billed priced
+   *  within `limits` (estimatedUnitsUsd); never raised past it. */
+  estimatedLengths?: number;
+  /** One job held at an estimated length: what its billed units are priced within, carried on its receipt. */
+  limits?: EstimatedLimits;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
@@ -377,6 +383,9 @@ export interface McpGatewayOptions {
   /** For tests: where a fal meter reads the length rules fal's OpenAPI gives (fal-length-rule.ts). None: fal's own
    *  OpenAPI, the readings every meter shares. */
   falLengths?: FalLengthRules;
+  /** For tests: the fal endpoints whose billed units an estimated job is priced by (fal-price.ts FAL_VERIFIED_UNITS, the
+   *  default). */
+  falVerifiedUnits?: ReadonlySet<string>;
   /** The run's id: what a meter scopes a server's keys to (McpMeter.keys). None: no key is scoped. */
   run?: string;
   /** The file setting of a server's tool, read from the agent's own tool settings (filed-tool.ts filedBy): each answer
@@ -455,7 +464,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
   const receiptEndpoints = falReceiptEndpoints();
-  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}) })] as const));
+  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}), ...(options.falVerifiedUnits ? { verifiedUnits: options.falVerifiedUnits } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
    *  before it sent its own request (its connect). (An address refusal is never kept here: it is read from each call's
@@ -860,7 +869,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
     const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
-    step.settling = step.paid.settle(step.id, total, total === null && step.receipt ? { awaitingCharge: step.receipt } : undefined).then(() => true, () => false).then((landed) => {
+    // A job held at an estimate (its receipt names its limits) settled at that hold, however its claim ended: its receipt
+    // goes with that hold as its ceiling, so a later answer lowers it once, never raises it. One an answer already
+    // lowered keeps none.
+    const only = step.jobs.length === 1 ? step.jobs[0] : undefined;
+    const atEstimate = total !== null && total > 0 && step.receipt?.limitUsd !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
+    const receipt = total === null && step.receipt ? step.receipt : atEstimate ? { ...step.receipt!, ceilingUsd: total } : undefined;
+    step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
@@ -880,7 +895,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
-        if (entry.status === "completed" && entry.submission_replayed !== true) {
+        // A job refused on its input is read too: an estimated job's receipt lowers to $0 by it (estimatedEntryCost).
+        if ((entry.status === "completed" || refusedOnInput(entry)) && entry.submission_replayed !== true) {
           // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
           // and the gap is counted.
           const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
@@ -889,7 +905,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             countedKept.add(key);
             logFalFractionKept(options.run, "mcp", "no_evidence");
           }
-          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
+          // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
+          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, _ceiling, _evidence, limits) =>
+            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why)) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined);
         }
         continue;
       }
@@ -905,8 +923,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
     // A later claim can see a poll without seeing this submit again. Keep the
     // receipt before returning the reply, but leave this claim's step open.
-    if (receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null)) {
-      const remember = async () => paid.rememberCharge?.(id, receipt);
+    // A job held at an estimate (its receipt names its limits) is cut at that hold on a claim change; its receipt, kept
+    // with that hold as its ceiling, lets a later claim's answer lower it once, never raise it.
+    const only = jobs.length === 1 ? jobs[0] : undefined;
+    const estimated = only && "requestId" in only && only.atHoldUsd !== null && receipt?.limitUsd !== undefined ? only.atHoldUsd : undefined;
+    const kept = receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null) ? receipt : receipt && estimated !== undefined ? { ...receipt, ceilingUsd: estimated } : undefined;
+    if (kept) {
+      const remember = async () => paid.rememberCharge?.(id, kept);
       // An accepted job must still return its id and let the batch save the other
       // receipts. A live claim can still settle this one from its open step.
       await remember().catch(remember).catch(() => console.warn("[fal] Could not save a pending receipt for recovery."));
@@ -1083,7 +1106,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         async book(id, item, reply) {
           const request = reply?.request_id;
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
-            ? { key: receiptKey(server, request), ...(item.unitUsd === undefined ? {} : { unitUsd: item.unitUsd }) }
+            ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd) }
             : undefined;
           await keepOpen(server, id, metered, [item.result(reply)], awaiting);
         },
@@ -1093,7 +1116,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
-      if (request) receipt = { key: receiptKey(server, request), ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }) };
+      if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });

@@ -1,3 +1,6 @@
+import { TurnConflict } from "./store/store.js";
+import { UsageCutUnavailable } from "./store/usage-snapshots.js";
+import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -278,8 +281,8 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, completed }: { completed?: { epoch: number; endedAt: number }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
-): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, completed }: { completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
@@ -351,12 +354,25 @@ export async function message(
     // A working harness can also report follow_up. Never send this as a steer.
     if (!receipt || mode !== "follow_up") throw modeNotExpected(mode);
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...completed, receipt: receipt(mode, messageId), ...(launchSealed ? { launchSealed } : {}) });
+      const { epoch, endedAt, expectedTurnId } = completed;
+      const saved = receipt(mode, messageId);
+      const result = await store.runs.reopen(moment.id, { kind: "steer", body }, {
+        epoch, endedAt, receipt: saved, launchSealed,
+        turn: expectedTurnId === undefined ? undefined : {
+          expectedTurnId,
+          acknowledge: (cut) => ({
+            ...saved.answer,
+            body: { ...(saved.answer.body as Json), ...turnBudget(cut, moment.maxCostUsd, moment.limits) },
+          }),
+        },
+      });
+      return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
+      if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+      if (error instanceof TurnConflict || (completed.expectedTurnId && error instanceof RunFinal)) throw staleTurn();
       if (error instanceof RunFinal) throw modeNotExpected(mode);
       throw error;
     }
-    return { mode, messageId };
   }
   if (queue && !firing) {
     const queued = await queue({ kind: "steer", body });
@@ -389,6 +405,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
       await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
       return undefined;
     } catch (again) {
+      if (again instanceof TurnConflict) throw staleTurn();
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
