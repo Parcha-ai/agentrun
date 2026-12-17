@@ -55,6 +55,8 @@ export type HeldMonidAnswer = { readonly json: string } | { readonly parts: numb
 
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
+  recoverCuts?(steps: readonly string[]): Promise<void>;
+  readonly admissionVersion?: 1;
   readonly tools: readonly HeldMcpTool[];
   /** The servers left out of `tools` for want of the run's credential (mcp-run.ts ClaimMcp.unconnected). */
   readonly unconnected?: readonly string[];
@@ -160,6 +162,7 @@ export interface Held {
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
    *  claim's own launch, else the server's. A zone's name, never the trigger's row. */
   runZone(): Promise<string>;
+  turnBudget(): ReturnType<import("../store/store.js").Runs["turnBudget"]>;
   /** The keys saved for the claim's own harness alone (harness-keys.ts openHarnessKeys), by name, opened by the runner:
    *  none unless that harness is a plan-billed recipe, and none unless they are bound to `digest`, the sha256 of the
    *  recipe file the process loaded itself (a file swapped since the runner read its table never takes the first's).

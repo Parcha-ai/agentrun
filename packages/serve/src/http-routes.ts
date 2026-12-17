@@ -99,6 +99,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/rollouts$/, name: "listRollouts" },
   // A run's usage lines (run-usage.ts): by meter, model, charger and provider, each with its quantity and its cost.
   { method: "GET", pattern: /^\/runs\/([^/]+)\/usage$/, name: "getRunUsage" },
+  { method: "GET", pattern: /^\/runs\/([^/]+)\/usage\/live$/, name: "getLiveRunUsage" },
   // A run's share bundle (run-export.ts): an ended run as one agentrun.share/1 document, every string cut by the scrubber.
   { method: "GET", pattern: /^\/runs\/([^/]+)\/export$/, name: "getRunExport" },
   { method: "POST", pattern: /^\/workflows\/validate$/, name: "validateWorkflow" },

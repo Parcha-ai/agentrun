@@ -71,6 +71,9 @@ test("inline runs can share a definition while keeping separate host scopes", as
   assert.equal((await start(scope)).body.run_id, one.body.run_id);
   assert.equal(one.body.agent_id, two.body.agent_id);
   assert.notEqual(one.body.run_id, two.body.run_id);
+  const queued = await answered(api("GET", "/runs/" + one.body.run_id), 200);
+  assert.equal((await store.runs.get(one.body.run_id)).state, "queued");
+  assert.deepEqual(queued.body.host_scope, scope);
   const raw = await launch(store, one.body.run_id);
   assert.deepEqual((await store.runs.launch(two.body.run_id)).body.host_scope, other);
   assert.equal(readLaunchBody({ ...raw, host_scope: { ...scope, version: null } }), undefined);

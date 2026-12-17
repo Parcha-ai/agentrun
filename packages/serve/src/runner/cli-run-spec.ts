@@ -1,3 +1,4 @@
+import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The runner builds the spec for a Claude Agent, Codex or OpenCode run from its launch record and revision. Dispatch
 // passes the CLI spec builder to the kernel's adapter loop, alongside the corresponding builder for pi in
 // adapter-run-spec.ts.
@@ -950,6 +951,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // kernel runCap from these over the run's own sessions; the spec carries no beforeRequest of its own.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    ...turnAdmission(launch, deps.store, claim),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
     // (RunLaunch.capPricing); else at their worst case.
@@ -973,7 +975,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
   };
-  const cap = capUsd === undefined
+  const cap = launch.features?.turn_budget_v1
+    ? { ...turnPolicy(launch, revisionRow.body), followUpOf }
+    : capUsd === undefined
     ? undefined
     : {
         capUsd,
@@ -1279,7 +1283,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // resume instead, its mount credential with it, as the pi spec's, said once its row is written; one the gate turned
     // off is not, nor said to be.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
-    ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
+    ...(computer.keeps && computer.keepRow ? { keep: (deadline?: number) => computer.keepRow!(deadline) } : {}),
     release: async (how) => holds.reportRelease(await holds.release(how)),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },

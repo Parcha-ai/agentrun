@@ -57,6 +57,7 @@ import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
+import { decodedArguments, unshapedFields } from "./unshaped-input.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -95,7 +96,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -609,7 +610,7 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
 /** Only the web tool, location and window come from the child. The claim owns the identity. */
 export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
   const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
-  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+  if (!tool || !["web_search", "web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
       typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
   const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
   const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
@@ -1024,7 +1025,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1319,7 +1320,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const pinned = Object.hasOwn((await pinOf()) ?? {}, String(name));
       const checked = !pinned ? {} : await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({ catalog: String(name), args: dataOnly(input) ?? {}, ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
       if ("refused" in checked) return { json: JSON.stringify({ error: cut(checked.refused) }) };
-      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
+      // Its shapeless fields came as the model wrote them, which is what the approval was checked against: JSON text read
+      // back only now (unshaped-input.ts withUnshapedInput asGiven).
+      const given = dataOnly(input);
+      const fields = pinned ? unshapedFields((await pinOf())![String(name)]!.input) : [];
+      const sent = fields.length ? decodedArguments(isObject(given) ? given : {}, fields) : { args: given };
+      if ("refused" in sent) return { json: JSON.stringify({ error: cut(sent.refused) }) };
+      const answer = await call(String(name), sent.args, { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
       let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
@@ -1405,6 +1412,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     serverKeyless: async () => modelRefused || serverKeyless(keys),
     // The zone alone, from the claim's own launch's trigger: the process never reads a trigger's row.
     runZone: () => runZone(store, launch.inputOrigin),
+    turnBudget: () => store.runs.turnBudget(claim),
     // The keys saved for the claim's own harness alone (harness-keys.ts), whatever the process names: none unless that
     // harness is a plan-billed recipe on this runner's table, and never another harness's. Opened for the recipe file
     // the process loaded (`digest`), never the one this runner's table read at its start: a file swapped for another
@@ -1517,7 +1525,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
-          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+          ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };
       }
       return got;
     }),
@@ -2214,6 +2222,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
+        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, launch, revisionRow as unknown as Revision);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.

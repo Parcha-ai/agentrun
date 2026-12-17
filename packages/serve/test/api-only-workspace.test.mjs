@@ -143,6 +143,7 @@ const TABLE = {
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
+  getLiveRunUsage: { method: "GET", path: "/v2/runs/{run}/usage/live", row: "run" },
   getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
   resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },
@@ -255,6 +256,20 @@ test("every operation of WORKSPACE_ROUTES is a route of the server, and the tabl
   for (const [method, path] of [["GET", "/v2/agents/a1/home"], ["PUT", "/v2/agents/a1/home"], ["POST", "/v2/runs/r1/kill"], ["POST", "/v2/quotes"]]) assert.equal(servedScoped(ROUTES, method, path), "not_scoped", `${method} ${path}`);
   assert.equal(servedScoped(ROUTES, "GET", "/v2/nothing-here"), "none");
   assert.equal(servedScoped(ROUTES, "GET", "/"), "none");
+});
+
+test("delegated live usage is refused before looking up a run in any workspace", async t => {
+  const server = await scopedServer(t);
+  const { run } = await seedW1(server);
+  const headers = { "agentrun-caller": "reader", "x-request-id": "live-delegated" };
+  const get = (read, id) => read(server, "GET", `/v2/runs/${id}/usage/live`, { headers });
+  const missing = await get(inW2, missingLike(run));
+  assert.equal(missing.status, 403, missing.text);
+  for (const read of [inW1, inW2]) {
+    const actual = await get(read, run);
+    assert.equal(actual.status, 403, actual.text);
+    assert.equal(actual.text, missing.text);
+  }
 });
 
 test("a scoped request reads another workspace's row as a missing one, the same 404 to the byte, its lists hold its own rows alone, and its writes are its own", { timeout: 120_000 }, async (t) => {

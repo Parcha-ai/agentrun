@@ -35,7 +35,7 @@ after(closeOpenSessions);
 
 const HOLD = "The desktop is kept for 10 minutes while you decide.";
 const SAME = "It's the same desktop, as the wait left it.";
-const LAPSED = "The desktop wasn't kept: 10 minutes passed.";
+const LAPSED = "The time to keep the desktop has expired.";
 const ROW = "AgentRun: Your computer was replaced. The earlier one is gone, with its screen and refs. Look at the screen again before acting.";
 const NOTES = /AgentRun server note: your computer was replaced[^<]*/g;
 

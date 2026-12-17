@@ -35,6 +35,7 @@ import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
 import { permissionKeys } from "../tool-gate.js";
+import { withUnshapedInput } from "./unshaped-input.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
@@ -87,7 +88,7 @@ export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly 
  *  first and failing, so it is never sent, and nothing is held or booked. */
 export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): ClaimMonid | undefined {
   const call = monidCaller(pin, env, runId, capped, fake);
-  return call && monidTools(pin, work, call);
+  return call && monidTools(pin, work, false, call);
 }
 
 /** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
@@ -105,7 +106,8 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
   if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
-  return monidTools(pin, work, async (name, input, context) => {
+  // Its shapeless fields go to the runner as the model wrote them, read back there after its approval check.
+  return monidTools(pin, work, true, async (name, input, context) => {
     const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
     if ("json" in given) return JSON.parse(given.json) as MonidAnswer;
     // A long answer, in its pieces, in order (held.ts MONID_PART_CHARS).
@@ -117,7 +119,7 @@ export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.Proces
 
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
  *  too long for the model filed in `work()`); undefined when the pin holds none. */
-function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: MonidCall): ClaimMonid | undefined {
+function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
@@ -130,7 +132,8 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
     const pinned = pin[name]!;
     const wire = wireName(name);
     catalog.set(wire, name);
-    return [{
+    // Its shapeless fields (an Apify actor's list with no items) offered as their value or JSON text (unshaped-input.ts).
+    return [withUnshapedInput({
       name: wire,
       description: pinned.description,
       inputSchema: pinned.input as Record<string, unknown>,
@@ -149,7 +152,7 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
         // call answered an object or a string by its length. Held to SCRIPT_VALUE_MAX, since the value is recorded.
         return { text, ...(whole.length <= SCRIPT_VALUE_MAX ? { structured: answer as JsonValue } : {}) };
       },
-    } satisfies HostTool];
+    } satisfies HostTool, { asGiven: held })];
   });
   return {
     tools,
@@ -382,6 +385,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
   if (!monid) return mcp;
   return {
     tools: [...(mcp?.tools ?? []), ...monid.tools],
+    ...(mcp?.recoverCuts && { recoverCuts: mcp.recoverCuts }),
     unconnected: mcp?.unconnected ?? [],
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),
