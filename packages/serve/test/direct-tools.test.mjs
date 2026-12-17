@@ -965,3 +965,15 @@ test("a direct no-charge receipt requires explicit, consistent zero evidence", a
   await journal.record(free);
   assert.equal((await meters()).get(step).free, true);
 });
+
+for (const reply of [{}, { billed: false, providerUsd: 0.001 }]) {
+  test("ambiguous provider evidence cannot release a web hold: " + JSON.stringify(reply), async t => {
+    const { direct, paid, booked, events } = await fixture(t);
+    const web = {};
+    bindDirectWeb(web, direct);
+    await bookedIn({ call: "search", paid }, () => webPay(web, false)({ by: "parallel", name: "search",
+      usd: 0.005, basis: "catalog" }, async () => reply, { path: "/v1/search", body: {} }));
+    assert.deepEqual(events.map(e => e.outcome), ["uncertain"]);
+    assert.equal(booked.some(b => b.amount !== undefined), false);
+  });
+}

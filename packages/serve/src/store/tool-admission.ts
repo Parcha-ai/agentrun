@@ -331,7 +331,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
               e.run_id !== runId || e.turn_id !== c.turn_id || e.batch_id !== undefined) continue;
         } else if (scope === "direct" || item.carrier !== "mcp" || !e.call_id.startsWith("mcp-")) continue;
         const free = direct && e.outcome === "not_charged";
-        const actual = free ? 0 : e.actual_provider_micros;
+        if (free && (e.billable !== false || e.actual_provider_micros !== 0 || e.credit_provider_micros != null)) continue;
+        const actual = e.actual_provider_micros;
         if (actual == null || (!free && e.outcome !== "metered" && e.outcome !== "uncertain")) continue;
         meters.set(c.decision_id + ":" + index, {
           candidate: c, quote: item.provider_micros, actual, free, uncertain: e.outcome === "uncertain",
@@ -582,6 +583,10 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
         if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
           e.provider_request_id === event.provider_request_id), "tool receipt conflict");
+        if (item.route === "direct" && (item.carrier === "monid" || item.carrier === "web") && event.outcome === "not_charged") {
+          requireThat(event.billable === false && event.actual_provider_micros === 0 && event.credit_provider_micros == null &&
+            !history.some(e => e.outcome === "metered"), "invalid direct receipt");
+        }
         if (item.carrier === "fal" && item.route === "gateway") {
           requireThat(event.outcome !== "not_charged" && !history.some(e => e.outcome === "not_charged"),
             "gateway lookup required");

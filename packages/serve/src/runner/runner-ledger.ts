@@ -496,9 +496,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               }
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
-              if (held.reported !== undefined) return (usd = held.reported);
+              if (held.reported !== undefined) {
+                if (held.admittedUsd !== undefined && held.reported > held.admittedUsd) return;
+                return (usd = held.reported);
+              }
               const amount = await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
               if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
+              // The admitted rating stays fixed. Never let an amendment
+              // move the child beyond the provider amount that rating covered.
+              if (held.admittedUsd !== undefined && amount > held.admittedUsd) return;
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
