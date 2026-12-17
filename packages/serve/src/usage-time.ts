@@ -149,3 +149,66 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
   }
   return sums.result();
 }
+
+export function browserTime(history: History, entries: readonly EntryLike[]): Evidence {
+  const sums = groups();
+  const tags = attemptTags(history.attempts, history.turns);
+  const starts = new Map<string, number>();
+  const prices = new Map<string, ReturnType<typeof browserPrice>>();
+  for (const entry of entries) {
+    const d = entry.data as Record<string, unknown> | undefined;
+    if (entry.kind === BROWSER_SESSION_OPEN && typeof d?.tag === "string" && Number.isSafeInteger(d.opened_at)) {
+      starts.set(d.tag, Number(d.opened_at));
+      // The release observer may run in another process with different prices.
+      // Only openings predating the recorded rate use the observer's settings.
+      if (d.price !== undefined) {
+        const { usdPerHour, minimumS } = d.price as Partial<ReturnType<typeof browserPrice>> ?? {};
+        if ((usdPerHour === null || (typeof usdPerHour === "number" && Number.isFinite(usdPerHour) && usdPerHour >= 0))
+          && typeof minimumS === "number" && Number.isFinite(minimumS) && minimumS >= 0) {
+          prices.set(d.tag, { usdPerHour, minimumS });
+        } else sums.gap();
+      }
+    }
+    if (entry.kind !== BROWSER_CHARGED || d?.tool !== "browser") continue;
+    if (typeof d.charged_by !== "string" || typeof d.seconds !== "number") { sums.gap(); continue; }
+    sums.add({ ...origin(history, tags.atEntry(entry.id)), provider: d.charged_by, unit: "second",
+      ...(unheldBrowserTag(d.tag) ? { billable: false, absorbed: "create_race" } : {}) },
+      decimal(d.seconds), typeof d.usd === "number" ? decimal(d.usd) * scale : null);
+  }
+  // Charges already include any minimum paid at release. Estimate only the
+  // uncovered part of a session, including a provider minimum while open.
+  let openBrowsers = 0;
+  for (const session of browserSessionsOf(entries)) {
+    if (unheldBrowserTag(session.tag) || session.provider_record_status === "no_session") continue;
+    // A paid minimum can cover the whole observation while the session
+    // continues to accrue time. Only a confirmed end closes it.
+    if (!session.ended_at) openBrowsers++;
+    const from = session.started_at ? Date.parse(session.started_at) : starts.get(session.tag);
+    const end = session.ended_at ? Date.parse(session.ended_at) : history.through;
+    const { provider } = session;
+    if (!provider || from === undefined || !Number.isFinite(from) || !Number.isFinite(end) || end < from || end > history.through) {
+      sums.gap();
+      continue;
+    }
+    const { usdPerHour, minimumS } = prices.get(session.tag) ?? browserPrice(provider, history.env);
+    const charged = decimal(session.charged_seconds ?? 0);
+    const duration = decimal(Math.max((end - from) / 1000, minimumS));
+    if (charged >= duration) continue;
+    const estimate = (at: AttemptTag, quantity: bigint) => {
+      if (quantity > 0n) sums.add({ ...origin(history, at), provider, unit: "second" },
+        quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+    };
+    // Journal entries own the charged prefix. Each claim owns the time that
+    // accrues in its window. Any minimum beyond elapsed time is due at open.
+    let elapsed = 0n;
+    let covered = charged;
+    for (const { at, ms } of tags.spans(from, end)) {
+      elapsed += decimal(ms) / 1000n;
+      if (elapsed <= covered) continue;
+      estimate(at, elapsed - covered);
+      covered = elapsed;
+    }
+    estimate(tags.atTime(from), duration - covered);
+  }
+  return openBrowsers ? { ...sums.result(), openBrowsers } : sums.result();
+}

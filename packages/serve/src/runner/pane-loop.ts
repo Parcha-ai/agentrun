@@ -154,6 +154,8 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+/** How long the run's end waits to learn whether a storage error ended its paid-tools session (reopenPaid). */
+const PAID_CLOSE_WAIT_MS = 1_000;
 /** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
 const PRIME_MS = 10_000;
 
@@ -355,6 +357,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // The claim's MCP for the agent's own servers (below, once opened): its jobs a submit left running are settled at
           // the run's end (settlePaid).
           let agentMcp: { settleOpen(): Promise<void> } | undefined;
+          // Once the paid-tools session is set up (below): opens it again when a storage error ended it, and answers whether
+          // it did. A reopened session's open books each step the failed one left open, as a later claim's open would.
+          let reopenPaid: (() => Promise<boolean>) | undefined;
           // The pane's sandboxes' time on the same ledger (paneBoxLedger), once the cap's rule is set (panePaid). The session's
           // sandbox's loss, told in the cap's words when the cap has no room for its next stretch: it is let go, as a sandbox
           // its provider lost is, and the next need's sandbox is refused in the cap's words until a raise gives it room
@@ -405,11 +410,23 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // unknown charge, as a headless run's end settles them (mcp-gateway.ts settleOpen): before the fallback below,
             // which knows only a number.
             await agentMcp?.settleOpen().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its MCP calls' open jobs could not be settled: ${(error as Error)?.message ?? error}`));
+            // A storage error (a refused write of a settle above) ends the paid-tools session, and every settle after it fails
+            // on the same session. Opened again, its open books each step still open once (the kernel's bookCut): a settle
+            // the store refused is written as it was asked, receipt and all, and any other step as a later claim's open
+            // would book it (a pending job at its hold, or unknown with its receipt). None is left out of the run's cost,
+            // and the fallback below has nothing of the failed session's left to settle.
+            if (openPaid.size > 0) {
+              const reopened = await reopenPaid?.().catch((error: unknown) => {
+                host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened again: ${(error as Error)?.message ?? error}`);
+                return false;
+              });
+              if (reopened) openPaid.clear();
+            }
             // At its hold, as a request that threw after it was sent is settled (paidRequest).
             for (const [id, heldUsd] of [...openPaid]) {
               await panePaid?.settle(id, heldUsd).then(
                 () => openPaid.delete(id),
-                (error: unknown) => host.log?.(`pane ${claim.runId}: its paid web request ${id} could not be settled at its hold: ${(error as Error)?.message ?? error}`),
+                (error: unknown) => host.log?.(`pane ${claim.runId}: its paid request ${id} (a web request or an MCP call) could not be settled at its hold: ${(error as Error)?.message ?? error}`),
               );
             }
           };
@@ -833,6 +850,20 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 return settled;
               },
             };
+            reopenPaid = async () => {
+              const current = paidHarness;
+              if (!current) return false;
+              // A storage error closes the Harness by itself, its end settling once that close is done: a moment after the
+              // call that met the error, so it is waited for, bounded. A session that is still open never settles it.
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const end = await Promise.race([current.closed, new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), PAID_CLOSE_WAIT_MS)))]);
+              clearTimeout(timer);
+              if (end?.kind !== "failed" || paidHarness !== current) return false;
+              paidHarness = undefined;
+              toolsOpen = undefined;
+              await openTools();
+              return true;
+            };
             boxPaid.opened();
             if (paidConversation !== undefined) {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
@@ -969,6 +1000,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               : undefined;
             holds.hold({ github: operatorGithub });
             const common = {
+              serverFacts: host.serverFacts,
               runId: claim.runId,
               ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
               claim: {
