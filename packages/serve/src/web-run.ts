@@ -13,7 +13,7 @@ import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { pageGuardFrom, webJevOff, webResultGuardFrom } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
-import { paidRequest, webSlot } from "./paid-calls.js";
+import { bookingRefusal, paidRequest, roomOf, webSlot } from "./paid-calls.js";
 import { PaidRefused, type Pay } from "@parcha/agentrun-web";
 import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
 import { held } from "./runner/held.js";
@@ -315,6 +315,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
     const call_id = "web-" + digest([call, ordinal]);
     const signal = request.signal ?? new AbortController().signal;
     const approval = webApproval.getStore();
+    let admitted = false;
     try {
       if (approval?.blocked) throw new PaidRefused("Web call stopped before dispatch.");
       const snapshot = digest([request.path, request.body]);
@@ -329,6 +330,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
       return await dispatchTool(direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
         async (c, booking) => {
+          admitted = true;
           if (approval?.blocked || signal.aborted || c.provider_micros !== provider_micros || snapshot !== digest([request.path, request.body])) {
             if (approval) approval.blocked = true;
             await booking.release();
@@ -376,6 +378,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
     } catch (error) {
       if (approval) approval.blocked = true;
       if (error instanceof PaidRefused) throw error;
+      if (!admitted && roomOf(error)) throw new PaidRefused((await bookingRefusal(error, call, fee)).refused);
       if (error instanceof DirectRefusal) throw new PaidRefused(error.message);
       throw new PaidRefused("Web call could not be confirmed. Do not retry this request.");
     }

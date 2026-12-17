@@ -258,18 +258,7 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   try {
     admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.pendingEstimate ? { pendingEstimate: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
-    // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
-    // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
-    const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
-    if (unraised !== undefined) {
-      // Kept for the run's view (`refused`: the caller's, else the ledger's of the call it runs in, Ledger.refused): the
-      // call it went on without. Under the call's id, so a replay is the same call; a step outside any call under its ref
-      // or name.
-      if (refused) await refused(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
-      return { refused: unraised };
-    }
-    await pauseOn(error, pause);
-    return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
+    return bookingRefusal(error, call, fee, pause, raises, refused);
   }
   // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled.
   if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd) };
@@ -416,4 +405,22 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       open.delete(call);
     },
   };
+}
+
+/** A local booking rejection has the same pause and reporting policy on either web route. */
+export async function bookingRefusal(error: unknown, call: string | undefined,
+  fee: { name: string; by: string; owed?: true; ref?: string }, pause?: Ledger["pause"],
+  raises = ledgers.getStore()?.raises, refused = ledgers.getStore()?.refused) {
+  // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
+  // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
+  const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
+  if (unraised !== undefined) {
+    // Kept for the run's view (`refused`: the caller's, else the ledger's of the call it runs in, Ledger.refused): the
+    // call it went on without. Under the call's id, so a replay is the same call; a step outside any call under its ref
+    // or name.
+    if (refused) await refused(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
+    return { refused: unraised };
+  }
+  await pauseOn(error, pause);
+  return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
 }
