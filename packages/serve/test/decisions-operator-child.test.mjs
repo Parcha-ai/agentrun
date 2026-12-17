@@ -13,7 +13,12 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
 import { heldJev } from "../dist/runner/held-jev.js";
-import { hostedJev } from "../dist/jev-operator.js";
+import { CANARY } from "./fixtures/faux-parallel.mjs";
+import { FAUX_ENV } from "../dist/model.js";
+import { bookedIn } from "../dist/paid-calls.js";
+import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
+import { searchFor } from "../dist/web-search.js";
+import { bindJev, hostedJev } from "../dist/jev-operator.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
@@ -22,13 +27,13 @@ const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, ques
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, toolSettings, runTools, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
   const { store, dir: data } = await storeOn(t);
-  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools } });
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools, ...(toolSettings && { toolSettings }) } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
-    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane,
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane, toolSettings: runTools,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true, ...(live && { live_usage_v1: true }) },
         ...(live && { maxCostUsd: cap }), initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
@@ -569,5 +574,84 @@ test("a browser claim can still check a page with the operator guard enabled", a
   const f = await fixture(t, { tools: ["browser"], route: "run_gateway" });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
   assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal(f.gw.requests.length, 1);
+});
+
+for (const [priced, absorbed] of [[false, false], [false, true], [true, false]]) test(`operator ranking separates the admission hold from usage (priced=${priced}, absorbed=${absorbed})`, async t => {
+  const f = await fixture(t, { tools: ["web_search"], absorbed, gateway: priced ? { cost: 0.000005 } : { omitUsage: true } });
+  const claim = await f.firstClaim();
+  const { sessions, paid, close } = await openToolSession(f.store, "run", claim.epoch);
+  t.after(close);
+  const ledger = runnerLedger(f.store, claim, 1);
+  const held = heldJev(hostedJev(f.env), f.store, claim, f.env, ledger, () => {}, async () => true);
+  const env = bindJev({ [FAUX_ENV]: "1", PARALLEL_API_KEY: CANARY,
+    AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) }, held.child);
+  const found = await bookedIn({ call: "rank", paid }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
+  assert.equal(found.error, undefined);
+  assert.match(found.sift, /^jev ordered/);
+  const calls = f.gw.requests.length;
+  assert.ok(calls > 0);
+  const records = await sessions.read(TOOL_SESSION);
+  assert.ok(records.some(r => r.data?.charged_by === "typesafe" && r.data.heldUsd > 0));
+  assert.ok((await f.operator()).spent > 0);
+  await f.store.runs.update(claim, { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  const rank = usage.lines.filter(l => l.charged_by === "typesafe");
+  assert.equal(rank.length, 1, JSON.stringify(rank));
+  assert.equal(rank[0].quantity, calls);
+  if (priced) assert.equal(rank[0].usd, calls * 0.000005);
+  else {
+    assert.equal(rank[0].usd, null);
+    assert.equal(rank[0].absorbed, "cut_unpriced");
+    assert.ok(rank[0].held_usd > 0);
+    assert.equal(rank[0].unpriced, calls);
+    assert.equal(rank[0].so_far_usd, 0);
+    assert.equal(usage.total.so_far_usd, usage.lines.find(l => l.charged_by === "parallel").usd);
+  }
+});
+
+for (const [why, gateway] of [["lost response", { unknown: true }], ["unpriced answer", { omitUsage: true }], ["priced answer", { cost: 0.000005 }]]) {
+  test(`a failed operator settlement after sending (${why}) preserves the uncertain outcome`, async t => {
+    const f = await fixture(t, { gateway });
+    let failures = 0;
+    const result = await f.start(({ decide, outcome }) => outcome(decide()), store => {
+      const replace = store.settings.replaceIf.bind(store.settings);
+      store.settings.replaceIf = async (key, ...args) => {
+        if (key !== "runner-jev.run") return replace(key, ...args);
+        failures++;
+        throw new Error("private write failure");
+      };
+    });
+    assert.equal(failures, 1);
+    assert.equal(f.gw.requests.length, 1);
+    assert.equal((await f.operator()).spent, hold);
+    assert.equal(result.code, "outcome_unknown", JSON.stringify(result));
+    assert.notEqual(result.unsent, true);
+    assert.doesNotMatch(result.message, /private write/);
+  });
+}
+
+for (const [why, options, settings] of [
+  ["fetch denied", { toolSettings: { web_fetch: { permission: "deny" } } }],
+  ["search denied", { tools: ["web_search"], toolSettings: { web_search: { permission: "deny" } } }],
+  ["fetch unavailable", { plane: { web_fetch: "unavailable: denied" } }],
+  ["search unavailable", { tools: ["web_search"], plane: { web_search: "unavailable: denied" } }],
+  ["run denies fetch", { runTools: { web_fetch: { permission: "deny" } } }],
+  ["web Jev off", {}, { AGENTRUN_WEB_JEV_OFF: "1" }],
+  ["ranking off", { plane: { jev: "off" } }],
+]) test(`web authorization refuses operator decisions before booking with ${why}`, async t => {
+  const f = await fixture(t, options);
+  Object.assign(f.env, settings);
+  const result = await f.start(({ decide, outcome }) => outcome(decide()));
+  assert.equal(result.code, "invalid_request", JSON.stringify({ result, sends: f.gw.requests.length }));
+  assert.equal(result.unsent, true);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.operator(), undefined);
+});
+
+test("web authorization keeps the allowed search when fetch is denied", async t => {
+  const f = await fixture(t, { tools: ["web_fetch", "web_search"], toolSettings: { web_fetch: { permission: "deny" } } });
+  assert.equal(await f.start(({ decide, outcome }) => outcome(decide())), "ok");
   assert.equal(f.gw.requests.length, 1);
 });
