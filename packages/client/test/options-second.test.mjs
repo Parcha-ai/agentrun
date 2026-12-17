@@ -80,8 +80,8 @@ test("balance pause and resume carry their JSON body and the resume key", async 
   const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", maxRetries: 0 });
   const stop = { expected_turn_id: "first", stop_id: "stop" };
   const resume = { expected_turn_id: "first", pause_id: "pause" };
-  await client.runs.pause("r1", stop);
-  await client.runs.resume("r1", resume, { "Idempotency-Key": "resume-once" });
+  await client.runs.pause("r1", stop, undefined, undefined);
+  await client.runs.resume("r1", resume, { "Idempotency-Key": "resume-once" }, undefined);
   assert.deepEqual(server.requests.map(r => JSON.parse(r.body)), [stop, resume]);
   assert.equal(server.requests[1].headers["idempotency-key"], "resume-once");
 });
@@ -89,7 +89,7 @@ test("balance pause and resume carry their JSON body and the resume key", async 
 for (const action of ["pause", "resume"]) test(`runs.${action} keeps the key and options after an explicit empty workflow body`, async t => {
   const server = await listener(t);
   const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", maxRetries: 0 });
-  await client.runs[action]("r1", {}, { "Idempotency-Key": "once" });
+  await client.runs[action]("r1", {}, { "Idempotency-Key": "once" }, undefined);
   await client.runs[action]("r1", {}, { "Idempotency-Key": "again" }, { timeoutMs: 5000 });
   assert.deepEqual(server.requests.map(r => r.headers["idempotency-key"]), ["once", "again"]);
   assert.deepEqual(server.requests.map(r => JSON.parse(r.body)), [{}, {}]);
