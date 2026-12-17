@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { readLaunchBody, launchBody } from "../dist/run-launch.js";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
 const paneMode = "token_in_box";
@@ -52,6 +53,24 @@ test("an operator opts one pane into 1Password, keeps only the flag on re-claim 
   assert.equal((await store.runs.launch(plain.body.run_id)).body.onepassword, undefined);
   assert.equal((await api("POST", other, pane, optIn)).body.error.code, "agent_not_runnable");
   assert.equal((await api("POST", other, pane)).body.run_id, plain.body.run_id);
+});
+
+test("a pane with both 1Password and MCP grants keeps both on replay and refuses either kind of fresh join", async (t) => {
+  const { api, store } = await panes(t);
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/calc", { url: fake.url, auth: { type: "none" } })).status, 200);
+  const both = { ...pane, mcp_grants: [{ server: "calc", tools: ["add"] }] };
+  const headers = { ...optIn, "Idempotency-Key": "pane-access" };
+  const first = await api("POST", path, both, headers);
+  assert.equal(first.status, 202, JSON.stringify(first.body.error));
+  const launch = readLaunchBody((await store.runs.launch(first.body.run_id)).body);
+  assert.equal(launch.tokenInBox, true);
+  assert.ok(launch.paneMcpPin);
+  assert.equal((await api("POST", path, both, headers)).body.run_id, first.body.run_id);
+  assert.equal((await api("POST", path, both, { ...headers, "AgentRun-Caller": "writer" })).status, 403);
+  assert.equal((await api("POST", path, pane, optIn)).status, 409);
+  assert.equal((await api("POST", path, both, optIn)).status, 409);
 });
 
 test("a console key, page session or delegated request cannot enable the pane token, even on a replay", async (t) => {
