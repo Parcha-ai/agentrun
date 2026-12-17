@@ -304,7 +304,7 @@ export function runCap(options: RunCapOptions): RunCap {
         capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(options.absorbs ? { absorbs: options.absorbs } : {}), ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
   };
 }
 
@@ -324,9 +324,9 @@ export async function chargeWithin<T>(answer: Promise<T>): Promise<T> {
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges } = {}): Promise<RunTools> {
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges; absorbs?: (provider: string) => boolean } = {}): Promise<RunTools> {
   const reports = options.reports ?? new PendingCharges();
-  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
+  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating, options.absorbs);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
   let refs: Promise<Set<string>> | undefined;
@@ -373,7 +373,7 @@ type StepRating = { readonly rateOf: RateOf; readonly servedBy?: (host: string) 
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
-async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating) {
+async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating, absorbs?: (provider: string) => boolean) {
   {
     /** The verdict of the step being admitted (admissions run one at a time on the booking), for its hold or refusal: set
      *  as its check begins and ends, and taken by its book once its admission ends, before the next one's check begins. A
@@ -430,7 +430,10 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         // Held below its price (a paid call's least, what the cap had left): said, so its sender sends no more than that.
         // A run with no cap holds nothing (no verdict): never a fit.
         const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
-        return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), ...(admitted === undefined ? { uncapped: true as const } : {}), stoppedUsd: () => held };
+        // A provider the host absorbs is kept out of the cap: its step is held at its fee, never asked of the cap's rule, so
+        // that hold bounds nothing, as on a run with no cap (uncapped).
+        const absorbed = asked.paid?.charged_by !== undefined && absorbs?.(asked.paid.charged_by) === true;
+        return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), ...(admitted === undefined || absorbed ? { uncapped: true as const } : {}), stoppedUsd: () => held };
       },
       amend: booking.amend,
       async rememberCharge(id: string, receipt: AwaitingCharge) {

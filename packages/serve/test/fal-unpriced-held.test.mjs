@@ -40,7 +40,7 @@ const overLines = (t) => {
  *  `collect(units, ledger, result)`: a later collection by its request id, fal's result answering `units` billed. `wrap`
  *  stands in for the claim's ledger around the cap's. `first.units`: the units fal's result states on its first, completed
  *  read; `first.pending`: that read finds the job still running, and the call ends with it uncollected. */
-async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessionStore(), wrap = (paid) => paid, first = {} } = {}) {
+async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = memorySessionStore(), wrap = (paid) => paid, first = {} } = {}) {
   forgetGatewayPrices();
   const base = route === "gateway" ? `https://gw-unpriced-held-${(gateways += 1)}.example` : FAL_QUEUE_DIRECT;
   const submit = route === "gateway" ? `${base}/fal-submit` : base;
@@ -56,7 +56,7 @@ async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessio
     const answer = routes[`${init.method ?? "GET"} ${url}`];
     return answer ? answer() : new Response(JSON.stringify({ detail: "no such route" }), { status: 404, headers: { "content-type": "application/json" } });
   };
-  const ledger = async (on = store) => runCap({ sessions: on, capUsd: () => capUsd ?? undefined, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}) }).tools(await on.open(TOOL_SESSION));
+  const ledger = async (on = store) => runCap({ sessions: on, capUsd: () => capUsd ?? undefined, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}), ...(absorbs ? { absorbs } : {}) }).tools(await on.open(TOOL_SESSION));
   const paid = wrap(await ledger());
   const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}), ...(first.pending ? { deadlineMs: 0 } : {}) };
   const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
@@ -221,6 +221,30 @@ test("the cap's admission says a run with no cap holds nothing (uncapped); under
   assert.deepEqual(await admit(undefined, 3), { heldUsd: 0, uncapped: true });
   assert.deepEqual(await admit(8, 0), { heldUsd: 0, uncapped: undefined });
   assert.deepEqual(await admit(8, 3), { heldUsd: 3, uncapped: undefined });
+});
+
+// A provider the host absorbs (AGENTRUN_ABSORBED_PROVIDERS) is kept out of the run's cap: its step is held at its fee but
+// never bounded by the cap, so an unpriced job's receipt keeps no hold and its report books at fal's word, as on a run
+// with no cap. fal's queue, and the model gateway (its first completed read states the units).
+for (const route of ["direct", "gateway"]) test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, on a capped run whose host absorbs fal: no hold bounds its report, 999999 units book at fal's word`, async (t) => {
+  const lines = overLines(t);
+  const onFirst = route === "gateway";
+  const run = await sent({ route, absorbs: (provider) => provider === "fal", ...(onFirst ? { first: { units: 999999 } } : {}) });
+  assert.equal((await run.turn()).awaitingCharge.limitUsd, undefined, "no hold on its receipt");
+  if (!onFirst) await run.collect(999999, await run.ledger());
+  assert.deepEqual(await run.charges(), [9999.99]);
+  assert.deepEqual(lines, []);
+});
+
+test("the cap's admission says a step whose provider the host absorbs is uncapped too, held at its fee; another provider's step under the same cap is not", async () => {
+  const store = memorySessionStore();
+  const tools = await runCap({ sessions: store, capUsd: () => 8, modelOf: () => undefined, absorbs: (provider) => provider === "fal" }).tools(await store.open(TOOL_SESSION));
+  const admitted = async (id, chargedBy) => {
+    const { heldUsd, uncapped } = await tools.admit({ id, name: "paid", holdUsd: 3, basis: "test", chargedBy });
+    return { heldUsd, uncapped };
+  };
+  assert.deepEqual(await admitted("absorbed", "fal"), { heldUsd: 3, uncapped: true });
+  assert.deepEqual(await admitted("kept", "monid"), { heldUsd: 3, uncapped: undefined });
 });
 
 for (const route of ["direct", "gateway"]) {
