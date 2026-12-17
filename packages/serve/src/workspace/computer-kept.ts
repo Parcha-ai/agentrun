@@ -60,8 +60,9 @@ export const KEEP_MS = 10 * 60_000;
 export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
- *  ended at a refusal of the cap's (paused there), or its learned workflow's call's approval. */
-export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow";
+ *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
+ *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on). */
+export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
@@ -74,11 +75,14 @@ const WAITING: Record<ParkCause, string> = {
   cap: "Waiting for you to raise the spend cap.",
   refusal: "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.",
   workflow: "Waiting for your approval of the workflow's step.",
+  delivery: "Collecting fal output.",
 };
 
 /** The live view's words while the run is parked with its computer kept, such as "Waiting for your approval. The desktop
- *  is kept for 10 minutes." */
-export const parkedWords = (kind: string, cause: ParkCause): string => `${WAITING[cause]} The ${kind} is kept for ${KEEP_WORDS}.`;
+ *  is kept for 10 minutes." A delivery's park keeps it only until the delivery's wait ends (runner/fal-delivery.ts), often
+ *  far less than KEEP_MS, so its words name no length: the viewer counts down the time actually left (keptMs). */
+export const parkedWords = (kind: string, cause: ParkCause): string =>
+  cause === "delivery" ? `${WAITING.delivery} The ${kind} is kept until the delivery's wait ends.` : `${WAITING[cause]} The ${kind} is kept for ${KEEP_WORDS}.`;
 
 /** Why the run's computer at its resume is a new one: the one kept at its park was ended at its time. */
 export const computerLapsedWords = (kind: string): string => `The ${kind} wasn't kept: ${KEEP_WORDS} passed.`;
@@ -99,8 +103,11 @@ export const computerHeldWords = (kind: string): string => `The ${kind} wasn't k
  *  its settings, so they go to the runner's log alone (computer-for-claim.ts reattach), never to the person. */
 export const computerRefusedWords = (kind: string): string => `The ${kind} wasn't kept: it couldn't be taken back.`;
 
-/** The live view's words once the kept computer's time passed, the run still parked. */
-export const lapsedWords = (kind: string): string => `${computerLapsedWords(kind)} A new one starts when the run goes on.`;
+/** The live view's words once the kept computer's time passed, the run still parked. With its park's cause known (the live
+ *  view), they name it: the delivery's wait, or KEEP_WORDS. Without it (GET /computer reads only the keep's row, whose
+ *  `until` may be a delivery's, far under KEEP_MS), they name no length. */
+export const lapsedWords = (kind: string, cause?: ParkCause): string =>
+  `${cause === undefined ? `The time to keep the ${kind} has expired.` : cause === "delivery" ? `The ${kind} wasn't kept: the delivery's wait ended.` : computerLapsedWords(kind)} A new one starts when the run goes on.`;
 
 /** The live view's words, the run still parked, for a kept computer whose end began before its time: a claim that could
  *  not reach it went on without it (restoreKept), or a later park kept nothing beside another runner's row (keepKept).
