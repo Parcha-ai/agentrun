@@ -419,7 +419,8 @@ function oneStretchLedger({ room = 1, settleMs = 60 } = {}) {
   return { record, compute: { ledger: { paid }, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.0001" }, every: () => () => {} } };
 }
 
-const PRICED = { provider: "e2b", mode: 2, keys: { E2B_API_KEY: "opaque0key0for0the0priced0rows" }, spec: { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 2048 } };
+const PRICED_KEY = "opaque0key0for0the0priced0rows";
+const PRICED = { provider: "e2b", mode: 2, keys: { E2B_API_KEY: PRICED_KEY }, spec: { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 2048 } };
 const GONE_404 = { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 };
 
 test("a run with room under its cap for one stretch: the retry after a failed create holds its stretch once the failed one's is given back, and the run starts", async () => {
