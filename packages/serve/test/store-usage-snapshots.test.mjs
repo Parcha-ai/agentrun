@@ -154,21 +154,29 @@ test("the trusted live projection retains exact scope and evidence after DELETE"
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
   const epoch = (await store.runs.get(runId)).epoch;
   await usage.recordTimeSample(time(turnId, 1, epoch));
+  const kept = { meters: null, spend: { usd: 0 } };
+  await assert.rejects(store.runs.purge(runId, kept), { name: "UsageNotFinal" });
+  assert.equal((await store.runs.get(runId)).purgedAt, null);
+  assert.equal((await usage.head(runId)).sequence, 1);
+  for (const [i, source] of ["browser_time", "tools", "gateway", "journal"].entries()) {
+    await usage.recordSource({ ...time(turnId, i + 2, epoch), source, lines: [], unmatched: [] });
+  }
   const before = await liveUsageOverStore(store, runId);
   assert.deepEqual(before.host_scope, scope);
-  assert.equal(before.sequence, 1);
+  assert.equal(before.final, true);
+  assert.equal(before.sequence, 5);
   await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
   await store.close();
   const reopened = await storeOn(t, { file });
   const after = await liveUsageOverStore(reopened.store, runId);
   assert.deepEqual(after, { ...before, purged_at: iso(T0) });
-  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 2, epoch)), "stale");
-  const correction = { ...time(turnId, 2, epoch), source: "gateway", lines: [], unmatched: [] };
+  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 6, epoch)), "stale");
+  const correction = { ...time(turnId, 6, epoch), source: "gateway", lines: [], unmatched: [] };
   const snapshots = reopened.store.usageSnapshots;
   assert.equal(await snapshots.recordSource(correction), "stored");
   assert.equal(await snapshots.recordSource(correction), "duplicate");
   assert.deepEqual((await snapshots.cut(runId, 1)).hostScope, scope);
-  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 2);
+  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 6);
 });
 
 test("a journal observation uses the same snapshot for the turn, attempt and sequence", async (t) => {
