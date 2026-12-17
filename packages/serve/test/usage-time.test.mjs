@@ -1260,6 +1260,36 @@ for (const live of [false, true]) test(live ? "a rejected custody stop still boo
   if (live) assert.match(logs.join(" "), /sample.*one.*write unavailable/);
 });
 
+for (const priced of [true, false]) test(`custody keeps disk price evidence without booking an unknown size (priced=${priced})`, async t => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { store, runId, claim, clock } = await measuring(t);
+  const now = () => clock.now;
+  const writes = intervalWrites(store, assert.fail, now, claim);
+  const settings = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_AGENT37: "0.0001",
+    AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_AGENT37: "0.00002",
+    ...(priced && { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_AGENT37: "0.25" }) };
+  const figures = { cpus: 2, memoryMb: 1536, diskGb: null, gpuType: null, gpuCount: null };
+  const booked = [], reserved = [];
+  const paid = { admit: async step => { if (step.hold) reserved.push(step.holdUsd); },
+    settle: async (_, usd) => { if (usd) booked.push(Math.round(usd * 1e6)); } };
+  const meter = computeMeter({ env: settings, runId, now, ledger: { paid }, booked: writes.booked,
+    custody: writes.custody, every: () => () => {} });
+  await writes.opened("agent37", "test", runId, "sandbox", figures);
+  await meter.start("agent37", "test", figures);
+  delete settings.AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_AGENT37;
+  clock.now += 5000;
+  await meter.stopAll();
+  await writes.ended("agent37", "test");
+  const [hold] = await store.usageSnapshots.computeHolds(runId);
+  assert.equal(hold.to, now());
+  assert.equal(hold.prices.find(p => p.resource === "disk")?.rate, priced ? 0.25 : undefined);
+  assert.deepEqual(reserved, [0.069]);
+  assert.deepEqual(booked.sort((a, b) => a - b), [150, 1000]);
+  await sampleTime(store, runId, now, priced ? {} : { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_AGENT37: "1" });
+  assert.equal((await store.usageSnapshots.latest(runId, now())).missing.includes("compute_time"), priced);
+});
+
 test("a provider billing disk needs its size as well as CPU and memory", () => {
   const read = (provider, diskGb, end = 5000, priced = true) => {
     const recorded = prices.slice(0, 2);
