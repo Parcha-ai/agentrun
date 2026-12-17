@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { reportedTurns } from "@parcha/agentrun-kernel";
 import { monidCaller } from "../dist/runner/monid-run.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -15,9 +16,8 @@ async function probe(t, first, read, { cap = 0.1, status = 200 } = {}) {
   const requests = [], stops = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
-    requests.push([init.method, path]);
+    requests.push([init.method, path, init.body && JSON.parse(init.body).maxCost]);
     if (init.method === "POST") {
-      assert.equal(JSON.parse(init.body).maxCost, 0);
       return Response.json(first, { status });
     }
     return read(requests.length - 1, init.signal);
@@ -30,7 +30,7 @@ async function probe(t, first, read, { cap = 0.1, status = 200 } = {}) {
   const entries = [{ conversationId: 1, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } },
     ...reportedTurns(records).map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
   const { lines } = usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true });
-  assert.deepEqual(requests.filter(([method]) => method === "POST"), [["POST", "/v1/run"]]);
+  assert.deepEqual(requests.filter(([method]) => method === "POST"), [["POST", "/v1/run", 0]]);
   assert.ok(requests.slice(1).every(([method, path]) => method === "GET" && path === "/v1/runs/" + runId));
   assert.equal(records.filter(e => e.kind === "runner.request").length, 1);
   assert.equal(records.filter(e => e.kind === "runner.turn").length, 1);
@@ -77,6 +77,12 @@ test("a receipt retry reuses one paid step and the cap counts it before the next
   assert.equal(reads, 2);
   assert.deepEqual(stops, []);
   assert.deepEqual(lines.map(l => l.usd), [0.025]);
+  for (let replay = 0; replay < 2; replay++) {
+    const cap = runCap({ sessions: paid.store, capUsd: () => 0.1, modelOf: () => undefined });
+    const recovered = await cap.tools(await paid.store.open(TOOL_SESSION));
+    assert.equal(recovered.spentUsd(), 0.025);
+    assert.equal((await paid.records()).filter(e => e.kind === "runner.turn").length, 1);
+  }
   await assert.rejects(paid.admit({ id: "next", name: "next", holdUsd: 0.08, basis: "quoted" }), /cap/i);
 });
 
@@ -92,4 +98,12 @@ test("a lost response without a provider ID cannot be looked up by the local run
   assert.equal(reads, 0);
   assert.equal(stops.length, 1);
   assert.deepEqual(lines.map(l => l.usd), [null]);
+});
+
+test("a confirmed zero on a terminal receipt is distinct from a missing figure", async t => {
+  const { reads, stops, lines } = await probe(t, { runId, status: "FAILED" },
+    () => Response.json({ ...receipt, cost: { ...cost, value: 0 } }));
+  assert.equal(reads, 1);
+  assert.deepEqual(stops, []);
+  assert.deepEqual(lines.map(l => l.usd), [0]);
 });
