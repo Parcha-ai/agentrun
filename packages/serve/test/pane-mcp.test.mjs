@@ -42,7 +42,7 @@ async function scratch(t) {
 
 /** acme/private on git's HTTP server (its token alone), cloned into a workspace; a fake REST API for its pull requests;
  *  a redactor that holds what it is handed; and the pane's MCP server over all of it, journaling into `journal`. */
-async function paneServer(t, { where = "copy", disk, pushFrom } = {}) {
+async function paneServer(t, { where = "copy", disk, pushFrom, gate } = {}) {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const pull = pullRepo(gh, "acme/private");
@@ -71,7 +71,7 @@ async function paneServer(t, { where = "copy", disk, pushFrom } = {}) {
   const cloned = await cloneAgentRepo(access);
   assert.equal(cloned.cloned, true, cloned.note);
   const journal = [];
-  const mcp = await startPaneMcp({ repo: { ...access, ...(disk ? { workspace: disk(workspace) } : {}), where }, ...(pushFrom ? { pushFrom: (push) => pushFrom(workspace, push) } : {}), api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold });
+  const mcp = await startPaneMcp({ repo: { ...access, ...(disk ? { workspace: disk(workspace) } : {}), where }, ...(pushFrom ? { pushFrom: (push) => pushFrom(workspace, push) } : {}), api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold, ...(gate ? { gate } : {}) });
   t.after(() => mcp.close());
   return { dir, folder, pull, token, mcp, journal, pulls, held };
 }
@@ -137,6 +137,34 @@ test("push_branch and open_pull_request through the MCP server: the default bran
   assert.equal(starts[0].replaySafe, false, "a push is never run again on its own");
   const written = JSON.stringify(journal);
   for (const secret of [token, mcp.token, Buffer.from(`x-access-token:${token}`).toString("base64")]) assert.ok(!written.includes(secret), "no secret in the journal");
+});
+
+test("push_branch and open_pull_request are asked of the run's gate first: a deny on either refuses it in the gate's words, journaled refused, nothing pushed and no pull request opened", { timeout: 120_000 }, async (t) => {
+  const gated = [];
+  const denied = new Set(["push_branch"]);
+  const { folder, pull, mcp, journal, pulls } = await paneServer(t, { gate: async (tool, _input, callId) => (gated.push({ tool, callId }), denied.has(tool) ? `${tool} is denied here` : undefined) });
+  const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
+  git(folder, "switch", "-q", "-c", "fix-build");
+  writeFileSync(join(folder, "fix.txt"), "fixed\n");
+  git(folder, "add", "fix.txt");
+  git(folder, "commit", "-q", "-m", "fix", `--author=t <t@example.com>`);
+  const push = await client.callTool({ name: "push_branch", arguments: {} });
+  assert.equal(push.isError, true);
+  assert.equal(push.content[0].text, "push_branch is denied here");
+  assert.throws(() => git(pull.bare, "rev-parse", "--verify", "-q", "refs/heads/fix-build"), "nothing was pushed");
+  // The push allowed, the pull request denied: the branch goes, no pull request is opened.
+  denied.clear();
+  denied.add("open_pull_request");
+  const pushed = await client.callTool({ name: "push_branch", arguments: {} });
+  assert.notEqual(pushed.isError, true, pushed.content[0].text);
+  const opened = await client.callTool({ name: "open_pull_request", arguments: { title: "Fix", body: "Done." } });
+  assert.equal(opened.isError, true);
+  assert.equal(opened.content[0].text, "open_pull_request is denied here");
+  assert.deepEqual(pulls, [], "no pull request was opened");
+  const starts = journal.filter((entry) => entry.kind === KINDS.callStart).map((entry) => entry.data);
+  const ends = journal.filter((entry) => entry.kind === KINDS.callEnd).map((entry) => entry.data);
+  assert.deepEqual(ends.map((one) => one.status), ["refused", "done", "refused"]);
+  assert.deepEqual(gated, starts.map((one, i) => ({ tool: ["push_branch", "push_branch", "open_pull_request"][i], callId: one.callId })), "each asked of the gate under its journaled call's id");
 });
 
 test("a secret in a call's input or answer is redacted in the journal", { timeout: 120_000 }, async (t) => {
