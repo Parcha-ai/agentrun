@@ -76,6 +76,7 @@ import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { repoMintOf } from "./repo-token.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
@@ -513,12 +514,23 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // for that one repository the agent never sees; every thread is told what was found or made, or why not.
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
+            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
+            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made
+            // before the repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens
+            // its pull requests with them (repo-token.ts), on the server's side alone.
+            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              : undefined;
+            holds.hold({ github: operatorGithub });
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
+            const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
+            if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
             const repoAccess = {
               workspace: ws.workspace,
               repo: launch.repo,
-              ...(github?.mint ? { mint: github.mint } : {}),
-              ...(github?.revoke ? { revoke: github.revoke } : {}),
+              ...(repoMint?.mint ? { mint: repoMint.mint } : {}),
+              ...(repoMint?.revoke ? { revoke: repoMint.revoke } : {}),
               hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
               ...(host.githubWeb ? { web: host.githubWeb } : {}),
             };
@@ -907,13 +919,6 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
-            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
-            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
-              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
-              : undefined;
-            holds.hold({ github: operatorGithub });
             const common = {
               runId: claim.runId,
               ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),

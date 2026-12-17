@@ -590,7 +590,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -600,11 +600,12 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   });
   // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
   const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+  // `workspace`: the agent is a workspace's, so its runs are in that workspace (Runs.workspace).
+  await server.agents.create({ id: "agent-1", name: "Pane", ...(workspace !== undefined ? { workspace } : {}) }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
-  // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
-  await setup?.(server);
+  // What the server keeps before the claim (a Mode 2 server's Archil settings and key; a launch hook beside it).
+  await setup?.(server, dir);
 
   const requests = [];
   const gw = createServer(async (req, res) => {
@@ -1911,6 +1912,47 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   assert.equal(git(workspace, "symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base);
   assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/widgets.git`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane in a workspace started with github operator: its repository is cloned with the run's operator token on the server's side, push_branch and open_pull_request are offered, and Codex's own environment holds no GitHub credential", { timeout: 120_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const gh = join(scratch(t, "pane-operator-gh"), "gh");
+  const pull = pullRepo(gh, "acme/private");
+  for (const [key, value] of [["uploadpack.allowFilter", "true"], ["uploadpack.allowAnySHA1InWant", "true"]]) git(pull.bare, "config", key, value);
+  // A private repository: the git server takes only the operator's token. The workspace's run is withheld the server's
+  // App, so nothing else could clone it.
+  const token = `not-a-secret-${"pane-operator-token-0001"}`;
+  const authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  const site = await gitHttp(t, gh, { authorization });
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() })));
+  const { server, entries, logged, dir } = await paneRun(t, {
+    workspace: "team:acme",
+    launched: { repo: "acme/private", github: "operator" },
+    hosted: { githubWeb: site.url },
+    setup: async (stored, data) => {
+      await writeLearningJudge(stored.settings, { judged: false, relay: true });
+      t.after(besideLearningJudge(data, { url: hook.url, secret: mintSecret() }));
+    },
+  });
+  const said = () => logged.join("\n");
+  const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
+  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "the workspace's pane is offered the repository's tools");
+  assert.deepEqual(told.github_env, [], "Codex's own environment is handed no GitHub variable: the token stays on the server's side");
+  assert.match(told.instructions, /cloned the repository acme\/private/);
+  const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base, "cloned at the default branch's tip");
+  assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/private.git`, "origin is the plain URL, no credential in it");
+  assert.ok(site.seen.some((request) => request.authorization === authorization), "the clone sent the operator's token");
+  assert.ok(site.seen.every((request) => request.authorization === null || request.authorization === authorization), "and no other credential");
+  assert.ok(hook.got.some((ask) => ask.sent.kind === "github_token"), "the token was asked of the launch hook");
+  assert.match(said(), /reaches acme\/private with its operator's GitHub token, not the server's App/);
+  const kept = readFileSync(join(workspace, ".git", "config"), "utf8");
+  assert.ok(!kept.includes(token) && !kept.includes(authorization.slice("Basic ".length)), "nothing of the token is written into the workspace's repository");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });

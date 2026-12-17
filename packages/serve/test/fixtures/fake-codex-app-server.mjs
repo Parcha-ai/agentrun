@@ -84,7 +84,10 @@ if (mcp) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
-  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // The names of any GitHub credential variables in its own environment (a pane's CLI is handed none: repo-token.ts), by
+  // name alone, since a value would be cut by the run's redactor before a test could read it.
+  const githubEnv = Object.keys(process.env).filter((name) => /^(GH_|GITHUB_|GIT_CONFIG_|GIT_ASKPASS$)/.test(name)).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null, github_env: githubEnv })}\n`);
   // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
   // model's call, and keeps what it answered as a thread line.
   const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;
