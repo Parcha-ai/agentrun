@@ -23,7 +23,7 @@ async function enabled(store: Reader, runId: string) {
 
 /** Browser custody and charge records live only on the root. A broken read
  * must leave the last evidence alone, never replace it with an empty list. */
-async function browserEntries(store: Store, runId: string) {
+export async function browserEntries(store: Store, runId: string) {
   const entries = await store.usageSnapshots.browserEntries(runId);
   // A journal end can mean only that deletion was requested. During
   // balance cleanup use the provider proof, including after a runner crash.
@@ -39,15 +39,20 @@ async function browserEntries(store: Store, runId: string) {
   const kind = "agentrun.browser_session_ended";
   // Keep the first journal end's session evidence. Only the billing
   // boundary belongs to the provider, including while confirmation is pending.
-  const result = entries.map(entry => {
-    if (entry.kind !== kind) return entry;
+  const seen = new Set<string>();
+  const result: typeof entries[number][] = [];
+  for (const entry of entries) {
     const data = entry.data as { tag: string };
-    if (!ends.has(data.tag)) return entry;
+    if (entry.kind !== kind || !ends.has(data.tag)) {
+      result.push(entry);
+      continue;
+    }
+    if (seen.has(data.tag)) continue;
+    seen.add(data.tag);
     const at = ends.get(data.tag);
-    ends.delete(data.tag);
-    return { ...entry, data: { ...data, ended_at: at === undefined ? null : new Date(at).toISOString() } };
-  });
-  for (const [tag, at] of ends) if (at !== undefined) {
+    result.push({ ...entry, data: { ...data, ended_at: at === undefined ? null : new Date(at).toISOString() } });
+  }
+  for (const [tag, at] of ends) if (at !== undefined && !seen.has(tag)) {
     result.push({ ...entries[0]!, kind, data: { tag, ended_at: new Date(at).toISOString() } });
   }
   return result;

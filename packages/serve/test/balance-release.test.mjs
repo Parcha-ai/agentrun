@@ -224,3 +224,14 @@ test("a legacy browser hint without a journal handle warns and leaves the stop a
   assert.ok((await pauseForBalance(server, host, request)).pause_id);
   assert.ok(warn.mock.calls.some(c => String(c.arguments[0]).includes("browser handle")));
 });
+
+test("provider confirmation replaces duplicate browser deletion requests with one billing end", async () => {
+  const { browserEntries } = await import("../dist/usage-sampler.js");
+  const kind = "agentrun.browser_session_ended";
+  const ends = [5000, 6000].map(at => ({ kind, data: { tag: "one", ended_at: new Date(at).toISOString() } }));
+  const entries = await browserEntries({
+    usageSnapshots: { browserEntries: async () => ends },
+    commands: async () => [{ kind: "balance_pause", body: { resources: [{ kind: "browser", id: "one", closedAt: 8000 }] } }],
+  }, runId);
+  assert.deepEqual(entries, [{ kind, data: { tag: "one", ended_at: new Date(8000).toISOString() } }]);
+});
