@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readdir } from 'node:fs/promises';
-import { ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream, NOTICE_LINE, shippedBy, specifiersOf, svgHasMark, UPSTREAM, UPSTREAM_FILE } from './upstream-attribution.mjs';
+import { ALLOWED_IMAGES, ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream, NOTICE_LINE, shippedBy, specifiersOf, svgHasMark, UPSTREAM, UPSTREAM_FILE } from './upstream-attribution.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const packageDir = join(root, 'packages', 'run-adapters');
@@ -110,7 +110,13 @@ test('the boundary rules hold on every package: English is not a mark, a listed 
   const more = (dir) => writeFile(join(dir, 'dist', 'c.js'), '// Vercel AI SDK, and the AI Gateway\n');
   assert.equal((await boundaryProblems(await bare(more), { allow: [['dist/c.js', 'Vercel AI SDK', 1, 'why']] })).length, 2, 'an allowance covers its literal only');
   assert.ok((await boundaryProblems(await bare((dir) => writeFile(join(dir, 'dist', 'logo.png'), 'x')))).length > 0, 'an image ships on no package');
+  const image = (dir) => writeFile(join(dir, 'dist', 'logo.svg'), '<svg><rect width="10" height="10"/></svg>');
+  assert.deepEqual(await boundaryProblems(await bare(image), { allowImages: [['dist/logo.svg', 'why']] }), [], 'a reviewed image at its exact path ships');
+  assert.deepEqual(await boundaryProblems(await bare(async () => {}), { allowImages: [['dist/logo.svg', 'why']] }), ['allowed image dist/logo.svg: 0 found, 1 allowed'], 'a stale image allowance fails');
+  const markedImage = (dir) => writeFile(join(dir, 'dist', 'logo.svg'), '<svg><text>Vercel</text></svg>');
+  assert.deepEqual(await boundaryProblems(await bare(markedImage), { allowImages: [['dist/logo.svg', 'why']] }), ['dist/logo.svg: an SVG with a Vercel mark'], 'an allowed SVG still cannot carry a Vercel mark');
   assert.ok(Object.values(ALLOWED_MARKS).flat().every(([, , count, why]) => Number.isInteger(count) && count > 0 && typeof why === 'string' && why.length > 0), 'each allowance has a count and says why');
+  assert.ok(Object.values(ALLOWED_IMAGES).flat().every(([, why]) => typeof why === 'string' && why.length > 0), 'each image allowance says why');
   // Any package may draw an SVG; none may draw Vercel's mark in one.
   const svgIn = (svg) => async (dir) => writeFile(join(dir, 'dist', 'images.js'), `export const image = \`${svg}\`;\n`);
   for (const [name, svg] of Object.entries({
@@ -133,7 +139,7 @@ test('every package in this tree keeps the boundary rules as it ships, and only 
     const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
     const shipped = shippedBy(manifest);
     if (await carriesUpstream(dir)) { carriers.push(entry.name); assert.deepEqual(await attributionProblems(dir, { shipped }), [], entry.name); }
-    else assert.deepEqual(await boundaryProblems(dir, { shipped, allow: ALLOWED_MARKS[entry.name] }), [], entry.name);
+    else assert.deepEqual(await boundaryProblems(dir, { shipped, allow: ALLOWED_MARKS[entry.name], allowImages: ALLOWED_IMAGES[entry.name] }), [], entry.name);
   }
   assert.deepEqual(carriers, ['run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex']);
 });

@@ -1,8 +1,9 @@
 // The attribution and boundary rules for code from vercel-labs/durable-harness (Apache-2.0), checked on each package as npm
 // packs it (verify-packages) and on its source tree (the tests). On EVERY package (boundaryProblems): no Vercel name or
 // mark (case-sensitive product names) outside the attribution and the listed allowances, no dependency on or import of
-// @workflow/*, @vercel/sandbox or @vercel/agent-runs, no image file, and a copied-file header only where UPSTREAM.json
-// records the file, so a package that copies code and forgets its provenance fails closed. On a package that carries
+// @workflow/*, @vercel/sandbox or @vercel/agent-runs, no image file outside the reviewed exact-path allowances, and a
+// copied-file header only where UPSTREAM.json records the file, so a package that copies code and forgets its provenance
+// fails closed. On a package that carries
 // copied code (attributionProblems), also:
 //  - NOTICE, LICENSE and vendor/durable-harness/UPSTREAM.json ship; NOTICE says upstream's copyright line verbatim, as
 //    UPSTREAM.json records it; UPSTREAM.json records the commit, the license, that upstream has no NOTICE, and per copied
@@ -72,6 +73,17 @@ export const ALLOWED_MARKS = {
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, '"Vercel eve"', 1, 'the connected-agent runtime display label'],
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, 'using Vercel eve. Read', 2, 'run and edit handoffs to the existing eve application'],
   ],
+  wrapped: [
+    ['dist/wall/assets/Geist-OFL.txt', 'Vercel', 1, "the bundled Geist font's copyright line required by its OFL license"],
+  ],
+};
+
+/** Reviewed image files, by package directory: [file, why]. An exact path or anchored pattern must match one shipped
+ *  image. An SVG allowance never permits a Vercel name or mark inside that image. */
+export const ALLOWED_IMAGES = {
+  wrapped: [
+    ['dist/wall/assets/agentrun-lockup-on-ink.svg', 'the Unwrapped cards draw the AgentRun lockup supplied by the approved artwork'],
+  ],
 };
 
 /** Each `<svg>...</svg>` block in a text. */
@@ -119,7 +131,7 @@ const TEXT = /\.(?:[cm]?js|d\.[cm]?ts|ts|json|md|txt|html|css|ya?ml)$|(?:^|\/)(?
 
 /** The rules every package keeps, as it ships. `allow` is the package's ALLOWED_MARKS entries. Returns problems; empty
  *  passes. */
-export async function boundaryProblems(root, { shipped, allow = [] } = {}) {
+export async function boundaryProblems(root, { shipped, allow = [], allowImages = [] } = {}) {
   const problems = [];
   const all = (await filesUnder(root)).map((path) => relative(root, path).split('\\').join('/'));
   const ships = shipped ? all.filter(shipped) : all;
@@ -131,8 +143,17 @@ export async function boundaryProblems(root, { shipped, allow = [] } = {}) {
   if (ships.includes(UPSTREAM_FILE)) { try { upstream = JSON.parse(await readFile(join(root, UPSTREAM_FILE), 'utf8')); } catch {} }
   const copied = copiedPaths(upstream);
   const used = new Map();
+  const usedImages = new Map();
   for (const name of ships) {
-    if (IMAGE.test(name)) { problems.push(`${name}: an image ships`); continue; }
+    if (IMAGE.test(name)) {
+      const allowed = allowImages.filter(([file]) => typeof file === 'string' ? file === name : file.test(name));
+      if (allowed.length !== 1) problems.push(`${name}: an image ships`);
+      else {
+        usedImages.set(allowed[0], (usedImages.get(allowed[0]) ?? 0) + 1);
+        if (/\.svg$/i.test(name) && svgHasMark(await readFile(join(root, name), 'utf8').catch(() => ''))) problems.push(`${name}: an SVG with a Vercel mark`);
+      }
+      continue;
+    }
     if (!TEXT.test(name)) continue;
     const text = await readFile(join(root, name), 'utf8').catch(() => '');
     if (/\.(?:[cm]?js|d\.[cm]?ts|ts)$/.test(name)) for (const specifier of specifiersOf(text)) if (banned(packageNameOf(specifier))) problems.push(`${name} imports ${specifier}`);
@@ -156,6 +177,11 @@ export async function boundaryProblems(root, { shipped, allow = [] } = {}) {
     const [file, literal, count] = entry;
     const seen = used.get(entry) ?? 0;
     if (seen !== count) problems.push(`allowed mark ${file} "${literal}": ${seen} found, ${count} allowed`);
+  }
+  for (const entry of allowImages) {
+    const [file] = entry;
+    const seen = usedImages.get(entry) ?? 0;
+    if (seen !== 1) problems.push(`allowed image ${file}: ${seen} found, 1 allowed`);
   }
   return problems;
 }

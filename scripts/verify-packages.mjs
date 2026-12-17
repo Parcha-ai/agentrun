@@ -19,7 +19,7 @@ import { RECORD as DAEMON_RECORD, sourceDigest as daemonSourceDigest } from '../
 import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
-import { ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream } from './upstream-attribution.mjs';
+import { ALLOWED_IMAGES, ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream } from './upstream-attribution.mjs';
 import { connectorFiles } from '../packages/agentrun/scripts/pack-stage.mjs';
 import { PACKED_DIRECTORIES, packPackage } from './pack-packages.mjs';
 
@@ -377,7 +377,10 @@ async function packAndInspect() {
       assert.deepEqual(await attributionProblems(join(extracted, 'package')), [], `${manifest.name}: the durable-harness attribution and boundary rules (scripts/upstream-attribution.mjs)`);
       attributed.push(manifest.name);
     } else {
-      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), { allow: bundledAllowances(ALLOWED_MARKS[directory] ?? [], packed.bundledFrom) }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
+      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), {
+        allow: bundledAllowances(ALLOWED_MARKS[directory] ?? [], packed.bundledFrom),
+        allowImages: ALLOWED_IMAGES[directory] ?? [],
+      }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
     }
     console.log(`Packed and inspected ${manifest.name}@${manifest.version} (${names.length} files)`);
   }
