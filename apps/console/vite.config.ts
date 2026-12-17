@@ -102,7 +102,8 @@ export default defineConfig(({ command, mode }) => {
     // sign-in or settings, so its chunks hold none of it.
     build: { outDir: "dist", rollupOptions: { input: { index: fileURLToPath(new URL("./index.html", import.meta.url)), share: fileURLToPath(new URL("./share.html", import.meta.url)) } }, assetsInlineLimit: (file) => {
       const path = file.replaceAll("\\", "/");
-      return ["coding-agents", "harnesses", "branding"].some((dir) => path.includes(`/src/assets/${dir}/`)) || path.endsWith("/wall/assets/agentrun-lockup-on-ink.svg");
+      return ["coding-agents", "harnesses", "branding"].some((dir) => path.includes(`/src/assets/${dir}/`))
+        || ["agentrun-lockup-on-ink.svg", "Geist-OFL.txt"].some((name) => path.endsWith(`/wall/assets/${name}`));
     } },
     // css: tokens.css is read as text (`?raw`) by the design-system test and stories; every other stylesheet stays a stub.
     test: { environment: "jsdom", include: ["src/**/*.test.ts", "src/**/*.test.tsx"], css: { include: [/\.css\?raw$/] }, ...(workers ? { maxWorkers: workers } : {}), ...(projects ? { projects } : {}) },
