@@ -40,7 +40,8 @@ function RunReport({ run, rows, files = [], onOpen, schema, shared = false, file
   // The main artifact's file, when it is drawn above the report (RunResult): never drawn again inside it.
   const main = run.status === "completed" ? run.result?.artifact?.main : undefined;
   const shownPath = main && main.kind !== "report" && fileUrl && !shared ? main.path : undefined;
-  const answer = run.result?.final_answer ?? rows.findLast((r) => r.kind === "final_answer")?.text ?? null;
+  // The root's answer: a sub-agent's (a row under the call that started it) is the child's, however late it came.
+  const answer = run.result?.final_answer ?? rows.findLast((r) => r.kind === "final_answer" && !r.parent_tool_use_id)?.text ?? null;
   const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}), ...(shownPath !== undefined ? { shown: shownPath } : {}) } : undefined;
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const output = run.result?.output;
