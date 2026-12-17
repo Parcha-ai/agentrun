@@ -20,6 +20,7 @@ export const UNWRAPPED_COPY = {
   shareTitle: "Make it yours",
   startScope: "This recap covers the selected coding agent sources on this machine. It is not a record of all your work.",
   through: "Year to date through",
+  coveredThrough: "Covered through",
   timezone: "Time zone",
   sources: "Source coverage",
   observed: "Observed",

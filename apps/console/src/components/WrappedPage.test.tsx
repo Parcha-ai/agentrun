@@ -180,7 +180,16 @@ describe("WrappedPage", () => {
     expect(document.body.textContent).toContain("No eligible sessions were found");
     expect(document.body.textContent).not.toContain("Sample recap");
     await act(async () => { button("Go to setup").click(); });
-    expect(go).toHaveBeenCalledWith("#/");
+    expect(go).toHaveBeenCalledWith("#/agents/connect");
+  });
+
+  it("shows the inclusive end of a past year instead of its excluded cutoff", async () => {
+    const summary = { ...year().summary, year: 2024, cutoff: "2025-01-01T08:00:00.000Z" } satisfies Wrapped["summary"];
+    await mount(async () => year(summary), { shownYear: 2024 });
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("Covered through");
+    expect(text).toContain("December 31, 2024");
+    expect(text).not.toContain("January 1, 2025");
   });
 
   it("moves between steps with the keyboard and can skip directly to the share card", async () => {

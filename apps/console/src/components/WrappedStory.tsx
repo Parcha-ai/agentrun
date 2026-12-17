@@ -72,6 +72,10 @@ function MonthBars({ data }: { data: Wrapped }) {
 
 function Start({ data, onNext, onSetup }: { data: Wrapped; onNext: () => void; onSetup: () => void }) {
   const empty = !data.summary.cards.year.eligible;
+  const cutoff = new Date(data.summary.cutoff);
+  const cutoffYear = Number(new Intl.DateTimeFormat("en-US", { year: "numeric", timeZone: data.summary.timezone }).format(cutoff));
+  const isPastPeriod = cutoffYear > data.summary.year;
+  const inclusiveEnd = isPastPeriod ? new Date(cutoff.getTime() - 1) : cutoff;
   return (
     <div className="grid gap-4">
       <div>
@@ -79,8 +83,8 @@ function Start({ data, onNext, onSetup }: { data: Wrapped; onNext: () => void; o
         <p className="mt-2 max-w-prose font-sans text-lead text-muted-foreground">{copy.startScope}</p>
       </div>
       <section className={panel} aria-labelledby="unwrapped-period">
-        <h3 id="unwrapped-period" className={label}>{copy.through}</h3>
-        <p className="mt-2 break-words font-mono text-lg font-semibold">{instantDay(data.summary.cutoff, data.summary.timezone)}</p>
+        <h3 id="unwrapped-period" className={label}>{isPastPeriod ? copy.coveredThrough : copy.through}</h3>
+        <p className="mt-2 break-words font-mono text-lg font-semibold">{instantDay(inclusiveEnd.toISOString(), data.summary.timezone)}</p>
         <p className="mt-1 break-words font-sans text-body text-muted-foreground">{copy.timezone} {data.summary.timezone}</p>
       </section>
       <section className={panel} aria-labelledby="unwrapped-sources">
@@ -247,7 +251,7 @@ export function WrappedStory({ data, go, cards = renderPlaceholderWrappedCard }:
         if (event.key === "ArrowLeft") { event.preventDefault(); move(step - 1); }
         if (event.key === "ArrowRight") { event.preventDefault(); move(step + 1); }
       }}>
-        {step === 0 ? <Start data={data} onNext={() => move(1)} onSetup={() => go("#/")} />
+        {step === 0 ? <Start data={data} onNext={() => move(1)} onSetup={() => go("#/agents/connect")} />
           : step === 1 ? <Year data={data} />
             : step === 2 ? <Toolkit data={data} />
               : step === 3 ? <Style data={data} />
