@@ -74,6 +74,21 @@ export const UNWRAPPED_COPY = {
   previousYear: "Previous year",
   nextYear: "Next year",
   reading: "Reading your year",
+  cardBrand: "AgentRun Unwrapped",
+  observedRange: (first: string, last: string) => `${first} to ${last}`,
+  monthlyFigure: (month: string, value: string | number, unit: string) => `${month} ${value} ${unit}`,
+  peakFigure: (month: string, value: string, unit: string) => `Peak month by recorded requests ${month} with ${value} ${unit}`,
+  styleName: (shift: string, role: string) => `The ${shift} ${role}.`,
+  countedFigure: (days: number, daysUnit: string, sessions: number, sessionsUnit: string) => `${days} ${daysUnit} and ${sessions} ${sessionsUnit}`,
+  shareCaption: (name: string, activeDays?: number, sessions?: number) => [
+    name,
+    activeDays === undefined ? "" : `${activeDays} active days.`,
+    sessions === undefined ? "" : `${sessions} recorded sessions.`,
+  ].filter(Boolean).join(" "),
+  cardStyleName: (shift: string, role: string) => `The ${shift} ${role}`,
+  cardActiveDays: (value: number) => `${value} active days`,
+  cardSessions: (value: number) => `${value} recorded sessions`,
+  cardHarness: (name: string, value: number) => `${name} ${value}`,
 } as const;
 
 export type WorkStyleWords = { shift: string; role: string; tagline: readonly [string, string] };

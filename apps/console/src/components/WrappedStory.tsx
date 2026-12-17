@@ -43,7 +43,7 @@ function Coverage({ data }: { data: Wrapped }) {
           </div>
           <Chip tone={statusTone(source.status)}>{statusWords[source.status]}</Chip>
           <p className="break-words font-sans text-small text-muted-foreground md:col-span-2">
-            {copy.observed} {source.observed_window ? `${day(source.observed_window.first_day, data.summary.timezone)} to ${day(source.observed_window.last_day, data.summary.timezone)}` : copy.noObservedDates}
+            {copy.observed} {source.observed_window ? copy.observedRange(day(source.observed_window.first_day, data.summary.timezone), day(source.observed_window.last_day, data.summary.timezone)) : copy.noObservedDates}
           </p>
         </li>
       ))}
@@ -61,7 +61,7 @@ function MonthBars({ data }: { data: Wrapped }) {
         {values.map((value, index) => <div key={data.summary.metrics.months[index]!.month} className="min-w-0 flex-1 bg-primary" style={{ height: `${value > 0 ? Math.max(4, value / top * 100) : 2}%` }} />)}
       </div>
       <ul className="sr-only" aria-label={copy.monthlyActivity}>
-        {data.summary.metrics.months.map((entry) => <li key={entry.month}>{month(entry.month, data.summary.timezone)} {entry.qualifying_sessions.value ?? copy.notRecorded} {entry.qualifying_sessions.unit}</li>)}
+        {data.summary.metrics.months.map((entry) => <li key={entry.month}>{copy.monthlyFigure(month(entry.month, data.summary.timezone), entry.qualifying_sessions.value ?? copy.notRecorded, entry.qualifying_sessions.unit)}</li>)}
       </ul>
       <div className="mt-1 flex gap-1 font-mono text-micro text-muted-foreground" aria-hidden="true">
         {data.summary.metrics.months.map((entry) => <span key={entry.month} className="min-w-0 flex-1 text-center">{entry.month.slice(5)}</span>)}
@@ -120,7 +120,7 @@ function Year({ data }: { data: Wrapped }) {
       <section className={panel}>
         <MonthBars data={data} />
         <p className="mt-4 font-sans text-body text-muted-foreground">
-          {peak.month && peak.value !== null ? `${copy.peakMonth} ${month(peak.month, summary.timezone)} with ${peak.value.toLocaleString("en-US")} ${peak.unit}` : copy.noPeakMonth}
+          {peak.month && peak.value !== null ? copy.peakFigure(month(peak.month, summary.timezone), peak.value.toLocaleString("en-US"), peak.unit) : copy.noPeakMonth}
         </p>
       </section>
     </div>
@@ -140,7 +140,7 @@ function Toolkit({ data }: { data: Wrapped }) {
           {mix.map((entry) => (
             <li key={entry.harness} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-3 border-b pb-3 last:border-0 last:pb-0">
               <span className="break-words font-mono text-body">{entry.harness === "unknown" ? copy.notRecorded : harnessLabel(entry.harness)}</span>
-              <span className="font-mono text-body tabular-nums text-muted-foreground">{entry.value ?? copy.notRecorded} {entry.unit}</span>
+              {entry.harness !== "unknown" && <span className="font-mono text-body tabular-nums text-muted-foreground">{entry.value ?? copy.notRecorded} {entry.unit}</span>}
             </li>
           ))}
         </ul>
@@ -157,7 +157,7 @@ function Toolkit({ data }: { data: Wrapped }) {
 function Style({ data }: { data: Wrapped }) {
   const style = data.summary.work_style;
   const words = style.id ? WORK_STYLE_WORDS[style.id] : null;
-  const name = words ? `The ${words.shift} ${words.role}.` : copy.lowDataName;
+  const name = words ? copy.styleName(words.shift, words.role) : copy.lowDataName;
   const tagline = words?.tagline ?? [copy.lowDataTaglineOne, copy.lowDataTaglineTwo];
   return (
     <div className="grid gap-4">
@@ -165,8 +165,8 @@ function Style({ data }: { data: Wrapped }) {
       <section className={panel} aria-labelledby="unwrapped-evidence">
         <h3 id="unwrapped-evidence" className={label}>{copy.evidenceTitle}</h3>
         <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div><dt className="font-sans text-small text-muted-foreground">{copy.counted}</dt><dd className="mt-1 break-words font-mono text-body">{style.basis.active_days} {data.summary.metrics.active_days.unit} and {style.basis.qualifying_sessions} {data.summary.metrics.qualifying_sessions.unit}</dd></div>
-          <div><dt className="font-sans text-small text-muted-foreground">{copy.observedWindow}</dt><dd className="mt-1 break-words font-mono text-body">{style.window ? `${day(style.window.first_day, data.summary.timezone)} to ${day(style.window.last_day, data.summary.timezone)}` : copy.noObservedDates}</dd></div>
+          <div><dt className="font-sans text-small text-muted-foreground">{copy.counted}</dt><dd className="mt-1 break-words font-mono text-body">{copy.countedFigure(style.basis.active_days, data.summary.metrics.active_days.unit, style.basis.qualifying_sessions, data.summary.metrics.qualifying_sessions.unit)}</dd></div>
+          <div><dt className="font-sans text-small text-muted-foreground">{copy.observedWindow}</dt><dd className="mt-1 break-words font-mono text-body">{style.window ? copy.observedRange(day(style.window.first_day, data.summary.timezone), day(style.window.last_day, data.summary.timezone)) : copy.noObservedDates}</dd></div>
         </dl>
       </section>
     </div>
@@ -216,7 +216,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
       </section>
       <figure className={panel} aria-label={copy.previewLabel}>
         {card ? <img className="mx-auto h-auto max-h-[60vh] max-w-full border object-contain" src={card.src} alt={copy.cardAlt} /> : <div className="h-80 bg-muted" role="status" aria-label={copy.reading} />}
-        <figcaption className="sr-only">The {WORK_STYLE_WORDS[payload.work_style.id].shift} {WORK_STYLE_WORDS[payload.work_style.id].role}. {payload.stats?.active_days !== undefined ? `${payload.stats.active_days} active days. ` : ""}{payload.stats?.qualifying_sessions !== undefined ? `${payload.stats.qualifying_sessions} recorded sessions. ` : ""}</figcaption>
+        <figcaption className="sr-only">{copy.shareCaption(copy.styleName(WORK_STYLE_WORDS[payload.work_style.id].shift, WORK_STYLE_WORDS[payload.work_style.id].role), payload.stats?.active_days, payload.stats?.qualifying_sessions)}</figcaption>
       </figure>
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={!card} onClick={() => card && downloadWrappedCard(card, fileName)}>{copy.download}</Button>
@@ -230,11 +230,13 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
 
 export function WrappedStory({ data, go, cards = renderPlaceholderWrappedCard }: { data: Wrapped; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
   const [step, setStep] = useState(0);
-  const move = (next: number) => setStep(Math.max(0, Math.min(steps.length - 1, next)));
+  const shareEligible = data.summary.cards.share.eligible;
+  const lastStep = shareEligible ? steps.length - 1 : steps.length - 2;
+  const move = (next: number) => setStep(Math.max(0, Math.min(lastStep, next)));
   return (
     <div className="mx-auto grid w-full max-w-4xl gap-6 p-5 md:p-6">
-      <ol className="flex gap-1 overflow-x-auto" aria-label={copy.stepLabel}>
-        {steps.map((name, index) => <li key={name} className="min-w-0 flex-1"><Button className="w-full" size="sm" variant={index === step ? "primary" : "outline"} aria-current={index === step ? "step" : undefined} onClick={() => move(index)}>{name}</Button></li>)}
+      <ol className="grid grid-cols-2 gap-1 sm:flex" aria-label={copy.stepLabel}>
+        {steps.map((name, index) => <li key={name} className="min-w-0 last:col-span-2 sm:last:col-span-1 sm:flex-1"><Button className="w-full min-w-0 overflow-hidden text-ellipsis" size="sm" title={name} variant={index === step ? "primary" : "outline"} aria-current={index === step ? "step" : undefined} disabled={index > lastStep} onClick={() => move(index)}>{name}</Button></li>)}
       </ol>
       <section tabIndex={0} aria-label={copy.keyboard} onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
@@ -250,8 +252,8 @@ export function WrappedStory({ data, go, cards = renderPlaceholderWrappedCard }:
       {data.summary.cards.year.eligible && <div className="flex flex-wrap justify-between gap-2">
         <Button disabled={step === 0} onClick={() => move(step - 1)}>{copy.previous}</Button>
         <div className="flex flex-wrap justify-end gap-2">
-          {step < steps.length - 1 && <Button onClick={() => move(steps.length - 1)}>{copy.skip}</Button>}
-          {step < steps.length - 1 && <Button variant="primary" onClick={() => move(step + 1)}>{copy.next}</Button>}
+          {shareEligible && step < lastStep && <Button onClick={() => move(lastStep)}>{copy.skip}</Button>}
+          {step < lastStep && <Button variant="primary" onClick={() => move(step + 1)}>{copy.next}</Button>}
         </div>
       </div>}
     </div>

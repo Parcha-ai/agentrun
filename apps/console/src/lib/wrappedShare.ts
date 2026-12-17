@@ -1,5 +1,5 @@
 import type { WrappedSharePayload, WrappedShareVariant } from "@parcha/agentrun-wrapped";
-import { UNWRAPPED_CAMPAIGN_URL, WORK_STYLE_WORDS } from "@/lib/wrappedCopy";
+import { UNWRAPPED_CAMPAIGN_URL, UNWRAPPED_COPY, WORK_STYLE_WORDS } from "@/lib/wrappedCopy";
 
 export type WrappedCardLayout = "portrait" | "square";
 export type RenderedWrappedCard = { src: string; blob: Blob };
@@ -8,14 +8,22 @@ export type WrappedCardRenderer = (payload: WrappedSharePayload, layout: Wrapped
 const VARIANT_KEY = "agentrun.unwrapped.variant";
 const variants: readonly WrappedShareVariant[] = ["type_led", "stats_led"];
 
+const browserStorage = (): Pick<Storage, "getItem" | "setItem"> | undefined => {
+  try { return globalThis.localStorage; } catch { return undefined; }
+};
+
 /** One experiment assignment for this browser. No recap data is stored. */
-export function wrappedVariant(storage: Pick<Storage, "getItem" | "setItem"> | undefined = globalThis.localStorage, random = Math.random): WrappedShareVariant {
+export function wrappedVariant(storage: Pick<Storage, "getItem" | "setItem"> | undefined = browserStorage(), random = Math.random): WrappedShareVariant {
   if (!storage) return variants[random() < 0.5 ? 0 : 1]!;
-  const saved = storage.getItem(VARIANT_KEY);
-  if (saved === "type_led" || saved === "stats_led") return saved;
-  const picked = variants[random() < 0.5 ? 0 : 1]!;
-  storage.setItem(VARIANT_KEY, picked);
-  return picked;
+  try {
+    const saved = storage.getItem(VARIANT_KEY);
+    if (saved === "type_led" || saved === "stats_led") return saved;
+    const picked = variants[random() < 0.5 ? 0 : 1]!;
+    storage.setItem(VARIANT_KEY, picked);
+    return picked;
+  } catch {
+    return variants[random() < 0.5 ? 0 : 1]!;
+  }
 }
 
 export const wrappedCampaignLink = (variant: WrappedShareVariant) => `${UNWRAPPED_CAMPAIGN_URL}?variant=${variant}`;
@@ -36,15 +44,15 @@ const token = (className: string, property: "color" | "backgroundColor", fallbac
 
 const linesFor = (payload: WrappedSharePayload): string[] => {
   const words = WORK_STYLE_WORDS[payload.work_style.id];
-  const lines = [`The ${words.shift} ${words.role}`, String(payload.year)];
-  if (payload.stats?.active_days !== undefined) lines.push(`${payload.stats.active_days} active days`);
-  if (payload.stats?.qualifying_sessions !== undefined) lines.push(`${payload.stats.qualifying_sessions} recorded sessions`);
+  const lines = [UNWRAPPED_COPY.cardStyleName(words.shift, words.role), String(payload.year)];
+  if (payload.stats?.active_days !== undefined) lines.push(UNWRAPPED_COPY.cardActiveDays(payload.stats.active_days));
+  if (payload.stats?.qualifying_sessions !== undefined) lines.push(UNWRAPPED_COPY.cardSessions(payload.stats.qualifying_sessions));
   if (payload.stats?.harness_mix) {
     for (const item of payload.stats.harness_mix.filter((entry) => entry.qualifying_sessions > 0).slice(0, 3)) {
-      lines.push(`${item.harness === "unknown" ? "Not recorded" : item.harness} ${item.qualifying_sessions}`);
+      lines.push(UNWRAPPED_COPY.cardHarness(item.harness === "unknown" ? UNWRAPPED_COPY.notRecorded : item.harness, item.qualifying_sessions));
     }
   }
-  lines.push("AgentRun Unwrapped");
+  lines.push(UNWRAPPED_COPY.cardBrand);
   return lines;
 };
 

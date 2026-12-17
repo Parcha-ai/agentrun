@@ -1,0 +1,118 @@
+import { check } from "../harness.mjs";
+
+const year = 2026;
+const metric = (value, unit, denominator = null) => ({ value, unit, denominator });
+const months = Array.from({ length: 12 }, (_, index) => {
+  const month = `${year}-${String(index + 1).padStart(2, "0")}`;
+  const sessions = index === 2 ? 8 : index === 5 ? 4 : 0;
+  return { month, qualifying_sessions: metric(sessions, "sessions", 12), requests: metric(sessions * 20, "requests", 240), active_days: metric(sessions ? 2 : 0, "days", 5) };
+});
+
+const response = {
+  year,
+  sessions: 12,
+  turns: 40,
+  requests: 240,
+  tokens: { input: 1_000_000, output: 200_000, cache_read: 4_000_000, cache_write: 100_000 },
+  cost_usd: 42.5,
+  unpriced_requests: 0,
+  tokens_unknown_requests: 0,
+  time_unknown_requests: 0,
+  unread_files: 1,
+  cache: { runs: 10, hit_rate: 0.8, breaks: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, extra_cost_usd: { model: 0, idle: 0, compaction: 0, edited: 0, sidechain: 0, unknown: 0 }, unpriced_breaks: 0 },
+  secrets: null,
+  days: [{ day: "2026-03-02", requests: 100, tokens: 3_000_000 }, { day: "2026-06-03", requests: 140, tokens: 2_300_000 }],
+  hours: Array.from({ length: 24 }, () => 0),
+  weekdays: Array.from({ length: 7 }, () => 0),
+  active_ms: 7_200_000,
+  harnesses: [],
+  models: [],
+  sources: [],
+  imported: [],
+  summary: {
+    schema: "wrapped-summary/1",
+    surface: "local",
+    year,
+    timezone: "America/Los_Angeles",
+    cutoff: "2026-12-17T20:00:00.000Z",
+    observed_window: { first_day: "2026-03-02", last_day: "2026-09-03" },
+    coverage: { sources: [
+      { source: "claude-code", harness: "claude-agent", status: "read", qualifying_sessions: 7, requests: 140, unread_files: 0, observed_window: { first_day: "2026-03-02", last_day: "2026-09-03" } },
+      { source: "codex-with-a-source-label-that-is-intentionally-long-enough-to-wrap", harness: "codex", status: "partial", qualifying_sessions: 5, requests: 100, unread_files: 1, observed_window: { first_day: "2026-03-03", last_day: "2026-08-03" } },
+    ] },
+    metrics: {
+      active_days: metric(5, "days"),
+      qualifying_sessions: metric(12, "sessions"),
+      requests: metric(240, "requests"),
+      tokens: metric(5_300_000, "tokens"),
+      months,
+      peak_month: { month: "2026-03", ...metric(160, "requests", 240) },
+      harness_mix: [
+        { harness: "claude-agent", ...metric(7, "sessions", 12) },
+        { harness: "codex", ...metric(5, "sessions", 12) },
+        { harness: "unknown", ...metric(0, "sessions", 12) },
+      ],
+    },
+    work_style: {
+      id: "switch_hitter",
+      rule_version: "work-style/1",
+      reason: "eligible",
+      basis: { qualifying_sessions: 12, active_days: 5, qualifying_harnesses: 2, busiest_fifth_days: 1, busiest_fifth_requests: 140, busiest_fifth_share: 0.58, calendar_weeks: 27, active_weeks: 5, active_week_share: 0.19 },
+      window: { first_day: "2026-03-02", last_day: "2026-09-03" },
+    },
+    cards: {
+      year: { eligible: true, reason: "eligible" },
+      toolkit: { eligible: true, reason: "eligible" },
+      work_style: { eligible: true, reason: "eligible" },
+      share: { eligible: true, reason: "eligible" },
+    },
+  },
+};
+
+export default {
+  name: "wrapped-story",
+  signedIn: true,
+  async run({ page, base }) {
+    let wrappedReads = 0;
+    await page.route("**/v2/wrapped?*", async (route) => {
+      wrappedReads += 1;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(response) });
+    });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${base}/#/wrapped`);
+    await page.getByRole("heading", { name: "See how you worked with agents this year." }).waitFor();
+    check(wrappedReads === 1, `the story read Wrapped ${wrappedReads} times`);
+    check(await page.getByText("Nothing is uploaded.").isVisible(), "the privacy promise is missing");
+    check(await page.getByText("Partly read").isVisible(), "partial source coverage is hidden");
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the start step overflows a phone");
+    const stepsFit = await page.locator('ol[aria-label="Story steps"] button').evaluateAll((buttons) => buttons.every((button) => button.scrollWidth <= button.clientWidth));
+    check(stepsFit, "a story step label runs into the next action on a phone");
+
+    const laterRequests = [];
+    page.on("request", (request) => laterRequests.push(request.url()));
+    await page.getByRole("button", { name: "See my year" }).click();
+    await page.getByRole("button", { name: "Your toolkit" }).click();
+    check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
+    await page.getByRole("button", { name: "Your work style" }).click();
+    check(await page.getByText("The Flexible Integrator.").isVisible(), "the work style was not revealed");
+    await page.locator('section[aria-label*="Left and Right Arrow"]').focus();
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("radiogroup", { name: "Card format" }).waitFor();
+    await page.getByText("Square", { exact: true }).click();
+    await page.getByRole("switch", { name: "Active days" }).click();
+    await page.getByRole("img", { name: "Preview of your AgentRun Unwrapped share card" }).waitFor();
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the share step overflows a phone");
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    check(await page.getByRole("img", { name: "Preview of your AgentRun Unwrapped share card" }).isVisible(), "the share preview is not visible on desktop");
+    check(laterRequests.length === 0, `story controls made network requests: ${laterRequests.join(", ")}`);
+    const privacy = await page.evaluate(() => ({
+      url: location.href,
+      title: document.title,
+      storage: Object.keys(localStorage),
+    }));
+    check(!JSON.stringify(privacy).includes("America/Los_Angeles"), "summary data escaped into browser metadata");
+    check(privacy.storage.length === 1 && privacy.storage[0] === "agentrun.unwrapped.variant", `unexpected stored data: ${privacy.storage.join(", ")}`);
+  },
+};

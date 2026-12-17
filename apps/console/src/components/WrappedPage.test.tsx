@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { route } from "@/App";
 import { ClientError, type Client } from "@/lib/client";
 import type { Wrapped } from "@/lib/v2";
-import type { WrappedCardRenderer } from "@/lib/wrappedShare";
+import { wrappedVariant, type WrappedCardRenderer } from "@/lib/wrappedShare";
 import { WrappedPage } from "./WrappedPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -140,6 +140,23 @@ describe("WrappedPage", () => {
     expect(document.body.textContent).toContain("The Early Explorer.");
     expect(document.body.textContent).toContain("2 sessions");
     expect(document.body.textContent).not.toMatch(/failed|failure/i);
+    expect(button("Make it yours").disabled).toBe(true);
+    expect(button("Skip to share card")).toBeUndefined();
+  });
+
+  it("labels an unknown harness as not recorded without turning it into a zero", async () => {
+    await mount();
+    await act(async () => { button("Your toolkit").click(); });
+    const unknown = [...document.querySelectorAll("li")].find((item) => item.textContent?.startsWith("Not recorded"));
+    expect(unknown?.textContent).toBe("Not recorded");
+  });
+
+  it("assigns an in-memory variant when browser storage is unavailable", () => {
+    const blocked = {
+      getItem: () => { throw new DOMException("blocked", "SecurityError"); },
+      setItem: () => { throw new DOMException("blocked", "SecurityError"); },
+    };
+    expect(wrappedVariant(blocked, () => 0.1)).toBe("type_led");
   });
 
   it("offers setup for an empty period and never presents fixture data as the person's recap", async () => {
