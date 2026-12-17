@@ -1800,3 +1800,93 @@ test("the next claim's open charges an owed browser its own sweep of older sessi
   assert.deepEqual(asked, ["bb-gone"], "the vendor is asked only about the one the sweep did not release");
   assert.deepEqual((await kinds()).filter(([kind]) => kind === "said"), [["said", ["bb-swept"]], ["said", ["bb-gone"]]]);
 });
+
+for (const when of ["before", "already checking room during", "during", "after"]) test("take-over " + when + " renewal of a kept session's reserve respects the cap", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 + 900_000 });
+  const paid = await toolLedger(0.1);
+  await paid.spend(0.02);
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let publish, take;
+  spend.watch({ observeCommits(observer) { publish = entry => observer.advance({ seq: 1, changes: [{ type: "entry", value: entry }] }); return { detach() {} }; } });
+  await spend.reopened({ snapshot: async token => token === DOCS.Inventory
+    ? { rows: { k: { tag: "kept", conversationId: 1 } } }
+    : { sessions: [{ tag: "kept", spent: { chargedThrough: new Date(T0).toISOString() } }] } }, DOCS);
+  await spend.ledgerIdle();
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  const ask = () => spend.personTime("taking over the browser", 1350, { pauses: false });
+  const settle = paid.settle.bind(paid);
+  paid.settle = async (id, usd, options) => {
+    const result = await settle(id, usd, options);
+    if (when === "during" && options?.givenBack && !take) take = ask();
+    return result;
+  };
+  if (when === "before") take = ask();
+  else {
+    const resume = Promise.withResolvers();
+    if (when === "already checking room during") {
+      const entered = Promise.withResolvers();
+      const keys = paid.store.keys.bind(paid.store);
+      t.mock.method(paid.store, "keys", async () => {
+        entered.resolve();
+        await resume.promise;
+        return keys();
+      }, { times: 1 });
+      take = ask();
+      await entered.promise;
+    }
+    t.mock.timers.tick(3000);
+    await spend.onCharge({ conversationId: 1, tag: "kept", provider: "browserbase", at: new Date(Date.now()).toISOString(),
+      seconds: 903, usd: 0.0301, final: false, state: "priced" }, { appendEntry: async (_, entry) => publish(entry) });
+    await nextTurn();
+    resume.resolve();
+    await spend.ledgerIdle();
+    if (when === "after") take = ask();
+  }
+  const answer = await take;
+  await spend.ledgerIdle();
+  const amounts = when === "before" ? "$0.02 and holds $0.04" : "$0.05 and holds $0.01";
+  assert.equal(answer.refused, "spend_cap_reached: Not sent: this run has spent " + amounts +
+    " for steps still running, of its $0.10 cap, and the next step, taking over the browser, could cost up to $0.045 " +
+    "(browserbase's session time at $0.12 an hour for the 23 minutes it may last). Raise the cap to at least $0.11 to continue.");
+  assert.ok(paid.spentUsd() + paid.heldUsd() <= 0.1);
+  if (when !== "before") assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over waits for a session committed while the same call's first reserve is pending", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.045);
+  const admit = paid.admit.bind(paid);
+  const order = [];
+  const gates = [0, 1].map(() => ({ asked: Promise.withResolvers(), release: Promise.withResolvers() }));
+  paid.admit = async request => {
+    if (request.name === "this browser session's reserve") {
+      const gate = gates[Number(request.tag)];
+      gate.asked.resolve();
+      await gate.release.promise;
+      order.push(request.tag);
+    } else if (request.name === "taking over the browser") order.push("take");
+    return admit(request);
+  };
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let publish;
+  spend.watch({ observeCommits(observer) { publish = p => observer.advance(p); return { detach() {} }; } });
+  const charge = async i => {
+    const entries = [];
+    await spend.onCharge({ conversationId: 1, tag: String(i), provider: "browserbase", at: new Date(T0).toISOString(),
+      seconds: 3, usd: 0.0001, final: false, state: "priced" }, { appendEntry: async (_, e) => void entries.push(e) }, { callId: "c1" });
+    publish({ seq: i + 1, changes: entries.map(value => ({ type: "entry", value })) });
+  };
+  const tool = spend.capped({ name: "snapshot", execute: async () => { await charge(0); return { content: [] }; } });
+  const call = tool.execute({}, { conversationId: 1, callId: "c1", commit: async () => {} });
+  await gates[0].asked.promise;
+  const take = ownerTime(spend);
+  await charge(1);
+  await gates[1].asked.promise;
+  gates[0].release.resolve();
+  await nextTurn();
+  gates[1].release.resolve();
+  await call;
+  assert.match((await take).refused ?? "", /^spend_cap_reached:/);
+  assert.deepEqual(order, ["0", "1", "take"]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.018) < 1e-9);
+});
