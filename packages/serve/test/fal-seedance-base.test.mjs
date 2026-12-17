@@ -31,9 +31,25 @@ for (const [path, input] of [
     assert.equal(priced.unit, "1000 tokens", JSON.stringify(priced));
     assert.equal(priced.units, 283.5);
     assert.equal(priced.usd, 6.0669);
-    assert.doesNotMatch(priced.words, /^estimated:/);
+    assert.match(priced.words, /^estimated:/);
     const wrongUnit = await falQuote(base + path, input, { unit: "tokens", unitPrice: 0.0214 }, { lengths });
     assert.ok("unpriceable" in wrongUnit);
+  });
+
+  test(path + " reserves the widest frame and books the reported tokens once for a named duration", async () => {
+    for (const aspect_ratio of ["1:1", "9:16", "16:9", "21:9"]) {
+      const fixed = { ...input, aspect_ratio, resolution: "720p", duration: 10 };
+      assert.match((await quote(path, fixed)).words, /^estimated:/);
+      const q = await metered(path, fixed);
+      assert.equal(q.holdUsd, 6.0669);
+      assert.equal(q.chargeOf(reported(87.086)), 1.86364);
+      assert.equal(q.chargeOf(reported(121.5)), 2.6001);
+      assert.equal(q.chargeOf(reported(283.5)), q.holdUsd);
+      assert.equal(q.chargeOf(reported(283.501)), q.holdUsd);
+      assert.equal(q.chargeOf(reported(undefined)), q.holdUsd);
+      assert.equal(q.chargeOf(reported(121.5, { usage: { cost: 0 } })), 0);
+      assert.equal(q.chargeOf(reported(121.5, { usage: { cost: 1.25 } })), 1.25);
+    }
   });
 
   test(path + " leaves an automatic length estimated at 30 seconds", async () => {

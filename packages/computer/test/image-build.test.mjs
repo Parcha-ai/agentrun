@@ -126,7 +126,8 @@ test("dialImages: on a server whose machines dial it, a provider's caller images
 test("over the real providers: a spec routes to the three that build one, each other skipped saying why; a spec with an exact type, a GPU snapshot or a kept computer is refused in words", () => {
 	const spec = routeComputer({ kind: "sandbox", image: SPEC, prefer: "fast" }, everyone(PROVIDERS), [], { maxAgeDays: 7 });
 	assert.deepEqual(ids(spec.picks), ["daytona", "e2b", "modal"]);
-	const why = reasons(spec.skipped);
+	const { lambda, ...why } = reasons(spec.skipped);
+	assert.equal(lambda, "Lambda Cloud needs a GPU type and count");
 	for (const [id, reason] of Object.entries(why)) assert.match(reason, /builds no image from a spec|gives no sandbox|sandbox/, `${id}: ${reason}`);
 	const desktop = routeComputer({ kind: "desktop", image: SPEC, prefer: "fast" }, everyone(PROVIDERS), [], { maxAgeDays: 7 });
 	assert.deepEqual(desktop.picks, []);

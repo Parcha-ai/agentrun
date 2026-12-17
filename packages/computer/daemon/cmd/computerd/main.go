@@ -97,11 +97,11 @@
 //	                    carry each connection to the port on the programs' own loopback, until it is ended
 //	                    (internal/portrelay). Exits 0 at once where a relay serves the socket already, 2 for other
 //	                    arguments, 4 when it cannot listen
-//	computerd port-out --port <port> --socket <path> --uid <uid>
+//	computerd port-out --port <port> --socket <path> --uid <uid> [--loopback]
 //	                    as root, in the machine's network, from the vendor's exec, so the vendor's tunnel reaches a port
 //	                    of the computer's programs: take the port's lock (/run/agentrun-ports), wait up to 10 s for
-//	                    port-in to serve the socket as uid, listen on the port on every address and leave a server there,
-//	                    in a session of its own, that carries each connection to the socket once its listener is uid's
+//	                    port-in to serve the socket as uid, listen on the port (only on IPv4 loopback with --loopback),
+//	                    and leave a server carrying each connection to the socket once its listener is uid's
 //	                    (internal/portrelay). Exits 0 once it serves (or one served the port already), 2 for other
 //	                    arguments, 3 when port-in does not serve the socket as uid, 4 when it cannot lock or listen
 //	                    (something else, a vendor's own service, listens on the port). It holds no token.
@@ -596,7 +596,7 @@ func unpair(logger *log.Logger) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | port-in --port <port> --socket <path> | port-out --port <port> --socket <path> --uid <uid> | version")
+	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | port-in --port <port> --socket <path> | port-out --port <port> --socket <path> --uid <uid> [--loopback] | version")
 	os.Exit(2)
 }
 
@@ -677,6 +677,13 @@ var portLockDir = portrelay.LockDir
 // own with the listener and the lock, marks it serving, and returns: the vendor's exec ends, and the relay stays until
 // the computer ends.
 func portOut(logger *log.Logger, args []string) int {
+	loopback := len(args) > 0 && args[len(args)-1] == "--loopback"
+	dir := portLockDir
+	if loopback {
+		args = args[:len(args)-1]
+		// An older relay listening on every address must never satisfy a loopback-only open.
+		dir = filepath.Join(dir, "loopback")
+	}
 	port, socket, uid, err := portRelayArgs(args, true)
 	if err != nil {
 		logger.Printf("%v", err)
@@ -684,7 +691,7 @@ func portOut(logger *log.Logger, args []string) int {
 	}
 	// A relay that passed every check and serves already answers at once; another open still checking the port is waited
 	// on (it may refuse the port), as long as it may wait for port-in and a little more.
-	lock, err := portrelay.Claim(portLockDir, port, portOutCheck+5*time.Second)
+	lock, err := portrelay.Claim(dir, port, portOutCheck+5*time.Second)
 	switch {
 	case errors.Is(err, portrelay.ErrServing):
 		logger.Printf("port-out: a relay serves port %d already", port)
@@ -698,7 +705,7 @@ func portOut(logger *log.Logger, args []string) int {
 		logger.Printf("port-out: %v", err)
 		return 3
 	}
-	l, err := portrelay.ListenOut(port)
+	l, err := portrelay.ListenOut(port, loopback)
 	if err != nil {
 		logger.Printf("port-out: %v", err)
 		return 4
@@ -717,7 +724,7 @@ func portOut(logger *log.Logger, args []string) int {
 	}
 	defer null.Close()
 	// The relay's log: root's alone, appended to, beside its lock.
-	relayLog, err := os.OpenFile(filepath.Join(portLockDir, strconv.Itoa(int(port))+".log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	relayLog, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(int(port))+".log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		logger.Printf("port-out: the relay's log: %v", err)
 		return 4
@@ -738,7 +745,7 @@ func portOut(logger *log.Logger, args []string) int {
 		return 4
 	}
 	// Only now does the port count as served for the opens after: the relay passed every check and holds the lock.
-	if err := portrelay.MarkServing(portLockDir, port); err != nil {
+	if err := portrelay.MarkServing(dir, port); err != nil {
 		_ = process.Kill()
 		logger.Printf("port-out: %v", err)
 		return 4
