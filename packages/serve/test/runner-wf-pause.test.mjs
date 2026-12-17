@@ -293,13 +293,20 @@ test("a request cut by runner shutdown stays in cost but only its completed retr
     const billed = eight(usage.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0));
     assert.equal(billed, eight(3 * PER_REQUEST));
     const { cost } = (await api("GET", "/runs/run-1")).body;
-    assert.equal(cost.upper_bound, true);
-    assert.equal(eight(cost.usd), eight(billed + cut.usd));
-    assert.equal(eight(usage.total.usd), eight(cost.usd));
+    const gross = eight(billed + cut.usd);
+    assert.equal(eight(row.costAtMostUsd), gross, "the stored bound includes the unfinished request");
+    assert.equal(usage.total.upper_bound, true);
+    assert.equal(eight(usage.total.usd), gross);
+    assert.equal(Object.hasOwn(cost, "upper_bound"), false, "only the non-billable line has a bound");
+    assert.equal(cost.usd, null, "the hold is not an exact gross cost");
+    assert.equal(cost.so_far_usd, billed);
+    assert.equal(cost.unpriced, 1);
     assert.equal(usage.total.unpriced, 1);
     assert.equal(usage.total.so_far_usd, billed, "the three answered requests supply the entire known amount");
     assert.equal(cost.billable_usd, billed);
-    assert.equal(cost.learning_spend.bill_usd, null, "the job still has only a bound");
+    assert.equal(cost.learning_spend.bill_usd, billed);
+    assert.equal(cost.cap_usd, 100);
+    assert.equal(cost.learning_spend.room_usd, eight(cost.cap_usd - gross), "reserve even the excluded hold against learning room");
   } finally {
     origin.releaseAll();
     await runner.close();

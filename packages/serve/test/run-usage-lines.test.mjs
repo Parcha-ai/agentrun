@@ -794,3 +794,25 @@ test("operator-paid decisions cost the job $0.03 and add nothing to the customer
   assert.deepEqual(read([operator]), { usd: 0.03, billable_usd: 0 });
   assert.deepEqual(read([{ ...operator, usd: null }]), { usd: 0.03, billable_usd: null });
 });
+
+test("only a matching bound entirely on excluded lines can give an exact bill", async () => {
+  const { billAtBound } = await import("../dist/run-usage.js");
+  const total = { usd: 0.33, upper_bound: true, so_far_usd: 0.13, unpriced: 1 };
+  const retry = { usd: 0.2, upper_bound: true, so_far_usd: 0, unpriced: 1, billable: false };
+  const paid = { usd: 0.1, billable: true };
+  const absorbed = { usd: 0.03, billable: false, absorbed: "create_race" };
+  const lines = [paid, retry, absorbed];
+  assert.equal(billAtBound(total, { total, lines }), 0.1);
+  for (const changed of [{ usd: 0.34 }, { so_far_usd: 0.14 }, { unpriced: 2 }, { upper_bound: undefined }]) {
+    assert.equal(billAtBound({ ...total, ...changed }, { total, lines }), undefined);
+  }
+  for (const other of [
+    [paid, { ...retry, billable: true }, absorbed],
+    [paid, { ...retry, usd: null }, absorbed],
+    [paid, { ...retry, usd: 0.19 }, absorbed],
+    [paid, { ...retry, upper_bound: undefined }, absorbed],
+  ]) assert.equal(billAtBound(total, { total, lines: other }), undefined);
+  const mixed = { ...total, so_far_usd: 0.03, unpriced: 2 };
+  const alsoBound = { ...paid, upper_bound: true, so_far_usd: 0, unpriced: 1 };
+  assert.equal(billAtBound(mixed, { total: mixed, lines: [alsoBound, retry, absorbed] }), undefined);
+});
