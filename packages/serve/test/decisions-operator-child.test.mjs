@@ -67,7 +67,7 @@ async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absor
     await store.release(claim);
     return end.evidence;
   };
-  return { gw, start, lines, store, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
+  return { gw, start, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
@@ -318,4 +318,29 @@ for (const absorbed of [false, true]) test(`three direct decisions have one usag
   assert.deepEqual([line.charged_by, line.quantity, line.usd, line.billable], ["typesafe", 3, 0.03, !absorbed]);
   assert.equal(await f.customer(), absorbed ? 0 : 30000);
   assert.equal((await f.operator()).spent, 40000);
+});
+
+test("changing absorption across a reclaim preserves both direct usage amounts and their payers", async t => {
+  const f = await fixture(t, { gateway: { cost: 0.01 } });
+  await f.start(({ decide }) => decide());
+  f.env.AGENTRUN_ABSORBED_PROVIDERS = "typesafe";
+  await f.start(({ decide }) => decide());
+  await f.store.runs.update(await f.store.claim("run", "runner"), { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  assert.equal(usage.total.usd, 0.02);
+  assert.equal(usage.infra_usd, 0.01);
+  assert.equal(await f.customer(), 10000);
+  assert.deepEqual(usage.lines.map(line => [line.billable, line.usd]).sort(), [[false, 0.01], [true, 0.01]]);
+});
+
+test("the host counts unmirrored child tools and model holds without counting mirrors or absorbed tools twice", async () => {
+  const { besideHostSpend } = await import("../dist/runner/metrics.js");
+  const entries = [{ kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 2 } }];
+  const hold = (conversationId, turn, heldUsd, charged_by, ledgerId) =>
+    entries.push({ conversationId, kind: "runner.request", data: { turn, heldUsd, charged_by, ledgerId } });
+  hold(1, 1, 0.2, "model");
+  hold(2, 1, 0.3, "search");
+  hold(2, 2, 0.4, "other", "host");
+  hold(2, 3, 0.5, "sponsored");
+  assert.equal(besideHostSpend(entries, new Set(["sponsored"])), 0.5);
 });
