@@ -12,7 +12,7 @@ import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressOf } from "../run-egress.js";
-import { heldEgressOf, idempotencyMismatch as mismatch, refuseOpenRun, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -112,15 +112,6 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { ...view, warnings: [unreadFilesWarning()] };
   }
 
-  /** A replayed answer to a run create (a key's kept answer, or the run the store started under the key) gives a caller other
-   *  than a server token no run whose computer has open egress: under the same key and body it is a server token's start or
-   *  join, which this caller could not have made (runs-over-store.ts refuseOpenRun). */
-  async function replayedFor(req: IncomingMessage, answer: Answer): Promise<Answer> {
-    if (byServerToken(req) || answer.headers?.["idempotent-replayed"] !== "true" || !isObject(answer.body) || typeof answer.body.run_id !== "string") return answer;
-    await refuseOpenRun(store.runs, answer.body.run_id);
-    return answer;
-  }
-
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
   }
@@ -197,7 +188,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
-    return replayedFor(req, await idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
+    return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -216,7 +207,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
-    }));
+    });
   }
 
   /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
@@ -274,7 +265,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       revision,
       ...(stored ? { stored } : {}),
     };
-    return replayedFor(req, await idempotent(req, inlinePath(req), body, async (origin) => {
+    return idempotent(req, inlinePath(req), body, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -294,7 +285,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         mark("run.queued", stepNow());
       }
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
-    }));
+    });
   }
 
   return { startCreatedRun, startInlineRun };

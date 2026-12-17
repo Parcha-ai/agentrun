@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { ApiError } from "../dist/errors.js";
+import { launchBody } from "../dist/run-launch.js";
 import { openStore } from "../dist/store/index.js";
 import { clientOwnerSession, serve } from "./support.mjs";
 
@@ -22,7 +23,8 @@ async function fixture(t, options = {}) {
   });
 
   async function seed(id, ended = false) {
-    await store.runs.create({ id, agentId: "unit", revisionId: "rev" }, { body: { input: { message: "Hello" } } });
+    // A launch body as a start writes it: an approval reads the run's egress from it (run-egress.ts).
+    await store.runs.create({ id, agentId: "unit", revisionId: "rev" }, { body: launchBody({ input: { message: "Hello" }, title: "t", place: { mode: "runner" } }) });
     if (!ended) return;
     const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0.125 });

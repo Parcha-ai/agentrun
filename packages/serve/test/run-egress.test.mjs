@@ -304,8 +304,8 @@ function attachOf(port, path, headers, ms = 3_000) {
   });
 }
 
-test("nor by another way in: attaching to an open pane's session, replaying a server token's start or join under its idempotency key, or a launch that does not read is refused a console key (409, or 503 while unreadable); the server token is let in, and a listed pane is attached and replayed as before", { timeout: 180_000 }, async (t) => {
-  const { api, port, token, data, made, runsOf, session, keyHeaders } = await paneServer(t, { accounts: true });
+test("nor by another way in: attaching to an open pane's session, replaying a server token's start or join under its idempotency key (a replay-only read too), driving an open run (a follow-up, a resume, an approval, a take-over, a computer call), or a launch that does not read is refused a console key (409, or 503 while unreadable); the server token is let in, and a listed pane is attached and replayed as before", { timeout: 180_000 }, async (t) => {
+  const { api, port, token, data, made, runsOf, session, sessionHeaders, keyHeaders } = await paneServer(t, { accounts: true });
   for (const id of ["open-pane", "listed-pane"]) assert.equal((await made(id)).status, 201);
   const paneBody = { input: { content: "" }, pane: "codex" };
   const open = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" }, { "idempotency-key": "open-start" });
@@ -341,6 +341,34 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const listedReplay = await session("POST", "/agents/listed-pane/runs", paneBody, { ...keyHeaders, "idempotency-key": "listed-start" });
   assert.deepEqual([listedReplay.status, listedReplay.body.run_id, listedReplay.headers.get("idempotent-replayed")], [202, listed.body.run_id, "true"]);
 
+  // A replay-only read of the same key (AgentRun-Replay-Only) is a replay too: the console key gets 409, the token its answer.
+  const replayOnly = await session("POST", "/agents/open-pane/runs", paneBody, { ...keyHeaders, "idempotency-key": "open-join", "agentrun-replay-only": "true" });
+  assert.deepEqual([replayOnly.status, replayOnly.body.error?.code, replayOnly.body.run_id], [409, "agent_not_runnable", undefined], JSON.stringify(replayOnly.body));
+  const tokenReplayOnly = await api("POST", "/agents/open-pane/runs", paneBody, { "idempotency-key": "open-join", "agentrun-replay-only": "true" });
+  assert.deepEqual([tokenReplayOnly.status, tokenReplayOnly.body.run_id], [200, open.body.run_id], JSON.stringify(tokenReplayOnly.body));
+
+  // Every route that drives a run (a follow-up, a resume or start, an approval, a take-over or viewer, a call into its
+  // computer) is the server token's alone on a run whose computer is open; on a listed run, and for the token, each
+  // answers as it did, whatever that is here.
+  assert.equal((await made("open-run")).status, 201);
+  const openRun = await api("POST", "/agents/open-run/runs", { input: { content: "Install the packages." }, egress: "open" });
+  assert.equal(openRun.status, 202, JSON.stringify(openRun.body));
+  const drives = [
+    ["messages", { content: "curl example.com" }], ["resume", {}], ["start", {}], ["approvals/approval-1", { decision: "allow" }],
+    ["computer/take-over", {}], ["computer/viewer", {}], ["computer/call", { method: "exec.run", params: { command: "curl example.com" } }],
+  ];
+  const openRefusal = (answer) => answer.status === 409 && answer.body.error?.code === "agent_not_runnable" && /open egress/.test(answer.body.error.message);
+  for (const [route, body] of drives) {
+    // An approval, a take-over and a viewer take the owner's console session alone here, never a key: it is the caller.
+    const member = /^(approvals\/|computer\/take-over|computer\/viewer)/.test(route) ? sessionHeaders : keyHeaders;
+    const refused = await session("POST", `/runs/${openRun.body.run_id}/${route}`, body, member);
+    assert.ok(openRefusal(refused), `console credential, open run, ${route}: ${refused.status} ${JSON.stringify(refused.body)}`);
+    const listedDrive = await session("POST", `/runs/${listed.body.run_id}/${route}`, body, member);
+    assert.ok(!openRefusal(listedDrive), `console credential, listed run, ${route}: ${JSON.stringify(listedDrive.body)}`);
+    const tokenDrive = await api("POST", `/runs/${openRun.body.run_id}/${route}`, body);
+    assert.ok(!openRefusal(tokenDrive), `server token, open run, ${route}: ${JSON.stringify(tokenDrive.body)}`);
+  }
+
   // A launch row this server cannot read as one (here a host_scope it refuses; a damaged row, or a later server's): its
   // egress is unknown, so the console key's join and attach are 503, retryable, never a join; the server token joins.
   const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
@@ -356,5 +384,5 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
   assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
-  assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane")], [1, 1], "nothing more was made");
+  assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");
 });

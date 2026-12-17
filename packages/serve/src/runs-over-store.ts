@@ -949,6 +949,15 @@ export async function refuseOpenRun(runs: Pick<Store["runs"], "launch">, runId: 
   if (held === RUN_EGRESS_OPEN) throw new ApiError("agent_not_runnable", openRunRefusal(runId));
 }
 
+/** A replayed answer to a run create (`idempotent-replayed`: a key's kept answer, the run the store started under the key,
+ *  or a replay-only read of either) handed to a caller other than a server token: refused when the run it names has open
+ *  egress (refuseOpenRun), since under the same key it is a server token's start or join, which this caller could not
+ *  have made. Any other answer is the caller's own, and passes. */
+export async function refuseReplayedOpenRun(runs: Pick<Store["runs"], "launch">, answer: { body: unknown; headers?: Record<string, string> }): Promise<void> {
+  if (answer.headers?.["idempotent-replayed"] !== "true" || !isObject(answer.body) || typeof answer.body.run_id !== "string") return;
+  await refuseOpenRun(runs, answer.body.run_id);
+}
+
 /** The egress run `runId`'s launch holds: undefined when it holds none, or when the run has no launch kept. A launch that
  *  cannot be read just now, or is kept but does not read as one (a damaged row, or one written by a later server), is never
  *  taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its message. */
