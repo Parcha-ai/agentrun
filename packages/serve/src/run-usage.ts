@@ -141,28 +141,39 @@ export type Absorbed = "create_race" | "cut_unpriced";
 /** The paid tool calls of a run (its paid-tools session's turns, by `<conversation>:<turn>`) that have no figure: no
  *  booking (its claim was lost, or the run ended, while the call was out), or one with no known cost (cut, or settled
  *  with none: monid said no cost, a fal job's answer was cut, an MCP meter's job charge is unknown), and no provider
- *  charge since (a receipt's amendment, folded in by reportedTurns). Of an ended run, each is the infrastructure's to
- *  absorb (`cut_unpriced`): its provider may have billed it, and no figure says what, so it is billed to no one and never
- *  at its hold, which is no charge. A computer's or a browser's time (booked at its figure when owed) and a charge sent on
+ *  charge since (a receipt's amendment, folded in by reportedTurns). At end these are absorbed (`cut_unpriced`),
+ *  except that live usage keeps unresolved reports (collected into `pendingReports`) open. A hold alone is never a
+ *  charge. A computer's or a browser's time (booked at its figure when owed) and a charge sent on
  *  the run's own model key (billed by its gateway with the key's model requests) are never among them. */
-export function unpricedPaidCalls(entries: readonly EntryLike[]): Set<string> {
+export function unpricedPaidCalls(entries: readonly EntryLike[], pendingReports?: Set<string>): Set<string> {
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(paid?.conversation ?? Number.NaN);
   const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
-  const calls = new Set<string>();
+  const calls = new Map<string, Record<string, unknown>>();
   const booked = new Map<string, Record<string, unknown>>();
   for (const e of entries) {
     if (Number(e.conversationId) !== paidConv || typeof (e.data as { turn?: unknown } | undefined)?.turn !== "number") continue;
     const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.kind === RUNNER_RECORDS.request && d.tool !== COMPUTE_TOOL && d.tool !== "browser" && d.on_model_key !== true) calls.add(turnOf(e));
+    if (e.kind === RUNNER_RECORDS.request && d.tool !== COMPUTE_TOOL && d.tool !== "browser" && d.on_model_key !== true) {
+      calls.set(turnOf(e), d);
+    }
     // Its first booking, as every reader of the session reads it (a second one of the same turn counts nothing).
     else if (e.kind === RUNNER_RECORDS.turn && !booked.has(turnOf(e))) booked.set(turnOf(e), d);
   }
   const out = new Set<string>();
-  for (const call of calls) {
+  for (const [call, request] of calls) {
     const d = booked.get(call);
     if (d === undefined) out.add(call);
     else if (d.givenBack !== true && d.unsent !== true && turnCostOf(d).usd === null) out.add(call);
+    // Keep unresolved provider reports visible across every refresh. Keyed
+    // decisions have their own finality check in hasUnsettledTools.
+    if (pendingReports && out.has(call)) {
+      const key = (d?.awaitingCharge as { key?: unknown } | undefined)?.key;
+      if (typeof key === "string" && key.startsWith("tool-booking:")) continue;
+      if (key || request.pending || request.reported || (!d && request.paid && !request.hold && !request.reserve)) {
+        pendingReports.add(call);
+      }
+    }
   }
   return out;
 }
@@ -322,7 +333,7 @@ function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: nu
   };
 }
 
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; absorbed?: Absorbed; onModelKey?: true };
+type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; pendingReport?: true; absorbed?: Absorbed; onModelKey?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
@@ -377,7 +388,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -393,13 +404,14 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A line is one meter, one name and, on `tokens`, one route: a model reached two ways (the run's own requests behind a
   // gateway, a decision on its provider) is two lines, never one labelled with either's provider.
   // A model's requests charged to two providers (two deployments served them) are a line each.
-  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.absorbed ?? ""}\u0000${group.onModelKey ? "key" : ""}`;
+  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.pendingReport ? "pending" : group.absorbed ?? ""}\u0000${group.onModelKey ? "key" : ""}`;
   // A browser a create race left running that the run never held (its charge's tag, browser-cost.ts unheldTag): its time
   // is on a line of its own, booked and in `total`, and not billable (absorbed).
   const browserGroup = (name: string | null, tag: unknown, at: AttemptTag): Group => (unheldBrowserTag(tag) ? { meter: "browser_time", name, at: { ...at, billable: false }, absorbed: "create_race" } : { meter: "browser_time", name, at });
-  // An ended run's paid calls with no figure (unpricedPaidCalls): on a `tools` line of their own, not billable (absorbed
-  // `cut_unpriced`), their holds beside it. While the run is at work a call still out is its own line's, as ever.
-  const unpriced = options.ended ? unpricedPaidCalls(entries) : new Set<string>();
+  // Live usage keeps pending reports apart from both priced calls and
+  // absorbed cuts. A null provider amount on that line prevents finality.
+  const pendingReports = launch?.features?.live_usage_v1 ? new Set<string>() : undefined;
+  const unpriced = options.ended ? unpricedPaidCalls(entries, pendingReports) : new Set<string>();
   const heldOf = new Map<string, unknown>();
   // Each booked request's attempt: the claim that wrote its first record (its hold, or its booking), never a later
   // claim's settling of it.
@@ -468,7 +480,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if (e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown; on_model_key?: unknown };
     // A computer's time (compute-cost.ts) by its provider and resource (its tag); a browser's by its provider.
-    if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
+    if (conv(e) === paidConv && pendingReports?.has(turnOf(e))) {
+      groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: at(e), pendingReport: true });
+    } else if (conv(e) === paidConv && unpriced.has(turnOf(e))) {
       groups.set(turnOf(e), { meter: "tools", name: named(d.charged_by), at: { ...at(e), billable: false }, absorbed: "cut_unpriced" });
       heldOf.set(turnOf(e), (e.data as { heldUsd?: unknown } | undefined)?.heldUsd);
     } else if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e), ...(d.on_model_key === true ? { onModelKey: true as const } : {}) });
@@ -621,7 +635,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
           left -= providerMicros;
         }
       }
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      const pending = options.boundaries && group.pendingReport ? { pendingReport: true } : {};
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...pending, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -1122,12 +1137,15 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       if (line.meter !== "tokens" && line.meter !== "tools") continue;
       const { meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,
         absorbed, tokens, not_metered_calls, on_model_key } = line;
-      const attributed = (line as RunUsageLine & { turnId?: string }).turnId;
+      const { turnId: attributed, pendingReport } = line as RunUsageLine & { turnId?: string; pendingReport?: boolean };
       if (!attributed && boundaries.length > 1) complete = false;
       const turnId = attributed ?? head.initialTurnId;
       const providerMicros = line.upper_bound || line.usd === null ? null : actualMicros(line.usd);
       if (billable && providerMicros === null) complete = false;
       const group = [meter, provider, model, charged_by, charged_by_fallback, attempt, billable, absorbed, on_model_key, turnId];
+      // An unknown report and a priced call to the same provider are
+      // separate lines, so the known amount stays visible.
+      if (pendingReport) group.push("pending");
       const sourceLineId = createHash("sha256").update(JSON.stringify(group)).digest("hex");
       lines.push({
         sourceLineId, turnId, meter, provider, model, charged_by, charged_by_fallback, unit, basis, attempt, billable,

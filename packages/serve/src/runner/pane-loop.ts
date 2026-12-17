@@ -1,3 +1,4 @@
+import { drainReportsFor } from "./end-reports.js";
 import { turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
@@ -31,7 +32,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
-import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { checkRaise, EndReports, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
@@ -392,6 +393,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stoppedEnding.abort();
             await Promise.allSettled([...bookings]);
           };
+          const reports = drainReportsFor(launch.features) ? new EndReports(deps.signal) : undefined;
           const settlePaid = async () => {
             boxPaid.never();
             await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
@@ -770,7 +772,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const admission = turnAdmission(launch, host.store, claim);
-            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const cap = runCap({ ...admission, ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
@@ -814,7 +816,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }));
             panePaid = {
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: async (key, price) => (await openTools()).amend?.(key, price),
+              amend: (key, price) => {
+                const collect = async () => (await openTools()).amend?.(key, price);
+                return reports ? reports.collect(collect) : collect();
+              },
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
@@ -1133,6 +1138,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped();
             await settlePaid();
+            if (reports) await reports.finish();
             const patch = { costUsd: spend() };
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;
@@ -1159,6 +1165,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await paneSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
+            if (reports) await reports.finish();
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stop.snapshot.reason?.kind === "command") {
               const { reason: stopped } = stop.snapshot;

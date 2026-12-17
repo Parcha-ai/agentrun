@@ -22,7 +22,9 @@ import { KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { journalEntries } from "./journal-reader.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
-import { bookCutRequests } from "./book-cut.js";
+import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
+import { drainReportsFor } from "./end-reports.js";
+import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ProcessClose, runnerStopBy } from "./process-close.js";
@@ -31,7 +33,7 @@ import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
@@ -1444,9 +1446,9 @@ export function startRunner(options: RunnerOptions): Runner {
    *  stores by, over its booking as learning-end.ts reads it): a figure, or a bound when a cut request's hold is counted
    *  in it. A request an earlier claim left out is booked first, cut at its hold, as a loop's booking books it before it
    *  sends anything (book-cut.ts). Undefined when the journal cannot be read: the end then stores no cost, as it did. */
-  const bookedOf = async (claim: Claim): Promise<EndCost | undefined> => {
+  const bookedOf = async (claim: Claim, cutModels = true): Promise<EndCost | undefined> => {
     try {
-      await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+      if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
       const entries = inLogOrder(await journalEntries(store.journal(claim), BACKGROUND_CONTEXT));
       return endCostOf(runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) }));
     } catch {
@@ -1465,7 +1467,15 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
-      const cost = booked ? await bookedOf(claim) : undefined;
+      const launch = await store.runs.launch?.(claim.runId).catch(error => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      const receipts = drainReportsFor(readLaunchBody(launch?.body)?.features);
+      if (receipts) await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+      // Only overdue learning runs also cut model requests. An ordinary
+      // stop reads the resulting cost without cutting the other sessions.
+      const cost = booked || receipts ? await bookedOf(claim, booked) : undefined;
       if (await endStopped(claim, stop, () => (only.landed = true), cost)) await releaseStopped(claim, stop);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "end (fenced)" : "end", message: message(error) });
