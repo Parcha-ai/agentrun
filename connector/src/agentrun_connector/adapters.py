@@ -312,6 +312,68 @@ def discover(state):
     return rows
 
 
+def observe_harness(state, harness, *, selections=None, stopping=None, since=None, persist_poll_state=False):
+    """Discover authorized sessions for a single harness without widening selections or allocating projects."""
+    if stopping is not None and stopping():
+        return [], None
+    active_selections = state.data["selections"] if selections is None else selections
+    selected = [source for source in active_selections if source.get("harness") == harness]
+    if not selected:
+        return [], None
+    if harness == "claude":
+        claude = command_json(["claude", "agents", "--json", "--all"])
+        diagnostic = {
+            "harness": "claude",
+            "status": "available" if isinstance(claude, list) else "unavailable",
+            "reason": None if isinstance(claude, list) else "interface_unavailable",
+        }
+        if since is not None:
+            claude = native_rows("claude", since, claude)
+        observed = candidates(state, "claude", claude, selections=selected, diagnostic=diagnostic)
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    if harness == "codex":
+        identifiers = {source["external_session_id"] for source in selected if source["mode"] == "session"}
+        native_ids = [
+            key.split(":", 1)[1]
+            for key, value in state.data["identities"].items()
+            if key.startswith("codex:") and value in identifiers
+        ]
+        diagnostic: dict[str, object] = {"harness": "codex"}
+        saved_poll = state.data.get("codex_poll", {})
+        poll_state = (
+            {key: saved_poll[key] for key in ("explicit", "loaded", "next", "retry") if key in saved_poll}
+            if isinstance(saved_poll, dict)
+            else {}
+        )
+        native = codex_rows(
+            native_ids,
+            diagnostic=diagnostic,
+            stopping=stopping,
+            loaded_only=any(source["mode"] != "session" for source in selected),
+            poll_state=poll_state,
+        )
+        if since is not None:
+            native = native_rows("codex", since, native)
+        observed = candidates(state, "codex", native, selections=selected, diagnostic=diagnostic)
+        if persist_poll_state:
+            state.data["codex_poll"] = poll_state
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    if harness in EXTRA_HARNESSES:
+        discovery_since = (time.time() - 30 * 86400) if since is None else since
+        extra_rows = discover_extra_rows(harness, discovery_since)
+        diagnostic = {
+            "harness": harness,
+            "status": "available" if extra_rows else "unavailable",
+            "reason": None if extra_rows else "interface_unavailable",
+        }
+        observed = candidates(state, harness, extra_rows, selections=selected, diagnostic=diagnostic)
+        diagnostic["sessions"] = len(observed)
+        return observed, diagnostic
+    return [], None
+
+
 def observe(state, stopping=None, *, usage_since=None):
     usage_since = usage_since or {}
     if stopping is not None and stopping():
@@ -319,51 +381,20 @@ def observe(state, stopping=None, *, usage_since=None):
     selections = state.data["selections"]
     rows = []
     diagnostics = []
-    if any(source["harness"] == "claude" for source in selections):
-        claude = command_json(["claude", "agents", "--json", "--all"])
-        diagnostic = {"harness": "claude", "status": "available" if isinstance(claude, list) else "unavailable",
-                      "reason": None if isinstance(claude, list) else "interface_unavailable"}
-        if 'claude' in usage_since:
-            claude = native_rows('claude', usage_since['claude'], claude)
-        observed = candidates(state, "claude", claude, selections=selections, diagnostic=diagnostic)
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
-        rows.extend(observed)
-    if stopping is not None and stopping():
-        return rows
-    codex = [source for source in selections if source["harness"] == "codex"]
-    if codex:
-        identifiers = {source["external_session_id"] for source in codex if source["mode"] == "session"}
-        native_ids = [key.split(":", 1)[1] for key, value in state.data["identities"].items()
-                      if key.startswith("codex:") and value in identifiers]
-        diagnostic = {"harness": "codex"}
-        saved_poll = state.data.get('codex_poll', {})
-        poll_state = {key: saved_poll[key] for key in ('explicit', 'loaded', 'next', 'retry') if key in saved_poll} if isinstance(saved_poll, dict) else {}
-        native = codex_rows(native_ids,
-                              diagnostic=diagnostic, stopping=stopping, loaded_only=any(source["mode"] != "session" for source in codex),
-                              poll_state=poll_state)
-        if 'codex' in usage_since:
-            native = native_rows('codex', usage_since['codex'], native)
-        observed = candidates(state, "codex", native, selections=selections, diagnostic=diagnostic)
-        state.data['codex_poll'] = poll_state
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
-        rows.extend(observed)
-    for extra in EXTRA_HARNESSES:
+    for harness in ("claude", "codex", *EXTRA_HARNESSES):
         if stopping is not None and stopping():
             return rows
-        if not any(source["harness"] == extra for source in selections):
-            continue
-        discovery_since = time.time() - 30 * 86400
-        extra_rows = discover_extra_rows(extra, discovery_since)
-        diagnostic = {
-            "harness": extra,
-            "status": "available" if extra_rows else "unavailable",
-            "reason": None if extra_rows else "interface_unavailable",
-        }
-        observed = candidates(state, extra, extra_rows, selections=selections, diagnostic=diagnostic)
-        diagnostic["sessions"] = len(observed)
-        diagnostics.append(diagnostic)
+        since = usage_since.get(harness) if harness in ("claude", "codex") else (time.time() - 30 * 86400)
+        observed, diagnostic = observe_harness(
+            state,
+            harness,
+            selections=selections,
+            stopping=stopping,
+            since=since,
+            persist_poll_state=True,
+        )
+        if diagnostic is not None:
+            diagnostics.append(diagnostic)
         rows.extend(observed)
     found = {row.id for row in rows}
     for source in selections:

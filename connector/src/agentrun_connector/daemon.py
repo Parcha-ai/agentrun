@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from .adapters import observe
+from .adapters import observe, observe_harness
 from .harnesses import ALL_HARNESSES, EXTRA_HARNESSES
 from .network import APIError, request
 from .queue import Queue, destination
@@ -23,6 +23,7 @@ from .session_details import clean, secret_values
 from .setup_capture import capture_setup
 
 LEASE_RENEWAL_SECONDS = 25.0
+ON_DEMAND_DISCOVERY_WINDOW_SECONDS = 30 * 86400
 
 
 def lock(directory):
@@ -143,21 +144,7 @@ def tick(state, queue, stopping=None):
     candidates = observe(state, stopping=stopping, usage_since=usage_since)
     learning_reports = {}
     detail_sessions = []
-    session_locations = {}
-    for candidate in candidates:
-        native_id = getattr(candidate, "native_id", None)
-        project_path = getattr(candidate, "project_path", None)
-        usage_path = getattr(candidate, "usage_path", None)
-        if native_id and (project_path or usage_path):
-            session_locations[candidate.id] = {
-                "harness": candidate.harness,
-                "native_id": native_id,
-                "project_id": getattr(candidate, "project_id", None),
-                "project_path": project_path,
-                "usage_path": usage_path,
-                "model": getattr(candidate, "model", None),
-                "display_name": getattr(candidate, "display_name", None),
-            }
+    session_locations = _session_locations_from_candidates(candidates)
     if getattr(queue, 'learning_associations_enabled', False):
         cache = {}
         for candidate in candidates:
@@ -200,14 +187,7 @@ def tick(state, queue, stopping=None):
                 if candidate.id in learning_reports:
                     options.update(cli_learning=learning_reports[candidate.id], connector_id=epoch['connector_id'])
                 queue.observe(source["source_id"], candidate, **options)
-        if session_locations:
-            merged = dict(latest.get("session_locations", {}))
-            merged.update(session_locations)
-            if len(merged) > 512:
-                for stale_key in list(merged.keys())[:-512]:
-                    merged.pop(stale_key, None)
-            if merged != latest.get("session_locations"):
-                return {"session_locations": merged}
+        return _merge_session_locations(latest, session_locations)
 
     if not state.apply_connection_epoch(epoch, enqueue):
         return "connection_changed"
@@ -251,7 +231,8 @@ def tick(state, queue, stopping=None):
                 # Immediately observe & flush updated native transcripts and usage after a reply executes.
                 post_candidates = observe(state, stopping=stopping, usage_since=usage_since)
                 post_details = []
-                def post_enqueue(_latest):
+                post_locations = _session_locations_from_candidates(post_candidates)
+                def post_enqueue(latest):
                     for candidate in post_candidates:
                         matching = [source for source in selected if source["harness"] == candidate.harness and
                                     ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
@@ -269,6 +250,7 @@ def tick(state, queue, stopping=None):
                                 if getattr(queue, 'measurement_ids', False):
                                     opts['usage_workspace'] = usage_scope
                             queue.observe(source["source_id"], candidate, **opts)
+                    return _merge_session_locations(latest, post_locations)
                 if state.apply_connection_epoch(epoch, post_enqueue):
                     for _ in range(10):
                         ev = []
@@ -340,6 +322,43 @@ def deliver_details(state, queue, epoch, sessions, stopping):
     return "pending" if pending else "delivered"
 
 
+def _session_locations_from_candidates(candidates):
+    locations = {}
+    # Harness adapters return candidates newest-first; store oldest-to-newest so reversed()
+    # resolves the most recent session first and the 512-entry cap evicts the oldest entries.
+    for candidate in reversed(candidates):
+        native_id = getattr(candidate, "native_id", None)
+        project_path = getattr(candidate, "project_path", None)
+        usage_path = getattr(candidate, "usage_path", None)
+        if native_id and (project_path or usage_path):
+            locations[candidate.id] = {
+                "harness": candidate.harness,
+                "native_id": native_id,
+                "project_id": getattr(candidate, "project_id", None),
+                "project_path": project_path,
+                "usage_path": usage_path,
+                "model": getattr(candidate, "model", None),
+                "display_name": getattr(candidate, "display_name", None),
+            }
+    return locations
+
+
+def _merge_session_locations(latest, session_locations):
+    if not session_locations:
+        return None
+    existing = latest.get("session_locations") or {}
+    merged = dict(existing)
+    for sid, loc in session_locations.items():
+        merged.pop(sid, None)
+        merged[sid] = loc
+    if len(merged) > 512:
+        for stale_key in list(merged.keys())[:-512]:
+            merged.pop(stale_key, None)
+    if list(merged.items()) != list(existing.items()):
+        return {"session_locations": merged}
+    return None
+
+
 def _selection_allows_session(selections, harness, external_session_id, loc):
     if not isinstance(loc, dict) or loc.get("harness") != harness:
         return False
@@ -370,6 +389,48 @@ def _selection_allows_harness_run(selections, harness):
 def _has_valid_project_dir(loc):
     path = loc.get("project_path") if isinstance(loc, dict) else None
     return isinstance(path, str) and bool(path) and Path(path).is_dir()
+
+
+def _selection_can_authorize_capture(selections, harness, external_session_id):
+    if not isinstance(harness, str) or harness not in ALL_HARNESSES:
+        return False
+    if external_session_id:
+        return any(
+            source.get("harness") == harness
+            and (
+                (source.get("mode") == "session" and source.get("external_session_id") == external_session_id)
+                or (source.get("include_future_sessions") is True and source.get("mode") in ("harness", "project"))
+            )
+            for source in selections
+        )
+    return any(source.get("harness") == harness for source in selections)
+
+
+def _resolve_subscribed_project_target(state, selections, harness):
+    """Resolve an authorized project directory directly from --subscribe-project selections."""
+    projects = state.data.get("projects", {})
+    if not isinstance(projects, dict):
+        return None
+    prefix = f"{harness}:"
+    cwd_by_project_id = {}
+    for key, project_id in projects.items():
+        if isinstance(key, str) and key.startswith(prefix) and isinstance(project_id, str):
+            cwd_by_project_id[project_id] = key[len(prefix):]
+    for source in reversed(selections):
+        if (
+            source.get("harness") == harness
+            and source.get("mode") == "project"
+            and source.get("include_future_sessions") is True
+        ):
+            project_id = source.get("source_id")
+            cwd = cwd_by_project_id.get(project_id)
+            if isinstance(cwd, str) and bool(cwd) and Path(cwd).is_dir():
+                return {
+                    "harness": harness,
+                    "project_id": project_id,
+                    "project_path": cwd,
+                }
+    return None
 
 
 def _resolve_session_target(state, selections, harness, external_session_id, *, require_project_dir=False):
@@ -472,16 +533,62 @@ def process_commands(state, queue, epoch, stopping=None):
             continue
 
         if kind == "capture_setup":
-            if ext_session:
-                target = _resolve_session_target(state, selections, harness, ext_session)
-                authorized = target is not None
-            else:
-                authorized = any(source.get("harness") == harness for source in selections)
-                target = _resolve_session_target(state, selections, harness, None) if authorized else None
-            if not authorized:
+            if not _selection_can_authorize_capture(selections, harness, ext_session):
                 post_complete(cmd_id, lease_id, {"status": "failed", "error": "Command target is not authorized by local selections."})
                 continue
-            target = target or {}
+            target = _resolve_session_target(state, selections, harness, ext_session, require_project_dir=True)
+            if target is None:
+                discovered, _ = observe_harness(
+                    state,
+                    harness,
+                    selections=selections,
+                    stopping=stopping,
+                    since=time.time() - ON_DEMAND_DISCOVERY_WINDOW_SECONDS,
+                    persist_poll_state=False,
+                )
+                if stopping is not None and stopping():
+                    break
+                discovered_locations = _session_locations_from_candidates(discovered)
+                if not state.apply_connection_epoch(
+                    epoch,
+                    lambda latest: _merge_session_locations(latest, discovered_locations),
+                ):
+                    return None
+                target = _resolve_session_target(state, selections, harness, ext_session, require_project_dir=True)
+            if target is None and not ext_session:
+                target = _resolve_subscribed_project_target(state, selections, harness)
+            if target is None:
+                if ext_session:
+                    explicit_session = any(
+                        source.get("harness") == harness
+                        and source.get("mode") == "session"
+                        and source.get("external_session_id") == ext_session
+                        for source in selections
+                    )
+                    authorized_without_dir = (
+                        explicit_session
+                        or _resolve_session_target(state, selections, harness, ext_session, require_project_dir=False) is not None
+                    )
+                    known_other_harness = any(
+                        isinstance(loc, dict) and loc.get("harness") != harness
+                        for loc in (
+                            state.data.get("session_locations", {}).get(ext_session),
+                            state.data.get("detail_files", {}).get(ext_session),
+                        )
+                    ) or any(
+                        isinstance(key, str) and not key.startswith(f"{harness}:") and value == ext_session
+                        for key, value in state.data.get("identities", {}).items()
+                    )
+                    if authorized_without_dir:
+                        err = "No local project directory is available for this session yet. Start or resume a session in your project and retry setup capture."
+                    elif _selection_allows_harness_run(selections, harness) and not known_other_harness:
+                        err = "No active or recent local session with a project directory was found for this harness yet. Start a session in your project and retry setup capture."
+                    else:
+                        err = "Command target is not authorized by local selections."
+                else:
+                    err = "No active or recent local session with a project directory was found for this harness yet. Start a session in your project and retry setup capture."
+                post_complete(cmd_id, lease_id, {"status": "failed", "error": err})
+                continue
             active_ids.add(cmd_id)
             try:
                 bundle = capture_setup(
@@ -490,6 +597,7 @@ def process_commands(state, queue, epoch, stopping=None):
                     fallback_model=target.get("model"),
                     display_name=target.get("display_name"),
                     secrets=secrets,
+                    require_project_dir=True,
                 )
                 result_payload = {"status": "completed", "setup_bundle": bundle}
             except (ValueError, OSError) as exc:
