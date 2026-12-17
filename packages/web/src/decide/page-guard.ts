@@ -94,7 +94,9 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
       ? { url_host: target.host, url_path: target.pathname } : {};
   };
   if (injection === "unjudged") {
-    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    const ceiling = guardError(result) === "operator_jev_ceiling";
+    log?.("page_guard", { mode, chars, ...(ceiling && { verdict: "unjudged", reason: "operator_jev_ceiling" }), action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
+    if (ceiling && mode === "gate") return { ...result, withheld: true, refusal: { withheld: "Page withheld because the operator Jev ceiling was reached for this run." } };
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
     log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score), ...location(target) });

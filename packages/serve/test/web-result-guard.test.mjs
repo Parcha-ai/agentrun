@@ -729,3 +729,23 @@ test("hosted guards withhold on refusal or missing operator without falling thro
     assert.deepEqual(gw.requests.slice(before).map(r => r.bearer), key === "revoked" ? [key] : key ? [key, key] : []);
   }
 });
+
+test("the operator ceiling is unjudged in warn and shadow and non-retryable in gate", async t => {
+  const { bindJev } = await import("../dist/jev-operator.js");
+  const logs = [];
+  t.mock.method(process.stderr, "write", chunk => { logs.push(String(chunk)); return true; });
+  for (const mode of ["warn", "shadow", "gate", "off"]) {
+    const env = bindJev(await claimed(mode), { route: "run_gateway", guard: async () => {
+      throw Object.assign(new Error("limit"), { code: "operator_jev_ceiling" });
+    } });
+    const { page, message } = await fetchPage(env);
+    if (mode === "gate") {
+      assert.ok(page.withheld && !page.retryable);
+      assert.match(message, /operator.*ceiling/i);
+      assert.doesNotMatch(message, /Plain notes/);
+    } else assert.ok(!page.withheld);
+    const lines = logs.splice(0).filter(line => line.includes("page_guard") && line.includes("operator_jev_ceiling"));
+    assert.equal(lines.length, mode === "off" ? 0 : 1);
+    if (lines.length) assert.match(lines[0], /unjudged/);
+  }
+});

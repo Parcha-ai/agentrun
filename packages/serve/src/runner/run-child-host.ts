@@ -108,7 +108,9 @@ import { type Claim, type Command, type CommandOutcome, type HeldState, type Loo
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
 import { WEB_LOCATION_CHARS } from "../web-result.js";
-import { hostedJev } from "../jev-operator.js";
+import { heldJev } from "./held-jev.js";
+import { needsOf } from "../run-secrets.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -974,11 +976,12 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
+  const binding = hostedJev(claimed);
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), binding?.provider ? launch.limits : undefined);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1119,6 +1122,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** The workflows the claim's learned_workflow tool runs, as this runner chose them (held.learnedFirst): what scopes the
    *  tier and decision keys it hands. None until it chose. */
   let learnedFlows: readonly LearnedWorkflow[] = [];
+  let needs: ReturnType<typeof needsOf> | undefined;
+  const jev = heldJev(binding, store, claim, deps.env, ledger, log, async () => {
+    if (modelRefused) return false;
+    const { tools, decisionProviders } = await (needs ??= needsOf(revision as Revision));
+    return decisionProviders.includes("jev") || tools.some(name => name === "web_search" || name === "web_fetch") || learnsWorkflows(revision.kind, learnedFlows);
+  }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
@@ -1250,7 +1259,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
       // (run-tools.ts agentsShut).
       const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
-      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, granted)), ...claimMetering(deps, undefined, launch) });
+      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, granted)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
@@ -1569,7 +1578,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
-    ledger,
+    ledger, jev,
     inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
@@ -2469,6 +2478,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "jevPage": return heldSide.jev.page(args[0], args[1]);
               case "resultCheck":
                 if (!resultCheck) throw new ClaimRefused("web result check unavailable");
                 return resultCheck(checkedResultOf(args[0], runRow, claim.runId), args[1] instanceof AbortSignal ? args[1] : undefined);
@@ -2490,7 +2500,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
-            jev: hostedJev(claimed),
+            jev: heldSide.jev.child,
             ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it

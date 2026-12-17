@@ -1,5 +1,6 @@
 // One operator account allowance per run. Only the claim holder can change it. A reservation is already
 // spend: losing the runner, the answer or the settle leaves it counted, including after a reclaim.
+import { randomUUID } from "node:crypto";
 import type { Claim } from "./loop-contract.js";
 import type { Store } from "../store/store.js";
 
@@ -9,7 +10,7 @@ const limitOf = (value = "") => {
   return /^(?:\d+\.?\d*|\.\d+)$/.test(value) && Number.isSafeInteger(n) && n > 0 ? n : 500_000;
 };
 
-type Row = { epoch: number; spent: number; reported?: true };
+type Row = { write: string; epoch: number; spent: number; reported?: true };
 
 export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void) {
   const key = `runner-jev.${claim.runId}`;
@@ -23,11 +24,11 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const spent = prior?.spent ?? 0;
       const refused = reserve && spent + delta > limit;
-      const next: Row = { epoch: claim.epoch, spent: refused ? spent : spent + delta };
+      const next: Row = { write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
       if (refused || prior?.reported) next.reported = true;
       if (!Number.isSafeInteger(next.spent) || next.spent < 0) throw new Error("Invalid operator Jev spend");
       const written = prior === undefined
-        ? JSON.stringify(await store.settings.putIfAbsent(key, next, undefined, claim)) === JSON.stringify(next)
+        ? (await store.settings.putIfAbsent(key, next, undefined, claim) as Row).write === next.write
         : await store.settings.replaceIf(key, prior, next, claim);
       if (!written) throw new Error("The operator Jev booking lost its claim");
       if (refused) {

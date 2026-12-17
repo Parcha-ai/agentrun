@@ -194,7 +194,7 @@ function operatorGuard(guard?: WebDecider["guard"]): WebDecider["guard"] {
 export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
   const binding = hostedJev(env);
   if (!binding || planeOf(env).jev === "off" || webJevOff(env)) return undefined;
-  return { guard: operatorGuard(binding.guard) };
+  return { guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) };
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0; the Web ranks what it scores): on the TypeSafe key the claim handed
@@ -213,7 +213,7 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   if (binding?.route === "unavailable") return undefined;
   if (binding?.provider) {
     const rank = deciderFrom(binding.provider, { price: JEV_PUBLISHED_PRICING });
-    return { decider: { ...rank, guard: operatorGuard(binding.guard) }, model: JEV_MODEL };
+    return { decider: { ...rank, guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) }, model: JEV_MODEL };
   }
   const key = binding ? undefined : handedKeyOf(env, JEV_KEY_ENV);
   if (key !== undefined) {
@@ -282,6 +282,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const firecrawlProxy = proxyBase && keys.firecrawl ? firecrawlProxySend(proxyBase, keys.firecrawl, fetch) : undefined;
   const ownerPaid = firecrawlProxy !== undefined && firecrawlTokenPaidBy(keys.firecrawl!) === "owner";
   const jev = jevWebOf(env);
+  const operatorRank = hostedJev(env)?.route === "operator_gateway";
   const robots = robotsOf(env);
   const runId = fetchRunOf(env);
   const budget = admitFetchOf(runId ?? randomUUID());
@@ -298,13 +299,13 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), guardDecider: hostedGuard(env), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
+    judge: { requireRanking: operatorRank, decider: jev?.decider ?? (() => undefined), guardDecider: hostedGuard(env), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
-    pay: paidRequest,
+    pay: (fee, send) => paidRequest(operatorRank && fee.by === "jev" ? { ...fee, by: "typesafe" } : fee, send),
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),

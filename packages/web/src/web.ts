@@ -87,6 +87,8 @@ export type JudgeConfig = {
   decider: WebDecider | (() => WebDecider | undefined);
   /** Separate operator account for guard calls, independent of whether this run can rank. */
   guardDecider?: Pick<WebDecider, "guard">;
+  /** Fail a refused ranking step instead of returning the unsifted material. */
+  requireRanking?: boolean;
   find?: { chunks: number };
   pageGuard?: GuardSetting;
   resultGuard?: "off" | "shadow" | "gate";
@@ -547,7 +549,8 @@ export function createWeb(config: WebConfig): Web {
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
       const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
-      const selected: Search & Sift = fitSearch(sifted.answer);
+      const failedRank = judge?.requireRanking && sifted.classifier !== "off" && sifted.classifier.error;
+      const selected: Search & Sift = failedRank ? { error: "Search ranking failed: " + failedRank.message } : fitSearch(sifted.answer);
       let answer = selected;
       if (!("error" in selected) && (selected.results.length || selected.text)) {
         if (checkResult) {
@@ -569,7 +572,7 @@ export function createWeb(config: WebConfig): Web {
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
       // answers an error (searchInTurn), and its receipt still names the provider its words name: the first the search's
       // after emptied, else the first that found none.
-      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? (((tries.find(({ outcome, dropped }) => outcome === "empty" && dropped) ?? tries.find(({ outcome }) => outcome === "empty"))?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult ? {} : unsifted(() => searchText(fitSearch(found)))) };
+      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in selected ? (((tries.find(({ outcome, dropped }) => outcome === "empty" && dropped) ?? tries.find(({ outcome }) => outcome === "empty"))?.provider as Receipt["provider"] | undefined) ?? null) : selected.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(gateResult || failedRank ? {} : unsifted(() => searchText(fitSearch(found)))) };
       return { answer, receipt };
     },
     // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the
@@ -638,12 +641,15 @@ export function createWeb(config: WebConfig): Web {
       const ignored = find ? [...(offset ? ["offset"] : []), ...(maxChars === undefined ? [] : ["max_chars"])] : [];
       const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay, fees, guard, gate });
       // What the objective found names each provider asked ahead that gave no page, as the part does.
-      const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       const { classifier, guard: verdicts } = decided;
+      const failedRank = judge?.requireRanking && classifier !== "off" && classifier.error;
+      const answer: FetchAnswer = failedRank && !verdicts?.withheld
+        ? { ok: false, url: part.url, status: part.status, title: "", text: "", links: [], refused: "Passage ranking failed: " + failedRank.message }
+        : "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       if (whole.ok && !verdicts?.withheld) unchecked("web_fetch");
       // As they stand: a read this call stopped waiting for goes on, and its later turns and fees are not on this receipt.
       const spent = fees.lines();
-      const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...(verdicts?.withheld || ((gatePage || gateResult) && "found" in answer) ? {} : unsifted(() => webFetchText(part))) };
+      const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...(failedRank || verdicts?.withheld || ((gatePage || gateResult) && "found" in answer) ? {} : unsifted(() => webFetchText(part))) };
       return { answer, receipt };
     },
   };

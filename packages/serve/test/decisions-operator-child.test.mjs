@@ -25,7 +25,7 @@ async function fixture(t, { ceiling, route = "operator_gateway", absorbed = fals
   const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
     AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
   const start = async exercise => {
-    const claim = await store.claim("run", "runner", { leaseMs: 60_000 });
+    const claim = await store.claim("run", "runner", { leaseMs: 180_000 });
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -37,9 +37,9 @@ async function fixture(t, { ceiling, route = "operator_gateway", absorbed = fals
         const ctx = { decisionId: "same", signal: new AbortController().signal, deadlineMs: 5000 };
         const decide = (extra = {}) => init.jev.provider.decide({ ...${JSON.stringify(ask)}, holdUsd: 0, price: 0, ...extra }, ctx);
         const page = text => channel.call("runner", "jevPage", [text, ctx.signal]);
-        const read = async mode => {
+        const read = async (mode, text = "page") => {
           const { webOf } = await import(${moduleAt("web-run")});
-          const result = await webOf({ ...env, AGENTRUN_PAGE_GUARD: mode }).guardRead({ url: "https://sample.example/read", form: "text", text: "page" });
+          const result = await webOf({ ...env, AGENTRUN_PAGE_GUARD: mode }).guardRead({ url: "https://sample.example/read", form: "text", text });
           return { withheld: result.withheld, retryable: result.retryable, shown: result.show?.("page") };
         };
         const outcome = promise => promise.then(() => "ok", e => ({ code: e.code, message: e.message, unsent: e.unsent, retryable: e.retryable }));
@@ -101,16 +101,20 @@ test("the host enforces the customer cap and reserved allowances before sending"
 });
 
 test("absorbed calls ignore the customer cap but stop at the default operator ceiling even with a child override", async t => {
-  const f = await fixture(t, { absorbed: true, cap: 0.000001, gateway: { inputTokens: 11_904_761 } });
+  const f = await fixture(t, { absorbed: true, cap: 0.000001, gateway: { inputTokens: 10000 } });
   const result = await f.start(async ({ decide, outcome }) => {
     process.env.AGENTRUN_JEV_OPERATOR_RUN_USD = "5";
-    return [await outcome(decide()), await outcome(decide())];
+    const call = () => outcome(decide({ state: { doc: "b".repeat(16000) } }));
+    for (let i = 0; i < 1200; i++) {
+      const result = await call();
+      if (result !== "ok") return [i, result.code, (await call()).code];
+    }
   });
-  assert.equal(result[0], "ok");
-  assert.equal(result[1].code, "payment_required");
-  assert.equal(f.gw.requests.length, 1);
+  // Each 420-microdollar settlement frees the unused part of a 676-microdollar hold.
+  assert.deepEqual(result, [1189, "payment_required", "payment_required"]);
+  assert.equal(f.gw.requests.length, 1189);
   assert.equal(await f.customer(), 0);
-  assert.equal((await f.operator()).spent, 500000);
+  assert.equal((await f.operator()).spent, 1189 * 420);
 });
 
 test("an unrelated claim cannot spend the operator's decision budget", async t => {
@@ -130,6 +134,7 @@ for (const route of ["operator_gateway", "run_gateway"]) {
     assert.notEqual(verdict[1], "ok");
     assert.equal(verdict[2].injection, 0.92);
     assert.deepEqual(Object.keys(seen[0].questions).sort(), ["injection", "wall"]);
+    assert.equal(seen[0].state.page.url, "about:blank");
     assert.equal(seen.length, 1);
     assert.equal((await f.operator()).spent, 420);
     const stopped = await f.start(({ page, outcome }) => outcome(page("x".repeat(16000))));
@@ -148,7 +153,7 @@ test("the ceiling withholds in gate and leaves warn and shadow visibly unjudged 
   for (const answer of [warn, shadow, off]) assert.ok(answer.shown);
   assert.equal(f.gw.requests.length, 0);
   assert.equal((await f.operator()).spent, 0);
-  assert.ok(f.lines.some(line => line.includes("operator_jev_ceiling") && line.includes("unjudged")));
+  assert.equal(f.lines.filter(line => line.includes("operator_jev_ceiling") && line.includes("unjudged")).length, 3);
   assert.equal(await f.customer(), 0);
 });
 
@@ -158,4 +163,44 @@ test("200 full guard windows fit the default on a malformed setting and never ch
   assert.equal(f.gw.requests.length, 200);
   assert.equal((await f.operator()).spent, 84000);
   assert.equal(await f.customer(), 0);
+});
+
+test("a four-page reading run spends the same operator allowance as decisions across a reclaim", async t => {
+  const f = await fixture(t, { ceiling: "0.0025", gateway: { inputTokens: 10000 } });
+  await f.start(async ({ read }) => { for (let i = 0; i < 4; i++) await read("warn", "a".repeat(16000)); });
+  assert.equal(f.gw.requests.length, 4);
+  assert.equal((await f.operator()).spent, 1680);
+  assert.equal(await f.customer(), 0);
+  const refused = await f.start(({ decide, outcome }) => outcome(decide({ state: { doc: "x".repeat(20000) } })));
+  assert.equal(refused.code, "payment_required");
+  assert.equal(f.gw.requests.length, 4);
+});
+
+test("a stopped child ask is unsent and an account refusal latches across guard and decision asks", async t => {
+  const f = await fixture(t, { gateway: { exhausted: ["operator-test"] } });
+  const answers = await f.start(async ({ init, decide, outcome, page }) => {
+    const stopped = await outcome(init.jev.provider.decide({ label: "x", kind: "judge", state: {}, questions: {} }, { signal: AbortSignal.abort() }));
+    return [stopped, await outcome(page("page")), await outcome(decide())];
+  });
+  assert.notEqual(answers[0], "ok");
+  assert.equal(answers[1].code, "payment_required");
+  assert.equal(answers[2].code, "payment_required");
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal((await f.operator()).spent, 0);
+});
+
+test("a superseded claim cannot admit a guard or refund a reservation", async t => {
+  const { jevAllowance } = await import("../dist/runner/jev-allowance.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" });
+  const first = await store.claim("run", "runner");
+  const reserve = jevAllowance(store, first, {}, () => {});
+  const settle = await reserve(0.5);
+  await store.release(first);
+  const second = await store.claim("run", "other");
+  await assert.rejects(settle(0));
+  await assert.rejects(reserve(0.1));
+  await assert.rejects(jevAllowance(store, second, {}, () => {})(0.1), { code: "operator_jev_ceiling" });
+  assert.equal((await store.settings.get("runner-jev.run")).spent, 500000);
 });

@@ -61,6 +61,8 @@ export interface HostedJev {
   base?: string;
   provider?: DecisionProvider;
   guard?: WebDecider["guard"];
+  /** A verdict relayed by the runner already has a host usage record. */
+  relayed?: true;
 }
 
 const BOUND = Symbol("operator Jev");
