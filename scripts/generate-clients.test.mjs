@@ -111,7 +111,7 @@ test('a closed empty alternative keeps the control flags optional', () => {
   }
 });
 
-function optionalClient(schema) {
+function optionalClient(schema, extra = [], config = map) {
   const ops = operationsOf({ paths: { '/things/{id}': { post: {
     operationId: 'updateThing', tags: ['things'], 'x-agentrun-options-second': 'legacy',
     parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } },
@@ -119,7 +119,7 @@ function optionalClient(schema) {
     requestBody: { content: { 'application/json': { schema } } },
     responses: {},
   } } } });
-  return clientText(ops, map, commandOf);
+  return clientText([...ops, ...extra], config, commandOf);
 }
 
 const labeled = object({ label: { type: 'string' } });
@@ -144,7 +144,10 @@ test('the generated optional body overload type-checks both legacy calls and exp
     const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
     client.things.updateThing('a', options);
     client.things.updateThing('a', params, options);
-    client.things.updateThing('a', {}, params);
+    client.things.updateThing('a', {}, params, undefined);
+    client.things.updateThing('a', { label: 'blue' }, undefined, undefined);
+    // @ts-expect-error A body requires both following positions.
+    client.things.updateThing('a', { label: 'blue' });
     client.things.updateThing('a', {}, params, options);
     client.things.updateThing('a', { label: 'blue' }, params, options);
   `;
@@ -161,30 +164,48 @@ test('an optional body preserves both previous call forms and explicit empty bod
   const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
   assert.deepEqual(updateThing('a', options), [undefined, undefined, options]);
   assert.deepEqual(updateThing('a', params, options), [undefined, params, options]);
-  assert.deepEqual(updateThing('a', {}, params), [{}, params, undefined]);
+  assert.deepEqual(updateThing('a', {}, params, undefined), [{}, params, undefined]);
   assert.deepEqual(updateThing('a', {}, params, options), [{}, params, options]);
-  assert.deepEqual(updateThing('a', { label: 'blue' }), [{ label: 'blue' }, undefined, undefined]);
+  const trailing = { ...params, ...options };
+  assert.deepEqual(updateThing('a', undefined, trailing), [undefined, undefined, trailing]);
+  const extended = { label: 'blue', ...options };
+  assert.deepEqual(updateThing('a', extended), [undefined, undefined, extended]);
 });
 
-test('body calls and legacy calls both keep a parameter supplied by a getter', async () => {
-  const params = new class { get ['Idempotency-Key']() { return 'once'; } }();
-  const update = await optionalMethod();
-  assert.equal(update('a', {}, params)[1]?.['Idempotency-Key'], 'once');
-  assert.equal(update('a', params)[1]?.['Idempotency-Key'], 'once');
-  assert.deepEqual(update('a', {}, params, { timeoutMs: 200 }), [{}, params, { timeoutMs: 200 }]);
-});
-
-test('a body field on extended options or parameters does not change the legacy call', async () => {
-  const update = await optionalMethod();
-  const body = { stop_id: 'stop' };
-  const options = { ...body, timeoutMs: 200 }, params = { ...body, 'Idempotency-Key': 'once' };
-  assert.deepEqual(update('a', options), [undefined, undefined, options]);
-  assert.deepEqual(update('a', params), [undefined, params, undefined]);
-  assert.deepEqual(update('a', body), [body, undefined, undefined]);
-});
-
-async function optionalMethod() {
+test('a body needs all three positions even with an undefined option property', async () => {
   const code = optionalClient({ oneOf: [object({}), object({ stop_id: { type: 'string' } })] });
   const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(code))}`);
-  return resources((operation, path, ...args) => args).things.updateThing;
-}
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  const body = { stop_id: 'stop', signal: undefined };
+  const params = new class { get ['Idempotency-Key']() { return 'once'; } }();
+  assert.deepEqual(updateThing('a', body, undefined, undefined), [body, undefined, undefined]);
+  assert.equal(updateThing('a', {}, params, undefined)[1]['Idempotency-Key'], 'once');
+  assert.throws(() => updateThing('a', body), { name: 'TypeError', message: /first of three arguments/ });
+  assert.throws(() => updateThing('a', body, params), TypeError);
+});
+
+test('adding a body overload leaves the existing template delete method and argument helper unchanged', async () => {
+  const ops = operationsOf({ paths: { '/templates/{template}': { delete: {
+    operationId: 'deleteTemplate', tags: ['templates'], 'x-agentrun-options-second': 'legacy',
+    parameters: [{ name: 'template', in: 'path', required: true, schema: { type: 'string' } },
+      { name: 'sha', in: 'query', schema: { type: 'string' } }], responses: {},
+  } } } });
+  const config = { ...map, commands: { deleteTemplate: ['template', 'delete'] } };
+  const legacy = clientText(ops, config, commandOf);
+  const combined = optionalClient(labeled, ops, config);
+  for (const part of [/function paramsOrOptions[^]*?\n}/, /.*call\("deleteTemplate".*/]) {
+    assert.match(legacy, part);
+    assert.equal(combined.match(part)?.[0], legacy.match(part)[0]);
+  }
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(combined))}`);
+  const options = new class { timeoutMs = 200; get sha() { return 'inherited'; } }();
+  assert.deepEqual(resources((operation, path, ...args) => args).template.delete('a', options), [undefined, undefined, options]);
+});
+
+test('the body diagnostic ignores Object.prototype names', async () => {
+  const code = optionalClient(object({ constructor: { type: 'string' } }));
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(code))}`);
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  assert.deepEqual(updateThing('a', {}), [undefined, undefined, {}]);
+  assert.throws(() => updateThing('a', { constructor: 'value' }), TypeError);
+});
