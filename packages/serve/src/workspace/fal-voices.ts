@@ -5,21 +5,20 @@ import type { Workspace } from "./workspace.js";
 
 const claims = new WeakMap<Workspace, FalVoices>();
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const LIMIT = 8;
+// Retain already authorized clips through the end of the claim. At most 4.3 MB of audio.
+const LIMIT = 64;
 
 class FalVoices {
   private readonly jobs = new Map<string, string>();
   private readonly clips = new Map<string, { bytes: Uint8Array; sha256: string }>();
 
   submitted(model: string, id: string) {
-    this.jobs.set(id, model);
-    if (this.jobs.size > LIMIT) this.jobs.delete(this.jobs.keys().next().value!);
+    if (this.jobs.size < LIMIT && !this.jobs.has(id)) this.jobs.set(id, model);
   }
 
   saved(model: string, id: string, name: string, bytes: Uint8Array) {
-    if (this.jobs.get(id) !== model || bytes.length > 66_000 || this.clips.has(name)) return;
+    if (this.jobs.get(id) !== model || bytes.length > 66_000 || this.clips.size >= LIMIT || this.clips.has(name)) return;
     this.clips.set(name, { sha256: digest(bytes), bytes: Uint8Array.from(bytes) });
-    if (this.clips.size > LIMIT) this.clips.delete(this.clips.keys().next().value!);
   }
 
   read(name: string) {
@@ -46,5 +45,6 @@ export function withFalVoice(instructions: string, work: Workspace, tools: reado
   return instructions + `\n\nFor an explicitly requested same-run fal WAV, use a fresh, compatible audio or audio_file result
 of the authorized gateway job. In Code Mode pass the matching job.files[i].path.split("/").pop()
 as voice_file. Never pass a URL or path. Kept files and previous claims do not qualify.
+Only the first 64 submissions and 64 compatible clips per claim qualify.
 If unavailable, request a compatible upload. Do not submit another job automatically.`;
 }
