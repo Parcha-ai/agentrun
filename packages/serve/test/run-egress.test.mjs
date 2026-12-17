@@ -132,6 +132,12 @@ test("a trigger's run has open egress only when the launch hook's host sends it 
     assert.equal(replayed.status, 202, JSON.stringify(replayed.body));
     assert.equal(replayed.body.run_id, run);
   }
+  // A second start with an egress it cannot take is refused as a first one is (422), never answered as one without it.
+  for (const egress of ["closed", true]) {
+    const bad = await again(firings[1], { egress });
+    assert.equal(bad.status, 422, `${JSON.stringify(egress)}: ${JSON.stringify(bad.body)}`);
+    assert.deepEqual(bad.body.error.fields.map((one) => [one.field, one.reason]), [["egress", "not_an_option"]]);
+  }
 });
 
 test("a launch that cannot be read just now is never taken for one without egress: the firing's replay check and a pane's join check get a retryable 503", async () => {

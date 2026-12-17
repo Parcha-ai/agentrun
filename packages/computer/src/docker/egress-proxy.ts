@@ -242,15 +242,16 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 
 	/** Resolve, check, admit and dial: the upstream socket once it connects, or the refusal. */
 	const reach = async (kind: string, host: string, port: number): Promise<{ socket: Socket; address: string } | { refused: Refusal }> => {
-		const unlisted = offList(host, port);
-		if (unlisted) {
-			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=${unlisted.reason}`);
-			return { refused: unlisted };
-		}
+		// Mail first: a mail port is class smtp whether its host is listed or not.
 		if (SMTP_PORTS.includes(port)) {
 			const shown = /^[A-Za-z0-9._:-]+$/.test(host) ? host : "the host";
 			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=smtp`);
 			return { refused: { status: 403, reason: "smtp", socks: 2, words: `${shown}:${port} is mail (SMTP), which this box's network does not carry` } };
+		}
+		const unlisted = offList(host, port);
+		if (unlisted) {
+			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=${unlisted.reason}`);
+			return { refused: unlisted };
 		}
 		const target = await resolve(host);
 		if ("refused" in target) {

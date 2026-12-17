@@ -320,13 +320,14 @@ func (p *proxy) logLine(kind, host string, port int, address string, class strin
 
 // reach resolves, checks, admits and dials: the upstream connection (whose close gives its slot back), or the refusal.
 func (p *proxy) reach(kind, host string, port int) (net.Conn, *refusal) {
-	if unlisted := p.offList(host, port); unlisted != nil {
-		p.logLine(kind, host, port, "-", unlisted.reason)
-		return nil, unlisted
-	}
+	// Mail first: a mail port is class smtp whether its host is listed or not.
 	if smtp := mail(host, port); smtp != nil {
 		p.logLine(kind, host, port, "-", smtp.reason)
 		return nil, smtp
+	}
+	if unlisted := p.offList(host, port); unlisted != nil {
+		p.logLine(kind, host, port, "-", unlisted.reason)
+		return nil, unlisted
 	}
 	address, refused := p.resolve(host)
 	if refused != nil {

@@ -297,7 +297,8 @@ test('mail ports (25, 465, 587, 2525) are refused before any lookup or dial, ope
 			for (const port of SMTP_PORTS) {
 				const answer = head((await talk(t.path, CONNECT(`origin.test:${port}`), ended)).got);
 				assert.equal(answer.status, 403, answer.line);
-				if (!options.allow) assert.match(answer.text, /x-egress-refused: smtp\r\n/, `${port}`);
+				// A listed host on a mail port is refused as mail (class smtp), not as off the list.
+				assert.match(answer.text, /x-egress-refused: smtp\r\n/, `${port}${options.allow ? ", listed host" : ""}`);
 			}
 			if (!options.allow) {
 				const plain = head((await talk(t.path, 'GET http://origin.test:25/ HTTP/1.1\r\nHost: origin.test:25\r\n\r\n', ended)).got);

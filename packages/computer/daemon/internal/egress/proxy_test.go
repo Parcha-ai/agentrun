@@ -295,8 +295,9 @@ func TestMailPortsAreRefusedBeforeAnyLookupOpenOrAList(t *testing.T) {
 	}
 	listed := newHarness(t, &allow, names)
 	for _, target := range []string{"smtp.example.com:587", "smtp.example.com:2525"} {
-		if status, refused, _ := listed.connect(t, target); !strings.HasPrefix(status, "403") || refused == "" {
-			t.Errorf("list: CONNECT %s: %q refused %q; want 403", target, status, refused)
+		// A listed host on a mail port is refused as mail (class smtp), not as off the list.
+		if status, refused, _ := listed.connect(t, target); !strings.HasPrefix(status, "403") || refused != "smtp" {
+			t.Errorf("list: CONNECT %s: %q refused %q; want 403 smtp", target, status, refused)
 		}
 	}
 	if got := listed.dials(); len(got) != 0 {

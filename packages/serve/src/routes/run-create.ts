@@ -11,7 +11,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressOf } from "../run-egress.js";
+import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -161,6 +161,10 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
     // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
     if (body.trigger_firing !== undefined) {
+      // Its egress is checked here too: a second start answers the firing's run before any of its body's checks, and an
+      // egress it cannot take is no absent one.
+      const egressIssues = runEgressIssues(body.egress);
+      if (egressIssues.length) throw invalid(egressIssues);
       if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
       // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
       const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
