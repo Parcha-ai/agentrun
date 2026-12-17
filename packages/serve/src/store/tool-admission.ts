@@ -256,6 +256,13 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       ...f.params)) throw new Fenced(runId, epoch);
   }
 
+  async function checkDenial(tx: Tx, r: ToolKey, call: string) {
+    if (await tx.get(`SELECT 1 FROM tool_outcomes
+      WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= -2`, ...key(r), call)) {
+      throw Object.assign(new Error("tool host denied outcome"), { status: 403, retryable: false, hook: "toolOutcome" });
+    }
+  }
+
   async function proofsAcknowledged(tx: Tx, r: ToolRequest) {
     for (const item of itemsOf(r)) {
       if (await tx.get(`SELECT 1 FROM tool_outcomes
@@ -273,6 +280,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
 
   // A call can have several generations. Only the exact decision and
   // ordinal that booked a step can supply its meter on a later claim.
+  type MediaKey = ToolKey & { call_id: string; decision_id: string };
+
+  // A terminal rejection still allows the trusted gateway to identify a lost
+  // submit. A proposed retirement (even a rejected one) is not such a submit.
+  async function mediaUncertainty(tx: Tx, r: MediaKey) {
+    const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ?
+      AND group_id = ? AND decision_id = ? AND state IN ('uncertain', 'closed')`,
+      ...key(r), "call:" + r.call_id, r.decision_id);
+    if (!row) return;
+    const { candidate: c } = decode(row);
+    if ("items" in c || c.carrier !== "fal" || c.provider !== "fal" || c.route !== "gateway") return;
+    const rows = await tx.all<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
+      WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(r), r.call_id);
+    const events = rows.map(e => JSON.parse(e.event) as Receipt).filter(e => e.decision_id === c.decision_id);
+    if (rows.some(e => [-1, -3, -5].includes(e.acknowledged)) ||
+        !events.some(e => e.outcome === "uncertain" && e.claim_epoch === c.claim_epoch &&
+          e.input_digest === c.input_digest && e.quote_id === c.quote_id) ||
+        events.some(e => e.outcome !== "uncertain" && e.outcome !== "not_charged")) return;
+    // A crash after confirmation may still leave the local booking open.
+    const noJob = events.some(e => e.outcome === "not_charged");
+    if (row.state !== (noJob ? "closed" : "uncertain")) return;
+    return { candidate: c, noJob };
+  }
+
   async function mcpMeters(runId: string, open: readonly string[]) {
     const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean }>();
     const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
@@ -306,10 +337,52 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     // Resolve an existing intent before asking a pricer or touching live inputs.
     lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
       return locked(r, async tx => {
+        if ("call_id" in r) await checkDenial(tx, r, r.call_id);
         const id = "batch_id" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
           ORDER BY generation DESC LIMIT 1`, ...key(r), id);
         return row && decode(row);
+      }, true);
+    },
+
+    // Read-only. No host decision or right to submit is returned.
+    mediaForLookup(r: MediaKey) {
+      return locked(r, tx => mediaUncertainty(tx, r));
+    },
+
+    // Only the trusted gateway lookup can confirm that no job was created.
+    // Recheck under the lock in case acceptance arrived during the lookup.
+    confirmNoMediaJob(c: Candidate & ToolItem, epoch: number, event: Observation) {
+      return locked(c, async tx => {
+        await fence(tx, c.run_id, epoch, "proxy_retirement");
+        const pending = await mediaUncertainty(tx, c);
+        requireThat(pending && !pending.noJob && same(pending.candidate, c));
+        requireThat(same(event.host_scope, c.host_scope) && event.run_id === c.run_id && event.turn_id === c.turn_id &&
+          event.claim_epoch === c.claim_epoch && event.decision_id === c.decision_id && event.call_id === c.call_id &&
+          event.quote_id === c.quote_id && event.input_digest === c.input_digest && event.batch_id === undefined &&
+          event.outcome === "not_charged" && event.billable === false &&
+          (event.actual_provider_micros === undefined || event.actual_provider_micros === 0) &&
+          event.provider_request_id === undefined && event.credit_provider_micros === undefined && validId(event.record_id));
+        await append(tx, event);
+        await setState(tx, c, "closed");
+      });
+    },
+
+    // A denied receipt cannot authorize another send. Return only the identity
+    // needed to collect a job the provider already accepted on this decision.
+    acceptedForCollection(r: ToolKey & { call_id: string; decision_id: string }) {
+      return locked(r, async tx => {
+        const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ?
+          AND group_id = ? AND decision_id = ? AND state IN ('accepted', 'closed')`,
+          ...key(r), "call:" + r.call_id, r.decision_id);
+        requireThat(row, "no accepted job");
+        const events = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged NOT IN (-1, -3, -5)`, ...key(r), r.call_id);
+        requireThat(events.some(({ event }) => {
+          const receipt: Receipt = JSON.parse(event);
+          return receipt.decision_id === r.decision_id && receipt.outcome === "accepted" && receipt.provider_request_id;
+        }), "no accepted job");
+        return decode(row).candidate;
       }, true);
     },
 
@@ -358,6 +431,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         // Read the complete group under the same lock as the replacement.
         const unusedAllows = saved ? await unusedGenerations(tx, r) : [];
         if (saved) {
+          for (const item of items) await checkDenial(tx, r, item.call_id);
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
@@ -479,6 +553,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         requireThat(item && item.input_digest === event.input_digest && item.quote_id === event.quote_id
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
         requireThat(validId(event.record_id) && (event.actual_provider_micros == null || amount(event.actual_provider_micros)));
+        if (event.outcome === "metered") requireThat(event.actual_provider_micros != null, "invalid metered receipt");
         if (event.outcome === "credited") requireThat(amount(event.credit_provider_micros!) && event.credit_provider_micros! > 0);
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
@@ -487,11 +562,13 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const rows = await tx.all<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
         requireThat(event.sequence === undefined || event.sequence === rows.length + 1, "idempotency_mismatch");
-        requireThat(!rows.some(r => r.acknowledged === -1), "retirement pending");
+        requireThat(!rows.some(r => [-1, -3, -5].includes(r.acknowledged)), "retirement pending");
         const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
         if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
           e.provider_request_id === event.provider_request_id), "tool receipt conflict");
         if (item.carrier === "fal" && item.route === "gateway") {
+          requireThat(event.outcome !== "not_charged" && !history.some(e => e.outcome === "not_charged"),
+            "gateway lookup required");
           const metered = history.find(e => e.outcome === "metered");
           if (event.outcome === "metered") requireThat(!metered && event.provider_request_id && event.actual_provider_micros != null
             && item.provider_micros !== null && event.actual_provider_micros <= item.provider_micros, "invalid metered receipt");
@@ -533,8 +610,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     history(r: ToolKey & { call_id: string }) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged >= 0 ORDER BY sequence`, ...key(r), r.call_id);
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND (acknowledged >= 0 OR acknowledged IN (-2, -4)) ORDER BY sequence`, ...key(r), r.call_id);
         return rows.map((row): Receipt => JSON.parse(row.event));
+      }, true);
+    },
+
+    // A terminal refusal is neither an acknowledgement nor permission to
+    // replace the decision. Preserve denied evidence (-2) but keep a denied
+    // provisional retirement (-1 becomes -3) out of authoritative history.
+    // Other terminal responses park the same pair as -4 and -5.
+    parkOutcome(event: Receipt, status: number) {
+      return locked(event, async tx => {
+        await tx.run(`UPDATE tool_outcomes SET acknowledged = acknowledged - ? WHERE run_id = ? AND turn_id = ?
+          AND call_id = ? AND sequence = ? AND record_id = ? AND acknowledged IN (0, -1)`,
+          status === 403 ? 2 : 4, ...key(event), event.call_id, event.sequence, event.record_id);
+      }, true);
+    },
+
+    // A crash can separate the host refusal from the runner's next wait or
+    // end. Return call IDs only, including rejected provisional retirements.
+    rejectedCalls(r: ToolKey) {
+      return locked(r, async tx => {
+        const rows = await tx.all<{ call_id: string }>(`SELECT DISTINCT call_id FROM tool_outcomes
+          WHERE run_id = ? AND turn_id = ? AND acknowledged <= -2 ORDER BY call_id`, ...key(r));
+        return rows.map(row => row.call_id);
       }, true);
     },
 
@@ -591,7 +690,9 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     pending(r: ToolKey) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 ORDER BY call_id, sequence`, ...key(r));
+          WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 AND NOT EXISTS (
+            SELECT 1 FROM tool_outcomes denied WHERE denied.run_id = tool_outcomes.run_id AND denied.turn_id = tool_outcomes.turn_id
+              AND denied.call_id = tool_outcomes.call_id AND denied.acknowledged <= -2) ORDER BY call_id, sequence`, ...key(r));
         return rows.map((row): Receipt => JSON.parse(row.event));
       }, true);
     },
@@ -611,6 +712,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const row = await tx.get<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...args);
         requireThat(row && same(JSON.parse(row.event), event), "idempotency_mismatch");
+        requireThat(row.acknowledged > -2, "delivery denied");
         requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence < ? AND acknowledged <= 0`, ...args), "gap");
         if (row.acknowledged === -1) await tx.run(`UPDATE tool_decisions SET state = 'unsent'

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, mock, test } from "node:test";
 import { randomBytes } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { reportedTurns } from "@parcha/agentrun-kernel";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { prepareLaunch } from "../dist/runs-over-store.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
@@ -1134,20 +1135,22 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
 });
 
 for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
-    "rejection", "reject-poll", "cancel-timeout", "cancel-unsent"]) {
+    "reject-lost-403", "reject-lost-422", "reject-live", "reject-no-job", "reject-before-settle", "reject-live-before-settle",
+    "rejection", "reject-poll", "reject-403", "reject-crash-403", "reject-crash-422", "cancel-timeout", "cancel-unsent"]) {
   test("protected media recovery after dispatch: " + mode, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const posts = [], logs = [], sent = [];
     let lookups = 0, found = false;
     const conflict = mode === "retirement" || mode === "intent";
-    const denied = mode === "rejection" || mode === "reject-poll";
+    const denied = mode === "rejection" || mode.startsWith("reject-");
+    const lost = mode.startsWith("reject-lost") || mode === "reject-live" || mode === "reject-no-job";
     const timeout = mode.startsWith("cancel-");
     let loop, stopped;
     const { toolOutcome } = receiptHost(e => {
       if (mode === "sink-retry" && !found && e.outcome === "metered") return new Response(null, { status: 503 });
       posts.push(e.outcome);
       if (conflict && e.outcome === "unsent") return new Response(null, { status: 409 });
-      if (denied) return new Response(null, { status: 422 });
+      if (denied) return new Response(null, { status: mode.endsWith("403") ? 403 : 422 });
       return Response.json({ call_id: e.call_id, sequence: e.sequence });
     });
     const f = await durable(t, 1, {
@@ -1170,6 +1173,7 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
             async dispatchTool(c) {
               const event = { ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest, quote_id: c.quote_id };
               sent.push({ ...event, outcome: "accepted", provider_request_id: "provider-01", record_id: "accept" });
+              if (lost) throw new Error("submit reply lost");
               if (timeout) {
                 const command = await store.command(claim.runId, { kind: "cancel" });
                 stopped = loop.stop({ kind: "command", commandId: command.id, cancel: true });
@@ -1177,7 +1181,18 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
               }
               return conflict ? [{ ...event, outcome: "unsent", reason: "stale_quote", billable: false, record_id: "fal:" + c.decision_id + ":unsent" }] : sent;
             },
-            async lookup() {
+            async lookup(candidate) {
+              if (lost && !found) {
+                assert.equal(candidate.decision_id, sent[0].decision_id);
+                if (lookups++ === 0) return [];
+                if (lookups === 2) throw new Error("lookup unavailable");
+                found = true;
+                if (mode === "reject-no-job") {
+                  const { provider_request_id, ...event } = sent[0];
+                  return [{ ...event, outcome: "not_charged", record_id: "no-job", billable: false }];
+                }
+                return [sent[0]];
+              }
               if ((conflict || timeout) && !found) return [];
               if (mode === "cancel-unsent") {
                 const { provider_request_id, ...event } = sent[0];
@@ -1192,6 +1207,66 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
         };
       },
     });
+    if (mode.endsWith("before-settle")) {
+      const journal = f.store.toolAdmissions;
+      const record = journal.record.bind(journal);
+      t.mock.method(journal, "record", async (...args) => {
+        const saved = await record(...args);
+        if (saved.outcome === "accepted") throw new Error("stopped before local settlement");
+        return saved;
+      });
+    }
+    if (mode.startsWith("reject-crash-") || mode === "reject-before-settle" || (lost && mode !== "reject-live")) {
+      const journal = f.store.toolAdmissions;
+      const park = journal.parkOutcome.bind(journal);
+      const saved = t.mock.method(journal, "parkOutcome", async (event, status) => {
+        await park(event, status);
+        f.abort();
+        // Fence the old writer before it can journal the handle and failedCall.
+        f.clock.now += 61000;
+        assert.ok(await f.store.claim("run-1", "replacement", { leaseMs: 60000 }));
+      });
+      assert.equal((await f.start()).state, "interrupted");
+      assert.equal(saved.mock.callCount(), 1);
+      saved.mock.restore();
+      const intent = (await f.entries()).findLast(e => e.data?.type === "job").data;
+      assert.equal(intent.failedCall, undefined);
+      assert.equal(intent.job.request_id, undefined);
+      assert.equal(intent.job.decision_id, sent[0].decision_id);
+      assert.deepEqual(await journal.rejectedCalls(sent[0]), [sent[0].call_id]);
+      f.clock.now += 61000;
+    }
+    const childCharges = async () => reportedTurns(await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd);
+    if (mode === "reject-live-before-settle") await f.release(await f.start());
+    if (lost) {
+      if (mode === "reject-live") await f.release(await f.start());
+      for (const ms of [5000, 10000]) {
+        const wait = await f.start();
+        assert.equal(wait.state, "parked");
+        assert.equal(wait.wakeAt, f.clock.now + (mode === "reject-live" ? 2 * ms : ms));
+        assert.equal((await f.row()).endedAt, null);
+        assert.equal(await f.store.toolAdmissions.hasUnsettledTools("run-1"), true);
+        const { open } = await f.store.settings.get("runner-ledger.run-1");
+        assert.equal(open[sent[0].decision_id + ":0"]?.usd, 125000);
+        assert.deepEqual(await childCharges(), [null]);
+        assert.deepEqual(posts, ["uncertain"]);
+        assert.equal(sent.length, 1);
+        await f.release(wait);
+      }
+      if (mode === "reject-no-job") {
+        const end = await f.start();
+        assert.equal(end.state, "failed");
+        assert.equal(end.error.cause, "platform");
+        assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), ["uncertain", "not_charged"]);
+        assert.equal(await f.store.toolAdmissions.hasUnsettledTools("run-1"), false);
+        assert.deepEqual(await childCharges(), [0]);
+        assert.deepEqual((await f.store.settings.get("runner-ledger.run-1")).open, {});
+        assert.deepEqual(posts, ["uncertain"]);
+        assert.equal(sent.length, 1);
+        assert.ok(!f.calls.some(s => s.includes("/fal-requests/")));
+        return;
+      }
+    }
     const first = await f.start(false, value => { loop = value; });
     if (timeout) {
       await stopped;
@@ -1256,20 +1331,30 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
     if (denied) assert.equal(end.error.cause, "platform");
     assert.equal(sent.length, 1);
     assert.equal(f.calls.filter(s => s.endsWith("/provider-01")).length, 1);
-    const outcomes = [...(timeout ? ["uncertain"] : []), "accepted", "metered", "credited"];
-    assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), ...(denied ? ["accepted"] : outcomes)]);
+    const outcomes = [...(timeout || lost ? ["uncertain"] : []), "accepted", "metered", "credited"];
+    assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), ...(denied ? [outcomes[0]] : outcomes)]);
+    if (mode.endsWith("403")) await assert.rejects(f.store.toolAdmissions.lookup(sent[0]), { status: 403 });
     assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), outcomes);
-    assert.deepEqual((await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+    if (lost || mode.endsWith("before-settle")) {
+      const history = await f.store.toolAdmissions.history(sent[0]);
+      assert.equal(history.reduce((n, r) => n + (r.actual_provider_micros ?? 0) - (r.credit_provider_micros ?? 0), 0), 100000);
+      assert.deepEqual(await childCharges(), [0]);
+      assert.equal((await f.entries()).filter(e => e.kind === "runner.charge").length, 1);
+    } else {
+      assert.deepEqual((await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+    }
   });
 }
 
 for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422", "ack", "408", "425", "429",
-    "cancel-rejected", "mixed-422", "mixed-ack", "mixed-refresh", "mid-cancel", "mid-retry", "mid-rejected"]) {
+    "cancel-rejected", "mixed-422", "mixed-ack", "mixed-refresh", "mid-cancel", "mid-retry", "mid-rejected",
+    "crash-403", "crash-422", "mixed-crash", "mid-crash"]) {
   test("final media receipts survive an outage without another collection: " + scenario, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const sent = [], delivered = [], logs = [];
     let lookups = 0, failure = 503, setups = 0;
     const mixed = scenario.startsWith("mixed-");
+    const crashAfterDenial = scenario.startsWith("crash-") || scenario === "mixed-crash";
     const mid = scenario.startsWith("mid-");
     let rejections = 0;
     const { toolOutcome } = receiptHost(e => {
@@ -1334,6 +1419,21 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
       },
     });
     const history = async () => (await f.entries()).filter(e => e.kind === "agentrun.media" || e.kind === "agentrun.media.wait");
+    const receipts = f.store.toolAdmissions;
+    async function interruptAfterDenial() {
+      // Stop after the terminal reply commits, before the next wait or end.
+      const park = receipts.parkOutcome.bind(receipts);
+      const saved = t.mock.method(receipts, "parkOutcome", async (event, status) => {
+        await park(event, status);
+        f.abort();
+      });
+      const interrupted = await f.start();
+      assert.equal(interrupted.state, "interrupted");
+      assert.equal(saved.mock.callCount(), 1);
+      saved.mock.restore();
+      assert.equal((await f.row()).endedAt, null);
+      f.clock.now += 61000;
+    }
     if (mid) {
       failure = 429;
       for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
@@ -1341,6 +1441,17 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
         assert.equal(park.wakeAt, f.clock.now + ms);
         assert.equal(sent.length, 1);
         await f.release(park);
+      }
+      if (scenario === "mid-crash") {
+        failure = 422;
+        await interruptAfterDenial();
+        failure = 0;
+        const resumed = await f.start();
+        assert.equal(resumed.state, "failed");
+        assert.equal(resumed.error.cause, "platform");
+        assert.equal(sent.length, 1);
+        assert.deepEqual(delivered, []);
+        return;
       }
       failure = scenario === "mid-rejected" ? 422 : 0;
       const next = await f.start();
@@ -1375,8 +1486,8 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
       await f.release(waiting);
     }
     assert.equal((await f.row()).endedAt, null);
-    assert.deepEqual((await f.store.toolAdmissions.pending(sent[0])).map(e => e.record_id),
-      mixed ? ["meter", "credit", "meter", "credit"] : ["meter", "credit"]);
+    assert.deepEqual((await receipts.pending(sent[0])).map(e => e.record_id),
+      mixed && scenario !== "mixed-refresh" ? ["meter", "credit", "meter", "credit"] : ["meter", "credit"]);
     const reads = f.calls.slice();
     const saved = await history();
     assert.equal(saved.filter(e => e.data.type === "answer").length, mixed && scenario !== "mixed-refresh" ? 2 : 1);
@@ -1389,13 +1500,18 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
     if (scenario === "abort") failure = "abort";
     if (mixed) failure = "mixed";
     if (["408", "425", "429"].includes(scenario)) failure = Number(scenario);
-    const retry = await f.start(scenario === "cancel");
+    if (crashAfterDenial) {
+      if (!mixed) failure = Number(scenario.slice("crash-".length));
+      await interruptAfterDenial();
+      assert.deepEqual((await receipts.pending(sent[0])).map(e => e.call_id), mixed ? [sent[0].call_id, sent[0].call_id] : []);
+    }
+    const retry = crashAfterDenial ? undefined : await f.start(scenario === "cancel");
     assert.equal((await f.row()).endedAt, null);
     if (scenario === "abort") {
       assert.equal(retry.state, "interrupted");
       assert.ok(!logs.some(line => line.includes("media run run-1 failed")));
       f.clock.now += 61000;
-    } else {
+    } else if (!crashAfterDenial) {
       assert.equal(retry.state, "parked");
       if (scenario === "cancel") {
         const [command] = await f.store.commands("run-1", 0);
@@ -1419,12 +1535,13 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
       assert.equal(rejections, 1);
       assert.deepEqual(delivered.filter(e => e.call_id === sent[0].call_id).map(e => e.outcome), ["accepted", "metered", "credited"]);
       assert.deepEqual(delivered.filter(e => e.call_id === sent[1].call_id).map(e => e.outcome), ["accepted"]);
+      assert.equal((await receipts.pending(sent[0])).length, scenario === "mixed-ack" ? 2 : 0);
       assert.deepEqual([sent.length, lookups, setups], [2, 4, 3]);
       assert.deepEqual(f.calls, reads);
       return;
     }
-    const permanent = ["403", "422", "ack", "cancel-rejected"].includes(scenario);
-    failure = permanent ? scenario === "ack" ? scenario : Number(scenario) : 0;
+    const permanent = crashAfterDenial || ["403", "422", "ack", "cancel-rejected"].includes(scenario);
+    failure = scenario === "ack" ? "ack" : ["403", "422"].includes(scenario) ? Number(scenario) : 0;
     if (scenario === "cancel-rejected") failure = 422;
     const result = await f.start(scenario === "cancel-rejected");
     assert.equal(result.state, permanent ? "failed" : scenario === "cancel" ? "stopped" : "ended");
@@ -1435,7 +1552,8 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
     if (permanent) {
       assert.equal(result.error.cause, "platform");
       assert.match(result.error.message, /completed.*receipts/);
-      assert.equal((await f.store.toolAdmissions.pending(sent[0])).length, 2);
+      assert.equal((await receipts.pending(sent[0])).length, scenario === "ack" ? 2 : 0);
+      assert.deepEqual((await receipts.history(sent[0])).map(e => e.record_id), ["accept", "meter", "credit"]);
     } else {
       if (scenario === "cancel") assert.equal(end.outcome, "cancelled");
       else assert.equal(end.output, "two");
