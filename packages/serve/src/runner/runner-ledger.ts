@@ -304,7 +304,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // An estimated job's source (its receipt names a unit bound) is the exception: its report is its stated cost,
               // only lowering its estimate within its limits, so it is committed as its own report, wherever it lands.
               if (matched !== key && held.unitLimit === undefined) {
-                const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed === digest(matched!));
+                // One amount per source across its redirects, whatever receipt each names: the first one recorded, as
+                // its own later report commits and usage reads.
+                const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed !== digest(key));
                 const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
                 const usable = live && amount !== undefined && Number.isFinite(amount) && amount >= 0 && (held.ceilingUsd === undefined || amount < held.ceilingUsd);
                 redirect = { amount: usable ? amount : undefined };
