@@ -28,6 +28,13 @@ test("the operator alone can read pinned live usage through a switch rollback an
   assert.equal((await answered(api("GET", "/runs/" + id + "/usage"), 200)).body.lines, null);
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  await answered(api("DELETE", "/runs/" + id), 409);
+  const { epoch: claimEpoch } = await store.runs.get(id);
+  for (const [i, source] of ["browser_time", "compute_time", "tools", "gateway", "journal"].entries()) {
+    await store.usageSnapshots.recordSource({ runId: id, source, turnId: first.body.turn_id, revision: i + 1,
+      claimEpoch, observedThrough: new Date().toISOString(), complete: true, lines: [], unmatched: [] });
+  }
+  assert.equal((await answered(api("GET", path), 200)).body.final, true);
   await answered(api("DELETE", "/runs/" + id), 204);
   const kept = await answered(api("GET", path), 200);
   assert.deepEqual(kept.body.host_scope, host_scope);

@@ -17,7 +17,7 @@ import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -45,10 +45,14 @@ async function job(t, ready, mode = "ok", child) {
     : await stores({ runners: mode === "loss" ? 2 : 1, time: () => park ? 600_000 : Date.now() });
   if (!child) await queue(db.server, "run-1");
   const requests = [], calls = [], epochs = [];
+  // What each claim's release was told: the park's cause where the claim kept its computer, else null.
+  const releases = [];
   const live = new Set();
-  const prices = { prices: new Map([[model, 0.35]]) };
+  // "pending-unpriced": fal states no price for the model and the gateway's submit no cost, so the job is unpriced.
+  const unpriced = mode === "pending-unpriced";
+  const prices = { prices: new Map(unpriced ? [] : [[model, 0.35]]) };
   // Only the tool and its wake clock advance. The store sees those wakes as already due.
-  let now = 0, downloads = 0, explicit;
+  let now = 0, downloads = 0, explicit, resultReads = 0;
   const trace = (line) => { if (child) appendFileSync(join(dir, "trace"), line + "\n"); };
   const inFlight = Promise.withResolvers();
   const resume = Promise.withResolvers();
@@ -83,7 +87,7 @@ async function job(t, ready, mode = "ok", child) {
         if (new URL(url).pathname === FAL_PRICING_PATH) return new Response(null, { status: 404 });
         trace(method);
         calls.push({ epoch: claim.epoch, method, url });
-        if (method === "POST") return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.35" } });
+        if (method === "POST") return Response.json({ request_id }, { headers: unpriced ? {} : { "x-litellm-response-cost": "0.35" } });
         assert.equal(method, "GET");
         if (later && mode === "loss" && claim.runner === "runner-a") {
           inFlight.resolve();
@@ -106,6 +110,15 @@ async function job(t, ready, mode = "ok", child) {
         }
         if (url.endsWith("/status")) return Response.json({ status: now >= ready * 1000 ? "COMPLETED" : "IN_PROGRESS" });
         if (later && mode === "cancel-result") await db.server.command("run-1", { kind: "cancel" });
+        // The gateway's first result read after a reclaim answers that the result is not ready yet, though its status said
+        // COMPLETED: a 202 IN_PROGRESS, an empty 202, a 202 past the answer limit (read or declared), or a 200 IN_QUEUE envelope.
+        if (later && (mode.startsWith("result-pending") || unpriced) && resultReads++ === 0) {
+          if (mode === "result-pending-empty") return new Response(null, { status: 202 });
+          if (mode === "result-pending-queue") return Response.json({ status: "IN_QUEUE", queue_position: 0 });
+          if (mode === "result-pending-over") return new Response("x".repeat(FAL_ANSWER_MAX_BYTES + 1), { status: 202 });
+          if (mode === "result-pending-declared") return new Response("{}", { status: 202, headers: { "content-length": String(FAL_ANSWER_MAX_BYTES + 1) } });
+          return Response.json({ status: "IN_PROGRESS" }, { status: 202 });
+        }
         if (mode === "failed") return Response.json({ detail: "Failed" }, { status: 422 });
         const kind = mode === "unsupported" ? "image/svg+xml" : "video/mp4";
         return Response.json({ file: { content_type: kind, url: mode === "unsupported" ? "https://v3.fal.media/files/out.svg" : "https://v3.fal.media/files/out.mp4" } });
@@ -143,9 +156,12 @@ async function job(t, ready, mode = "ok", child) {
     return {
       ...base,
       modelKey: { fresh: async () => {} },
-      release: async () => { live.delete(claim.epoch); },
+      release: async (how) => { live.delete(claim.epoch); releases.push(how?.parked ?? null); },
       ...(mode === "owner" ? { held: { minutes: 30 } } : {}),
       ...(mode === "held" ? { keptWords: () => "Kept computer" } : {}),
+      // A sandbox made at the run's first call of it, not made yet: its words say a keep, but its row is never written
+      // (computer-for-claim.ts keepRow answers false before it is made).
+      ...(mode === "lazy" ? { keptWords: () => "Kept computer", keep: async () => false } : {}),
       session: { ...base.session, tools: [{ ...base.session.tools[0], call }] },
     };
   }, { now: () => now });
@@ -220,9 +236,9 @@ async function job(t, ready, mode = "ok", child) {
   const usage = await runUsageOverStore(db.server, "run-1");
   const charges = usage.lines.filter(l => l.meter === "tools");
   assert.equal(charges.length, 1);
-  assert.deepEqual([charges[0].charged_by, charges[0].on_model_key, charges[0].quantity, charges[0].usd], ["fal", true, 1, 0.35]);
+  assert.deepEqual([charges[0].charged_by, charges[0].on_model_key, charges[0].quantity, charges[0].usd], ["fal", true, 1, unpriced ? 0 : 0.35]);
   const timeline = JSON.stringify(await runTimeline(db.server, "run-1", BACKGROUND_CONTEXT));
-  return { calls, epochs, downloads, files: readdirSync(dir, { recursive: true }).filter(f => f.endsWith(".mp4")), usage, timeline };
+  return { calls, epochs, downloads, releases, files: readdirSync(dir, { recursive: true }).filter(f => f.endsWith(".mp4")), usage, timeline };
 }
 
 if (process.env.FAL_TEST_CUT) {
@@ -251,6 +267,17 @@ if (process.env.FAL_TEST_CUT) {
       assert.equal(result.downloads, 0);
       assert.match(result.timeline, state);
       if (["changed", "moved", "deleted"].includes(mode)) assert.equal(result.calls.filter(c => c.epoch !== result.epochs[0]).length, 0);
+    });
+  }
+
+  for (const mode of ["result-pending", "result-pending-empty", "result-pending-queue", "result-pending-over", "result-pending-declared", "pending-unpriced"]) {
+    test(`a result read that is not ready yet after a reclaim keeps the delivery open: a later claim saves it, one submit and one charge (${mode})`, async (t) => {
+      const result = await job(t, 601, mode);
+      assert.equal(result.downloads, 1, result.timeline);
+      assert.equal(result.files.length, 1);
+      assert.equal(result.epochs.length, 3, "parked, reclaimed to a result not ready, parked again, reclaimed to the result");
+      assert.doesNotMatch(result.timeline, /not saved/i);
+      assert.equal(result.usage.total.usd, mode === "pending-unpriced" ? 0 : 0.35, JSON.stringify(result.usage));
     });
   }
 
@@ -301,6 +328,34 @@ if (process.env.FAL_TEST_CUT) {
     assert.match(records[1].outcome, /saved clip\.mp4/);
   });
 
+  test("a delivery is reused only in its own workspace: every other part of its scope the same, a changed workspace cannot collect it or read its outcome", async () => {
+    const deliveryOf = () => {
+      const records = [];
+      const delivery = new FalDelivery({
+        run: "run-1", epoch: 1, now: () => 600_000, signal: new AbortController().signal,
+        shortWait: () => true, current: () => true, write: async item => { records.push(item); },
+      });
+      return { delivery, records };
+    };
+    // The run, the route, the gateway and the payer's key the same throughout: only the workspace differs.
+    const depsIn = (workspace) => ({ runId: "run-1", route: "gateway", base: "https://gateway.invalid", key: () => "fixture", workspace });
+    for (const [workspace, resumes] of [["original", true], ["other", false]]) {
+      const { delivery, records } = deliveryOf();
+      await delivery.execute({ model }, depsIn("original"), async () => ({ pending: true, model, request_id }), "call");
+      let reads = 0;
+      const answer = await delivery.execute({ model, request_id }, depsIn(workspace), async () => { reads++; return { ok: true, model, request_id, files: [{ path: "clip.mp4" }] }; }, "collect");
+      assert.equal(reads, resumes ? 1 : 0, workspace + ": the job is read only in its own workspace");
+      assert.equal(answer.ok, resumes, JSON.stringify(answer));
+      assert.match(records.at(-1).outcome, resumes ? /saved clip\.mp4/ : /workspace or payer changed/);
+      assert.equal(delivery.outstanding, false);
+      // Closed: asked again from the same workspace, the answer it saved; from another, refused.
+      const again = await delivery.execute({ model, request_id }, depsIn("original"), async () => assert.fail("a closed delivery reads nothing"), "again");
+      const elsewhere = await delivery.execute({ model, request_id }, depsIn("other"), async () => assert.fail("a closed delivery reads nothing"), "elsewhere");
+      assert.equal(again.ok, resumes, JSON.stringify(again));
+      assert.match(elsewhere.refused ?? "", /workspace or payer changed/i, JSON.stringify(elsewhere));
+    }
+  });
+
   test("a slow download has the remaining delivery time after the status GET", async (t) => {
     const result = await job(t, 601, "slow");
     assert.equal(result.files.length, 1);
@@ -332,6 +387,20 @@ if (process.env.FAL_TEST_CUT) {
     assert.equal(result.files.length, 0);
     assert.match(result.timeline, /delivery expired/i);
     assert.ok(result.calls.every(c => c.epoch !== result.epochs[2]));
+  });
+
+  test("a held computer is kept through the delivery park, the park's cause on its release, and let go plainly at the end", async (t) => {
+    const result = await job(t, 1199, "held");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.epochs.length, 2);
+    assert.deepEqual(result.releases, ["delivery", null]);
+  });
+
+  test("a computer not made yet keeps nothing at the delivery park, and none is made for it", async (t) => {
+    const result = await job(t, 1199, "lazy");
+    assert.equal(result.files.length, 1);
+    assert.equal(result.epochs.length, 2);
+    assert.deepEqual(result.releases, [null, null], "every release plain: nothing kept");
   });
 
   test("a held computer shortens the wait to ten minutes from the pending answer", async (t) => {

@@ -1,3 +1,4 @@
+import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
@@ -1284,10 +1285,6 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // that is no number of ms stops the start, naming its variable.
   const listerTimes = listerTimesOf(process.env);
   if (typeof listerTimes === "string") throw new Error(listerTimes);
-  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
-  // checkWorkflowPackage): a broken one stops the start.
-  const templates = readPackages(options.templates);
-  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
   // when startHolding opens the store; a data directory an earlier version wrote is refused there too
   // (StoreFromEarlierVersion), in words, to start fresh. No oldHomes/oldLayout checks, no migration.
@@ -1296,7 +1293,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1323,8 +1320,8 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
-  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+  const { maxRuns, minFreeBytes, learning, boxAllow, ollamaHost, notOwn, lookup } = checked;
   const runSwitches = runFeatureSwitches(process.env);
   // No store and runner path is ready yet. Switches alone never announce support.
   const readyRunFeatures = runFeatures(runSwitches, {});
@@ -1385,6 +1382,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The harness ids a definition may name here: the table's, the built-in ones and those the modules add, and one the
   // table hides until its owner installs it (tableIds: Goose), whose save warns with the command that installs it.
   const harnesses = tableIds(base);
+  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
+  // checkWorkflowPackage): a broken one stops the start, before anything opens.
+  const templates = readPackages(options.templates, { harnesses });
+  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // The one store (module A), opened here as this data root's single owner, before the settings layers that read it: its
   // owner lock holds the store to this server (the data root's own lock follows), and it refuses a data directory an
   // earlier version wrote, in words, to start fresh (no oldHomes/oldLayout checks, no migration). Every agent, run, setting and sign-in is a row; the
@@ -1432,7 +1433,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const registry = new TemplateRegistry(templates);
   // The marketplace's list (marketplace.ts), read when the console or a caller asks for it, never at the start.
   const marketplace = new Marketplace(options.marketplace !== undefined ? options.marketplace : marketplaceUrlOf(process.env, Boolean(options.faux)));
-  await loadImported({ registry, store }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
+  await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
   stopObservationRetention = await maintainObservations(new Observations(store), {
     onError: () => { process.stderr.write("agentrun-serve: observation retention failed; retrying on the next sweep\n"); },
   });
@@ -2901,7 +2902,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A template import reads GitHub's own hosts alone (a test's faux GitHub in their place), with an installation token of
   // the App when GitHub is connected (tokenForListing: metadata read, the least there is), else anonymously, and says why.
   const importDeps: TemplateImportDeps = {
-    registry, store, apiOnly: options.apiOnly === true,
+    registry, store, harnesses, apiOnly: options.apiOnly === true,
     reach: async (signal) => {
       const api = options.templateImportApi ?? GITHUB_API;
       const hosts = options.templateImportApi ? [new URL(options.templateImportApi).host] : GITHUB_HOSTS;
@@ -2921,7 +2922,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Kept, then applied (template-import.ts applyImported): a thrown error means no agent was made. The package has no
     // trigger, so the apply makes the agent as its last write.
     makeAgent: async (id, origin, files) => {
-      const made = await applyImported({ registry, store, apply: (pkg) => applyTemplate(pkg, { parameters: {} }) }, id, origin, files);
+      const made = await applyImported({ registry, store, harnesses, apply: (pkg) => applyTemplate(pkg, { parameters: {} }) }, id, origin, files);
       return { agentId: made.applied.agent_id, warnings: made.applied.warnings };
     },
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
@@ -3223,6 +3224,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
   /** What DELETE /agents/{id} does outside the store's rows, on this server (agent-delete.ts AgentDeleteHost). */
   const agentDeleteHost: AgentDeleteHost = {
+    apiOnly: options.apiOnly === true,
+    ...(log && { log }),
     store,
     deleteLearning: learningDelete,
     refuse: async (agentId) => void (await triggers.agentArchived(agentId)),
@@ -3925,12 +3928,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, list: agents.list, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf,
-    triggers, registry, metaPackaged,
+    triggers, registry, harnesses, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
+    heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
@@ -4428,7 +4432,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createMediaRun": {
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        const answer = await startMedia(req, call, runStartBody);
+        const answer = await startMedia(req, call, runStartBody, readyRunFeatures.turn_budget_v1);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {
@@ -4456,6 +4460,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
+          const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
+          if (extra.length) throw invalid(extra);
+          if (!byHost(req)) throw new ApiError("forbidden", "A protected raise requires the host.");
+          if (!body.expected_turn_id) throw invalid([{ field: "expected_turn_id", reason: "missing", message: "Name the current turn." }]);
+          const result = await keyedMessage(store, req, id, body, Boolean(options.apiOnly),
+            key => raiseTurn(store, id, body, key!, needRun, knownProviders, runStatusState), "raise");
+          return send(res, result.status, result.body, result.headers);
+        }
         const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
         // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
@@ -4509,7 +4522,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const own = family === "computer" ? await runComputerKind(store, run.id) : undefined;
         const viewed = own === "desktop" || own === "phone" ? own : undefined;
         // A parked run's desktop or phone is no screen being opened: its claim let it go, or kept it for the resume
-        // (computer-kept.ts; the run's timeline says until when), and once its time passed, the timeout's words.
+        // (computer-kept.ts; the run's timeline says until when), and once its time passed, that it expired.
         const parked = family === "computer" && !run.terminal && (await store.runs.get(run.id))?.state === "parked";
         const view = await computerView({
           viewer: async () => {
@@ -4955,6 +4968,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
+    heldUsageFor: async (runId) => {
+      const row = await store.runs.launch(runId).catch((error: unknown) => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      // Older walks need no current launch shape. A saved digest, however,
+      // must never lose its binding when a retry advances to another provider.
+      if (!isObject(row?.body) || !Object.hasOwn(row.body, "held_usage_digest")) return undefined;
+      const launch = readLaunchBody(row.body);
+      if (!launch?.heldUsageDigest || launch.hostScope?.kind !== "held_computer" ||
+          !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+        throw new Error("Incomplete held computer usage binding.");
+      }
+      return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
         (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));
