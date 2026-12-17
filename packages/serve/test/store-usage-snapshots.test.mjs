@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
-import { raw } from "./store-target.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 
 const scope = { source: "example", kind: "session", id: "cafe\u0301:02", version: "001" };
 const runId = "run-1";
@@ -154,21 +154,29 @@ test("the trusted live projection retains exact scope and evidence after DELETE"
   await store.runs.update(claim, { state: "ended", costUsd: 0 });
   const epoch = (await store.runs.get(runId)).epoch;
   await usage.recordTimeSample(time(turnId, 1, epoch));
+  const kept = { meters: null, spend: { usd: 0 } };
+  await assert.rejects(store.runs.purge(runId, kept), { name: "UsageNotFinal" });
+  assert.equal((await store.runs.get(runId)).purgedAt, null);
+  assert.equal((await usage.head(runId)).sequence, 1);
+  for (const [i, source] of ["browser_time", "tools", "gateway", "journal"].entries()) {
+    await usage.recordSource({ ...time(turnId, i + 2, epoch), source, lines: [], unmatched: [] });
+  }
   const before = await liveUsageOverStore(store, runId);
   assert.deepEqual(before.host_scope, scope);
-  assert.equal(before.sequence, 1);
+  assert.equal(before.final, true);
+  assert.equal(before.sequence, 5);
   await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
   await store.close();
   const reopened = await storeOn(t, { file });
   const after = await liveUsageOverStore(reopened.store, runId);
   assert.deepEqual(after, { ...before, purged_at: iso(T0) });
-  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 2, epoch)), "stale");
-  const correction = { ...time(turnId, 2, epoch), source: "gateway", lines: [], unmatched: [] };
+  assert.equal(await reopened.store.usageSnapshots.recordTimeSample(time(turnId, 6, epoch)), "stale");
+  const correction = { ...time(turnId, 6, epoch), source: "gateway", lines: [], unmatched: [] };
   const snapshots = reopened.store.usageSnapshots;
   assert.equal(await snapshots.recordSource(correction), "stored");
   assert.equal(await snapshots.recordSource(correction), "duplicate");
   assert.deepEqual((await snapshots.cut(runId, 1)).hostScope, scope);
-  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 2);
+  assert.equal((await liveUsageOverStore(reopened.store, runId)).sequence, 6);
 });
 
 test("a journal observation uses the same snapshot for the turn, attempt and sequence", async (t) => {
@@ -254,4 +262,28 @@ test("a running journal reports the booked model amount once and leaves local fl
   const amounts = new Map(measured.lines.map(l => [l.model, l.providerMicros]));
   assert.deepEqual(edges.map((_, i) => amounts.get("example/edge-" + i)), [0, 1, 2, 3, 1000003, 125, 124, null]);
   assert.equal(measured.complete, false);
+});
+
+test("purge reads usage after acquiring the run lock", sqliteOnly("inject a racing write via the SQLite lock seam"), async t => {
+  const { SQLITE } = await import("../dist/store/dialect.js");
+  const { recordUsageSample } = await import("../dist/store/usage-snapshots.js");
+  const { store, usage, turnId } = await started(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  const { epoch } = await store.runs.get(runId);
+  for (const [i, source] of ["compute_time", "browser_time", "tools", "gateway", "journal"].entries()) {
+    await usage.recordSource({ ...time(turnId, i + 1, epoch), source, lines: [], unmatched: [] });
+  }
+  await usage.checkPurge([runId]);
+  // A writer that got the row first becomes visible when the purge's lock returns.
+  let written = false;
+  t.mock.method(SQLITE, "lockRow", async (tx, table, column, value, mode) => {
+    if (table !== "runs" || value !== runId || mode !== "update" || written) return;
+    written = true;
+    assert.equal(await recordUsageSample(tx, { ...time(turnId, 6, epoch), complete: false }), "stored");
+  });
+  await assert.rejects(store.runs.purge(runId, { meters: null, spend: { usd: 0 } }),
+    { name: "UsageNotFinal", missingSources: ["compute_time"] });
+  assert.ok(written);
+  assert.ok(await store.runs.launch(runId));
 });
