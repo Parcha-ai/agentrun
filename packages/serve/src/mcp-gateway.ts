@@ -1077,7 +1077,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         async book(id, item, reply, heldUsd) {
           const request = reply?.request_id;
           // A job with no price of its own is charged within its share of the call's room (heldJobCost), its receipt too.
-          const held = !item.limits && (item.holdUsd === null || item.estimate) && heldUsd > 0 ? heldUsd : undefined;
+          const held = !item.limits && (item.holdUsd === null || item.estimate) ? heldUsd : undefined;
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
             ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd), ...(held === undefined ? {} : { limitUsd: held }) }
             : undefined;
@@ -1086,12 +1086,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       });
       return "refused" in result ? said(result.refused, true) : result;
     }
-    // What the cap actually held for the call (its fee, or less in a reduced room): a lone job with no price of its own
-    // (no quote, or held at an estimate of its settings, never at an estimated length) is charged within it, its receipt
-    // too (heldJobCost). None for an uncapped call, which holds nothing.
+    // What the cap actually held for the call (its fee, or less in a reduced room; paidStep's admittedUsd): a lone job with
+    // no price of its own (no quote, or held at an estimate of its settings, never at an estimated length) is charged
+    // within it, its receipt too (heldJobCost). None on a run with no cap, which holds nothing: booked at fal's word.
     let held: number | undefined;
-    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, (heldUsd: number) => {
-      held = unknown === 1 && !quote.limits && heldUsd > 0 ? heldUsd : undefined;
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, (_heldUsd: number, admittedUsd?: number) => {
+      held = unknown === 1 && !quote.limits ? admittedUsd : undefined;
       return call(unknown);
     }, () => {
       if (!went) return 0;

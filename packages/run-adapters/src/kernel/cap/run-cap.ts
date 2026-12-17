@@ -405,7 +405,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         // Held below its price (a paid call's least, what the cap had left): said, so its sender sends no more than that.
         // A run with no cap holds nothing (no verdict): never a fit.
         const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
-        return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), stoppedUsd: () => held };
+        return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), ...(admitted === undefined ? { uncapped: true as const } : {}), stoppedUsd: () => held };
       },
       amend: booking.amend,
       async rememberCharge(id: string, receipt: AwaitingCharge) {

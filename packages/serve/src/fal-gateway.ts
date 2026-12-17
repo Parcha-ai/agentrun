@@ -905,7 +905,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   // What the cap actually held for a job with no price of its own (no quote, or held at an estimate of its settings,
-  // never at an estimated length): its receipt carries it, and its report is booked within it (heldJobCost).
+  // never at an estimated length): its receipt carries it, and its report is booked within it (heldJobCost). None on a
+  // run with no cap, which holds nothing: its report is booked at fal's word, as before.
   let held: number | undefined;
   try {
     const stepped = await paidStep(
@@ -933,8 +934,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       },
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
-      async (heldUsd: number) => {
-        held = unpriced && !estimatedLength && heldUsd > 0 ? heldUsd : undefined;
+      async (_heldUsd: number, admittedUsd?: number) => {
+        held = unpriced && !estimatedLength ? admittedUsd : undefined;
         if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", 1);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
         const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
