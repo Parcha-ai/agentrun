@@ -178,15 +178,13 @@ export function planWrappedCard<I extends WrappedCardId>(options: WrappedCardRen
   if (options.cardId === "02") {
     const data = options.data as WrappedCardDataById["02"];
     if (data.weekendActivity === null) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "missing_fields", details: ["timeline.dailyActivity"] };
-    if (!Number.isFinite(data.prompts) || data.prompts <= 0) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "no_activity", details: ["metrics.requests"] };
-    const days = daysInYear(data.year);
-    const perDay = Math.max(1, Math.round(data.prompts / days));
+    if (!Number.isFinite(data.prompts) || data.prompts <= 0) return { status: "skipped", cardId: options.cardId, format: options.format, reason: "no_activity", details: ["work_style.role.basis.total_prompts"] };
     return {
       status: "ready",
       cardId: options.cardId,
       format: options.format,
       ...PORTRAIT,
-      renderedText: ["Prompts sent", `About ${formatCount(perDay)} a day.`, ...(data.weekendActivity ? ["Weekends included."] : [])],
+      renderedText: ["Prompts sent", dailyPromptCopy(data), ...(data.weekendActivity ? ["Weekends included."] : [])],
     };
   }
   if (options.cardId === "05") {
@@ -211,15 +209,15 @@ const missing = (cardId: WrappedStoryCardId, fields: string[]): WrappedStoryCard
 
 /** Map the private summary to story-card inputs without filling absent facts with zero. */
 export function adaptWrappedSummaryToStoryCards(summary: WrappedSummary): WrappedStoryCardAdaptations {
-  const requests = summary.metrics.requests.value;
+  const prompts = summary.work_style.role.basis.total_prompts;
   const weekendRequests = summary.work_style.shift.basis.weekend_requests;
   const shift = summary.work_style.shift.id;
   const role = summary.work_style.role.id;
   return {
     "01": { status: "ready", cardId: "01", options: { cardId: "01", format: "portrait", data: { year: summary.year } } },
-    "02": requests === null || weekendRequests === null
-      ? missing("02", [...(requests === null ? ["metrics.requests"] : []), ...(weekendRequests === null ? ["work_style.shift.basis.weekend_requests"] : [])])
-      : { status: "ready", cardId: "02", options: { cardId: "02", format: "portrait", data: { year: summary.year, prompts: requests, weekendActivity: weekendRequests > 0 } } },
+    "02": prompts === null || weekendRequests === null
+      ? missing("02", [...(prompts === null ? ["work_style.role.basis.total_prompts"] : []), ...(weekendRequests === null ? ["work_style.shift.basis.weekend_requests"] : [])])
+      : { status: "ready", cardId: "02", options: { cardId: "02", format: "portrait", data: { year: summary.year, prompts, weekendActivity: weekendRequests > 0 } } },
     "05": missing("05", ["metrics.requests_by_local_hour"]),
     "07": !summary.cards.work_style.eligible || !shift || !role
       ? { status: "skipped", cardId: "07", reason: "ineligible", fields: [summary.cards.work_style.reason] }
@@ -239,6 +237,15 @@ function activeDaysForYear(year: number, values: readonly string[]): Set<string>
 
 function formatCount(value: number): string {
   return Math.round(value).toLocaleString("en-US");
+}
+
+function dailyPromptCount(data: WrappedCardDataById["02"]): number {
+  return Math.round(data.prompts / daysInYear(data.year));
+}
+
+function dailyPromptCopy(data: WrappedCardDataById["02"]): string {
+  const average = data.prompts / daysInYear(data.year);
+  return average < 1 ? "Less than one a day." : `About ${formatCount(average)} a day.`;
 }
 
 type Wave = (column: number, row: number) => number;
@@ -439,7 +446,7 @@ function buildPromptsWall(Wall: WallFactory, data: WrappedCardDataById["02"]): W
   });
   const near = wall.moat(maxCoverage(...coverages, commas), 3);
   wall.ambient(streaks(wall, 5, (_column, _row, x, y) => y < 1300 ? wall.clamp(1 - (y - 150) / 1000, 0.1, 1) * wall.clamp((x - 200) / 500, 0.25, 1) : ramp(y, 1600, 1860) * 0.85, 0.56), near);
-  const row = wall.row(1270), perDay = Math.max(1, Math.round(data.prompts / daysInYear(data.year)));
+  const row = wall.row(1270), perDay = dailyPromptCount(data);
   if (perDay <= 50) {
     for (let column = 0; column < wall.cols; column++) for (let delta = -2; delta <= 2; delta++) wall.set(column, row + delta, 0);
     for (let index = 0; index < perDay; index++) wall.set(2 + index, row, index % 5 === 4 ? 0.5 : 0.34);
@@ -710,11 +717,10 @@ async function drawCoverType(canvas: HTMLCanvasElement, data: WrappedCardDataByI
 
 async function drawPromptsType(canvas: HTMLCanvasElement, data: WrappedCardDataById["02"]): Promise<void> {
   const context = await drawHeader(canvas, "Prompts sent", 80);
-  const perDay = Math.max(1, Math.round(data.prompts / daysInYear(data.year)));
   context.fillStyle = "#EDEBE4";
   context.font = "500 54px Geist";
   setLetterSpacing(context, "-2.16px");
-  drawLines(context, [`About ${formatCount(perDay)} a day.`, ...(data.weekendActivity ? ["Weekends included."] : [])], 78, 1380, 58);
+  drawLines(context, [dailyPromptCopy(data), ...(data.weekendActivity ? ["Weekends included."] : [])], 78, 1380, 58);
 }
 
 async function drawPeakType(canvas: HTMLCanvasElement, data: WrappedCardDataById["05"]): Promise<void> {

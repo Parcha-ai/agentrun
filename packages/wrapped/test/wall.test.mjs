@@ -105,6 +105,12 @@ test("all direct story card inputs plan fixed portrait output without turning nu
   });
 });
 
+test("the prompts card reports a sub-daily yearly average without rounding it up", () => {
+  const plan = planWrappedCard({ cardId: "02", format: "portrait", data: { year: 2026, prompts: 2, weekendActivity: false } });
+  assert.equal(plan.status, "ready");
+  assert.deepEqual(plan.renderedText, ["Prompts sent", "Less than one a day."]);
+});
+
 test("the summary adapter names data that the current private contract does not expose", () => {
   const summary = deriveWrappedSummary({
     surface: "local",
@@ -131,7 +137,7 @@ test("the summary adapter names data that the current private contract does not 
     requests_by_local_hour: Array.from({ length: 24 }, (_, hour) => hour === 23 ? 80 : 0),
     requests_by_local_weekday: [40, 40, 0, 0, 0, 0, 0],
     untimed_requests: 0,
-    total_prompts: 80,
+    total_prompts: 20,
     session_prompt_buckets: null,
     session_active_minute_buckets: null,
   });
@@ -140,7 +146,7 @@ test("the summary adapter names data that the current private contract does not 
   assert.deepEqual(cards["02"], {
     status: "ready",
     cardId: "02",
-    options: { cardId: "02", format: "portrait", data: { year: 2026, prompts: 80, weekendActivity: true } },
+    options: { cardId: "02", format: "portrait", data: { year: 2026, prompts: 20, weekendActivity: true } },
   });
   assert.deepEqual(cards["05"], { status: "skipped", cardId: "05", reason: "missing_fields", fields: ["metrics.requests_by_local_hour"] });
   assert.deepEqual(cards["07"], {
@@ -156,6 +162,36 @@ test("the summary adapter names data that the current private contract does not 
     },
   });
   assert.deepEqual(cards["09"], { status: "skipped", cardId: "09", reason: "missing_fields", fields: ["timeline.dailyActivity"] });
+});
+
+test("the summary adapter skips prompts when the prompt aggregate is unknown", () => {
+  const summary = deriveWrappedSummary({
+    surface: "local",
+    year: 2026,
+    timezone: "UTC",
+    cutoff: "2026-12-17T00:00:00.000Z",
+    session_unit: "sessions",
+    qualifying_sessions: 20,
+    requests: 80,
+    tokens: null,
+    days: [{ day: "2026-01-03", requests: 80 }],
+    months: [],
+    harnesses: [{ harness: "codex", qualifying_sessions: 20 }],
+    sources: [],
+    requests_by_local_hour: Array.from({ length: 24 }, (_, hour) => hour === 23 ? 80 : 0),
+    requests_by_local_weekday: [80, 0, 0, 0, 0, 0, 0],
+    untimed_requests: 0,
+    total_prompts: null,
+    session_prompt_buckets: null,
+    session_active_minute_buckets: null,
+  });
+
+  assert.deepEqual(adaptWrappedSummaryToStoryCards(summary)["02"], {
+    status: "skipped",
+    cardId: "02",
+    reason: "missing_fields",
+    fields: ["work_style.role.basis.total_prompts"],
+  });
 });
 
 test("low-data cards skip instead of drawing a false zero or losing the orange cell", () => {
