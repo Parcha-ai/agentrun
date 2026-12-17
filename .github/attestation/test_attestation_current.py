@@ -122,6 +122,22 @@ class RedTests(Base):
 
 
 class Changes(Base):
+    def test_part_of_the_change_reaching_main_another_way_passes(self):
+        # a stacked base's lines reach main by a squash merge; the branch merges main and its own diff shrinks
+        self.main_moves(app__money_py=SRC.replace('sum(r.amount', 'sum(r.amount_cents'))
+        head = self.r.merge_main()
+        self.assertNotIn('app/money.py', ac.components('main', head, KEYED, cwd=self.r.dir))
+        passed, lines = self.check(head)
+        self.assertTrue(passed, lines)
+        self.assertIn('same tree', lines[-1])
+
+    def test_a_clean_main_merge_that_carries_an_extra_edit_fails(self):
+        self.main_moves(app__other_py='A = 2\n')
+        self.r.git('merge', '-q', '--no-commit', 'main')
+        self.r.write('app/money.py', SRC.replace('sum(r.amount', 'sum(r.amount_cents') + '\n\ndef extra():\n    return 1\n')
+        self.r.git('add', '-A'); self.r.git('commit', '-q', '--no-edit')
+        self.assertFalse(self.check(self.r.git('rev-parse', 'HEAD'))[0])
+
     def test_a_reworded_locale_string_fails(self):
         head = self.r.commit('reword', locales__en_json=locale({'a': 'A', 'b': 'B', 'pr': 'PR changed', 'z': 'Z'}))
         self.assertFalse(self.check(head)[0])

@@ -13,11 +13,15 @@ The diff is reduced to a diff id, which ignores what a main merge may legitimate
     while any key the pull request adds, removes or rewords does;
   - binary files: the old and new blob ids;
   - file modes, additions and deletions always count. Renames count as a deletion plus an addition.
+An approval also stays current when merging the approved commit into the base branch's tip and merging the head into it
+give the same tree, both without conflicts: the head lands exactly what the approved commit would. That covers a branch
+whose own diff shrank because part of it reached main another way (a stacked base pull request squash-merged, the same fix
+landed separately), which the diff id alone counts as a change.
 
 `ci` mode (GitHub Actions, pull_request, pull_request_review and merge_group events) passes only when, among reviewers with
 write access to the repository (permission admin, maintain or write, read from the collaborator permission API: a review's
 author_association hides private org membership), one reviewer's latest decisive review (APPROVED, CHANGES_REQUESTED or
-DISMISSED; COMMENTED does not decide) is APPROVED on a commit whose diff id equals the head's. Every doubt fails: no approval, a commit
+DISMISSED; COMMENTED does not decide) is APPROVED on a commit that lands the same tree or has the head's diff id. Every doubt fails: no approval, a commit
 that cannot be fetched, no single merge base, a merge-queue ref that names no open pull request, any git or API error.
 
 `diff-id` mode prints a commit's diff id against a base ref, for checking locally before asking for a review:
@@ -125,6 +129,17 @@ def components(base_tip, commit, keyed, cwd=None):
     return out
 
 
+def merged_tree(base_tip, commit, cwd=None):
+    """Tree id of `commit` merged into `base_tip`, or None when that merge conflicts."""
+    p = subprocess.run(['git', 'merge-tree', '--write-tree', '--no-messages', base_tip, commit], cwd=cwd, capture_output=True,
+                       text=True, timeout=600)
+    if p.returncode == 1:
+        return None
+    if p.returncode != 0:
+        raise Doubt(f'git merge-tree {commit[:10]}: {p.stderr.strip()[-300:]}')
+    return p.stdout.split()[0]
+
+
 def diff_id(comps):
     return hashlib.sha256(json.dumps(sorted(comps.items()), ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
@@ -148,9 +163,13 @@ def verdict(base_tip, head, reviews, keyed, is_writer, cwd=None):
     head_comps = components(base_tip, head, keyed, cwd)
     want = diff_id(head_comps)
     lines = [f'Head {head[:10]}: diff id {want[:16]}, {len(head_comps)} file(s) in its own diff.']
+    head_tree = None
     for login, commit in approvals.items():
         if commit == head:
             return True, lines + [f'Approved by {login} on the head itself.']
+        head_tree = head_tree or merged_tree(base_tip, head, cwd) or ''
+        if head_tree and merged_tree(base_tip, commit, cwd) == head_tree:
+            return True, lines + [f'Approved by {login} on {commit[:10]}, which lands the same tree on {base_tip} as the head ({head_tree[:16]}).']
         comps = components(base_tip, commit, keyed, cwd)
         got = diff_id(comps)
         if got == want:
