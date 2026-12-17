@@ -1,6 +1,7 @@
 // Only the trusted resolver can quote a resolved operation or certify its receipt.
 // No price, route, hold or outcome comes from the model's arguments.
 import { createHash, randomUUID } from "node:crypto";
+import { recoverToolBooking } from "./paid-calls.js";
 import { readUsageHead } from "./store/usage-snapshots.js";
 import { canonical } from "./store/agent-body.js";
 import { itemsOf, type Candidate, type Observation, type ToolItem, type ToolKey, type ToolDecision } from "./store/tool-admission.js";
@@ -74,12 +75,13 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
     }
     if (!saved.decision && !saved.retired) await journal.cancelAssessment(saved.candidate);
     else if (saved.state === "ready") await journal.retire(saved.candidate, key.claim_epoch, "stale_claim");
-    else if (saved.state !== "unsent") throw unknown();
+    else if (saved.state !== "unsent") {
+      await recoverToolBooking(tools, saved.candidate, key.claim_epoch, false);
+      throw unknown();
+    }
     await deliverToolOutcomes(journal, host, key, signal, bindings.map(i => i.call_id));
     replace = saved.candidate.decision_id;
-    if (saved.decision?.decision === "allow") {
-      for (const i of bindings.keys()) await tools.runner.releaseUnusedTool?.(replace + ":" + i);
-    }
+    await recoverToolBooking(tools, saved.candidate, key.claim_epoch, true);
   }
   signal.throwIfAborted();
   const items = [...await tools.resolve(structuredClone({ server, tool, args, ...group }), signal)];

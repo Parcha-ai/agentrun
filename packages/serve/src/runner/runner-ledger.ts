@@ -68,6 +68,15 @@ export interface RunnerLedger {
 
 const micro = (usd: number): number => Math.round(usd * 1e6);
 
+function measuredCharge(step: Open, providerMicros: number) {
+  const rate = step.rate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) return undefined;
+  const rated = Math.round(providerMicros * rate);
+  // Keep the admitted floor. The rate cannot reconstruct sponsorship,
+  // so this cap bound can exceed the payer's share on an overage.
+  return Number.isSafeInteger(rated) ? Math.max(providerMicros > 0 ? 1 : 0, rated, step.usd) : undefined;
+}
+
 /** A refusal shaped as the run's cap refuses a step for room (paid-calls.ts reads `code`, `forGood` and `figures`). */
 class CapRefusal extends Error {
   readonly code = SPEND_CAP_REACHED;
@@ -90,12 +99,13 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
   let stored: unknown;
   let loading: Promise<Row> | undefined;
+  let unpricedMeter = false;
   /** The refs the runner booked on this claim: a second step of one books nothing new. */
   const refs = new Set<string>();
   /** Every change runs in turn, so a check and the hold it takes have nothing between them. */
@@ -125,6 +135,29 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     stored = value;
   };
 
+  // The receipt is durable before local settlement. A crash or a failed
+  // settle can leave it ahead of this ledger, even within the same claim.
+  // Only open steps can change, so concurrent or repeated closes are inert.
+  const replayMcp = async (at: Row): Promise<Row> => {
+    if (!store.toolAdmissions) return at;
+    const keyed = Object.keys(at.open).filter(id => at.open[id]!.admittedUsd !== undefined);
+    if (!keyed.length) return at;
+    const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
+    let open: Record<string, Open> | undefined;
+    let settled = at.settled;
+    for (const [id, step] of Object.entries(at.open)) {
+      const meter = meters.get(id);
+      if (step.admittedUsd === undefined || !meter) continue;
+      const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+        ? measuredCharge(step, meter.actual) : step.usd;
+      if (charge === undefined) { unpricedMeter = true; continue; }
+      open ??= { ...at.open };
+      settled += charge;
+      delete open[id];
+    }
+    return open ? { ...at, open, settled } : at;
+  };
+
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
    *  given back), written under this claim. */
   const load = (): Promise<Row> => (loading ??= (async () => {
@@ -150,8 +183,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh: Row = { epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
-      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
+    const fresh = await replayMcp({ epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
@@ -169,7 +202,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const owed = request.owed === true;
     let at: Row;
     try {
-      at = row ?? (await load());
+      at = row ? await replayMcp(row) : await load();
+      if (at !== row) {
+        await persist(at);
+        row = at;
+      }
     } catch (error) {
       if (!owed) throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
       at = row ?? { epoch: claim.epoch, settled: 0, open: {} };
@@ -183,6 +220,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
     const bookedMicros = ratedMicros ?? micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
     if (!owed) {
+      if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const cap = await capNow();
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
@@ -384,10 +422,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     measuredToolMicros(id, providerMicros) {
       const step = row?.open[id];
       if (step?.admittedUsd === undefined) return undefined;
-      const rated = Math.round(providerMicros * (step.rate ?? 1));
-      // Keep the admitted floor. The rate cannot reconstruct sponsorship,
-      // so this cap bound can exceed the payer's share on an overage.
-      return Number.isSafeInteger(rated) && rated > 0 ? Math.max(rated, step.usd) : undefined;
+      const charge = measuredCharge(step, providerMicros);
+      if (charge === undefined) unpricedMeter = true;
+      return charge;
     },
     async releaseUnusedTool(id) {
       const current = row ?? await load();

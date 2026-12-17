@@ -2,6 +2,7 @@
 // Serializing on the run row also orders admissions against claims, commands and purge.
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
+import { runnerLedgerKey } from "../runner/runner-ledger.js";
 import type { HostScope } from "../run-launch.js";
 import { claimFence, storeNow } from "./fence.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
@@ -263,6 +264,52 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     }
   }
 
+  async function proofsAcknowledged(tx: Tx, r: ToolRequest) {
+    for (const item of itemsOf(r)) {
+      if (await tx.get(`SELECT 1 FROM tool_outcomes
+        WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id)) return false;
+    }
+    return true;
+  }
+
+  async function unusedGenerations(tx: Tx, r: ToolRequest) {
+    const rows = await tx.all<{ decision_id: string; decision: string }>(
+      `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+        AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
+    return rows.filter(row => JSON.parse(row.decision).decision === "allow").map(row => row.decision_id);
+  }
+
+  // A call can have several generations. Only the exact decision and
+  // ordinal that booked a step can supply its meter on a later claim.
+  async function mcpMeters(runId: string, open: readonly string[]) {
+    const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
+    const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
+    // Limit the lookup to outstanding decisions. Page the bind parameters
+    // even when a long run accumulates many unresolved steps.
+    for (let start = 0; start < ids.length; start += 256) {
+      const page = ids.slice(start, start + 256);
+      const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
+        FROM tool_decisions d JOIN tool_intents i ON i.run_id = d.run_id AND i.turn_id = d.turn_id AND i.group_id = d.group_id
+        JOIN tool_outcomes o ON o.run_id = i.run_id AND o.turn_id = i.turn_id AND o.call_id = i.call_id
+        WHERE d.run_id = ? AND d.decision_id IN (${page.map(() => "?").join(",")})
+          AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+        ORDER BY o.sequence`, runId, ...page);
+      for (const row of rows) {
+        const e: Receipt = JSON.parse(row.event);
+        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
+        const c: Candidate = JSON.parse(row.candidate);
+        if (c.decision_id !== e.decision_id) continue;
+        const items = itemsOf(c);
+        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
+          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+        if (index >= 0) meters.set(c.decision_id + ":" + index, {
+          quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+        });
+      }
+    }
+    return meters;
+  }
+
   return {
     // Resolve an existing intent before asking a pricer or touching live inputs.
     lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
@@ -291,6 +338,18 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         }), "no accepted job");
         return decode(row).candidate;
       }, true);
+    },
+
+    // Recover the child ledger before resolving a replacement quote.
+    // A prior generation could only be replaced after all its proofs
+    // landed. Check the current group's proofs under the same lock.
+    acknowledgedUnused(c: Candidate, epoch: number) {
+      return locked(c, async tx => {
+        await fence(tx, c.run_id, epoch);
+        requireThat((await current(tx, c)).state === "unsent" && c.claim_epoch < epoch, "unsent proof required");
+        if (!await proofsAcknowledged(tx, c)) return [];
+        return unusedGenerations(tx, c);
+      });
     },
 
     // begin only advances a group after acknowledged non-dispatch with
@@ -324,15 +383,9 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         await fence(tx, r.run_id, r.claim_epoch);
         // The ledger may have missed cleanup for any earlier generation.
         // Read the complete group under the same lock as the replacement.
-        const unusedAllows: string[] = [];
+        const unusedAllows = saved ? await unusedGenerations(tx, r) : [];
         if (saved) {
           for (const item of items) await checkDenial(tx, r, item.call_id);
-          const rows = await tx.all<{ decision_id: string; decision: string }>(
-            `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
-              AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
-          for (const row of rows) {
-            if (JSON.parse(row.decision).decision === "allow") unusedAllows.push(row.decision_id);
-          }
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
@@ -344,9 +397,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           for (const [i, item] of items.entries()) {
             const prior = itemsOf(saved.candidate)[i]!;
             if (item.quote_id === prior.quote_id) requireThat(same(itemTerms(prior), itemTerms(item)));
-            requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
           }
+          requireThat(await proofsAcknowledged(tx, r), "proof pending");
         } else {
           requireThat(!replace);
           for (const [i, item] of items.entries()) {
@@ -545,32 +597,37 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
+    mcpMeters,
+
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
-    async hasUnpricedMcp(runId: string) {
-      const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
-        WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
-      const unpriced = new Map<string, boolean>();
-      for (const row of decisions) {
-        const c: Candidate = JSON.parse(row.candidate);
-        for (const item of itemsOf(c)) {
-          if (item.carrier === "mcp") {
-            unpriced.set(JSON.stringify([c.turn_id, c.decision_id, item.call_id]), item.provider_micros === null);
-          }
+    async hasUnsettledTools(runId: string) {
+      // A closed decision proves the meter arrived, not that its cost
+      // reached the runner ledger. Do not publish a final cut in that gap.
+      const ledger = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", runnerLedgerKey(runId));
+      if (ledger) {
+        const open = JSON.parse(ledger.value).open;
+        if (open && Object.keys(open).length) {
+          for (const id of (await mcpMeters(runId, Object.keys(open))).keys()) if (open[id]?.admittedUsd !== undefined) return true;
         }
       }
-      if (!unpriced.size) return false;
-      const rows = await db.all<{ event: string }>(`SELECT event FROM tool_outcomes
-        WHERE run_id = ? AND call_id LIKE 'mcp-%'`, runId);
+      const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
+        WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
+      const pending = new Set<string>();
+      for (const row of decisions) {
+        const c: Candidate = JSON.parse(row.candidate);
+        for (const item of itemsOf(c)) pending.add(JSON.stringify([c.turn_id, c.decision_id, item.call_id]));
+      }
+      if (!pending.size) return false;
+      const rows = await db.all<{ event: string }>("SELECT event FROM tool_outcomes WHERE run_id = ?", runId);
       for (const row of rows) {
         const e: Receipt = JSON.parse(row.event);
-        const id = JSON.stringify([e.turn_id, e.decision_id, e.call_id]);
-        if (e.outcome === "metered" || e.outcome === "not_charged") unpriced.delete(id);
-        // Even a quoted call can have an overage that could not be rated.
-        else if (unpriced.has(id) && e.outcome === "uncertain" && e.actual_provider_micros) unpriced.set(id, true);
+        if (e.outcome === "not_charged" || (e.outcome === "metered" && e.actual_provider_micros != null)) {
+          pending.delete(JSON.stringify([e.turn_id, e.decision_id, e.call_id]));
+        }
       }
-      return [...unpriced.values()].some(Boolean);
+      return pending.size > 0;
     },
 
     // The outbox scan includes earlier turns. For each turn,

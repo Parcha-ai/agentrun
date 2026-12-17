@@ -115,6 +115,80 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
+for (const [actual, rate] of [[0, 1e-9], [1, 1e-9], [1, 0.1]]) test("tiny positive booking rate on an unquoted MCP meter: " + actual + " at " + rate, async t => {
+  const { bridge, invoke, store, receipts } = await setup(t, "unknown");
+  bridge.runner = runnerLedger(store, { runId: key.run_id, epoch: 3, runner: "runner" }, undefined, undefined, () => rate);
+  bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+  await invoke({ a: 4, b: 3 });
+  assert.equal(receipts[0].outcome, "metered");
+  assert.equal(await bridge.runner.spentUsd(), actual / 1e6);
+  assert.equal(bridge.paid.spentUsd(), actual / 1e6);
+});
+
+for (const check of ["final", "admission"]) test("MCP settle throws after the durable meter: " + check, async t => {
+  const { bridge, store, invoke, sent, clock } = await setup(t, "equality", true);
+  const { run_id: runId } = key;
+  const claim = { runId, epoch: 3, runner: "runner" };
+  const runner = runnerLedger(store, claim, 0.8, undefined, () => 2);
+  let failed = 0;
+  bridge.runner = { ...runner, over: (...args) => ({ ...runner.over(...args), async settle() {
+    failed++;
+    throw new Error("local settlement failed");
+  } }) };
+  bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: 384000 }];
+  await invoke({ a: 4, b: 3 });
+  assert.deepEqual([sent.length, failed], [1, 1]);
+  if (check === "final") {
+    const { usageJournalSample } = await import("../dist/run-usage.js");
+    await store.runs.update(claim, { state: "ended", costUsd: 0.192 });
+    assert.equal((await usageJournalSample(store, runId, clock.now)).complete, false);
+    return;
+  }
+  await assert.rejects(runner.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 }), /cap/);
+  assert.equal(await runner.spentUsd(), 0.768);
+  assert.equal(await bridge.journal.hasUnsettledTools(runId), false);
+});
+
+for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
+  test("a committed MCP meter survives a crash before settlement: " + mode, async t => {
+    const { bridge, invoke, store, reclaim, sent } = await setup(t, mode === "unknown" ? "unknown" : "equality");
+    const actual = mode === "unsafe" ? Number.MAX_SAFE_INTEGER : mode === "sponsored" ? 180000 : 384000;
+    const assess = bridge.host.assessTool;
+    if (mode === "sponsored") {
+      bridge.host.assessTool = async c => ({ ...await assess(c), rated_cost_micros: 120000, rated_cash_micros: 120000 });
+    }
+    bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
+    const record = bridge.journal.record;
+    bridge.journal = { ...bridge.journal, async record(event) {
+      await record(event);
+      throw new Error("lost after receipt commit");
+    } };
+    await invoke({ a: 4, b: 3 });
+    assert.equal(sent.length, 1);
+    const restart = async () => runnerLedger(store, { runId: key.run_id, epoch: await reclaim(), runner: "runner" },
+      0.8, undefined, () => 3);
+    const next = await restart();
+    const ask = () => next.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 });
+    if (mode === "sponsored") {
+      await ask();
+      await next.over(undefined).settle("next", 0, { givenBack: true });
+    } else await assert.rejects(ask, /cap|unpriced/i);
+    const spent = mode === "unsafe" ? 0.384 : mode === "sponsored" ? 0.12 : 0.768;
+    assert.equal(await next.spentUsd(), spent);
+    assert.equal(await (await restart()).spentUsd(), spent);
+  });
+}
+
+test("an in-hold MCP meter keeps its sponsored rating", async t => {
+  const { bridge, invoke } = await setup(t, "equality");
+  const assess = bridge.host.assessTool;
+  bridge.host.assessTool = async c => ({ ...await assess(c), rated_cost_micros: 120000, rated_cash_micros: 120000 });
+  bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: 180000 }];
+  await invoke({ a: 4, b: 3 });
+  assert.equal(await bridge.runner.spentUsd(), 0.12);
+  assert.equal(bridge.paid.spentUsd(), 0.18);
+});
+
 for (const [actual, rated] of [[200000, 500000], [384000, 768000]]) {
   test("MCP overage preserves the admitted floor for provider micros " + actual, async t => {
     const { bridge, invoke, sent, assessed } = await setup(t, "equality");
@@ -142,7 +216,7 @@ for (const unsafe of [false, true]) {
     assert.equal(bridge.paid.heldUsd(), unsafe ? 0.192 : 0);
     assert.equal(receipts[0].outcome, unsafe ? "uncertain" : "metered");
     assert.equal(receipts[0].actual_provider_micros, actual);
-    assert.equal(await bridge.journal.hasUnpricedMcp(key.run_id), unsafe);
+    assert.equal(await bridge.journal.hasUnsettledTools(key.run_id), unsafe);
   });
 }
 
@@ -195,10 +269,10 @@ test("unknown MCP meter in one batch slot keeps only its own booking open until 
   assert.equal(await bridge.runner.spentUsd(), 0.02);
   assert.equal(bridge.paid.spentUsd(), 0.01);
   const journal = await restart();
-  assert.equal(await journal.hasUnpricedMcp(key.run_id), true);
+  assert.equal(await journal.hasUnsettledTools(key.run_id), true);
   const missing = receipts.find(e => e.outcome === "uncertain");
   await journal.record({ ...missing, sequence: 2, record_id: "proof", outcome: "not_charged" });
-  assert.equal(await journal.hasUnpricedMcp(key.run_id), false);
+  assert.equal(await journal.hasUnsettledTools(key.run_id), false);
 });
 
 for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {
@@ -301,6 +375,51 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
   }
   assert.throws(() => requiredCarriers({ ...pinned, native: {} }, { tools: [] }), /unsupported/i);
 });
+
+for (const mode of ["unsent", "unacknowledged", "uncertain", "resolver unavailable"]) {
+  test("MCP reclaim gives back the child booking only after acknowledged nonexecution: " + mode, async t => {
+    const { bookToolDecision } = await import("../dist/paid-calls.js");
+    const { reportedTurns } = await import("@parcha/agentrun-kernel");
+    const { usageLinesOf } = await import("../dist/run-usage.js");
+    const { bridge, open, sent, assessed, store, restart, reclaim, clock } = await setup(t);
+    const sessions = memorySessionStore();
+    const child = async () => runCap({ sessions, capUsd: () => 0.03, now: () => clock.now, modelOf: () => undefined })
+      .tools(await sessions.open(TOOL_SESSION));
+    const assess = bridge.host.assessTool, resolve = bridge.resolve;
+    bridge.host.assessTool = async c => { await assess(c); throw new Error("lost"); };
+    await open(bridge)();
+    const [c] = assessed;
+    const decision = { ...response("batch"), decision_id: c.decision_id, batch_id: c.batch_id,
+      items: response("batch").items.map((p, i) => ({ ...p, call_id: c.items[i].call_id })) };
+    await bridge.journal.decide(c, decision);
+    await bookToolDecision(bridge.runner, await child(), c, decision);
+    if (mode === "uncertain") assert.equal((await bridge.journal.claim(c, read, bridge.roomRevision)).won, true);
+    const epoch = await reclaim(), paid = await child();
+    assert.equal(paid.spentUsd(), 0.02);
+    const valid_until = "2026-01-01T00:05:00Z";
+    const recovered = { ...bridge, paid, key: { ...key, claim_epoch: epoch }, journal: await restart(),
+      runner: runnerLedger(store, { runId: key.run_id, epoch, runner: "runner" }, undefined, undefined, () => 2),
+      read: async () => ({ ...await read(), validUntil: valid_until }),
+      resolve: async input => (await resolve(input)).map(item => ({ ...item, quote_id: item.quote_id + "-new", valid_until })),
+    };
+    bridge.host.assessTool = async c => ({ ...await assess(c), valid_until });
+    if (mode === "unacknowledged") bridge.host.toolOutcome = async () => { throw new Error("unavailable"); };
+    if (mode === "resolver unavailable") recovered.resolve = async () => { throw new Error("quote unavailable"); };
+    const result = await open(recovered)();
+    assert.equal(sent.length, mode === "unsent" ? 1 : 0, JSON.stringify(result));
+    const cost = mode === "resolver unavailable" ? 0 : 0.02;
+    assert.equal(paid.spentUsd(), cost);
+    assert.equal((await child()).spentUsd(), cost);
+    const records = await sessions.read(TOOL_SESSION);
+    assert.equal(records.filter(e => e.kind === "runner.charge").length, mode === "unsent" || mode === "resolver unavailable" ? 2 : 0);
+    const entries = [{ conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation: 9 } },
+      ...reportedTurns(records).map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
+    const lines = usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true }).lines;
+    if (mode === "resolver unavailable") assert.deepEqual(lines, []);
+    else if (mode === "unsent") assert.deepEqual(lines.map(l => [l.quantity, l.usd]), [[2, 0.02]]);
+    else assert.equal(lines.some(l => l.billable), false);
+  });
+}
 
 for (const ready of [true, false]) test("replacement waits for all acknowledgments, ready = " + ready, async t => {
   const { bridge, open, invoke, sent, assessed, receipts, resolved, store, restart, reclaim } = await setup(t);
