@@ -42,7 +42,7 @@ const overLines = (t) => {
  *  `collect(units, ledger, result)`: a later collection by its request id, fal's result answering `units` billed. `wrap`
  *  stands in for the claim's ledger around the cap's. `first.units`: the units fal's result states on its first, completed
  *  read; `first.pending`: that read finds the job still running, and the call ends with it uncollected. */
-async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = memorySessionStore(), wrap = (paid) => paid, first = {} } = {}) {
+async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = memorySessionStore(), wrap = (paid) => paid, first = {}, submitted } = {}) {
   forgetGatewayPrices();
   const base = route === "gateway" ? `https://gw-unpriced-held-${(gateways += 1)}.example` : FAL_QUEUE_DIRECT;
   const submit = route === "gateway" ? `${base}/fal-submit` : base;
@@ -50,7 +50,7 @@ async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = mem
   const pricing = `${route === "gateway" ? `${base}${FAL_PRICING_PATH}` : FAL_PRICING}?endpoint_id=${encodeURIComponent(MODEL)}`;
   const routes = {
     [`GET ${pricing}`]: json({ prices: [{ endpoint_id: MODEL, unit_price: RATE, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
-    [`POST ${submit}/${MODEL}`]: json({ request_id: REQ }),
+    [`POST ${submit}/${MODEL}`]: submitted ?? json({ request_id: REQ }),
     [`GET ${results}/status`]: json({ status: first.pending ? "IN_PROGRESS" : "COMPLETED" }),
     [`GET ${results}`]: json({ text: "x" }, 200, first.units === undefined ? {} : { "x-fal-billable-units": String(first.units) }),
   };
@@ -63,7 +63,7 @@ async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = mem
   const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}), ...(first.pending ? { deadlineMs: 0 } : {}) };
   const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
   if (first.pending) assert.equal(answer.pending, true, JSON.stringify(answer));
-  else assert.equal(answer.ok, true, JSON.stringify(answer));
+  else if (!submitted) assert.equal(answer.ok, true, JSON.stringify(answer));
   const collect = async (units, on = paid, result = { text: "x" }) => {
     routes[`GET ${results}/status`] = json({ status: "COMPLETED" });
     routes[`GET ${results}`] = json(result, 200, units === undefined ? {} : { "x-fal-billable-units": String(units) });
@@ -72,7 +72,7 @@ async function sent({ route = "direct", capUsd = 8, rateOf, absorbs, store = mem
   const records = async (on = store) => on.read(TOOL_SESSION);
   const turn = async (on) => (await records(on)).find((r) => r.kind === "runner.turn").data;
   const charges = async (on) => (await records(on)).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
-  return { paid, ledger, collect, records, turn, charges, store };
+  return { paid, ledger, collect, records, turn, charges, store, answer };
 }
 
 /** The store `store`'s records with each receipt's hold taken off: one written before receipts kept it. */
@@ -156,6 +156,38 @@ test("built-in fal, unpriced, the claim's runner ledger with $1 of room under a 
     }
   }
   assert.equal(lines.length, 1, JSON.stringify(lines));
+});
+
+// The gateway's refusal before it forwards (a 422 or 503 naming its input check, at a stated $0) beside the hold this job
+// was admitted at: the hold is given back, whatever ledger held it, and no receipt is left. A 503 that is no such
+// refusal may have made the job: it stays held and unknown (its answer names no request id, so it leaves no receipt), the
+// runner's ledger counting the hold it admitted.
+for (const runnerCap of [undefined, 1]) test(`built-in fal on the model gateway, unpriced${runnerCap ? ", the claim's runner ledger with $1 of room under a run's $8 cap" : ""}: a refusal before forwarding gives the hold back; a plain 503 stays held at the hold admitted`, async (t) => {
+  const runnerOver = async () => {
+    let cap;
+    if (runnerCap === undefined) return { wrap: (paid) => (cap = paid), spent: async () => 0, capSpent: () => cap.spentUsd() };
+    const { store: served } = await storeOn(t);
+    await queued(served, "jobs");
+    const runner = runnerLedger(served, await served.claim("jobs", "runner", { leaseMs: 60_000 }), runnerCap);
+    return { wrap: (paid) => ((cap = paid), runner.over(paid)), spent: () => runner.spentUsd(), capSpent: () => cap.spentUsd() };
+  };
+  const gated = await runnerOver();
+  const refused = await sent({ route: "gateway", wrap: gated.wrap, submitted: json({ error: { type: "moderation_blocked", code: "moderation_blocked", message: "refused" } }, 422, { [FAL_COST_HEADER]: "0" }) });
+  assert.equal(refused.answer.ok, false);
+  assert.equal(refused.answer.gate, "moderation_blocked", JSON.stringify(refused.answer));
+  const turns = (await refused.records()).filter((r) => r.kind === "runner.turn");
+  assert.ok(turns.every((r) => r.data.givenBack === true && r.data.awaitingCharge === undefined), `given back, no receipt: ${JSON.stringify(turns.map((r) => r.data))}`);
+  assert.deepEqual(await refused.charges(), []);
+  near(gated.capSpent(), 0, "the run's cap");
+  near(await gated.spent(), 0, "the runner's ledger");
+  const held = await runnerOver();
+  const lost = await sent({ route: "gateway", wrap: held.wrap, submitted: json({ error: { type: "upstream", message: "busy" } }, 503) });
+  assert.equal(lost.answer.ok, false);
+  const turn = await lost.turn();
+  assert.equal(turn.usd, null, "it may have run: unknown");
+  assert.equal(turn.awaitingCharge, undefined, "no request id: no receipt to collect by");
+  near(held.capSpent(), 3, "the run's cap counts the $3 hold");
+  near(await held.spent(), runnerCap ?? 0, "the runner's ledger counts the hold it admitted");
 });
 
 test("built-in fal, unpriced on a run whose payer rate is twice fal's: the hold is kept in provider dollars and the rate applied once, downstream", async (t) => {
