@@ -46,7 +46,7 @@ import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-b
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
+import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
 import { pageGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
@@ -1240,15 +1240,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const jev = heldJev(binding, store, claim, deps.env, ledger, log, async kind => {
     if (modelRefused) return false;
     const { tools, decisionProviders } = await (needs ??= needsOf(revision as Revision));
-    if (kind === "page") {
-      const { body } = revision as Revision;
-      if (pageGuardFrom(deps.env).mode === "off" || webJevOff(deps.env) || launch.plane?.jev === "off") return false;
-      // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
-      return (revision.kind === "agentic" && body.computer?.kind === "browser") ||
-        (["web_fetch", "browser"] as const).some(tool => tools.includes(tool) &&
-          body.toolSettings?.[tool]?.permission !== "deny" && !isUnavailable(launch.plane?.[tool]));
-    }
-    return decisionProviders.includes("jev") || tools.some(name => name === "web_search" || name === "web_fetch") || learnsWorkflows(revision.kind, learnedFlows);
+    if (kind === "decision" && (decisionProviders.includes("jev") || learnsWorkflows(revision.kind, learnedFlows))) return true;
+    const { body } = revision as Revision;
+    if (webJevOff(deps.env) || launch.plane?.jev === "off" || agentJevOff(body.toolSettings)) return false;
+    const allowed = (tool: "web_fetch" | "web_search" | "browser") => tools.includes(tool) &&
+      body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
+    if (kind === "decision") return allowed("web_fetch") || allowed("web_search");
+    // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
+    return pageGuardFrom(deps.env).mode !== "off" && ((revision.kind === "agentic" && body.computer?.kind === "browser") ||
+      allowed("web_fetch") || allowed("browser"));
   }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
