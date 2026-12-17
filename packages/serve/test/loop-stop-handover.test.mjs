@@ -177,7 +177,7 @@ test("pane claim loss leaves the last line for the new owner and writes no end",
   assert.equal((await store.runs.get("run")).state, "running");
 });
 
-async function workflowAtEnd(t) {
+async function workflowAtEnd(t, endPatch = async () => ({})) {
   const workflow = answerFlow();
   const { store, claim, events, deps, command } = await fixture(t, { kind: "workflow", body: { workflow } });
   const running = Promise.withResolvers();
@@ -199,7 +199,7 @@ async function workflowAtEnd(t) {
       settling.resolve();
       return settled.promise;
     },
-    endPatch: async data => { events.push(["patch", data.state, data.outcome]); return {}; },
+    endPatch: async data => { events.push(["patch", data.state, data.outcome]); return endPatch(data); },
     release: async () => { events.push("release"); },
   }), {
     tracing: Promise.resolve(),
@@ -278,4 +278,26 @@ test("workflow shutdown before a command skips the cancel read and leaves the ta
     { kind: "agentrun.end", data: { ...run, output: null } },
     "release",
   ]);
+});
+
+// A workflow's stop is final, a person's too (store/run-life.ts reads it stopped, never idle): no message opens it again
+// and no later close carries its decision. With the key-metered switch on, its close keeps the mark it decided and the
+// cost read by it, as any final close does, never the unmarked figure an agentic run's reopenable stop stores.
+test("workflow: a person's stop with the key-metered switch on keeps its close's mark and the cost read by it", async t => {
+  const mark = { rule: "key-metered/1", turns: ["9:1"] };
+  const { store, events, loop, command, settle, settled, start } = await workflowAtEnd(t, async () => ({
+    costUsd: 0.03, costUpperBound: false, keyMetered: mark, unmarked: { costUsd: null, costUpperBound: false },
+  }));
+  await settle();
+  const stopped = loop.stop(await command("stop"));
+  settled.resolve();
+  assert.deepEqual(await start, { state: "stopped" });
+  await stopped;
+  const [end] = events.filter(event => event.kind === "agentrun.end");
+  assert.equal(end.data.outcome, "stopped", "a person's stop");
+  assert.deepEqual(end.data.keyMetered, mark, "its mark is kept");
+  assert.equal(end.data.costUsd, 0.03, "the cost read by the mark, as the final close it is");
+  const row = await store.runs.get("run");
+  assert.equal(row.outcome, "stopped");
+  assert.equal(row.costUsd, 0.03);
 });

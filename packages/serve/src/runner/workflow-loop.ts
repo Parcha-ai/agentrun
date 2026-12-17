@@ -631,9 +631,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const carry: Carry = stop.snapshot.reason?.kind === "command" && ended.state !== "stopped" ? stopEnd(stop.snapshot.reason.cancel) : ended;
     const { state, outcome, base } = endOf(carry);
     // Its mark (EndData.keyMetered) with the cost it was read with, never beside a cost written unknown for want of a read.
-    // A person's stop keeps none, with the cost read with none (metrics.ts endCloseOf).
+    // A workflow's stop is final, a person's too, so it keeps its mark as any final close does (metrics.ts endCloseOf).
     const kept = patch.costUsd !== undefined && patch.keyMetered && !patch.repair
-      ? endCloseOf({ costUsd: patch.costUsd, costUpperBound: patch.costUpperBound === true, keyMetered: patch.keyMetered, unmarked: (patch as { readonly unmarked?: EndCost }).unmarked }, base)
+      ? endCloseOf({ costUsd: patch.costUsd, costUpperBound: patch.costUpperBound === true, keyMetered: patch.keyMetered, unmarked: (patch as { readonly unmarked?: EndCost }).unmarked }, base, "workflow")
       : undefined;
     const cost = kept ?? { costUsd: patch.costUsd, costUpperBound: patch.costUpperBound };
     const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: cost.costUsd, ...(cost.costUpperBound ? { costUpperBound: true } : {}), ...(kept?.keyMetered ? { keyMetered: kept.keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(patch.repair?.cost === true && patch.costUsd === null ? { costUnread: true as const } : {}) };

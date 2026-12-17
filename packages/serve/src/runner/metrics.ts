@@ -13,6 +13,7 @@ import { servedProviderOfHost } from "../model-charger.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 import { FAL_TOOL } from "../fal-gateway-models.js";
+import { PERSON_STOP } from "../store/run-life.js";
 
 /** What a run's booking says one of its sessions spent: its requests (a hold given back unused is none), its cost's parts
  *  (the kernel's CostParts: `known`, the sum of the requests' own figures; `bounded` and `atMost`, the sum and count of
@@ -400,13 +401,14 @@ function newestEnd(entries: readonly EntryLike[], counts: (e: EntryLike) => bool
   return newest;
 }
 
-/** Whether an end's data is a person's stop (loop-contract.ts stopEnd(false)): a message opens the run again, and its run
- *  reads as one still going (store/run-life.ts idle: its view reads it live), so under the key-metered rule its close is
- *  no final one. It keeps no mark (endCloseOf) and stores the cost with none, and a later close carries what the final
- *  close before it marked (closeCostOf). */
-export function personStopEnd(data: unknown): boolean {
+/** Whether an end's data is a person's stop of a run of revision kind `kind` (loop-contract.ts stopEnd(false)) that a
+ *  message opens again: an agentic run's, which reads as one still going (store/run-life.ts idle: its view reads it live),
+ *  so under the key-metered rule its close is no final one. It keeps no mark (endCloseOf) and stores the cost with none,
+ *  and a later close carries what the final close before it marked (closeCostOf). A workflow's stop is final, as run-life
+ *  reads it (PERSON_STOP.kind), so its close keeps its mark as any final close does. */
+export function personStopEnd(data: unknown, kind: string = PERSON_STOP.kind): boolean {
   const end = data as { state?: unknown; outcome?: unknown } | null | undefined;
-  return end?.state === "stopped" && end.outcome === "stopped";
+  return kind === PERSON_STOP.kind && end?.state === PERSON_STOP.state && end.outcome === PERSON_STOP.outcome;
 }
 
 /** The turns a closed run's final end marked (KeyMeteredMark), for a reader of the run once it rests in a final state:
@@ -457,11 +459,12 @@ export function closeCostOf(entries: readonly EntryLike[], { unbooked = false, o
   return keyMetered ? { ...cost, keyMetered: { rule: KEY_METERED_RULE, turns }, unmarked: endCostOf(runCostOf(entries, { unbooked })) } : cost;
 }
 
-/** What an end whose data is `data` writes of its close's cost: the figure and its mark, one decision; a person's stop
- *  (personStopEnd), the figure with no mark, as every reader of it reads it live. */
-export function endCloseOf(cost: CloseCost, data: unknown): EndCost & { readonly keyMetered?: KeyMeteredMark } {
+/** What an end whose data is `data`, of a run of revision kind `kind`, writes of its close's cost: the figure and its
+ *  mark, one decision; a person's stop that a message opens again (personStopEnd), the figure with no mark, as every
+ *  reader of it reads it live. */
+export function endCloseOf(cost: CloseCost, data: unknown, kind: string = PERSON_STOP.kind): EndCost & { readonly keyMetered?: KeyMeteredMark } {
   if (!cost.keyMetered) return rowCostOf(cost);
-  return personStopEnd(data) ? rowCostOf(cost.unmarked ?? cost) : { ...rowCostOf(cost), keyMetered: cost.keyMetered };
+  return personStopEnd(data, kind) ? rowCostOf(cost.unmarked ?? cost) : { ...rowCostOf(cost), keyMetered: cost.keyMetered };
 }
 
 /** The run's cost with no mark (endCostOf over runCostOf), for a close that writes its row with no end (closeCostOf). */
