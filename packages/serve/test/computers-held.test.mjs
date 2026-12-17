@@ -1305,6 +1305,28 @@ test("a start let go by DELETE keeps its stop only until its deadline has passed
   assert.equal(routes.bodies.length, 1, "no new start");
 });
 
+test("a first read after the walk deadline saves the runner phase before cancellation and lists the timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const timing = { walkMs: 5_000 };
+  const routes = fakeRoutes({
+    script: { "faux-dial": [{ ...STARTING, claim: {} }] },
+    startPhase: async (id) => routes.runs.get(id).cancelled ? "Released" : "Preparing the desktop image",
+  });
+  const { id } = (await routes.route("startHeldComputer", { body: { kind: "desktop", wait: false } }, timing)).body;
+  t.mock.timers.tick(timing.walkMs + 1);
+  const read = () => routes.route("getHeldComputer", { id }, timing);
+  const timedOut = (error) => {
+    assert.equal(error.code, "computer_unavailable");
+    assert.equal(error.extra.details.tried[0].outcome, "not up within the start's 5 s (Preparing the desktop image)");
+    return true;
+  };
+  await assert.rejects(read(), timedOut);
+  assert.equal(routes.runs.get(id).cancelled, true);
+  await assert.rejects(read(), timedOut);
+  const listed = (await routes.route("listHeldComputers")).body.computers;
+  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [[id, "ended", "start_timeout"]]);
+});
+
 test("a walk past its deadline is over: the attempt on is let go, nothing more is made, and its record is swept by a later start", async () => {
   const timing = { pollMs: 5, startMs: 1_000, walkMs: 100 };
   const { routes, first, plan } = await threeWay([[FAILED], [STARTING], [UP]], timing);

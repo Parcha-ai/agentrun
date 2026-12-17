@@ -1080,18 +1080,18 @@ function differs(run: RunRead, ask: StartAsk): string | undefined {
 const START_END_PREFIX = "computers.start-end.";
 const timedOut = (ms: number) => `its computer was not up within ${ms / 1000} s; let go`;
 
-async function timeoutOf(deps: ComputersDeps, run: RunRead, ms: number): Promise<string> {
+async function timeoutOf(deps: ComputersDeps, run: RunRead, reason: string): Promise<string> {
   const phase = run.claim === null ? "waiting for a runner claim"
     : (await deps.startPhase?.(run.run_id).catch(() => undefined))?.trim().slice(0, 240) || "waiting for the runner to report the computer up";
-  const outcome = `${timedOut(ms)} (${phase})`;
+  const outcome = `${reason} (${phase})`;
   const saved = await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { outcome, ended_by: "start_timeout" });
   return (saved as { outcome?: string }).outcome ?? outcome;
 }
 
-async function triedOf(deps: ComputersDeps, run: RunRead, provider: string, ms: number): Promise<Json> {
+async function triedOf(deps: ComputersDeps, run: RunRead, provider: string, fallback: string, left = "nothing"): Promise<Json> {
   const saved = await deps.walks.get(START_END_PREFIX + run.run_id) as { outcome?: string } | undefined;
-  if (saved?.outcome) return { provider, run_id: run.run_id, outcome: saved.outcome, left: "nothing" };
-  return letGoOf(run, provider, timedOut(ms), "nothing");
+  if (saved?.outcome) return { provider, run_id: run.run_id, outcome: saved.outcome, left };
+  return letGoOf(run, provider, fallback, left);
 }
 
 // A plan can now visit the same provider twice with different hardware. Keep the request
@@ -1303,7 +1303,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   const ahead = record !== undefined && record.at > k;
   const run = walk.attempts[k]!;
   const provider = walk.plan[k]!;
-  const tried = await Promise.all(walk.attempts.slice(0, k).map((one, i) => triedOf(deps, one, walk.plan[i]!, window(walk.plan[i]!))));
+  const tried = await Promise.all(walk.attempts.slice(0, k).map((one, i) => triedOf(deps, one, walk.plan[i]!, timedOut(window(walk.plan[i]!)))));
   if (!ahead && isUp(run)) {
     // Up: the runs say so without the record (a later read finds the attempt up, or let go after it was).
     // Removing this exact record and committing exhaustion compete for the same decision. A loser must
@@ -1331,7 +1331,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
     if (over) return moveOn(call, deps, walk, k + 1, replay, record);
     // Commit the reason before cancelling. As with exhausted fallbacks, a concurrent ready
     // reader can win the closing check. Otherwise a retry sees the timeout, not our cancellation.
-    const closing = [...tried, { provider, run_id: run.run_id, outcome: await timeoutOf(deps, run, window(provider)), left: "nothing" }];
+    const closing = [...tried, { provider, run_id: run.run_id, outcome: await timeoutOf(deps, run, timedOut(window(provider))), left: "nothing" }];
     await recordSet(deps, first, record, { at: k, closing });
     return stepOf(call, deps, first, replay);
   }
@@ -1355,9 +1355,9 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   const done = walk.attempts[n - 1]!;
   const provider = walk.plan[n - 1]!;
   const words = overWords(walk, replay);
-  if (!isTerminalStatus(done.status)) await timeoutOf(deps, done, window(provider));
+  if (!isTerminalStatus(done.status)) await timeoutOf(deps, done, timedOut(window(provider)));
   const left = await letGo(call, done.run_id, pollMs);
-  const all = await Promise.all(walk.attempts.slice(0, n).map((one, i) => triedOf(deps, one, walk.plan[i]!, window(walk.plan[i]!))));
+  const all = await Promise.all(walk.attempts.slice(0, n).map((one, i) => triedOf(deps, one, walk.plan[i]!, timedOut(window(walk.plan[i]!)))));
   all[n - 1] = { ...all[n - 1], left };
   // Not seen to end: the record stays on the next attempt, so a later read lets this one go again and goes on.
   if (left !== "nothing") return words.unconfirmed(done, provider, left, all);
@@ -1418,17 +1418,20 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   const { window, walkMs } = windowsOf(walk.first.labels, deps.timing);
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const seconds = why === "late" && capPassed(walk) ? maxSecondsOf(walk.first.labels) : undefined;
+  const walkTimeout = why === "late" && seconds === undefined;
+  const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
   const words = overWords(walk, replay);
   const all: Json[] = [];
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
     if (!isTerminalStatus(run.status) && why !== "exhausted" && !isUp(run)) {
-      const ended_by = why === "stopped" ? "release" : seconds !== undefined ? "expired" : "start_timeout";
-      await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { ended_by });
+      if (walkTimeout) await timeoutOf(deps, run, outcome);
+      else await deps.walks.putIfAbsent(START_END_PREFIX + run.run_id, { ended_by: why === "stopped" ? "release" : "expired" });
     }
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
-    const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
-    all.push(i < walk.attempts.length - 1 && left === "nothing" ? await triedOf(deps, run, provider, window(provider)) : letGoOf(run, provider, outcome, left));
+    if (i < walk.attempts.length - 1 && left === "nothing") all.push(await triedOf(deps, run, provider, timedOut(window(provider))));
+    else if (walkTimeout) all.push(await triedOf(deps, run, provider, outcome, left));
+    else all.push(letGoOf(run, provider, outcome, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
   if (record?.ended) return words.unavailable(record.ended);
