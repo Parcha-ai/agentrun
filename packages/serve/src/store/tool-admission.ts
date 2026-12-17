@@ -545,6 +545,18 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
+    // The outbox scan includes earlier turns. For each turn,
+    // recover their immutable scope from one receipt, even after purge.
+    async pendingMcpTurns(after: Pick<ToolKey, "run_id" | "turn_id">): Promise<ToolKey[]> {
+      const turns = await db.all<{ event: string }>(`SELECT MIN(event) AS event FROM tool_outcomes
+        WHERE (run_id, turn_id) > (?, ?) AND acknowledged = 0 AND call_id LIKE 'mcp-%'
+        GROUP BY run_id, turn_id ORDER BY run_id, turn_id LIMIT 8`, after.run_id, after.turn_id);
+      return turns.map(row => {
+        const { run_id, turn_id, host_scope }: Receipt = JSON.parse(row.event);
+        return { run_id, turn_id, host_scope };
+      });
+    },
+
     pending(r: ToolKey) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes

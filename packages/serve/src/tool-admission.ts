@@ -227,10 +227,11 @@ export function permanentDeliveryFailure(error: unknown) {
 // Strict preflight can select just the calls whose proof is required. An
 // unacknowledged sequence blocks its successors, never a sibling's receipt.
 async function attemptOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
-  callIds?: readonly string[], rejected?: ReadonlySet<string>) {
+  callIds?: readonly string[] | "mcp", rejected?: ReadonlySet<string>) {
   const failures = new Map<string, unknown>();
   for (const event of await journal.pending(key)) {
-    if (failures.has(event.call_id) || rejected?.has(event.call_id) || (callIds && !callIds.includes(event.call_id))) continue;
+    if (failures.has(event.call_id) || rejected?.has(event.call_id)) continue;
+    if (callIds === "mcp" ? !event.call_id.startsWith("mcp-") : callIds && !callIds.includes(event.call_id)) continue;
     try {
       const ack = await host.toolOutcome(event, signal);
       if (ack?.call_id !== event.call_id || ack.sequence !== event.sequence) {
@@ -266,7 +267,7 @@ export async function deliverToolOutcomes(journal: ToolAdmissions, host: Pick<To
 // Final delivery must preserve the sender's reply or original failure.
 // The host deduplicates by the original call and sequence on redelivery.
 export async function flushToolOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "toolOutcome">, key: ToolKey, signal: AbortSignal,
-  log: (line: string) => void = console.warn, callIds?: readonly string[], rejected?: ReadonlySet<string>) {
+  log: (line: string) => void = console.warn, callIds?: readonly string[] | "mcp", rejected?: ReadonlySet<string>) {
   let failures: Map<string, unknown> | undefined;
   try {
     failures = await attemptOutcomes(journal, host, key, signal.aborted ? new AbortController().signal : signal, callIds, rejected);

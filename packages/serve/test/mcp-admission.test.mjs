@@ -13,8 +13,8 @@ const key = { host_scope: call.host_scope, run_id: call.run_id, turn_id: call.tu
 const signal = new AbortController().signal;
 const batch = { requests: [{ prompt: "one" }, { prompt: "one" }] };
 
-async function setup(t, name = "batch") {
-  const { journal, clock, store, restart, reclaim, file } = await scenario(t);
+async function setup(t, name = "batch", live = false) {
+  const { journal, clock, store, restart, reclaim, file } = await scenario(t, true, live);
   const fake = await startFakeMcp({ token: "fixture" });
   t.after(() => fake.close());
   fake.tools.submit_jobs = { description: "Batch", input: { type: "object" },
@@ -65,8 +65,9 @@ async function setup(t, name = "batch") {
         return fetch(input, init);
       },
     });
-    return (args = batch, options = {}) => gateway.call("fake", args.requests && !args.singleton ? "submit_jobs" : "add", args,
+    const invoke = (args = batch, options = {}) => gateway.call("fake", args.requests && !args.singleton ? "submit_jobs" : "add", args,
       { signal, callId: "model-call", ...options });
+    return Object.assign(invoke, { settleOpen: () => gateway.settleOpen() });
   }
   return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
 }
@@ -584,4 +585,173 @@ test("a held MCP approval is returned only for the successful spend that lost it
   assert.deepEqual([spent, releases, calls()], [true, 1, 1]);
   assert.equal((await retry("declined")).isError, true);
   assert.deepEqual([spent, releases, calls()], [true, 1, 1]);
+});
+
+test("the adapter spec forwards the protected claim and active turn to the MCP factory", async t => {
+  const { specFor } = await import("./runner-spec-support.mjs");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const { bridge, fake, assessed, receipts } = await setup(t, "unknown");
+  const turns = [];
+  let runnerStore;
+  const { spec, claim, run } = await specFor(t, {
+    body: { tools: ["mcp:fake/add"] }, computer: () => ({}),
+    launch: { host_scope: key.host_scope, hostScope: key.host_scope, turn_id: key.turn_id, features: { tool_admission_v1: true } },
+    before: async (server, sealKey) => {
+      const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: "Bearer fixture" } }, fake.url);
+      await server.mcp.put({ name: "fake", url: fake.url, auth: "bearer", sealed,
+        tools: [{ name: "add", description: "Add", input_schema: { type: "object" } }] });
+      await server.agents.pinOnce("rev-1", { fake: { url: fake.url, tools: [{ name: "add", inputSchema: { type: "object" } }] } });
+    },
+    watch: store => { runnerStore = store; },
+    deps: { mcpLoopback: true, mcpTools: async (owner, turn) => {
+      turns.push([owner.runId, owner.epoch, turn]);
+      const valid_until = new Date(Date.now() + 60_000).toISOString();
+      return { ...bridge, key: { ...key, run_id: owner.runId, claim_epoch: owner.epoch, turn_id: turn },
+        journal: runnerStore.toolAdmissions, now: Date.now,
+        runner: runnerLedger(runnerStore, owner, undefined, undefined, () => 2),
+        read: async () => ({ ...await read(), turnId: turn, validUntil: valid_until }),
+        resolve: async input => (await bridge.resolve(input)).map(i => ({ ...i, valid_until })),
+        host: { assessTool: async c => ({ ...await bridge.host.assessTool(c), valid_until }),
+          toolOutcome: e => bridge.host.toolOutcome(e) } };
+    } },
+  });
+  t.after(() => spec.release?.());
+  const ack = bridge.host.toolOutcome;
+  bridge.host.toolOutcome = async () => { throw new Error("offline"); };
+  const answer = await spec.mcp.tools[0].call({ a: 1, b: 2 }, { signal, callId: "adapter" });
+  assert.deepEqual(turns, [[claim.runId, claim.epoch, key.turn_id]]);
+  assert.equal(answer.text, "3");
+  assert.equal(receipts.length, 0);
+  bridge.host.toolOutcome = ack;
+  for (const release of spec.lifecycle.beforeRelease) await release(run.harness);
+  assert.deepEqual([assessed.length, receipts.length, fake.log.filter(e => e.method === "tools/call").length], [1, 1, 1]);
+});
+
+for (const when of ["assessment", "approval"]) test("custody lost during " + when + " prevents the protected send", async t => {
+  const { bridge, open, fake, sent, receipts } = await setup(t);
+  const credentials = { fake: { url: fake.url, headers: { authorization: "Bearer fixture" } } };
+  let revoked = false, releases = 0;
+  const invoke = open(bridge, 0.04, { credentials, beforeCall: async server => {
+    if (revoked) delete credentials[server];
+  } });
+  const assess = bridge.host.assessTool;
+  bridge.host.assessTool = async c => {
+    const result = await assess(c);
+    revoked = when === "assessment";
+    return result;
+  };
+  const answer = await invoke(batch, when === "approval" ? {
+    sending: async () => { revoked = true; }, releaseApproval: async () => { releases++; },
+  } : {});
+  assert.equal(answer.isError, true);
+  assert.deepEqual([sent.length, releases, bridge.paid.spentUsd(), await bridge.runner.spentUsd()], [0, when === "approval" ? 1 : 0, 0, 0]);
+  assert.deepEqual(receipts.map(e => e.outcome), ["unsent", "unsent"]);
+});
+
+for (const pause of ["pause_balance", "pause_budget"]) test(pause + " leaves no sends, approvals or holds", async t => {
+  const { bridge, invoke, assessed, sent } = await setup(t);
+  const assess = bridge.host.assessTool;
+  bridge.host.assessTool = async c => {
+    const result = await assess(c);
+    return { ...result, coverage_status: pause === "pause_balance" ? "empty" : "fit",
+      items: result.items.map(i => ({ ...i, reserved_provider_micros: 0, provider_ceiling_micros: 0 })) };
+  };
+  let approvals = 0;
+  for (let i = 0; i < 2; i++) assert.equal((await invoke(batch, { sending: async () => { approvals++; } })).isError, true);
+  const saved = await bridge.journal.lookup({ ...key, batch_id: assessed[0].batch_id });
+  assert.equal(saved.decision.decision, pause);
+  assert.deepEqual([assessed.length, sent.length, approvals, bridge.paid.spentUsd(), await bridge.runner.spentUsd()], [1, 0, 0, 0, 0]);
+});
+
+async function lastCall(t) {
+  const run = await setup(t, "batch", true);
+  const { bridge, invoke, sent } = run;
+  const ack = bridge.host.toolOutcome;
+  bridge.host.toolOutcome = async () => { throw Object.assign(new Error("temporary"), { status: 503 }); };
+  assert.equal((await invoke()).content[0].text, "received");
+  assert.equal(sent.length, 1);
+  const pending = await bridge.journal.pending(key);
+  assert.deepEqual(pending.map(e => e.outcome), ["metered", "metered"]);
+  return { ...run, ack, pending };
+}
+
+test("the last MCP call settles on release without another call and usage reaches final", async t => {
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { bridge, invoke, ack, pending, receipts, store, clock, sent } = await lastCall(t);
+  bridge.host.toolOutcome = ack;
+  await invoke.settleOpen();
+  await invoke.settleOpen();
+  assert.deepEqual(receipts, pending);
+  assert.deepEqual(await bridge.journal.pending(key), []);
+  assert.equal(sent.length, 1);
+
+  const { run_id: runId, turn_id: turnId } = key;
+  await store.runs.update({ runId, runner: "runner", epoch: 3 }, { state: "ended", costUsd: 0.02 });
+  const usage = store.usageSnapshots;
+  const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch, complete: true,
+    observedThrough: new Date(clock.now).toISOString() };
+  const lines = pending.map(e => ({ sourceLineId: e.call_id, turnId, meter: "tools", provider: "example", model: null,
+    charged_by: "example", unit: "call", quantity: "1", basis: "reported", billable: true, attempt: 1,
+    providerMicros: e.actual_provider_micros }));
+  await usage.recordSource({ ...base, source: "journal", revision: 1, lines, unmatched: [] });
+  await usage.recordTimeSample({ ...base, source: "compute_time", revision: 2, lines: [] });
+  await usage.recordTimeSample({ ...base, source: "browser_time", revision: 3, lines: [] });
+  const proof = { ...base, hostScope: key.host_scope, revision: 1, coveredIds: [], unmatched: [] };
+  await usage.reportCoverage("gateway", proof);
+  await usage.reportCoverage("tools", { ...proof, unmatched: lines.map(l => ({ turnId, meter: "tools",
+    callId: l.sourceLineId, provider: l.provider, charged_by: l.charged_by, reservedProviderMicros: l.providerMicros })) });
+  const live = () => liveUsageOverStore(store, runId, clock.now, true);
+  assert.equal((await live()).final, false);
+  await usage.reportCoverage("tools", { ...proof, revision: 2, coveredIds: receipts.map(e => e.call_id),
+    bookings: receipts.map(e => ({ coveredId: e.call_id, journalRevision: 1, sourceLineId: e.call_id,
+      turnId, providerMicros: e.actual_provider_micros })) });
+  assert.equal((await live()).final, true);
+});
+
+test("the usage scan recovers a lost last MCP flush after restart, even after a turn change", async t => {
+  const { startUsageCoverage } = await import("../dist/usage-coverage.js");
+  const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
+  const { raw } = await import("./store-target.mjs");
+  const { invoke, ack, pending, receipts, store, file, clock, sent } = await lastCall(t);
+  // A different carrier shares the same turn and must never reach the MCP sink.
+  const { candidate } = await store.toolAdmissions.begin(call, read);
+  await store.toolAdmissions.cancelAssessment(candidate);
+  const before = await store.toolAdmissions.pending(key);
+  assert.equal(before.length, pending.length + 1);
+  await invoke.settleOpen();
+  assert.equal(receipts.length, 0);
+  const { run_id: runId, turn_id: turnId } = key;
+  await store.runs.update({ runId, runner: "runner", epoch: 3 }, { state: "ended", costUsd: 0.02 });
+  const { epoch, endedAt } = await store.runs.get(runId);
+  // The producer can cover a charge even if the runner never saw its acknowledgement.
+  const usage = store.usageSnapshots;
+  for (const source of ["browser_time", "compute_time", "gateway", "tools", "journal"]) {
+    const revision = (await usage.head(runId)).sequence + 1;
+    const sample = { runId, turnId, source, revision, claimEpoch: epoch, complete: true,
+      observedThrough: new Date(clock.now).toISOString(), lines: [] };
+    if (source.endsWith("_time")) await usage.recordTimeSample(sample);
+    else await usage.recordSource({ ...sample, unmatched: [] });
+  }
+  const tx = await raw(file);
+  try {
+    await tx.exec("BEGIN");
+    await consumeUsageEndCut(tx, { runId, turnId, completedTurn: epoch + "." + endedAt, nextTurnId: "next" });
+    await tx.exec("COMMIT");
+  } finally { await tx.close(); }
+  await store.close();
+  const restarted = (await storeOn(t, { file, clock })).store;
+  const errors = [];
+  const scan = async host => {
+    const delivery = startUsageCoverage(restarted, { tools() {}, gateway() {}, usageChanged: async () => {},
+      mcpOutcomeHost: host }, signal, error => errors.push(error));
+    await delivery.stop();
+  };
+  await scan(undefined);
+  assert.deepEqual(await restarted.toolAdmissions.pending(key), before);
+  await scan({ toolOutcome: ack });
+  await scan({ toolOutcome: ack });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(receipts, pending);
+  assert.deepEqual(await restarted.toolAdmissions.pending(key), before.filter(e => e.call_id === call.call_id));
+  assert.equal(sent.length, 1);
 });

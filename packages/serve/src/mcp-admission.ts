@@ -59,7 +59,7 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
   const { journal, key, host } = tools;
   const group = bindingsOf(tools, server, name, tool, args, call);
   const { bindings, batch_id } = group;
-  await flushToolOutcomes(journal, host, key, signal, tools.log);
+  await flushToolOutcomes(journal, host, key, signal, tools.log, "mcp");
   const saved = await journal.lookup({ ...key, ...(batch_id ? { batch_id } : { call_id: bindings[0]!.call_id }) });
   let replace: string | undefined;
   if (saved) {

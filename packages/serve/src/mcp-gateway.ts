@@ -34,6 +34,7 @@ import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js";
+import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
 import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
@@ -1027,10 +1028,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
               if (quote.rated_total_micros === null || !Number.isSafeInteger(approvedMicros) ||
                   quote.rated_total_micros > approvedMicros) return "Price outside approval.";
             }
-            if (!sending) return;
-            const refusal = await sending(quote);
-            if (refusal === undefined) unusedApproval = releaseApproval;
-            return refusal;
+            if (sending) {
+              const refusal = await sending(quote);
+              if (refusal !== undefined) return refusal;
+              unusedApproval = releaseApproval;
+            }
+            // Assessment and approval can both wait. Reopen custody before
+            // the locked claim, while an unused approval can still be returned.
+            return unsendableNow(server, tool, signal);
           } } : undefined);
       // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
       // given back.
@@ -1127,10 +1132,16 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return stepped.result;
   };
 
+  // A claim can span turns. Release must not depend on another tool call
+  // or on the factory still being able to resolve the previous turn.
+  const turns = new Map<string, Pick<McpTools, "key" | "journal" | "host" | "log">>();
   const gateway: McpGateway = {
     servers: [...pins].map(([name, pinned]) => ({ name, tools: pinned.tools })),
     heldValues: () => [...new Set([...inFlight.values()].flatMap((calls) => [...calls].flatMap((values) => [...values])))],
     async settleOpen() {
+      for (const { journal, key, host, log } of turns.values()) {
+        await flushToolOutcomes(journal, host, key, AbortSignal.timeout(4000), log, "mcp");
+      }
       const steps = new Set([...open.values()].map((held) => held.step));
       for (const step of steps) {
         // A job no answer said ended at its hold; one an answer charged (its settle refused then) at that charge.
@@ -1148,6 +1159,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         ? await options.mcpTools().catch(() => null) ?? null : options.mcpTools;
       if (bridge !== undefined && (!callId || bridge?.version !== 1 || bridge.key.run_id !== options.run)) {
         return said("This runner cannot admit the MCP call.", true);
+      }
+      if (bridge) {
+        const { key, host, journal, log } = bridge;
+        turns.set(key.turn_id, { key, host, journal, log });
       }
       return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending, bridge, releaseApproval);
     },
