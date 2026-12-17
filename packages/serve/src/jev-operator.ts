@@ -46,7 +46,8 @@ export async function gatewayDecision<T>(fetcher: typeof fetch, message: string,
   try {
     return await ask(send);
   } catch (error) {
-    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent, attempts: 1, cause: error });
+    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent, attempts: 1, cause: error,
+      ...(error instanceof DecisionProviderError && error.stateSent ? { stateSent: error.stateSent } : {}) });
     throw error;
   }
 }
@@ -85,10 +86,12 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   });
   const fetcher: typeof fetch = async (url, init) => {
     const send = env[FAUX_ENV] ? await import("./decisions.js").then(d => d.fauxFetch(env, d.FAUX_JEV_ENV)) : undefined;
+    if (env[FAUX_ENV] && !send) throw new Error("No faux Jev transport configured.");
     return (send ?? fetch)(url, init);
   };
+  const shape = transport(fetcher);
   const provider: DecisionProvider = {
-    ...transport(fetcher),
+    ...shape, capabilities: { ...shape.capabilities, models: [JEV_MODEL] },
     async decide(request, ctx) {
       if (request.model !== undefined && request.model !== JEV_MODEL) {
         throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });

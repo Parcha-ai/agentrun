@@ -38,7 +38,7 @@ import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-ke
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, secret, withSecrets } from "../secrets.js";
+import { copyEnv, handedSecret, secret, withSecrets } from "../secrets.js";
 import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { warnSchemaUnread } from "../store-schema-warning.js";
@@ -211,12 +211,11 @@ export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own:
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
  *  process inherited taken out (AGENTRUN_SERVE_FAUX*, the harness table: a leftover in a shell would otherwise reach a
  *  run without --faux, as the server's own withoutFaux keeps it from the server), then `switches`, the ones this start
- *  enabled (server.ts fauxEnvOf). Deleted from runEnv's result, never spread: its secrets are non-enumerable and a spread
- *  drops them. */
+ *  enabled (server.ts fauxEnvOf). Apply them before runEnv captures the operator transport. */
 export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out = runEnv(env);
+  const out = copyEnv(env);
   for (const name of Object.keys(out)) if (name.startsWith(FAUX_PREFIX) || name === HARNESS_TABLE_ENV || name === HARNESS_MODULES_ENV || name === HARNESS_RECIPES_ENV) delete out[name];
-  return Object.assign(out, switches);
+  return runEnv(Object.assign(out, switches));
 }
 
 /** The runner's loop for every run: the dispatch over the store (createDispatchLoop), each run's harness loop picked by
