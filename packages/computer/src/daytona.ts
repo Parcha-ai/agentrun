@@ -1051,7 +1051,8 @@ export class DaytonaProvider extends HostedProvider {
 		};
 		let owner: Promise<string> | undefined;
 		this.available = (ctx) => readAvailability(ctx, async (signal) => {
-			owner ??= organization(signal).catch((error) => {
+			// Each caller can stop waiting without cancelling the other callers' lookup.
+			owner ??= readAvailability({ deadline: Date.now() + requestMs }, organization).catch((error) => {
 				owner = undefined;
 				throw error;
 			});

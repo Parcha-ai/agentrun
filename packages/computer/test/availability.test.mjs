@@ -137,6 +137,58 @@ test("Daytona resolves the key's organization once per provider, even on concurr
 	assert.equal(reads, 6);
 });
 
+for (const stop of ["abort", "deadline"]) {
+	test("one Daytona caller's " + stop + " leaves the shared organization lookup running for the other", async (t) => {
+		clock(t);
+		const lookup = Promise.withResolvers();
+		let lookups = 0, reads = 0, lookupSignal;
+		const provider = daytona({ apiKey, fetch: async (url, { signal }) => {
+			if (url.endsWith("/api-keys/current")) {
+				lookups++;
+				lookupSignal = signal;
+				return lookup.promise;
+			}
+			assert.ok(url.endsWith("/organizations/own/gpu-capacity"));
+			reads++;
+			return Response.json({ observedAt: stamp, capacity: [capacity("H100", box(1, 1))] });
+		} });
+		const first = new AbortController();
+		const a = provider.available({ signal: first.signal, deadline: Date.now() + 50 }).catch((error) => error);
+		const b = provider.available({ signal: new AbortController().signal, deadline: Date.now() + 100 });
+		if (stop === "abort") first.abort();
+		else t.mock.timers.tick(50);
+		assert.equal(lookupSignal.aborted, false);
+		// Cancellation must settle the first call even while the lookup is still pending.
+		const error = await Promise.race([a, new Promise((resolve) => setImmediate(resolve))]);
+		assert.equal(error?.name, stop === "abort" ? "AbortError" : "TimeoutError");
+		lookup.resolve(Response.json({ organizationId: "own" }));
+		assert.deepEqual((await b).map((row) => row.gpu), [{ type: "H100", count: 1 }]);
+		assert.equal(lookups, 1);
+		assert.equal(reads, 1);
+	});
+}
+
+test("Daytona times out a stalled organization lookup on its own budget and retries it", async (t) => {
+	clock(t);
+	let lookups = 0, stalled;
+	const provider = daytona({ apiKey, timeouts: { requestMs: 100 }, fetch: async (url, { signal }) => {
+		if (url.endsWith("/api-keys/current")) {
+			if (++lookups === 1) {
+				stalled = signal;
+				return new Promise(() => {});
+			}
+			return Response.json({ organizationId: "own" });
+		}
+		return Response.json({ observedAt: stamp, capacity: [] });
+	} });
+	const reading = provider.available({ ...ctx, deadline: Date.now() + 200 });
+	t.mock.timers.tick(100);
+	assert.equal(stalled.aborted, true);
+	await assert.rejects(reading, { name: "TimeoutError" });
+	assert.deepEqual(await provider.available(ctx), []);
+	assert.equal(lookups, 2);
+});
+
 test("Daytona fails closed on invalid organization IDs and retries a failed lookup on the next read", async () => {
 	const base = "https://app.daytona.io/api";
 	const lookup = base + "/api-keys/current";
