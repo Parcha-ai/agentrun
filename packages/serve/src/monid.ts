@@ -369,7 +369,7 @@ export function monidClient(options: MonidOptions) {
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
         const answered = outcome(first.status, first.body, key, first.retryAfter);
-        const estimate = first.status === 400 && !first.body.runId && !first.body.status && !costOf(first.body)
+        const estimate = first.status === 400 && (!accepted || (!first.body.runId && !first.body.status && !costOf(first.body)))
           ? namedEstimate(first.body) : undefined;
         return estimate === undefined ? answered : Object.assign(answered, { [ESTIMATE]: estimate });
       }

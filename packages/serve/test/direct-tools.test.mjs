@@ -840,7 +840,10 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
     const { candidate: c } = await journal.begin(input, read);
     const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
     await journal.decide(c, decision);
-    const first = await openToolSession(store, runId, claim.epoch);
+    // A distinct process shares the journal and the fence, but has no
+    // in-memory handoff to the next runner (or to another fixture).
+    const previous = { journal: owner => store.journal(owner), flush: () => store.flush() };
+    const first = await openToolSession(previous, runId, claim.epoch);
     const old = await bookToolDecision(runnerLedger(store, claim, 1, undefined, () => 2), first.paid, c, decision);
     assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
     const job = mode === "remembered" ? "job" : undefined;
@@ -851,7 +854,7 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
     const meter = await journal.record({ ...observation(c, "metered", job), actual_provider_micros: 384000 });
     await journal.ack(meter);
     if (mode === "late response") {
-      await first.sessions.read(TOOL_SESSION);
+      await store.flush();
       t.after(first.close);
     } else await first.close();
     if (mode === "wrong quote") {
@@ -865,7 +868,8 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
       } finally { await db.close(); }
     }
     const blocked = ["skip", "failed write", "wrong quote"].includes(mode);
-    for (let left = mode === "recover twice" ? 2 : 1; left; left--) {
+    const twice = mode === "recover twice" || mode === "late response";
+    for (let left = twice ? 2 : 1; left; left--) {
       const epoch = await reclaim();
       const runner = runnerLedger(store, { ...claim, epoch }, 1, undefined, () => 2);
       const tools = { ...direct, runner, key: { ...key, claim_epoch: epoch } };
@@ -873,14 +877,14 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
       const records = () => sessions.read(TOOL_SESSION);
       try {
         const steps = pendingToolSteps(await records());
-        assert.deepEqual(steps, left === 1 && mode === "recover twice" ? [] : [c.decision_id + ":0"]);
+        assert.deepEqual(steps, left === 1 && twice ? [] : [c.decision_id + ":0"]);
         if (mode === "failed write") {
           const broken = { ...paid, amend: async () => { throw new Error("lost amendment"); } };
           await assert.rejects(recoverDirectCuts(tools, broken, steps), /lost amendment/);
         } else if (mode === "held") {
           const { withinCarried, paidLedger } = await import("../dist/paid-calls.js");
           await withinCarried({ call: "cut", paid }, () => recoverDirectCuts(tools, paidLedger(), steps), runner);
-        } else if (mode === "late response") {
+        } else if (mode === "late response" && left === 2) {
           // The earlier attempt committed but its acknowledgement was lost.
           const lost = { ...paid, async amend(...args) { await paid.amend(...args); throw new Error("lost reply"); } };
           await assert.rejects(recoverDirectCuts(tools, lost, steps), /lost reply/);

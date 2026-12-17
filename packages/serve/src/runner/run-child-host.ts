@@ -26,7 +26,7 @@ import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
-import { flushDirect, directFor } from "../direct-tools.js";
+import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
 import { readMonidReceipts, monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
@@ -1364,6 +1364,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return cutDeep(await webFor("web_fetch", args, async web => web.fetch(url, { ...ask, ...await fetchOptions(claimed, FAUX_WEB_ENV), redactGuard: cut,
         ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
+    recoverDirectCuts: steps => recoverDirectCuts(direct, paidLedger(), steps),
     monidReceipts: async () => readMonidReceipts(claimed, deps.sealKey, direct,
       undefined, deps.evalFakes?.(run.agentId)?.monid),
     monidCall: async (name, input, context) => {

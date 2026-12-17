@@ -108,7 +108,7 @@ import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
-import { flushDirect, directFor } from "../direct-tools.js";
+import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
 import { readMonidReceipts, besideBuiltInWeb, builtInWebOn, pinLessLeftOut, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
@@ -1220,6 +1220,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The run's MCP for a harness with its own client (mcp-run.ts), with its monid endpoints beside it (monid-run.ts):
     // the catalog tools the session mounts; absent when none.
     ...(catalog ? { mcp: catalog } : {}),
+    ...(direct !== undefined && { recoverDirectCuts: (steps, paid) => recoverDirectCuts(direct, paid, steps) }),
     // The run's own model key: a command row opens it again before the next model request (a message's new key).
     ...(runKey ? { modelKey: runKey } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).

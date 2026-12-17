@@ -132,6 +132,7 @@ export interface Held {
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
   webSearch(args: Record<string, unknown>, signal?: AbortSignal): ReturnType<Web["search"]>;
   webFetch(args: Record<string, unknown>, signal?: AbortSignal, workflow?: boolean): ReturnType<Web["fetch"]>;
+  recoverDirectCuts(steps: readonly string[]): Promise<void>;
   monidReceipts(): Promise<void>;
   /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
    *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the

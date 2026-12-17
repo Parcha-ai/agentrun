@@ -5,7 +5,8 @@ import { canonical } from "./store/agent-body.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { Candidate, Observation, ToolDecision, ToolItem, ToolKey } from "./store/tool-admission.js";
 import type { Claim } from "./store/store.js";
-import { recoverToolBooking, type PaidBooking, type bookToolDecision } from "./paid-calls.js";
+import { held } from "./runner/held.js";
+import { bookedIn, recoverToolBooking, type PaidBooking, type bookToolDecision } from "./paid-calls.js";
 import { type Admission, admitTool, deliverToolOutcomes, flushToolOutcomes, ownsDispatch } from "./tool-admission.js";
 
 export type DirectTools = Omit<Admission, "signal" | "paid"> & {
@@ -25,6 +26,24 @@ export function directFor(deps: DirectDeps, launch: RunLaunch | undefined, claim
       tools.key.claim_epoch !== claim.epoch || !launch.hostScope ||
       canonical(tools.key.host_scope) !== canonical(launch.hostScope)) return false;
   return tools;
+}
+
+/** Reconcile only durable receipts from this run. Neither the caller's
+ * step list nor a matching call ID supplies a price or authorizes a send. */
+export async function recoverDirectCuts(tools: Direct, paid: PaidBooking | undefined, steps: readonly string[]) {
+  if (tools === undefined || !paid || !steps.length) return;
+  if (!tools) {
+    const seam = held();
+    if (seam) await bookedIn({ call: "direct-recovery", paid }, () => seam.recoverDirectCuts(steps));
+    return;
+  }
+  await tools.runner.spentUsd();
+  const meters = await tools.journal.bookingMeters(tools.key.run_id, steps, "direct");
+  for (const id of new Set(steps)) {
+    const meter = meters.get(id);
+    if (!meter || meter.uncertain || canonical(meter.candidate.host_scope) !== canonical(tools.key.host_scope)) continue;
+    await recoverToolBooking({ ...tools, paid }, meter.candidate, tools.key.claim_epoch, false);
+  }
 }
 
 export async function flushDirect(tools: Direct) {

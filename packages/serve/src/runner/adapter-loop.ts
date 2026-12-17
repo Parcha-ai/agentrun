@@ -360,6 +360,7 @@ export interface AdapterRunSpec {
    *  the session through the loop's gate, a command row makes them fresh again, and the pass's end lets them go. Absent:
    *  the run grants no MCP tool. */
   readonly mcp?: ClaimMcp;
+  recoverDirectCuts?(steps: readonly string[], paid: PaidBooking): Promise<void>;
   /** The run's model key holder (claim-secrets.ts claimModelKey), which its model routes read at each request: a command
    *  row opens it from the run's launch again before the command reaches the session, so a message's key (a replacement,
    *  or a run's first) is the one its next request carries. Absent: no gateway here, and the routes read the server's keys. */
@@ -1731,11 +1732,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A mark of the run's commits through its own Harness, under its fence.
         const opened_ = harness;
         spec.harnessReady?.((change, ctx) => opened_.commit(change, ctx));
-        if (claimMcp?.recoverCuts) {
+        if (claimMcp?.recoverCuts || spec.recoverDirectCuts) {
           const steps = pendingToolSteps(paidBefore);
           if (steps.length) {
-            await paidOf(); // Cut the previous requests before amending their turns.
-            await claimMcp.recoverCuts(steps);
+            const paid = await paidOf(); // Cut the previous requests before amending their turns.
+            await claimMcp?.recoverCuts?.(steps);
+            await spec.recoverDirectCuts?.(steps, paid);
           }
         }
         // A tool host's beforeResume: the Harness is open and nothing in it has resumed (pi schedules a task only once a

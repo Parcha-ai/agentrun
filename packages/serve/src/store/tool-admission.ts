@@ -304,8 +304,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     return { candidate: c, noJob };
   }
 
-  async function mcpMeters(runId: string, open: readonly string[]) {
-    const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean }>();
+  async function bookingMeters(runId: string, open: readonly string[], scope: "mcp" | "direct" | "all") {
+    const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean; free: boolean }>();
     const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
     // Limit the lookup to outstanding decisions. Page the bind parameters
     // even when a long run accumulates many unresolved steps.
@@ -315,18 +315,26 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         FROM tool_decisions d JOIN tool_intents i ON i.run_id = d.run_id AND i.turn_id = d.turn_id AND i.group_id = d.group_id
         JOIN tool_outcomes o ON o.run_id = i.run_id AND o.turn_id = i.turn_id AND o.call_id = i.call_id
         WHERE d.run_id = ? AND d.decision_id IN (${page.map(() => "?").join(",")})
-          AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+          AND d.state IN ('closed','dispatching','accepted','uncertain')
         ORDER BY o.sequence`, runId, ...page);
       for (const row of rows) {
         const e: Receipt = JSON.parse(row.event);
-        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
         const c: Candidate = JSON.parse(row.candidate);
         if (c.decision_id !== e.decision_id) continue;
         const items = itemsOf(c);
-        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
-          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
-        if (index >= 0) meters.set(c.decision_id + ":" + index, {
-          candidate: c, quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+        const index = items.findIndex(i => i.call_id === e.call_id && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+        const item = items[index];
+        if (!item) continue;
+        const direct = !("items" in c) && item.route === "direct" && (item.carrier === "web" || item.carrier === "monid");
+        if (direct) {
+          if (scope === "mcp" || e.claim_epoch !== c.claim_epoch || !same(c.host_scope, e.host_scope) ||
+              e.run_id !== runId || e.turn_id !== c.turn_id || e.batch_id !== undefined) continue;
+        } else if (scope === "direct" || item.carrier !== "mcp" || !e.call_id.startsWith("mcp-")) continue;
+        const free = direct && e.outcome === "not_charged";
+        const actual = free ? 0 : e.actual_provider_micros;
+        if (actual == null || (!free && e.outcome !== "metered" && e.outcome !== "uncertain")) continue;
+        meters.set(c.decision_id + ":" + index, {
+          candidate: c, quote: item.provider_micros, actual, free, uncertain: e.outcome === "uncertain",
         });
       }
     }
@@ -645,15 +653,25 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
-    mcpMeters,
+    mcpMeters: (runId: string, steps: readonly string[]) => bookingMeters(runId, steps, "mcp"),
+    bookingMeters,
 
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
     async hasUnsettledTools(runId: string, childSteps: readonly string[] = []) {
       if (childSteps.length) {
-        const meters = await mcpMeters(runId, childSteps);
+        // A closed direct decision can precede its local charge. Missing or
+        // conflicting evidence must not turn a pending child into a free call.
+        const meters = await bookingMeters(runId, childSteps, "all");
         if (childSteps.some(id => meters.has(id))) return true;
+        const ids = [...new Set(childSteps.map(id => id.slice(0, id.lastIndexOf(":"))))];
+        for (let i = 0; i < ids.length; i += 256) {
+          const page = ids.slice(i, i + 256);
+          const rows = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
+            WHERE run_id = ? AND decision_id IN (${page.map(() => "?").join(",")})`, runId, ...page);
+          if (rows.length !== page.length || rows.some(row => JSON.parse(row.candidate).route === "direct")) return true;
+        }
       }
       // A closed decision proves the meter arrived, not that its cost
       // reached the runner ledger. Do not publish a final cut in that gap.
@@ -662,7 +680,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (ledger) {
         const open = JSON.parse(ledger.value).open;
         if (open && Object.keys(open).length) {
-          for (const id of (await mcpMeters(runId, Object.keys(open))).keys()) if (open[id]?.admittedUsd !== undefined) return true;
+          for (const id of (await bookingMeters(runId, Object.keys(open), "all")).keys()) if (open[id]?.admittedUsd !== undefined) return true;
         }
       }
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions

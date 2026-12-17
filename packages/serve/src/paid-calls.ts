@@ -341,7 +341,11 @@ export async function recoverMcpCuts(tools: Pick<import("./mcp-admission.js").Mc
 export async function recoverToolBooking(options: { journal: ToolAdmissions; paid: PaidBooking; runner: RunnerLedger },
   c: Candidate, epoch: number, unsent: boolean) {
   if (c.claim_epoch >= epoch) return;
-  const { journal, paid, runner } = options;
+  const { journal, runner } = options;
+  // A carried booking has already debited this runner. Reconcile the
+  // child's original receipt directly, without wrapping its amendment twice.
+  const wrapped = carriedBookings.get(options.paid);
+  const paid = wrapped?.runner === runner ? wrapped.child : options.paid;
   if (unsent) {
     for (const id of await journal.acknowledgedUnused(c, epoch)) {
       for (const i of itemsOf(c).keys()) {
@@ -354,13 +358,21 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
   }
   if (!paid.amend) return;
   for (const [i, item] of itemsOf(c).entries()) {
-    const receipt = (await journal.history({ ...c, call_id: item.call_id })).find(e =>
+    const history = await journal.history({ ...c, call_id: item.call_id });
+    const receipt = history.find(e =>
       e.decision_id === c.decision_id && e.quote_id === item.quote_id && e.input_digest === item.input_digest &&
       ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
         (item.route === "gateway" && e.outcome === "accepted")));
     if (!receipt) continue;
     const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
-    await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
+    const amended = await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
+    // A remembered Monid acceptance replaces the original pending key.
+    // Only the provider id confirmed on this exact generation can name it.
+    if (amended === undefined && item.carrier === "monid" && receipt.provider_request_id &&
+        history.some(e => e.outcome === "accepted" && e.decision_id === c.decision_id && e.quote_id === item.quote_id &&
+          e.input_digest === item.input_digest && e.provider_request_id === receipt.provider_request_id)) {
+      await paid.amend("monid:run:" + receipt.provider_request_id, () => amount);
+    }
   }
 }
 

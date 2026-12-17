@@ -12,7 +12,8 @@ import { turnAdmission, turnPolicy } from "./turn-limits.js";
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { bindDirectWeb, hasDirectWeb } from "../web-run.js";
-import { flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
+import { pendingToolSteps } from "../paid-calls.js";
+import { recoverDirectCuts, flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
@@ -613,6 +614,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // The run's paid tool calls on the same cap (TOOL_SESSION): a call node's hold before its admission, and the paid
         // request it makes, as an agentic run's tool calls book (paidStep).
         paidTools = await run.tools(await sessions.open(TOOL_SESSION), { flush: () => deps.store.flush() });
+        if (direct !== undefined) await recoverDirectCuts(direct, paidTools, pendingToolSteps(await sessions.read(TOOL_SESSION)));
         nodeLog = await sessions.open(NODE_LOG_SESSION);
         hooks.setPort(booking.models as never);
       },
