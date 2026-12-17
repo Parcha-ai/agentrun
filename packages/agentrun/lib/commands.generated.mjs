@@ -4163,7 +4163,7 @@ export const COMMANDS = [
         "name": "pane_name",
         "type": "string",
         "required": false,
-        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made."
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it and has not ended is 409 `pane_stopping` (retryable, `details.run_id` naming it), nothing made: that pane stays listed until it ends."
       }
     ],
     "hasBody": true,
@@ -5021,7 +5021,7 @@ export const COMMANDS = [
         "name": "pane_name",
         "type": "string",
         "required": false,
-        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made."
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it and has not ended is 409 `pane_stopping` (retryable, `details.run_id` naming it), nothing made: that pane stays listed until it ends."
       }
     ],
     "hasBody": true,

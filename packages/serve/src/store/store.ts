@@ -1360,9 +1360,9 @@ export interface Runs {
    *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it.
    *  With `pane` (EXPERIMENTAL, runner/pane-loop.ts), the run is its agent's pane: at most one of an agent's runs is a pane
    *  that has not ended, so with one there this is refused (PaneLive, naming it), nothing written. A pane with a stop or a
-   *  cancel asked of it is ending, never one to join: where it still runs (claimed, its claim holding the agent's
-   *  workspace) this is refused (PaneStopping, naming it), nothing written; where it holds nothing (queued or parked: its
-   *  next claim ends it before it mounts anything) this pane takes its place. Checked and written under the agent's pane
+   *  cancel asked of it is ending, never one to join: until it has ended (queued, parked or running) a start of its name
+   *  is refused (PaneStopping, naming it), nothing written, so a pane that has not ended is never replaced and Runs.livePanes
+   *  always lists it. Checked and written under the agent's pane
    *  lock in the run's own transaction, so two starts at once make one pane.
    *  `pane: {name, max}` names the pane (PaneStart): the checks above are of the agent's live pane of that `name`, and
    *  with none the agent's newest live pane's name (Runs.livePane), else `main`. `max` is how many of the agent's panes may
@@ -2905,8 +2905,9 @@ export class ConversationMoved extends Error {
 
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
-/** Runs.create with `pane`: agent `agentId`'s pane, run `runId`, has a stop or a cancel asked of it and still runs (its
- *  claim holds the agent's workspace): no second pane is made beside it until it ends. Nothing was written. */
+/** Runs.create with `pane`: agent `agentId`'s pane, run `runId`, has a stop or a cancel asked of it and has not ended: no
+ *  pane of its name is made until it ends (nor, past the agent's maximum, one of another name beside it while it still
+ *  runs). Nothing was written. */
 export class PaneStopping extends Error {
   constructor(readonly agentId: string, readonly runId: string) {
     super(`agent ${agentId}'s pane, run ${runId}, is still stopping: no second is started beside it`);

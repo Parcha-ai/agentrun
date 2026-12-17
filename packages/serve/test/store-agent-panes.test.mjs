@@ -34,14 +34,18 @@ test("by default (max 1) an agent's second pane is refused while its first has n
   await assert.rejects(pane(store, "pane-4"), (error) => error instanceof PaneLive && error.runId === "pane-3", "the new pane is the live one");
 });
 
-test("a pane asked to stop (or cancel) is no live pane: holding nothing (queued) a new pane takes its place; still running (claimed) a new one is refused (PaneStopping names it, nothing written); livePane names neither", async (t) => {
+test("a pane asked to stop (or cancel) is no live pane, and until it has ended a start of its name is refused (PaneStopping names it, nothing written), queued or running alike; livePane names neither; ended, it makes room", async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);
-  // Queued, never claimed, then asked to stop: it holds nothing, so a new pane takes its place.
+  // Queued, never claimed, then asked to stop: no start joins it, and none replaces it while it has not ended.
   await pane(store, "pane-1");
   assert.equal(await store.runs.livePane("agent-1"), "pane-1");
   await store.command("pane-1", { kind: "stop", body: {} });
   assert.equal(await store.runs.livePane("agent-1"), undefined, "a pane asked to stop is none to join");
+  await assert.rejects(pane(store, "pane-x"), (error) => error instanceof PaneStopping && error.runId === "pane-1" && error.agentId === "agent-1");
+  assert.equal(await store.runs.get("pane-x"), undefined, "the refused pane wrote no run");
+  assert.deepEqual(await listed(store), [["main", "pane-1"]], "the stopping pane is still listed");
+  await end(store, "pane-1");
   await pane(store, "pane-2");
   assert.equal(await store.runs.livePane("agent-1"), "pane-2", "the new pane is the agent's");
   // Claimed (it runs: its claim holds the agent's workspace), then asked to cancel: no second beside it.
@@ -55,6 +59,53 @@ test("a pane asked to stop (or cancel) is no live pane: holding nothing (queued)
   await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "cancelled by a person" });
   await pane(store, "pane-4");
   assert.equal(await store.runs.livePane("agent-1"), "pane-4");
+});
+
+test("a named pane asked to stop keeps its name until it has ended: a start of that name is refused (PaneStopping), the pane stays listed and its row is not replaced, queued, parked or running; other names start beside it; ended, the name starts again", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store);
+  const rows = async () => {
+    const db = await raw(file, { readOnly: true });
+    try {
+      return await db.all("SELECT name, run_id FROM agent_named_panes WHERE agent_id = ? ORDER BY name", "agent-1");
+    } finally {
+      await db.close();
+    }
+  };
+  // Queued: never claimed.
+  await named(store, "q-1", "feat-x", 3);
+  await store.command("q-1", { kind: "stop", body: {} });
+  await assert.rejects(named(store, "q-2", "feat-x", 3), (error) => error instanceof PaneStopping && error.runId === "q-1");
+  assert.equal(await store.runs.get("q-2"), undefined, "the refused start wrote no run");
+  assert.deepEqual((await store.runs.livePanes("agent-1")).map((one) => [one.name, one.runId, one.stopping]), [["feat-x", "q-1", true]]);
+  // Parked: claimed once, then handed back to wait.
+  await named(store, "p-1", "feat-y", 3);
+  const parkedClaim = await store.claim("p-1", "runner-a");
+  assert.ok(parkedClaim, "p-1 claimed");
+  await store.runs.update(parkedClaim, { state: "parked" });
+  await store.release(parkedClaim);
+  assert.equal((await store.runs.get("p-1")).state, "parked");
+  await store.command("p-1", { kind: "cancel", body: {} });
+  await assert.rejects(named(store, "p-2", "feat-y", 3), (error) => error instanceof PaneStopping && error.runId === "p-1");
+  // Running: claimed.
+  await named(store, "r-1", "feat-z", 3);
+  const runningClaim = await store.claim("r-1", "runner-a");
+  assert.ok(runningClaim, "r-1 claimed");
+  await store.command("r-1", { kind: "stop", body: {} });
+  await assert.rejects(named(store, "r-2", "feat-z", 3), (error) => error instanceof PaneStopping && error.runId === "r-1");
+  assert.deepEqual(await rows(), [{ name: "feat-x", run_id: "q-1" }, { name: "feat-y", run_id: "p-1" }, { name: "feat-z", run_id: "r-1" }], "no stopping pane's row was replaced");
+  assert.deepEqual((await listed(store)).map(([name]) => name).sort(), ["feat-x", "feat-y", "feat-z"], "every stopping pane is listed");
+  // A start with no name never lands on a stopping pane's name past those live: here every pane is stopping, so it
+  // takes the newest one's name and is refused too.
+  await assert.rejects(named(store, "n-1", undefined, 3), (error) => error instanceof PaneStopping);
+  // Each one ended, its name starts again.
+  await end(store, "q-1");
+  await named(store, "q-3", "feat-x", 3);
+  await end(store, "p-1");
+  await named(store, "p-3", "feat-y", 3);
+  await store.runs.update(runningClaim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  await named(store, "r-3", "feat-z", 3);
+  assert.deepEqual(await rows(), [{ name: "feat-x", run_id: "q-3" }, { name: "feat-y", run_id: "p-3" }, { name: "feat-z", run_id: "r-3" }]);
 });
 
 test("by default, pane starts at once, from two stores of one store, make one pane: every other is refused naming it", async (t) => {

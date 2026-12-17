@@ -996,8 +996,8 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
     // EXPERIMENTAL: the agent has a pane of the name asked (none: its newest) that has not ended. A pane start answers it,
     // as it is now. A start of a pane of another CLI is refused: the live one is not the session it asked for.
-    // Its pane asked to stop and still running (its claim holds the agent's workspace): no second beside it, said in a line.
-    if (error instanceof PaneStopping) throw new ApiError("agent_not_runnable", `This agent's pane (run ${error.runId}) is still stopping: start again once it has ended (agentrun runs get ${error.runId} shows it).`);
+    // Its pane asked to stop and not ended: refused until it has, said in a line (retryable), the pane still listed.
+    if (error instanceof PaneStopping) throw new ApiError("pane_stopping", `This agent's pane (run ${error.runId}) is still stopping: start again once it has ended (agentrun runs get ${error.runId} shows it).`, { details: { run_id: error.runId } });
     // Past the agent's maximum of live panes, none of the name asked: refused, naming each live one and how to join it.
     if (error instanceof PaneLimit) {
       const live = (await store.runs.livePanes(entry.agent.id).catch(() => [])).filter((one) => error.runIds.includes(one.runId));
