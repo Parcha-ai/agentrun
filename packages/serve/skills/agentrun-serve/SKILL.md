@@ -187,7 +187,7 @@ this extension. A source checkout can be installed with `uv tool install ./conne
 Node runtime. The source machine needs `agentrun-serve remote-bridge` from that build; the connector accepts an
 explicit `--bridge` path to its compiled `remote-worker-bridge.js` for checkout-based installations.
 
-For a checkout-based installation, use Python 3.12+ and Node 24.22.3+ in that reviewed checkout:
+For a checkout-based installation, use Python 3.12+ and Node 24.24.0+ in that reviewed checkout:
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
@@ -294,7 +294,7 @@ curl -sf "$AGENTRUN_BASE_URL/health"
 ```
 
 If the user named an existing server and it does not answer, diagnose that instance; do not start another one.
-Only when the user wants a new local server, start it from the selected reviewed checkout (Node 24.22.3 or later),
+Only when the user wants a new local server, start it from the selected reviewed checkout (Node 24.24.0 or later),
 in the background, with its data in a directory you name. Run these commands from that checkout's root. Preserve
 its selected branch/commit; do not replace it with `main` or a released package when testing development features.
 If no checkout is available, obtain the intended reviewed source ref before installing, and use that same build

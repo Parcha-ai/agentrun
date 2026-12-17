@@ -42,7 +42,7 @@ subagents report `unsupported`. Observing a session never enrolls its project or
 
 ## Quick start (no key, no network)
 
-Node 24.22.3 or later. In a checkout of this repository:
+Node 24.24.0 or later. In a checkout of this repository:
 
 ```sh
 pnpm install --frozen-lockfile && pnpm run build
@@ -650,7 +650,7 @@ line. A store whose secrets were sealed with another key refuses to start, and t
 sealed secrets, so a lost key is not replaced: recreating the container with the same key opens the store as before.
 
 From a checkout, the same command in its root, with `--build` to build the image from it.
-`packages/serve/docker/Dockerfile` builds that image: the server and the open packages it runs, on Node 24.22.3 and Debian 13
+`packages/serve/docker/Dockerfile` builds that image: the server and the open packages it runs, on Node 24.24.0 and Debian 13
 (trixie), with git 2.47 for a source project's capture and the Docker client. Everything it keeps is under `/data`: the agent store,
 the runs and the token.
 
@@ -1264,7 +1264,7 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
     connect, over a minute old); a live run's, of any server of this user's, stays.
   - On a Mac, where Docker runs in a VM, a socket bound in from the Mac does not connect, so the proxy runs inside the
     VM instead: one container per server, `agentrun-egress-<12 hex of the data root>`, labelled `agentrun.egress`. It
-    is `node:22.23.5-trixie-slim` pinned by digest, with the kernel's two proxy files and a short entry bound read-only from
+    is `node:22.24.0-trixie-slim` pinned by digest, with the kernel's two proxy files and a short entry bound read-only from
     `<data>/egress/`, the list as its one variable, a read-only root, no capability, the server's uid:gid, 256 MiB and
     256 processes. It listens on a Unix socket in a tmpfs volume of the same name, owned by the server's uid, and the
     box mounts that volume read-only at `/run/agentrun/egress/`. The box keeps `--network none`, its `socat` and its

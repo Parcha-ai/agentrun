@@ -8,7 +8,7 @@ The workflow examples below run on scripted models by default, with no key: they
 
 ## Run the support example
 
-The workflow in the animation, from a checkout (Node 24.22.3 or newer, and npm):
+The workflow in the animation, from a checkout (Node 24.24.0 or newer, and npm):
 
 ```sh
 git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git

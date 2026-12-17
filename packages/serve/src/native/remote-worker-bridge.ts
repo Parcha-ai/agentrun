@@ -186,7 +186,7 @@ function timeout(value:unknown):number {
  return value as number;
 }
 
-// The installed package requires Node >=24.22.3: this stays symlink-safe without repository scripts.
+// The installed package requires Node >=24.24.0: this stays symlink-safe without repository scripts.
 if (import.meta.main) {
  await runRemoteWorkerBridge();
 }

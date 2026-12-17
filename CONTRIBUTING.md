@@ -1,6 +1,6 @@
 # Contributing
 
-Use Node 24.22.3 or newer (`.nvmrc` pins 24.22.3), pnpm 12.22.0 (package.json's `packageManager`) and npm 11.21.0, the
+Use Node 24.24.0 or newer (`.nvmrc` pins 24.24.0), pnpm 12.22.0 (package.json's `packageManager`) and npm 11.21.0, the
 consumer the package checks install into. From the repository root:
 
 ```sh

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.22.3" },
+  "engines": { "node": ">=24.24.0" },
   "scripts": {
     "dev": "eve dev",
     "build": "eve build",

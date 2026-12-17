@@ -62,7 +62,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: ${{ !cancelled() }}
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - name: Build packages/computer
         if: ${{ !cancelled() }}

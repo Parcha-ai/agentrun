@@ -49,7 +49,7 @@ The packages a release may publish are named, in dependency order, in `releasePa
 
 ## Verify the source and packages
 
-Use Node 24.22.3, pnpm 12.22.0 (package.json's `packageManager`), npm 11.21.0 and GNU tar for release verification.
+Use Node 24.24.0, pnpm 12.22.0 (package.json's `packageManager`), npm 11.21.0 and GNU tar for release verification.
 pnpm installs and builds the checkout; npm packs, verifies and publishes the archives. From a clean checkout:
 
 ```sh

@@ -7,10 +7,11 @@
 # /data: mount one volume there, the same one in each.
 # The base is pinned by digest (a multi-arch index); the dependencies by the workspace's pnpm-lock.yaml, dev ones
 # included: the pi packages the server loads are the workspace's development dependencies, peers of its packages.
-# Node is 26.13.0, the official build, installed from nodejs.org by install-node.sh, which verifies
-# the release's signed checksums (the image has run Node 24.22.3 until now, and the package's `engines` floor is unchanged). The
-# base is plain Debian trixie, so no other Node is in any layer. Node 26 holds more runs per runner pod than Node 24 (the
-# memory the runner and each run process keep is smaller); the PR that moved it has the measurements.
+# Node is 26.15.1, the official build, installed from nodejs.org by install-node.sh, which verifies the release's signed
+# checksums. It carries the fixes of Node 26's December 2026 security release (26.15.0); the image ran 26.13.0 before it,
+# and the packages' `engines` floor is Node 24's, apart from this image. The base is plain Debian trixie, so no other Node
+# is in any layer. Node 26 holds more runs per runner pod than Node 24 (the memory the runner and each run process keep is
+# smaller); the PR that moved it has the measurements.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS node
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils libatomic1 >/dev/null \
@@ -18,17 +19,17 @@ RUN apt-get update -qq \
 COPY packages/serve/docker/install-node.sh /usr/local/sbin/install-node.sh
 ARG TARGETARCH
 # The key that signed this release's SHASUMS256.txt, by fingerprint, read from nodejs/release-keys at a pinned commit.
-ARG NODE_VERSION=26.13.0
-ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
+ARG NODE_VERSION=26.15.1
+ARG NODE_SIGNER=890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
 # Node 26's binary links libatomic, which Debian's slim base lacks. Each build stage that takes this Node also takes the
 # library from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes
 # read /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin. The shipped
 # image installs Debian's libatomic1 instead (its last stage), so a scanner sees the package.
-# npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
-# a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
-# (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
+# npm 11.21.3, pinned here since Node 26.13.0 shipped 11.20.0, which bundles brace-expansion 5.0.9 and undici 6.28.0, each
+# with a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. Node 26.15.1 ships 11.21.3 itself, so this installs the
+# same npm. The server's npm installs a harness on first use (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
 # install fetches nothing (--offline).
 ADD --checksum=sha256:ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514 https://registry.npmjs.org/npm/-/npm-11.21.3.tgz /tmp/npm.tgz
 RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline --ignore-scripts --no-audit --no-fund /tmp/npm.tgz >/dev/null \
@@ -127,7 +128,7 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
 RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
-RUN [ "$(node --version)" = v26.13.0 ]
+RUN [ "$(node --version)" = v26.15.1 ]
 COPY --from=inputs /out/pnpm-version /tmp/pnpm-version
 RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \
  && [ "$(pnpm --version)" = "$(cat /tmp/pnpm-version)" ]
@@ -447,8 +448,8 @@ COPY --from=build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
-# One Node in the image, the verified 26.13.0: the build fails on any other executable named node.
-RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
+# One Node in the image, the verified 26.15.1: the build fails on any other executable named node.
+RUN [ "$(node --version)" = v26.15.1 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written

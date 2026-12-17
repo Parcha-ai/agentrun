@@ -22,9 +22,9 @@ ARCHIL_SHA256_ARM64=10ed430e51c268af095dd9e6c7aa6cdbb951d2430d62a76458719db168f4
 # The Node release the server's image runs (packages/serve/docker/Dockerfile), for the agent's node, npm and npx: Debian's
 # nodejs comes with npm 9, older than the npm current packages are published for. The sums are the release's signed
 # SHASUMS256.txt lines, checked against the signer that Dockerfile pins.
-NODE_VERSION=24.22.3
-NODE_SHA256_AMD64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
-NODE_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
+NODE_VERSION=24.24.0
+NODE_SHA256_AMD64=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+NODE_SHA256_ARM64=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
 # Where the provider runs the root helper from.
 HELPER=/usr/local/sbin/agentrun-archil
 # The entrypoint of a machine that dials the server (dial below).

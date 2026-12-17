@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['24.22.3']
+        node: ['24.24.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.base.outputs.sha
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Is every changed path one a release changes?
         if: steps.base.outputs.sha
         id: paths
@@ -161,7 +161,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: github.event_name == 'pull_request' || steps.paths.outputs.candidate == 'true'
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - if: github.event_name == 'pull_request' || steps.paths.outputs.candidate == 'true'
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -210,7 +210,7 @@ jobs:
           fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: The side jobs this change reaches
         id: jobs
         env:
@@ -240,9 +240,9 @@ jobs:
       matrix:
         # Every shard of the any pool when the plan finds the change release-only, else none; verify accounts for them.
         exclude: ${{ fromJSON(needs.plan.outputs.test_exclude) }}
-        # One Node: the supported floor (engines, .nvmrc) is the current pin, 24.22.3, the November 2026 security
+        # One Node: the supported floor (engines, .nvmrc) is the current pin, 24.24.0, the December 2026 security
         # release. An older 24 is not supported, so no leg tests one.
-        node: ['24.22.3']
+        node: ['24.24.0']
         shard: ${{ fromJSON(needs.plan.outputs.test_shards) }}
     steps: &test-steps
       - uses: actions/checkout@v4
@@ -405,7 +405,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['24.22.3']
+        node: ['24.24.0']
         shard: [lean-1, lean-2]
     steps: *test-steps
 
@@ -474,13 +474,13 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -509,7 +509,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
           cache-dependency-path: apps/console/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile --ignore-scripts
@@ -536,7 +536,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -545,7 +545,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -578,7 +578,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: rustc 1.95.0 with the wasm32-wasip1 target
         run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-wasip1 --no-self-update
       - name: src/scan-wasm.ts is what wasm/scan.rs builds
@@ -643,7 +643,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: needs.plan.outputs.release_only == 'true'
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - if: needs.plan.outputs.release_only == 'true'
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -677,7 +677,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -743,7 +743,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # The classic image store, as the server-image job's, so the image loads as it was saved.
       - name: Docker on its classic image store, Docker Hub through a mirror
         run: sh scripts/ci-docker-classic-store.sh
@@ -791,7 +791,7 @@ jobs:
       # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       # Verbose, so the log names each test with its PASS, or its SKIP and why. The pane's tier B tests (Landlock's signal
       # scope, ABI 6: a hosted pane's one path) must run on the x64 runner, whose kernel has ABI 8: there a skip fails.
@@ -811,7 +811,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -967,12 +967,12 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -1108,7 +1108,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - uses: actions/cache@v4
         with:
@@ -1128,7 +1128,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -1149,13 +1149,13 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -1179,7 +1179,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - uses: actions/cache@v4
         with:
@@ -1197,7 +1197,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -1220,13 +1220,13 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: build-24.22.3
+          name: build-24.24.0
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
@@ -1248,7 +1248,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
@@ -1288,7 +1288,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: .bun-version
@@ -1374,7 +1374,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
           cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - name: Build the DSL, whose validator gives TypeScript's verdicts
