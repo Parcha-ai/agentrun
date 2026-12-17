@@ -1,3 +1,6 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { runFolder } from "../dist/workspace/paths.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { answered, serve } from "./support.mjs";
@@ -13,7 +16,7 @@ const pinned = { ...local, host_scope: scope, features: { live_usage_v1: true } 
 
 async function start(t, { body = pinned, apiOnly = false, external = false, at } = {}) {
   const log = [], steps = [];
-  const { store, api } = await serve(t, { runner: false, apiOnly, log: line => log.push(line),
+  const { store, api, data } = await serve(t, { runner: false, apiOnly, log: line => log.push(line),
     agentDeleteAt: step => { steps.push(step); return at?.(step); } });
   const agent = { id: "example", name: "Example" };
   const revision = { id: "v", kind: "agentic", body: { instructions: "Answer." } };
@@ -43,7 +46,7 @@ async function start(t, { body = pinned, apiOnly = false, external = false, at }
     for (const source of ["browser_time", "compute_time", "tools", "gateway"]) assert.equal(await sample(source), "stored");
   }
   const read = async () => (await answered(api("GET", path + "/usage/live"), 200)).body;
-  return { api, store, steps, log, read, price, cover, sample, turnId };
+  return { api, store, data, steps, log, read, price, cover, sample, turnId };
 }
 
 async function refused(api, route = path) {
@@ -98,17 +101,22 @@ test("an archived agent's non-final run blocks the entire purge before learning 
 
 test("a checkpoint racing a final read is checked again in the purge transaction", async t => {
   let updated = false;
-  const { api, store, cover, price, read } = await start(t, { at: async step => {
+  const { api, store, data, cover, price, read } = await start(t, { at: async step => {
     if (step === "run_forgotten") {
       assert.equal(await price(null), "stored");
       updated = true;
     }
   } });
+  const folder = runFolder(data, "example", id);
+  await mkdir(folder, { recursive: true });
+  const file = join(folder, "result.txt");
+  await writeFile(file, "saved");
   await cover();
   await price(15);
   assert.equal((await read()).final, true);
   await refused(api);
   assert.ok(updated);
+  assert.equal(await readFile(file, "utf8"), "saved");
   assert.ok(await store.runs.launch(id));
   assert.equal(await price(17), "stored");
   assert.equal((await read()).lines[0].provider_micros, 17);

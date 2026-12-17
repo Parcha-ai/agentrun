@@ -1,3 +1,6 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { runFolder } from "../dist/workspace/paths.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
@@ -13,7 +16,7 @@ async function end(store) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
-  await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  await store.runs.update(claim, { state: "ended", summary: "Finished.", costUsd: 0 });
   return store.runs.get(id);
 }
 
@@ -117,11 +120,17 @@ test("a price committed after recording drift still wins the tombstone lock", as
     if (step === "run_forgotten") assert.equal(await service.browser(2500), "stored");
   });
   const { operator, store, read } = service;
+  const folder = runFolder(service.data, "agent-1", id);
+  await mkdir(folder, { recursive: true });
+  const file = join(folder, "result.txt");
+  await writeFile(file, "saved");
   const { digest } = await operator.inspect(id);
   await assert.rejects(operator.purge(id, digest), /evidence changed/);
   assert.equal((await operator.audit(id, digest)).purgedAt, undefined);
   assert.equal((await store.runs.get(id)).purgedAt, null);
   assert.equal((await read()).lines.find(l => l.meter === "browser_time").provider_micros, 2500);
+  assert.equal((await store.runs.get(id)).summary, "Finished.");
+  assert.equal(await readFile(file, "utf8"), "saved");
   await assert.rejects(operator.purge(id, digest), /evidence changed/);
 });
 
@@ -227,4 +236,65 @@ test("operator approval never covers descendants or implicitly authorizes a bulk
   assert.ok(await store.runs.launch(id));
   assert.ok(await store.runs.launch("copy"));
   assert.equal(await operator.audit(id, digest), undefined);
+});
+
+test("a partial observation keeps the bill for a newly priced line beside a gap", async t => {
+  const { sample, operator, read, turnId } = await setup(t);
+  const line = (sourceLineId, providerMicros) => ({ sourceLineId, turnId, provider: "example",
+    unit: "second", attempt: 1, billable: true, providerMicros,
+    quantity: providerMicros === null ? null : "5", basis: providerMicros === null ? "unpriced" : "reported" });
+  await sample("browser_time", [line("prior", 500), line("late", null)], false);
+  await sample("browser_time", [line("late", 7500), line("missing", null)], false);
+  const item = await operator.inspect(id);
+  await operator.purge(id, item.digest);
+  const bill = await read();
+  assert.equal(bill.final, false);
+  const lines = bill.lines.filter(l => l.meter === "browser_time" && l.billable);
+  assert.deepEqual(lines.map(l => l.provider_micros).sort(), [500, 7500, null]);
+});
+
+test("a computer released after acknowledgement invalidates the cut before its measurement lands", async t => {
+  const service = await setup(t, approve, async step => {
+    if (step !== "run_forgotten") return;
+    // Pause the observer after the close and its retry marker commit.
+    const head = t.mock.method(usage, "head", async () => undefined);
+    try { await store.computerIntervals.ended("sample", "box", Date.now()); }
+    finally { head.mock.restore(); }
+    assert.ok(await usage.pendingTime(id, "compute_time"));
+  });
+  const { store, operator, turnId, sample } = service;
+  const usage = store.usageSnapshots;
+  await store.computerIntervals.opened({ runId: id, provider: "sample", providerId: "box", kind: "sandbox",
+    startedAt: Date.now() - 5000, endedAt: null, cpus: 2, memoryMb: 1024, gpuType: null, gpuCount: 0, diskGb: null, bookedMs: 0 });
+  await sample("compute_time", [{ sourceLineId: "box", turnId, provider: "sample", resource: "vcpu",
+    unit: "vcpu_second", attempt: 1, billable: true, providerMicros: 100, quantity: "2", basis: "estimate", openComputers: 1 }]);
+  const item = await operator.inspect(id);
+  assert.ok(item.gaps.some(g => g.reason === "open"));
+  await assert.rejects(operator.purge(id, item.digest), /evidence changed/);
+  assert.equal((await store.runs.get(id)).purgedAt, null);
+  assert.ok(await usage.pendingTime(id, "compute_time"));
+  assert.notEqual((await operator.inspect(id)).digest, item.digest);
+});
+
+test("a refused tombstone reports its storage error and preserves the run", async t => {
+  const { operator, store, data } = await setup(t);
+  const db = await raw(PG_URL ? "pg:" + process.env.AGENTRUN_STORE_SCHEMA : data + "/store.sqlite");
+  t.after(() => db.close());
+  if (db.kind === "postgres") {
+    await db.exec(`CREATE FUNCTION deny_purge() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'tombstone unavailable'; END $$;
+      CREATE TRIGGER deny_purge BEFORE UPDATE OF purged_at ON runs FOR EACH ROW EXECUTE FUNCTION deny_purge()`);
+  } else {
+    await db.exec(`CREATE TRIGGER deny_purge BEFORE UPDATE OF purged_at ON runs
+      BEGIN SELECT RAISE(ABORT, 'tombstone unavailable'); END`);
+  }
+  const folder = runFolder(data, "agent-1", id);
+  await mkdir(folder, { recursive: true });
+  const file = join(folder, "result.txt");
+  await writeFile(file, "saved");
+  const item = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, item.digest), /tombstone unavailable/);
+  assert.equal((await store.runs.get(id)).purgedAt, null);
+  assert.equal((await operator.audit(id, item.digest)).purgedAt, undefined);
+  assert.equal(await readFile(file, "utf8"), "saved");
 });
