@@ -38,3 +38,21 @@ test("a separate runner refuses a malformed operator Jev ceiling before opening 
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   await assert.rejects(startRunnerProcess({ dataDir, env: { [setting]: "-1" } }), /AGENTRUN_JEV_OPERATOR_RUN_USD.*non-negative decimal/);
 });
+
+test("only reservations that can still settle make the operator ceiling retryable", async t => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" });
+  const claim = await store.claim("run", "runner");
+  const reserve = jevAllowance(store, claim, {}, () => {});
+  const settle = await reserve(0.25);
+  const unknown = await reserve(0.25);
+  const refused = (book, retryable) => assert.rejects(book(0.01), { code: "operator_jev_ceiling", retryable });
+  await settle(0.25);
+  await refused(reserve, true);
+  await unknown(null);
+  await refused(reserve, false);
+  await store.release(claim);
+  await refused(jevAllowance(store, await store.claim("run", "next"), {}, () => {}), false);
+  assert.equal((await store.settings.get("runner-jev.run")).spent, 500000);
+});

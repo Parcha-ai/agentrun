@@ -17,13 +17,13 @@ const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, ques
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
 const moduleAt = name => JSON.stringify(new URL("../dist/" + name + ".js", import.meta.url).href);
 
-async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absorbed = false, cap = 1, limits, tools = ["web_fetch"], gateway } = {}) {
+async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absorbed = false, cap = 1, limits, plane, tools = ["web_fetch"], gateway } = {}) {
   const gw = await startTypesafeGateway(gateway);
   t.after(() => gw.close());
   const { store, dir: data } = await storeOn(t);
   await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
-    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits,
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", limits, plane,
       ...(turnRoom === undefined ? { maxCostUsd: cap } : { features: { turn_budget_v1: true }, initialTurnId: "one",
         hostScope: { source: "example", kind: "session", id: "reader", version: "1" } }) }),
   });
@@ -343,4 +343,30 @@ test("the host counts unmirrored child tools and model holds without counting mi
   hold(2, 2, 0.4, "other", "host");
   hold(2, 3, 0.5, "sponsored");
   assert.equal(besideHostSpend(entries, new Set(["sponsored"])), 0.5);
+});
+
+for (const [why, options, settings] of [
+  ["operator off", {}, { AGENTRUN_PAGE_GUARD: "off" }],
+  ["web Jev off", {}, { AGENTRUN_WEB_JEV_OFF: "1" }],
+  ["launch off", { plane: { jev: "off" } }],
+  ["fetch denied", { plane: { web_fetch: "unavailable: denied" } }],
+  ["no tools", { tools: [], route: "run_gateway" }],
+  ["only search", { tools: ["web_search"] }],
+]) test(`the host refuses a child page check before booking when the claim has ${why}`, async t => {
+  const f = await fixture(t, options);
+  Object.assign(f.env, { AGENTRUN_PAGE_GUARD: "gate" }, settings);
+  const result = await f.start(({ env, page, outcome }) => {
+    env.AGENTRUN_PAGE_GUARD = "gate";
+    return outcome(page("page"));
+  });
+  assert.notEqual(result, "ok");
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.operator(), undefined);
+});
+
+test("a browser claim can still check a page with the operator guard enabled", async t => {
+  const f = await fixture(t, { tools: ["browser"], route: "run_gateway" });
+  f.env.AGENTRUN_PAGE_GUARD = "gate";
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal(f.gw.requests.length, 1);
 });
