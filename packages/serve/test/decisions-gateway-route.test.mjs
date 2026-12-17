@@ -406,6 +406,15 @@ test("hosted Jev: operator calls ignore a run key and ambient bases, never follo
   assert.deepEqual(target.requests, []);
 });
 
+for (const [status, code] of [[400, "payment_required"], [429, "payment_required"], [429, "rate_limited"]]) {
+  test(`hosted Jev: the operator reports ${code} on a gateway ${status}`, async t => {
+    const gw = await gatewayFor(t, code === "rate_limited" ? { rateLimited: true } : { exhausted: [OPERATOR], exhaustedStatus: status });
+    const { providers } = await decisionProvidersIn({ ...hosted(gw), [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY });
+    await assert.rejects(providers.jev.decide({ label: "sample", kind: "judge", state: {}, questions: QUESTION }, CTX()), { code, status });
+    assert.deepEqual(gw.requests.map(r => r.bearer), [OPERATOR]);
+  });
+}
+
 test("hosted Jev: only the runner holds the operator key and a child can use its bound judge", async t => {
   const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
   const { SECRET_NAMES } = await import("../dist/secrets.js");

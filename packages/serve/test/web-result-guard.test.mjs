@@ -572,6 +572,17 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use
   assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test"));
 });
 
+for (const status of [400, 429]) test(`a ${status} operator budget refusal holds later page checks for this run`, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const gw = await startTypesafeGateway({ exhausted: ["operator-test"], exhaustedStatus: status });
+  t.after(() => gw.close());
+  const env = { ...await claimed("gate"), AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: gw.url,
+    AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+  assert.ok((await fetchPage(env)).page.withheld);
+  for (const text of ["Second page", "Third page"]) assert.ok((await browserPage(env, { text })).page.withheld);
+  assert.deepEqual(gw.requests.map(r => r.bearer), ["operator-test"]);
+});
+
 test("hosted guards withhold on refusal or missing operator without falling through to the ranker", async t => {
   const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
   const { withJevRunKey } = await import("../dist/decisions.js");
