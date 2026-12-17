@@ -49,8 +49,9 @@ export class VaultLease {
   private readonly held = new Map<string, { value: string; at: number }>();
   private failed: string | undefined;
   private reading: Promise<void> | undefined;
-  /** The connection being made, shared: callers that come while it is made get the same one. */
-  private connecting: Promise<Connection | undefined> | undefined;
+  /** A lookup can be shared until it samples the connection. Later requests share the next lookup. */
+  private generation = 0;
+  private connecting: { generation: number; read: Promise<Connection | undefined> } | undefined;
   private dropped = false;
 
   constructor(private readonly deps: LeaseDeps) {
@@ -210,13 +211,24 @@ export class VaultLease {
   /** The connection to read with: the token read again (the environment's, else the saved row's), and the reader kept
    *  while it is the same token. A token removed purges the lease; one replaced starts it again. */
   private connect(): Promise<Connection | undefined> {
-    // One at a time: two asks that both find the token changed make one connection, never one each, the second
-    // replacing the first while its read runs.
-    this.connecting ??= this.connectOnce().finally(() => (this.connecting = undefined));
-    return this.connecting;
+    const generation = this.generation;
+    const pending = this.connecting;
+    if (pending?.generation === generation) return pending.read;
+    // Serialize connection changes. Callers behind a sampled row wait for it but take one fresh snapshot,
+    // even if the earlier lookup failed. Nothing retries a read that has already started for this caller.
+    const lookup = () => this.connectOnce();
+    const read = (pending ? pending.read.then(lookup, lookup) : lookup()).finally(() => {
+      if (this.connecting?.read === read) this.connecting = undefined;
+    });
+    this.connecting = { generation, read };
+    return read;
   }
 
   private async connectOnce(): Promise<Connection | undefined> {
+    if (this.dropped) return undefined;
+    // A different process can disconnect or rotate the saved row without notifying this runner. Close this
+    // generation as soon as we start reading it, before anyone can join a snapshot taken before their call.
+    this.generation++;
     const own = this.deps.env[TOKEN_ENV];
     let token: string | undefined;
     let version: string;
@@ -238,6 +250,7 @@ export class VaultLease {
     }
     if (this.connection && this.connection.version === version && this.connection.token === token) return this.connection;
     // A token saved since (or the first read): nothing read with another token stays.
+    if (this.connection) this.generation++;
     this.held.clear();
     this.refusals.clear();
     const maker = this.deps.maker ?? (await makerFor(this.deps.env));
@@ -249,6 +262,7 @@ export class VaultLease {
 
   /** Every value dropped, and why each ask is refused until a read succeeds. */
   private purge(failure: VaultFailure | undefined, words?: string): void {
+    this.generation++;
     this.held.clear();
     this.refusals.clear();
     this.connection = undefined;
@@ -258,9 +272,7 @@ export class VaultLease {
   /** The claim's end: every value forgotten, and every later ask refused. */
   drop(): void {
     this.dropped = true;
-    this.held.clear();
-    this.refusals.clear();
-    this.connection = undefined;
+    this.purge(undefined, "the run's claim has ended");
   }
 }
 

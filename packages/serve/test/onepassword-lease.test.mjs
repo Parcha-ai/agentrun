@@ -40,6 +40,48 @@ test("pane commands prefer the runner's connection and open one consistent saved
   assert.deepEqual(await lease.paneToken(), { refused: NOT_CONNECTED });
 });
 
+for (const change of ["disconnect", "rotation", "claim end"]) {
+  test(`a pane command after a ${change} cannot inherit a saved token read started before it`, async () => {
+    const sealKey = randomBytes(32);
+    const before = randomBytes(24).toString("hex");
+    const after = randomBytes(24).toString("hex");
+    let row;
+    let reads = 0;
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const store = { sealedKeys: {
+      get: async () => {
+        const snapshot = row;
+        if (++reads === 2) {
+          started.resolve();
+          await release.promise;
+        }
+        return snapshot;
+      },
+      put: async (_name, value) => { row = value; },
+    } };
+    const save = (token) => putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", token);
+    const lease = new VaultLease({ env: {}, store, sealKey, maker: async () => assert.fail("no SDK request") });
+    await save(before);
+    assert.deepEqual(await lease.paneToken(), { value: before });
+    const first = lease.paneToken();
+    await started.promise;
+    if (change === "disconnect") row = undefined;
+    if (change === "rotation") await save(after);
+    if (change === "claim end") lease.drop();
+    const second = lease.paneToken();
+    const sameGeneration = lease.paneToken();
+    release.resolve();
+    const ended = { refused: "the run's claim has ended" };
+    const expected = change === "rotation" ? { value: after } : change === "disconnect" ? { refused: NOT_CONNECTED } : ended;
+    assert.deepEqual(await first, change === "claim end" ? ended : { value: before });
+    assert.deepEqual(await second, expected, "the command that joined the slow read");
+    assert.deepEqual(await sameGeneration, expected, "simultaneous waiters share the fresh lookup");
+    assert.deepEqual(await lease.paneToken(), expected, "the next command");
+    assert.equal(reads, change === "claim end" ? 2 : 4, "at most one fresh lookup per command");
+  });
+}
+
 /** A lease over the fixture with the runner's own token, its clock `clock.at`, and a count of the SDK's reads. */
 async function leaseOver(t, { env, edit } = {}) {
   const fx = onePasswordFixture(await scratch(t));
