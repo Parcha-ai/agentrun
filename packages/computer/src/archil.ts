@@ -12,7 +12,7 @@
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
-import { boxImageRef } from "./box-image.js";
+import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
@@ -93,6 +93,9 @@ export interface ArchilProviderOptions extends Omit<HostedOptions, "kind" | "des
 	region: string;
 	/** The SDK's Archil class: the host's `disk` package's. */
 	Archil: ArchilClass;
+	/** "dev": its computers start from the dev box image (boxDevImageRef), the configuration `image: "dev"` selects
+	 *  (descriptors/archil.ts); absent, from the box image. */
+	box?: typeof BOX_DEV_IMAGE;
 }
 
 /** What create() takes: the provider's options, the SDK's Archil class optional (default the host's disk package's). */
@@ -502,17 +505,22 @@ const positive = (value: unknown): number | undefined => (typeof value === "numb
  * the shared Archil mount (mount kind archil) or a synced folder.
  */
 export class ArchilProvider extends HostedProvider {
-	/** The box image, public: Archil pulls it at create, so there is nothing to prepare ahead of it. */
+	readonly #box: typeof BOX_DEV_IMAGE | undefined;
+
+	/** The box image, or the dev box image for box "dev", public: Archil pulls it at create, so there is nothing to prepare
+	 *  ahead of it. */
 	async prepareImage(): Promise<Result<string>> {
-		return ok(boxImageRef());
+		return ok(this.#box === BOX_DEV_IMAGE ? boxDevImageRef() : boxImageRef());
 	}
 
 	constructor(options: ArchilProviderOptions) {
-		const { apiKey, region, Archil, ...rest } = options ?? ({} as ArchilProviderOptions);
+		const { apiKey, region, Archil, box, ...rest } = options ?? ({} as ArchilProviderOptions);
 		settingsProblem({ apiKey, region });
 		if (typeof Archil !== "function") throw new Error("options.Archil must be the disk SDK's Archil class");
+		if (box !== undefined && box !== BOX_DEV_IMAGE) throw new Error(`options.box is ${JSON.stringify(BOX_DEV_IMAGE)} (the dev box image) or absent (the box image), not ${JSON.stringify(box)}`);
 		const client = new (Archil as unknown as SdkArchil)({ apiKey, region });
 		super(new ArchilHost(client), { ...rest, kind: "linux" });
+		this.#box = box;
 		primeUpload(rest.daemonPath ?? hostedDaemonPath(this.host.facts.arch));
 	}
 }

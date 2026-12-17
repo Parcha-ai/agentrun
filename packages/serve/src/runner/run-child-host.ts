@@ -108,6 +108,7 @@ import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
 import { logLine } from "../print.js";
+import { IMAGE_ENV } from "../place-offers.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
@@ -220,10 +221,14 @@ const execText = (file: string, args: readonly string[], timeoutMs: number): Pro
     }
   });
 
-/** Whether runIsolationOf gives `env` on this host `process` (every run as the runner's own user), told before it is
- *  asked: `same`, or no helper and not `slot`. A helper that is there but cannot switch refuses the runner instead. */
-export const runsAsOwnUser = (env: NodeJS.ProcessEnv, helper: string = RUNAS_HELPER): boolean =>
-  env[RUN_USER_ENV] === "same" || (!existsSync(helper) && env[RUN_USER_ENV] !== "slot");
+/** The image ships the helper. Only a local install can infer same-user runs from its absence. */
+const runUserOf = (env: NodeJS.ProcessEnv) => env[RUN_USER_ENV] || (env[IMAGE_ENV] === "1" ? "slot" : undefined);
+
+/** Whether runIsolationOf gives this host `process`, before asking the helper to check itself. */
+export function runsAsOwnUser(env: NodeJS.ProcessEnv, helper: string = RUNAS_HELPER): boolean {
+  const asked = runUserOf(env);
+  return asked === "same" || (asked === undefined && !existsSync(helper));
+}
 
 /** This host's isolation for `loops` runs at once, by `env` and the helper: the helper's own check that it can switch
  *  (its effective set holds what it needs) decides `uid`; none installed (a local install), `process`; `same`, `process`
@@ -231,14 +236,14 @@ export const runsAsOwnUser = (env: NodeJS.ProcessEnv, helper: string = RUNAS_HEL
  *  the runner was told (--loops, AGENTRUN_MAX_RUNS) past the helper's last slot from its first is refused too; none told
  *  (a host's memory's count, or no bound), it holds the slots from its first. */
 export async function runIsolationOf(env: NodeJS.ProcessEnv, loops: number | undefined, log: (line: string) => void, helper: string = RUNAS_HELPER): Promise<RunIsolation> {
-  const asked = env[RUN_USER_ENV];
-  if (asked !== undefined && asked !== "" && asked !== "same" && asked !== "slot") throw new RunIsolationRefused(`${RUN_USER_ENV}=${asked} is not a setting this runner knows: unset it (each run as a user of its own, where the image's helper can switch) or set it to "same" (every run as the runner's own user).`);
+  const asked = runUserOf(env);
+  if (asked !== undefined && asked !== "same" && asked !== "slot") throw new RunIsolationRefused(`${RUN_USER_ENV}=${asked} is not a setting this runner knows: unset it (each run as a user of its own, where the image's helper can switch) or set it to "same" (every run as the runner's own user).`);
   if (asked === "same") {
     log(`${RUN_USER_ENV}=same: every run runs as this runner's own user, in a process of its own; one run's tools can read another's folder and the data directory`);
     return { kind: "process", why: `${RUN_USER_ENV}=same` };
   }
   if (!existsSync(helper)) {
-    if (asked === "slot") throw new RunIsolationRefused(`${RUN_USER_ENV}=slot asks for a user of its own for each run, and this host has no ${helper}: run the image, or unset ${RUN_USER_ENV}.`);
+    if (asked === "slot") throw new RunIsolationRefused(`${RUN_USER_ENV}=slot requires ${helper} for each run's own user. Restore the helper or reinstall the AgentRun image.`);
     return { kind: "process", why: "no helper on this host" };
   }
   const checked = await execText(helper, ["check"], 10_000);

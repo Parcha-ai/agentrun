@@ -94,6 +94,27 @@ test("the archil descriptor: one key, the region from settings, metered and size
 	assert.match(prepared.value, /^ghcr\.io\/parcha-ai\/agentrun-box:[0-9a-f]{12}$/, "the public box image, by its recipe's tag");
 });
 
+test("image \"dev\" selects Archil's dev configuration, whose provider starts from the dev box image; any other box is refused in words", async () => {
+	const { ARCHIL } = await descriptors();
+	const { configurationOf, imagesOf } = await import("../dist/index.js");
+	const { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } = await import("../dist/box-image.js");
+	const { devRecipeHash, recipeHash } = await import("../box/recipe.mjs");
+	assert.equal(BOX_DEV_IMAGE, "dev");
+	assert.deepEqual(imagesOf(ARCHIL.capabilities, undefined), ["dev"], "the one image a setting may name");
+	const dev = configurationOf(ARCHIL.capabilities, "dev", undefined);
+	assert.deepEqual(dev.options, { box: "dev" }, "made with the create() option box dev");
+	assert.deepEqual(dev.persistence, ARCHIL.capabilities[0].persistence, "kept between runs like the box image's");
+	assert.equal(configurationOf(ARCHIL.capabilities, undefined, undefined), ARCHIL.capabilities[0], "no image: the box image's");
+	assert.equal(configurationOf(ARCHIL.capabilities, "devel", undefined), undefined, "another name selects nothing");
+	const { provider } = await setup(dev.options);
+	assert.deepEqual(await provider.prepareImage(), { ok: true, value: boxDevImageRef() });
+	assert.equal(boxDevImageRef(), `ghcr.io/parcha-ai/agentrun-box-dev:${devRecipeHash()}`);
+	assert.notEqual(devRecipeHash(), recipeHash());
+	assert.match(boxDevImageRef(), /^ghcr\.io\/parcha-ai\/agentrun-box-dev:[0-9a-f]{12}$/);
+	assert.deepEqual(await (await setup()).provider.prepareImage(), { ok: true, value: boxImageRef() }, "no box option: the box image");
+	await assert.rejects(async () => setup({ box: "gpu" }), /options\.box is "dev" \(the dev box image\) or absent \(the box image\), not "gpu"/);
+});
+
 test("an Archil sandbox is kind linux with daemon child in a microVM, ended by the janitor, parks by pause, and takes an Archil mount or a synced folder", async () => {
 	const { provider } = await setup();
 	const caps = provider.capabilities();
