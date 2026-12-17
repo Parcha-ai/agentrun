@@ -1016,11 +1016,13 @@ function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billabl
 /** fal's queue states of a job not yet done, as a result read's envelope may name them. */
 const NOT_DONE = new Set(["IN_QUEUE", "IN_PROGRESS"]);
 
-/** The queue state a result read names when it is not the result yet: a 202 (its envelope's state, else IN_PROGRESS),
- *  or a 2xx JSON object whose `status` is IN_QUEUE or IN_PROGRESS. None for anything else: a result that carries some
- *  other status is still the result (it books no $0 by itself: unstatedOnGateway). */
+/** The queue state a result read names when it is not the result yet: a 202 (its envelope's state, else IN_PROGRESS,
+ *  read or not: one past FAL_ANSWER_MAX_BYTES is still a 202), or a 2xx JSON object whose `status` is IN_QUEUE or
+ *  IN_PROGRESS. None for anything else: a result that carries some other status is still the result (it books no $0 by
+ *  itself: unstatedOnGateway). */
 function resultNotReady(answered: { status: number; text: string; over?: true }): string | undefined {
-  if (answered.status < 200 || answered.status >= 300 || answered.over) return undefined;
+  if (answered.status < 200 || answered.status >= 300) return undefined;
+  if (answered.over) return answered.status === 202 ? "IN_PROGRESS" : undefined;
   let state: unknown;
   try {
     const body = JSON.parse(answered.text) as unknown;
@@ -1129,11 +1131,16 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
-    // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
-    const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
-    const charge = error instanceof AnswerCut && (error.status < 200 || error.status >= 300)
-      ? failedResultCharge(billable_units) : charged;
-    return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
+    // On the model gateway, a result read whose 202 head arrived and whose body was cut is still a 202: not its result
+    // yet, with no envelope to read (resultNotReady below). Any other cut or lost read fails, to be read again.
+    if (deps.route === "direct" || !(error instanceof AnswerCut) || error.status !== 202) {
+      // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
+      const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
+      const charge = error instanceof AnswerCut && (error.status < 200 || error.status >= 300)
+        ? failedResultCharge(billable_units) : charged;
+      return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
+    }
+    answered = { status: 202, text: "", billableUnits: null };
   }
   // On the model gateway, a result read that answers 202, or a queue envelope still in queue or in progress, after a
   // COMPLETED status: not its result yet. Pending, so the job stays collectible (a delivery keeps it, a media step

@@ -17,7 +17,7 @@ import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_PRICING_PATH, falTool } from "../dist/fal-gateway.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -111,10 +111,12 @@ async function job(t, ready, mode = "ok", child) {
         if (url.endsWith("/status")) return Response.json({ status: now >= ready * 1000 ? "COMPLETED" : "IN_PROGRESS" });
         if (later && mode === "cancel-result") await db.server.command("run-1", { kind: "cancel" });
         // The gateway's first result read after a reclaim answers that the result is not ready yet, though its status said
-        // COMPLETED: a 202 IN_PROGRESS, an empty 202, or a 200 IN_QUEUE envelope.
+        // COMPLETED: a 202 IN_PROGRESS, an empty 202, a 202 past the answer limit (read or declared), or a 200 IN_QUEUE envelope.
         if (later && (mode.startsWith("result-pending") || unpriced) && resultReads++ === 0) {
           if (mode === "result-pending-empty") return new Response(null, { status: 202 });
           if (mode === "result-pending-queue") return Response.json({ status: "IN_QUEUE", queue_position: 0 });
+          if (mode === "result-pending-over") return new Response("x".repeat(FAL_ANSWER_MAX_BYTES + 1), { status: 202 });
+          if (mode === "result-pending-declared") return new Response("{}", { status: 202, headers: { "content-length": String(FAL_ANSWER_MAX_BYTES + 1) } });
           return Response.json({ status: "IN_PROGRESS" }, { status: 202 });
         }
         if (mode === "failed") return Response.json({ detail: "Failed" }, { status: 422 });
@@ -268,7 +270,7 @@ if (process.env.FAL_TEST_CUT) {
     });
   }
 
-  for (const mode of ["result-pending", "result-pending-empty", "result-pending-queue", "pending-unpriced"]) {
+  for (const mode of ["result-pending", "result-pending-empty", "result-pending-queue", "result-pending-over", "result-pending-declared", "pending-unpriced"]) {
     test(`a result read that is not ready yet after a reclaim keeps the delivery open: a later claim saves it, one submit and one charge (${mode})`, async (t) => {
       const result = await job(t, 601, mode);
       assert.equal(result.downloads, 1, result.timeline);

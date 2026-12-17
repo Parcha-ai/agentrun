@@ -228,6 +228,20 @@ test("fal's own queue (direct) is unchanged: a job with no figure stays unknown,
   }
 });
 
+test("fal's own queue (direct) is unchanged: a result read that is a 202, cut or empty, fails as before, never pending", async () => {
+  const cut = () => new Response(new ReadableStream({ pull(c) { c.error(new Error("cut")); } }), { status: 202 });
+  for (const [what, result, error] of [["cut", cut, /could not be read \(cut\)/], ["empty", () => new Response(null, { status: 202 }), /not JSON/]]) {
+    const store = memorySessionStore();
+    const cap = await capOver(store);
+    const gw = fake("direct", { result });
+    const answer = await submit(cap, gw);
+    assert.equal(answer.ok, false, `${what}: ${JSON.stringify(answer)}`);
+    assert.equal("pending" in answer, false, `${what}: a failed read there, as before`);
+    assert.match(answer.error, error, what);
+    assert.equal((await charges(store)).length, 0, what);
+  }
+});
+
 test("a reclaim reads the same figure: a collect after it books the job once, and one after a second reclaim books nothing", async () => {
   const store = memorySessionStore();
   const first = await capOver(store);
