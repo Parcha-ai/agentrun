@@ -66,15 +66,23 @@ export type DecisionHold = { usd: number; basis: string } | { unpriced: string }
 /** The bytes of what a request sends: its state and questions as JSON, one token a byte. */
 type PricedInput = { state: unknown; questions: unknown; images?: object };
 const jevPrice = (tokens: number) => tokens * JEV_INPUT_USD;
-export const jevHoldUsd = (input: PricedInput) => jevPrice(inputOf(input).tokens);
-const inputOf = (params: PricedInput): { tokens: number; images: number } => {
-  const images = Object.keys(params.images ?? {}).length;
+export const jevHoldUsd = (input: PricedInput) => jevPrice(inputOf(input, true).tokens);
+// Jev expands each use in state values, instructions and criteria. Object keys are never expanded.
+function imageUses(input: PricedInput, ref: string): number {
+  const count = (value: unknown): number => typeof value === "string" ? value.split(ref).length - 1
+    : value && typeof value === "object" ? Object.values(value).reduce<number>((n, part) => n + count(part), 0) : 0;
+  const questions = Object.values(input.questions ?? {}) as { instructions?: unknown; criteria?: unknown }[];
+  return Math.max(1, questions.reduce((n, q) => n + count(q?.instructions) + count(q?.criteria), count(input.state)));
+}
+const inputOf = (params: PricedInput, jev = false): { tokens: number; images: number } => {
+  const refs = Object.keys(params.images ?? {});
+  const images = jev ? refs.reduce((n, ref) => n + imageUses(params, ref), 0) : refs.length;
   return { tokens: Buffer.byteLength(JSON.stringify({ state: params.state ?? null, questions: params.questions }), "utf8") + images * DECISION_IMAGE_TOKENS, images };
 };
 
 /** The hold of `params`'s request to `provider` under a cap: its worst case. */
 export async function holdOf(provider: DecisionProvider, params: JudgeParams): Promise<DecisionHold> {
-  const { tokens, images } = inputOf(params);
+  const { tokens, images } = inputOf(params, provider.id === "jev");
   if (provider.id === "parallel") return { usd: PARALLEL_DECISION_USD, basis: "Parallel's list price for one decision request" };
   if (provider.id === "jev") return { usd: jevPrice(tokens), basis: `TypeSafe's published price for Jev, ${money(JEV_INPUT_USD * 1e6)} a million input tokens, for ${tokens} tokens at most` };
   const priced = provider as DecisionProvider & { priceOf?(model: string): Promise<DecisionModelPrice | null> };

@@ -79,8 +79,13 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
     child: binding && { route: binding.route, base: binding.base, ...(provider && { provider }) },
     host: binding && { route: binding.route, base: binding.base, guard },
     async page(text: unknown, signal: unknown) {
-      if (!guard || typeof text !== "string" || !text.length || text.length > GUARD_CHARS || !(signal instanceof AbortSignal)) {
+      if (!guard || typeof text !== "string" || text.length > GUARD_CHARS || !(signal instanceof AbortSignal)) {
         throw new Error("A bounded page is required for the operator check.");
+      }
+      signal.throwIfAborted();
+      if (text === "") {
+        log(`event=guard_skipped_empty run_id=${claim.runId}`);
+        return { injection: 0, wall: null };
       }
       const { injection, wall, cost, tokens } = await guard("about:blank", 200, text, { signal, deadlineMs: 30_000 });
       log(`event=page_guard_usage run_id=${claim.runId} payer=operator provider=jev model=${JEV_MODEL} input_tokens=${tokens?.in ?? "unknown"} output_tokens=${tokens?.out ?? "unknown"} cost_usd=${cost.usd ?? "unknown"} basis=${cost.basis}`);
