@@ -531,3 +531,43 @@ test("a run in a workspace with no operator token: the workspace's refusal stand
   assert.deepEqual(await operatorMint(none.tokens)({ repo: "acme/private" }, { contents: "write" }), { ok: false, reason: "github_failed", message: NO_OPERATOR_TOKEN });
   assert.throws(() => git(gh.pull.bare, "rev-parse", "--verify", "-q", "refs/heads/work"), "nothing was pushed");
 });
+
+test("on Archil, an operator token whose Basic header is past the exec line's secret stdin limit is refused before any exec is sent: the clone and the mirror keep fail closed, and no fragment of the token is in their words, the log or the disk", { timeout: 60_000 }, async () => {
+  const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+  const { archilWorkspace } = await import("../dist/workspace/archil.js");
+  const { keepRepoMirror } = await import("../dist/runner/repo-mirror.js");
+  const { INLINE_STDIN_MAX } = await import("../dist/workspace/archil-exec.js");
+  const { randomBytes } = await import("node:crypto");
+  // A token the operator path takes (printable, at most 1024 characters) whose header is too long for the exec's line.
+  const token = `ghu_${randomBytes(600).toString("base64url").slice(0, 796)}`;
+  const header = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  assert.ok(token.length <= 1024 && header.length + 1 > INLINE_STDIN_MAX, `the token is taken (${token.length}) and its header does not fit (${header.length + 1} > ${INLINE_STDIN_MAX})`);
+  const app = await appAccessIn("team:acme");
+  const operator = operatorTokens(token);
+  const chosen = repoMintOf(app, operator.tokens);
+  assert.equal(chosen.from, "operator");
+  const disk = new FakeArchilDisk();
+  const lines = [];
+  const tell = { runId: "run_1", log: (line) => lines.push(line) };
+  const held = [];
+  const access = { repo: "acme/private", mint: chosen.mint, hold: (secrets) => held.push(...secrets), web: "http://127.0.0.1:9" };
+  const made = await cloneAgentRepo({ ...access, workspace: archilWorkspace(disk, "agents/a/workspace", { tell }) });
+  assert.equal(made.cloned, false, made.note);
+  const kept = await keepRepoMirror({ ...access, workspace: archilWorkspace(disk, "repos/acme/private.git", { tell }) });
+  assert.equal(kept.ok, false);
+  assert.deepEqual(disk.calls.filter((call) => call.op === "exec"), [], "no exec was sent to Archil");
+  assert.deepEqual(disk.spawned, [], "nothing ran");
+  assert.ok(held.includes(token) && held.includes(header), "the token and its header were held by the run's redactor before the exec was asked");
+  // Every 12-character piece of the token and of its header's base64: none in the clone's or the keep's words, the log, the
+  // disk's calls or its files.
+  const encoded = header.slice("Authorization: Basic ".length);
+  const pieces = new Set();
+  for (const secret of [token, encoded]) for (let i = 0; i + 12 <= secret.length; i += 6) pieces.add(secret.slice(i, i + 12));
+  const said = [made.note, kept.why, ...lines].join("\n");
+  const onDisk = JSON.stringify(disk.calls) + [...disk.files.values()].map((bytes) => Buffer.from(bytes).toString("utf8")).join("\n");
+  for (const piece of pieces) {
+    assert.ok(!said.includes(piece), `no fragment of the token in the words or the log: ${said}`);
+    assert.ok(!onDisk.includes(piece), "no fragment of the token on the disk");
+  }
+  assert.match(kept.why, /secret stdin rides in an Archil exec's line/, kept.why);
+});
