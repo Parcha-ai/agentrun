@@ -23,7 +23,8 @@ function matchesModel(resource: Resource, requested: string) {
   return model === wanted || gpuVariants(resource.provider, wanted)?.includes(model ?? "");
 }
 
-export function warnUnexpectedGpu() {
+export function warnUnexpectedGpu(hold: number | undefined) {
+  if (hold === undefined) console.error("Missing GPU admission hold. Review the unexpected delivery before settlement.");
   console.warn("Unexpected GPU variant. Release requested. The provider minimum may exceed the admission hold.");
 }
 
@@ -59,7 +60,7 @@ export async function unrecordedGpu(tx: Tx, runId: string) {
   // the fallback until the provider's actual model and count arrive.
   const variants = gpuVariants(created.provider, created.type);
   return { provider: created.provider, id: created.providerId, kind: created.type,
-    ...(variants && { pendingAlias: { variants, count: created.count, hold: created.holdMicros ?? 0 } }),
+    ...(variants && { pendingAlias: { variants, count: created.count, hold: created.holdMicros } }),
     startedAt: created.startedAt ?? Number(row.updated_at) };
 }
 
@@ -118,7 +119,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const delivered = starting?.providerId && added.find(r => r.provider === starting.provider && r.providerId === starting.providerId);
   const unexpected = delivered && gpuVariants(starting!.provider, starting!.type) &&
     (!matchesModel(delivered, starting!.type) || delivered.gpuCount !== starting!.count)
-    ? { provider: delivered.provider, id: delivered.providerId, hold: starting!.holdMicros ?? 0 } : undefined;
+    ? { provider: delivered.provider, id: delivered.providerId, hold: starting!.holdMicros } : undefined;
   if (!unexpected && expected && (!sameOwner || (added.length && !arrived))) return {};
   if (candidate && (candidate.epoch !== claimEpoch || at >= Number(row.claimed_until) ||
       saved?.state === "released")) return {};
@@ -126,7 +127,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   const release = async (deadline: Saved, onlyNew = false): Promise<Result> => {
     const { enqueueRelease } = await import("./balance-control.js");
     if (!await enqueueRelease(tx, { runId, turnId, releaseId: deadline.id, ...start }, onlyNew, unexpected)) return {};
-    if (unexpected) warnUnexpectedGpu();
+    if (unexpected) warnUnexpectedGpu(unexpected.hold);
     // If a create was interrupted before an interval opened, keep its class for
     // the next admission check. Never send the request ID to the provider.
     const targets = deadline.candidate ? [...deadline.resources, requested(deadline.candidate)] : deadline.resources;

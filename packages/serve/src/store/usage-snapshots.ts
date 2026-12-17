@@ -295,10 +295,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  // A measured delivery without its admission amount still counts in full.
+  // Publish the new lines, but withhold finality until the hold is proven.
+  const missingHold = sample.source === "compute_time" && lines.some(l => l.unexpected_variant && l.admitted_hold_micros === undefined);
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
-    revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
+    revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete && !missingHold,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(ledgerProof && { ledgerProof }),

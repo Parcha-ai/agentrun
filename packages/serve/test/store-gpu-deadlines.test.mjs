@@ -961,6 +961,84 @@ for (const [confirmed, type] of [[false, "H100-other"], [true, "H100-other"], [t
   });
 }
 
+test("without protected usage the provider receives an alias request unchanged", async t => {
+  const { store } = await storeOn(t, { clock: { now: T0 } });
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {} });
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const spec = { gpu: { type: "h100", count: 1 } }, context = { requestId: "alias" };
+  const result = { ok: true, value: { id: "original" } };
+  const provider = { create: t.mock.fn(async () => result) };
+  assert.equal(await gpuGuard(provider, store, claim, "lambda").create(spec, context), result);
+  assert.deepEqual(provider.create.mock.calls.map(call => call.arguments), [[spec, context]]);
+  assert.equal(await store.gpuDeadlines.recovering(), false);
+  assert.deepEqual(await store.commands(runId, 0), []);
+});
+
+for (const late of [false, true]) test("a missing alias hold requires review on " + (late ? "late" : "immediate") + " delivery", async t => {
+  const { sampleTime } = await import("../dist/usage-sampler.js");
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { computePriceEnvOf } = await import("../dist/compute-cost.js");
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  const { store, claim, clock, timer, host, watch, observe, tx } = await setup(t, { count: 0 });
+  host.readRoom = async request => lambdaQuote(request);
+  await watch();
+  const providerId = "missing-hold";
+  const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: providerId } }) }, store, claim, "lambda");
+  assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" })).ok);
+  const key = "gpu-deadline." + runId;
+  const saved = JSON.parse((await tx.get("SELECT value FROM settings WHERE key = ?", key)).value);
+  assert.equal(saved.candidate.holdMicros, 300087);
+  delete saved.candidate.holdMicros;
+  await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify(saved), key);
+  const errors = t.mock.method(console, "error", () => {});
+  await store.computerIntervals.custody(claim, "lambda", providerId, T0);
+  const gpuType = "H100-other";
+  const open = () => store.computerIntervals.opened({ provider: "lambda", providerId, runId, startedAt: clock.now,
+    kind: "sandbox", gpuType, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
+  if (!late) await open();
+  await timer.advance(50000);
+  await store.computerIntervals.custody(claim, "lambda", providerId, T0, clock.now);
+  await store.release(claim);
+  let deletes = 0;
+  await releasePending(store, async ({ resource }) => {
+    deletes++;
+    return { resource, billingStoppedAt: clock.now };
+  }, timer);
+  if (late) await open();
+  assert.equal(deletes, 1);
+  const resource = (await store.commands(runId, 0))[0].body.resources[0];
+  assert.equal(resource.closedAt, clock.now);
+  const [interval] = await store.computerIntervals.forRun(runId);
+  assert.equal(interval.gpuType, gpuType);
+  assert.equal(interval.gpuCount, 1);
+  await store.command(runId, { kind: "cancel" });
+  const final = await store.claim(runId, "cancel", { leaseMs: 60000 });
+  await store.runs.update(final, { state: "ended", costUsd: 0 });
+  const env = { [computePriceEnvOf("gpu", "lambda", gpuType)]: "0.002",
+    AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_LAMBDA: "0", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_LAMBDA: "0" };
+  await sampleTime(store, runId, () => clock.now, env);
+  await observe(["gateway", "tools", "journal"]);
+  const usage = await liveUsageOverStore(store, runId, clock.now, true);
+  const line = usage.lines.find(l => l.resource === "gpu");
+  assert.equal(line.provider_micros, 100000);
+  for (const evidence of [resource, line]) {
+    assert.equal(evidence.unexpected_variant, true);
+    assert.equal(Object.hasOwn(evidence, "admitted_hold_micros"), false);
+  }
+  assert.match(errors.mock.calls.flatMap(c => c.arguments).join(" "), /missing.*hold/i);
+  const { cut } = await store.usageSnapshots.latest(runId, clock.now);
+  const { turn_budget } = turnBudget(cut, 10);
+  assert.equal(turn_budget.turn_spent_micros, 100000);
+  assert.equal(turn_budget.cap_remaining_micros, 0);
+  assert.equal(usage.complete, false);
+  assert.equal(usage.final, false);
+  assert.deepEqual(usage.missing_sources, ["compute_time"]);
+  assert.deepEqual(await store.runs.timeSources(), []);
+  assert.ok((await store.usageSnapshots.page("")).some(row => row.run_id === runId));
+  await assert.rejects(store.usageSnapshots.checkPurge([runId]), { name: "UsageNotFinal", missingSources: ["compute_time"] });
+});
+
 test("a second alias shares the earlier deadline when computing its own hold", async t => {
   const { store, claim, host, clock, watch, observe } = await setup(t, { count: 0 });
   host.readRoom = async request => ({ ...lambdaQuote(request),

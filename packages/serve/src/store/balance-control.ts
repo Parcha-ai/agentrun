@@ -15,7 +15,7 @@ import { advanceUsageControl, readUsageCut, readUsageHead, releaseIdentity, type
 
 export type Resource = {
   provider: string; kind: string; id: string; startedAt: number;
-  pendingAlias?: { variants: string[]; count: number; hold: number };
+  pendingAlias?: { variants: string[]; count: number; hold?: number };
   closedAt?: number; elapsedMs?: number; unexpected_variant?: true; admitted_hold_micros?: number;
 };
 type Start = { startedAt: number; processId: string; tick: number };
@@ -129,8 +129,8 @@ export async function priorGpuRelease(tx: Tx, interval: {
     if (alias) {
       if (interval.gpuCount !== alias.count || !alias.variants.includes(interval.gpuType?.trim().toLowerCase() ?? "")) {
         match.unexpected_variant = true;
-        match.admitted_hold_micros = alias.hold;
-        warnUnexpectedGpu();
+        if (alias.hold !== undefined) match.admitted_hold_micros = alias.hold;
+        warnUnexpectedGpu(alias.hold);
       }
       delete match.pendingAlias;
       await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), row.id);
@@ -177,7 +177,7 @@ export function unfinished(d: Tx["dialect"]) {
 /** Caller holds the run update lock and verifies the deadline generation
  * and claim in this same transaction. Only signalRelease after commit. */
 export async function enqueueRelease(tx: Tx, input: Start & { runId: string; turnId: string; releaseId: string }, onlyNew = false,
-  unexpected?: { provider: string; id: string; hold: number }) {
+  unexpected?: { provider: string; id: string; hold?: number }) {
   const { runId, turnId, releaseId, ...start } = input;
   const release_id = "local:" + releaseId;
   if (await tx.get(`SELECT id FROM commands WHERE run_id = ? AND kind = 'resource_release'
@@ -191,7 +191,7 @@ export async function enqueueRelease(tx: Tx, input: Start & { runId: string; tur
       const target = record.resources.find(r => r.kind !== "browser" && r.provider === unexpected.provider && r.id === unexpected.id);
       if (!target) return false;
       target.unexpected_variant = true;
-      target.admitted_hold_micros = unexpected.hold;
+      if (unexpected.hold !== undefined) target.admitted_hold_micros = unexpected.hold;
       return true;
     };
     // A simultaneous stop may already own this handle. Keep its original

@@ -17,3 +17,5 @@ Before enabling protected GPU starts with separate runners, add cross-process ad
 Recovery of a saved deadline requires the same provider release support as a new start. During startup, later observations may shorten the deadline but cannot extend it before the computer is recorded.
 
 For a generic Lambda H100, supply rates for H100, H100-SXM and H100-PCIe. Admission uses the highest rate. If any rate is missing, request a priced variant explicitly. A cheaper delivery retains the original deadline and is metered at its own price. An unexpected model triggers immediate release and a warning. Its separate live GPU line carries `unexpected_variant` and `admitted_hold_micros`. The billing host must limit the customer charge to that hold and absorb any excess provider minimum.
+
+If the saved admission amount is missing for an unexpected delivery, the server logs an error and omits `admitted_hold_micros`. The full measured cost counts against the cap. Compute usage stays incomplete pending review.
