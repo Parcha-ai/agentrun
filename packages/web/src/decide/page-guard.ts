@@ -16,7 +16,10 @@ export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Rec
 /** The page guard's p(injection) and verdict at the configured threshold, or "unjudged" for a missing score. */
 export type InjectionVerdict = "unjudged" | { verdict: "injection" | "none"; score: number };
 /** What the page guard found, and the one plain line the model reads when it found a wall or an injection. */
-export type PageGuard = { wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true };
+export type PageGuard = {
+  wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true;
+  refusal?: { withheld: string; retryable?: true };
+};
 
 export type GuardMode = "off" | "shadow" | "warn" | "gate";
 export type GuardSetting = boolean | GuardMode | { mode: GuardMode; threshold?: number };

@@ -151,6 +151,10 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    result_guard: {
+      mode: "off" | "shadow" | "gate";
+      injection: "off" | "direct" | "unavailable";
+    };
     page_guard: {
       mode: "off" | "warn" | "shadow" | "gate";
       route: "direct" | "unavailable";
@@ -736,6 +740,7 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    github_operator?: boolean;
     operator_system?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1162,6 +1167,7 @@ export interface components {
     tool_settings?: Record<string, {
       permission: "deny";
     }>;
+    github?: "operator";
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
@@ -1446,6 +1452,7 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    github?: "operator";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";
@@ -1530,6 +1537,7 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    github?: "operator";
     cap_pricing?: "expected";
     ceiling_usd?: number;
     raises?: "never";

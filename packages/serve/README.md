@@ -3262,17 +3262,34 @@ A new offset or selection gets its own check. A positive score withholds the ent
 For `browser_read`, the judge sees the redacted title and requested representation, including
 comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
-shares the verdict for the same URL and checked prefix.
+shares the verdict for the same URL and checked prefix within a tool.
 
-For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
-In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,
-`delivered_chars` and `count=1`. The full result stays inside the untrusted content fence. Numbers,
-booleans, null, empty strings, absent results and structured actions skip both the check and the record.
-The check happens after the script runs. Check its effects before repeating any action.
+**Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
+question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
+the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
+The question omits the URL query and fragment. All windows of one read go to the host together under
+one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
+decision per checked read, including the mode, verdict and reason class, without the page text or location.
 
-In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
-truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
-available. In shadow, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
+Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
+the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
+replaces the read with the host's line. A failed host check withholds the read and allows a retry.
+With `off` or no launch hook, the runner skips web result moderation. Fetches check the selected range
+or ranked chunks and share the result check across identical reads.
+
+`AGENTRUN_PAGE_GUARD` controls page checks independently. A page refusal in gate skips the host check.
+A missing page score still allows the host to answer. A definitive host refusal takes precedence over
+a retryable page failure.
+
+For `run` with `code`, only the page guard's `gate` mode scores the redacted string or serialized JSON.
+In `shadow` and `warn`, the page guard logs only `form=run`, `delivered_chars` and `count=1`.
+Web result moderation also covers these results whenever enabled. Numbers, booleans, null, empty
+strings, absent results and structured actions skip both checks. The checks happen after the script
+runs. Check its effects before repeating any action.
+
+With either gate active, an allowed browser read longer than the checked prefix files and shows only
+that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
+body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
 and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
@@ -3283,7 +3300,7 @@ key and web Jev enabled, otherwise `unavailable`. This reports configuration wit
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A gateway-only server logs each unavailable decision.
 
-In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
@@ -5966,6 +5983,75 @@ in the refusal. Any other answer, or none within 10 s, refuses the call as unche
 retried. A refused call is never sent and frees its slot under `most`. A call whose own text is over 256 KiB as JSON
 is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
+
+#### A run's GitHub token from its operator
+
+A hosting operator that holds its users' GitHub App connections can give a run a GitHub installation token for its
+shell, so `git push` and `gh` work in the agent's own commands. The operator mints the token; this server holds no App
+key for it and hands the operator no compute provider key.
+
+1. **Capability.** `GET /v2/capabilities` answers `features.github_operator: true` on a server with a launch hook
+   (`AGENTRUN_LAUNCH_HOOK_URL` and a usable `AGENTRUN_LAUNCH_HOOK_SECRET`), and `false` on one without.
+2. **Opt in at the start.** `POST /v2/agents/{id}/runs` and `POST /v2/runs` take `"github": "operator"`. Any other value
+   is refused with 422 `not_an_option`, and the field on a server without a launch hook with 422 `not_allowed`. The run
+   keeps it for every later turn and claim (continuations, a claim taken again, a replacement computer), and its read
+   shows it. It is a plain field: it counts toward the request's `Idempotency-Key` fingerprint.
+3. **The ask.** Before a shell command of such a run, when the run holds no token or its token has under 30 minutes
+   left, the server POSTs to the hook, signed as every hook ask is, and waits at most 10 s:
+
+   ```json
+   { "kind": "github_token", "event_id": "8b0c5f8e-...", "run_id": "run_...", "agent_id": "builder",
+     "labels": { "job": "job_123" } }
+   ```
+
+   `webhook-id` is the `event_id`, a new UUID per ask. A runner apart from the server asks through it (as a learning
+   judge's ask goes), so the hook's secret never leaves the server; the answer crosses the store sealed under the
+   server's seal key. Commands that start together share one ask.
+4. **The answer.** `200 {"token": "...", "expires_at": "<ISO-8601>"}` gives the run that token. Anything else gives it
+   none: `200 {"unavailable": "<code>"}`, any other status or body, no answer in 10 s, or a token with 30 minutes or less
+   to go. The command then runs without GitHub's variables, and the run asks again no sooner than 60 s later. Neither
+   the token nor the answer's body is ever written to the model's context, the timeline, a trace, a log, the labels or
+   an error message.
+5. **Each command's environment.** The command, and no file, is given:
+   - `GH_TOKEN=<token>`, `GH_PROMPT_DISABLED=1` and `GIT_TERMINAL_PROMPT=0`;
+   - two git config entries through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, appended after
+     any entries the command already has: `credential.https://github.com.helper` set empty (which drops every helper an
+     image or a config file set for that host), then the same key set to
+     `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f`.
+
+   This holds for the native bash tool and the `exec` of a host tool, a CLI harness's shell, a pane's tool commands
+   (pi's and Claude Code's, through the pane bridge), Archil's serverless exec and a computer's `process.start` and
+   `exec.run` (computerd puts a call's environment over the image's). A computer with no shell gets nothing. A kept or
+   persistent computer, and a persistent workspace disk, keep nothing of it: the token is never written to the agent's
+   command line, a file, `/etc/agentrun/image.env`, the run's disk, `$HOME`, `/tmp`, a repository's `.git/config` or a
+   remote URL. One exception is how Archil's serverless exec takes an environment: as every variable of such an exec
+   always has, the token travels in Archil's exec request and sits in the arguments of the exec's own wrapper
+   (`env -i -- NAME=value`) inside that exec's one-off container while the command runs.
+6. **Held and revoked.** Each token joins the runner's redactor (and the run's journal cut) before any command is handed
+   it, and the server's secret list while it is live. When the claim lets the run go, the runner revokes every token
+   it was handed, best effort (`DELETE https://api.github.com/installation/token` with `Authorization: token <token>`).
+   So hand each run a token of its own: a token shared between runs stops working when the first of them is let go.
+
+**Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
+prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
+command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
+that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
+journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
+once read; a background process's log) is not cut, and holds a token that stops working at the release.
+
+**Limits.**
+
+- A background process (`process.start`) keeps the token it started with: one that runs past that token's expiry, or
+  past its claim (a park that keeps the computer revokes the claim's tokens), loses GitHub access. Start it again to
+  give it a fresh token.
+- A background process and a computer's shell op are given their entries counted from the call's own environment, not
+  the image's: an image that sets its own `GIT_CONFIG_COUNT` has its first two entries replaced for those calls.
+- A token the run never takes (one whose answer arrived after its 10 s bound, or one that is not token-shaped) is not
+  revoked by AgentRun; it lapses at its expiry.
+- A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
+  policy turns git's network transports off, and a policy is never loosened.
+- Codex's experimental TUI pane (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`) runs its commands through Codex's own exec server,
+  which is handed no token.
 
 ## Uploads
 
