@@ -75,6 +75,17 @@ test("no file of the bundle imports a relative path outside the package, or one 
   }
 });
 
+test("the pane account image check can load its runner modules from the staged package", async () => {
+  const { out } = await bundled();
+  const { mirrorThreads, ROLLOUT } = await import(pathToFileURL(join(out, "dist", "runner", "pane-loop.js")).href);
+  const { RUN_SLOTS, Slots, takePaneSlot } = await import(pathToFileURL(join(out, "dist", "runner", "run-child-host.js")).href);
+  assert.equal(typeof mirrorThreads, "function");
+  assert.equal(typeof ROLLOUT, "string");
+  assert.ok(Number.isInteger(RUN_SLOTS) && RUN_SLOTS > 0);
+  assert.equal(typeof Slots, "function");
+  assert.equal(typeof takePaneSlot, "function");
+});
+
 test("serveFile in the bundle names the bundle's own root, whichever file of dist/ its code landed in", async () => {
   const { out } = await bundled();
   const { readPackages } = await import(pathToFileURL(join(out, "dist", "templates.js")).href);

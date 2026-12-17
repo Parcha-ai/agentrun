@@ -74,6 +74,37 @@
     "indexes": {},
     "triggers": []
   },
+  "agent_named_panes": {
+    "columns": {
+      "agent_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "name": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "agent_id",
+      "name"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "agent_panes": {
     "columns": {
       "agent_id": {

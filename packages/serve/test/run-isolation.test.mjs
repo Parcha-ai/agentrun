@@ -18,7 +18,7 @@ import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, runsAsOwnUser, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -108,6 +108,37 @@ test("two runners on one data directory never run two runs on one slot at once, 
   held.push([three, again]);
 });
 
+test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = scratchDir(t, "codex-slot");
+  const helper = join(dir, "helper");
+  const log = join(dir, "calls");
+  const fail = join(dir, "fail");
+  writeFileSync(helper, `#!/bin/sh
+echo "$1 $2" >> "${log}"
+if [ -f "${fail}" ] && [ "$(cat "${fail}")" = "$1" ]; then exit 1; fi
+`, { mode: 0o755 });
+  const slots = new Slots(3, 2, dir);
+  const isolation = { kind: "uid", helper, first: 3, slots: 2 };
+  const take = () => takePaneSlot(isolation, slots, () => {});
+  const busy = await slots.take();
+  t.after(() => slots.give(busy));
+  const pane = await take();
+  assert.equal(await takePaneSlot(isolation, new Slots(3, 2, dir), () => {}), undefined);
+  writeFileSync(fail, "own");
+  await assert.rejects(pane.prepare(), /home could not be given/);
+  await Promise.all([pane.release(), pane.release()]);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["reap 4", "own 4", "reap 4"]);
+  assert.throws(() => statSync(pane.root), { code: "ENOENT" });
+  const next = await take();
+  assert.notEqual(next.root, pane.root);
+  writeFileSync(fail, "reap");
+  await assert.rejects(next.stopProcesses(), /could not stop/);
+  await next.release();
+  assert.deepEqual(slots.retired, [4]);
+  assert.equal(await take(), undefined);
+  await slots.give(4); // End the test's retired lock holder.
+});
+
 test("a slot's reap sweeps every folder of the host its uid can leave a file in (/tmp, /var/tmp, /dev/shm, /run/lock, /var/lock and /dev/mqueue), then gives the run's folders back to the server's user", async (t) => {
   const file = join(scratchDir(t, "runas-"), "agentrun-runas");
   writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$0.calls"\n`);
@@ -173,6 +204,23 @@ const helperOf = (t, code, said = "") => {
   chmodSync(file, 0o755);
   return file;
 };
+
+test("the image requires its account helper by default, while a local install and explicit same-user runs can start without it", async (t) => {
+  const missing = join(scratchDir(t, "none-"), "agentrun-runas");
+  const image = { AGENTRUN_IN_IMAGE: "1" };
+  const log = () => {};
+  for (const env of [image, { ...image, AGENTRUN_RUN_USER: "" }]) {
+    await assert.rejects(runIsolationOf(env, 1, log, missing), (error) => error instanceof RunIsolationRefused && error.message.includes(missing));
+    assert.equal(runsAsOwnUser(env, missing), false);
+  }
+  for (const env of [{}, { ...image, AGENTRUN_RUN_USER: "same" }]) {
+    assert.equal(runsAsOwnUser(env, missing), true);
+    assert.equal((await runIsolationOf(env, 1, log, missing)).kind, "process");
+  }
+  const helper = helperOf(t, 0);
+  assert.equal(runsAsOwnUser(image, helper), false);
+  assert.equal((await runIsolationOf(image, 1, log, helper)).kind, "uid");
+});
 
 test("a host gives uid isolation when the helper can switch, process isolation when it has none or is told same, and refuses in words naming the setting otherwise", async (t) => {
   const lines = [];

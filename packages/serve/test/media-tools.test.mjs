@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { call, read, request, response, scenario } from "./tool-admission-support.mjs";
 
 async function fixture(t) {
-  const { store, clock, journal, reclaim, restart } = await scenario(t);
+  const { store, file, clock, journal, reclaim, restart } = await scenario(t);
   const key = { host_scope: call.host_scope, run_id: call.run_id, turn_id: call.turn_id, claim_epoch: call.claim_epoch };
   const preflights = [], assessments = [], sends = [], delivered = [], settlements = [], bookings = [];
   let prior;
@@ -64,7 +65,7 @@ async function fixture(t) {
     tools.runner = runnerLedger(store, { runId: key.run_id, epoch: tools.key.claim_epoch, runner: "runner" }, undefined, undefined, () => 2);
     job.input = async () => { throw new Error("restaged"); };
   };
-  return { run, job, tools, prior: () => prior, reopen, event, adapter, preflights, assessments, sends, delivered, settlements, bookings };
+  return { run, job, tools, file, prior: () => prior, reopen, event, adapter, preflights, assessments, sends, delivered, settlements, bookings };
 }
 
 test("inline claim binds one approved quote and records the handle before collection", async t => {
@@ -405,13 +406,171 @@ test("a timeout and its proxy observation share a single uncertainty sequence", 
   assert.equal(f.delivered.length, 1);
 });
 
-test("a terminal outcome denial fails closed with the original receipt intact", async t => {
+for (const status of [403, 422]) test("a terminal outcome denial keeps the accepted job collectible: " + status, async t => {
   const f = await fixture(t);
-  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status: 403, retryable: false });
-  f.tools.host.toolOutcome = async () => { throw denied; };
+  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status, retryable: false });
+  let posts = 0;
+  f.tools.host.toolOutcome = async () => { posts++; throw denied; };
   await assert.rejects(f.run(), error => error === denied);
-  assert.equal(f.sends.length, 1);
-  assert.equal((await f.tools.journal.pending(f.tools.key))[0].provider_request_id, "provider-01");
+  await f.reopen();
+  await assert.rejects(f.run(), { status: 403, retryable: false, hook: "toolOutcome" });
+  const [sent] = f.sends;
+  const { journal, key } = f.tools;
+  const deniedCall = { ...sent, ...key };
+  await assert.rejects(journal.lookup(deniedCall), { status: 403, retryable: false });
+  assert.deepEqual(await journal.acceptedForCollection(deniedCall), sent);
+  await assert.rejects(journal.begin(deniedCall, read), { status: 403 });
+  await assert.rejects(journal.begin(deniedCall, read, sent.decision_id), { status: 403 });
+  await assert.rejects(journal.acceptedForCollection({ ...sent, decision_id: "other" }), /no accepted job/);
+  await assert.rejects(journal.acceptedForCollection({ ...sent, call_id: "other" }), /no accepted job/);
+  assert.deepEqual([f.sends.length, posts], [1, 1]);
+  assert.deepEqual(await f.tools.journal.pending(f.tools.key), []);
+  assert.equal((await f.tools.journal.history(f.sends[0]))[0].provider_request_id, "provider-01");
+});
+
+for (const status of [403, 422]) test("a denied provisional retirement never proves non-execution: " + status, async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); return [proof(c)]; };
+  let proposal, posts = 0;
+  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status, retryable: false });
+  f.tools.host.toolOutcome = async event => { posts++; proposal = event; throw denied; };
+  await assert.rejects(f.run(), error => error === denied);
+  assert.equal(proposal.outcome, "unsent");
+  await f.reopen();
+  const { journal, key } = f.tools;
+  assert.deepEqual(await journal.pending(key), []);
+  assert.deepEqual(await journal.history(f.sends[0]), []);
+  const candidate = { ...f.sends[0], ...key };
+  const refusal = { status: 403, retryable: false, hook: "toolOutcome" };
+  const checkDenied = async () => {
+    await assert.rejects(journal.acceptedForCollection(candidate), /no accepted job/);
+    await assert.rejects(journal.lookup(candidate), refusal);
+    await assert.rejects(journal.begin(candidate, read), refusal);
+    await assert.rejects(journal.begin(candidate, read, candidate.decision_id), refusal);
+  };
+  await checkDenied();
+  await assert.rejects(journal.ack(proposal), /denied/);
+  await checkDenied();
+  const db = await raw(f.file, { readOnly: true });
+  try {
+    const row = await db.get("SELECT acknowledged, event FROM tool_outcomes WHERE record_id = ?", proposal.record_id);
+    assert.equal(row.acknowledged, status === 403 ? -3 : -5);
+    assert.deepEqual(JSON.parse(row.event), proposal);
+  } finally {
+    await db.close();
+  }
+  await assert.rejects(journal.record({ ...f.event(f.sends[0], "accepted"), sequence: undefined }), /retirement pending/);
+  let reads = 0;
+  f.tools.rejectedCall = candidate.call_id;
+  f.adapter.lookup = async () => { reads++; return [f.event(f.sends[0], "accepted")]; };
+  await assert.rejects(f.run(), /no accepted job/);
+  assert.deepEqual([reads, posts, f.sends.length], [0, 1, 1]);
+});
+
+test("a denied gateway uncertainty permits only lookup of its original decision", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("lost reply"); };
+  let posts = 0;
+  f.tools.host.toolOutcome = async () => { posts++; throw Object.assign(new Error("denied"), { status: 403 }); };
+  await assert.rejects(f.run(), /denied/);
+  await f.reopen();
+  const [c] = f.sends;
+  f.tools.rejectedCall = c.call_id;
+  const { journal } = f.tools;
+  const { host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id } = c;
+  const free = { host_scope, run_id, turn_id, claim_epoch, decision_id, call_id, input_digest, quote_id,
+    record_id: "no-job", outcome: "not_charged", billable: false };
+  // The child cannot supply the gateway's answer through the ordinary receipt writer.
+  await assert.rejects(journal.record(free), /gateway lookup/);
+  await assert.rejects(journal.acceptedForCollection(c), /no accepted job/);
+  for (const field of ["decision_id", "turn_id", "call_id"]) {
+    assert.equal(await journal.mediaForLookup({ ...c, [field]: "other" }), undefined);
+  }
+  await assert.rejects(journal.mediaForLookup({ ...c, host_scope: { ...host_scope, id: "other" } }), /scope/);
+  const amended = [];
+  f.job.paid.amend = async (key, price) => amended.push([key, await price()]);
+  for (const answer of [[], [proof(c)], [{ ...free, billable: true }], [{ ...free, actual_provider_micros: 1 }],
+    [{ ...free, provider_request_id: "x" }], [{ ...free, credit_provider_micros: 1 }], [free, f.event(c, "accepted")],
+    [{ ...free, quote_id: "other" }], [{ ...free, input_digest: "other" }], [{ ...free, decision_id: "other" }],
+    [{ ...free, claim_epoch: claim_epoch + 1 }], [{ ...free, host_scope: { ...host_scope, id: "other" } }]]) {
+    f.adapter.lookup = async () => answer;
+    await assert.rejects(f.run(), { name: "Error", reason: "retry" });
+    assert.equal(await journal.hasUnsettledTools(run_id), true);
+    assert.equal(await f.tools.runner.spentUsd(), 2 * c.provider_micros / 1e6);
+    assert.deepEqual(amended, []);
+  }
+  let reads = 0;
+  f.adapter.lookup = async candidate => { reads++; assert.deepEqual(candidate, c); return [f.event(c, "accepted")]; };
+  await assert.rejects(driveMediaJob({ ...f.job, prior: { ...f.prior(), decision_id: "other" } }), /no accepted job/);
+  assert.equal(reads, 0);
+  assert.equal((await f.run()).state, "parked");
+  assert.deepEqual(amended, [["tool-booking:" + decision_id + ":0", 0]]);
+  assert.deepEqual([reads, posts, f.sends.length], [1, 1, 1]);
+  assert.deepEqual((await journal.history(c)).map(e => e.outcome), ["uncertain", "accepted"]);
+  await assert.rejects(journal.confirmNoMediaJob(c, f.tools.key.claim_epoch, free));
+});
+
+test("a denied gateway retirement cannot revive a prior uncertainty for lookup", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("timeout"); };
+  await assert.rejects(f.run(), /timeout/);
+  const [c] = f.sends;
+  await f.reopen();
+  const { journal, key } = f.tools;
+  const proposal = await journal.record({ ...proof(c), sequence: undefined }, key.claim_epoch);
+  assert.equal(await journal.mediaForLookup(c), undefined);
+  await journal.parkOutcome(proposal, 422);
+  assert.equal(await journal.mediaForLookup(c), undefined);
+  f.tools.rejectedCall = c.call_id;
+  let reads = 0;
+  f.adapter.lookup = async () => { reads++; return [f.event(c, "accepted")]; };
+  await assert.rejects(f.run(), /no accepted job/);
+  assert.deepEqual([reads, f.sends.length, f.delivered.length], [0, 1, 1]);
+});
+
+for (const result of ["accepted", "not_charged"]) test("denied gateway retries a failed child amendment: " + result, async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("lost reply"); };
+  f.tools.host.toolOutcome = async () => { throw Object.assign(new Error("denied"), { status: 422 }); };
+  await assert.rejects(f.run(), /denied/);
+  await f.reopen();
+  const [c] = f.sends;
+  f.tools.rejectedCall = c.call_id;
+  let reads = 0;
+  f.adapter.lookup = async () => {
+    reads++;
+    const { provider_request_id, ...event } = f.event(c, "accepted");
+    return [result === "accepted" ? { ...event, provider_request_id }
+      : { ...event, outcome: result, billable: false, record_id: "none", actual_provider_micros: 0 }];
+  };
+  f.job.paid.amend = async () => { throw new Error("write unavailable"); };
+  await assert.rejects(f.run(), { reason: "retry" });
+  await f.reopen();
+  const costs = [];
+  f.job.paid.amend = async (key, price) => costs.push(await price());
+  if (result === "accepted") assert.equal((await f.run()).state, "parked");
+  else await assert.rejects(f.run(), /confirmed no media job/);
+  assert.deepEqual(costs, [0]);
+  assert.deepEqual([reads, f.sends.length], [1, 1]);
+});
+
+test("collection requires both an accepted decision and its matching receipt", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.run()).state, "parked");
+  const [sent] = f.sends;
+  const { journal } = f.tools;
+  assert.deepEqual(await journal.acceptedForCollection(sent), sent);
+  // Inject an inconsistent store. Normal writes commit these two facts together.
+  const db = await raw(f.file);
+  try {
+    const row = await db.run("UPDATE tool_decisions SET state = 'dispatching' WHERE run_id = ? AND turn_id = ? AND decision_id = ? AND state = 'accepted'",
+      sent.run_id, sent.turn_id, sent.decision_id);
+    assert.equal(row.changes, 1);
+  } finally {
+    await db.close();
+  }
+  assert.equal((await journal.history(sent))[0].provider_request_id, "provider-01");
+  await assert.rejects(journal.acceptedForCollection(sent), /no accepted job/);
 });
 
 test("lookup returns the durable cost through an outage and still propagates a terminal denial", async t => {

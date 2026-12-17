@@ -90,12 +90,16 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly settings?: readonly DescriptorSetting[];
 	/** The vendor bills by time; prices are the vendor's page, not ours. */
 	readonly metered: boolean;
+	/** The provider bills disk capacity over the life of the computer. */
+	readonly billableDisk?: boolean;
 	/** Minimum start window for a slow boot, still bounded by the caller's cap. */
 	readonly startMs?: number;
 	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
 	readonly usdPerHour?: number;
 	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */
 	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
+	/** The provider may substitute these models for a generic request. Reserve the highest rate including the requested model. */
+	readonly gpuAliases?: readonly { type: string; variants: readonly string[] }[];
 	readonly billing?: string;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on
@@ -263,6 +267,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.id !== "string" || !ID.test(d.id)) problems.push(`id ${JSON.stringify(d.id)} is not lowercase letters, digits and hyphens`);
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
+	if (d.billableDisk !== undefined && typeof d.billableDisk !== "boolean") problems.push("billableDisk is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
 	if (d.usdPerHour !== undefined && (typeof d.usdPerHour !== "number" || !Number.isFinite(d.usdPerHour) || d.usdPerHour < 0)) problems.push("usdPerHour is a list price in USD per hour: a finite number, 0 or more");
 	if (d.ports !== undefined && d.ports !== "provider_token") problems.push("ports is provider_token, how the vendor guards a port's URL, or absent for none");

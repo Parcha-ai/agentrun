@@ -39,6 +39,7 @@ export const AGENT37 = defineProvider({
 	// The SSH key the provider makes for itself, kept in the server's sealed store: one per server.
 	secrets: { option: "secrets" },
 	metered: true,
+	billableDisk: true,
 	// The same sizes for sandboxes and desktops, including the disk capacity a sized create sends.
 	// Source: https://www.agent37.com/docs/agents-api/vm-instances
 	sizes: { sandbox: AGENT37_SIZES, desktop: AGENT37_SIZES },
