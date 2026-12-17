@@ -577,6 +577,44 @@ test("a browser claim can still check a page with the operator guard enabled", a
   assert.equal(f.gw.requests.length, 1);
 });
 
+for (const completed of [false, true]) {
+  test(`an orphaned ranking cannot absorb a direct decision with unknown cost (other ranking completed=${completed})`, async t => {
+    const f = await fixture(t, { tools: ["web_search"], gateway: { omitUsage: true }, turnRoom: 1_000_000_000 });
+    const claim = await f.firstClaim();
+    const { paid, close } = await openToolSession(f.store, "run", claim.epoch);
+    t.after(close);
+    const turn = decisionTurn(f, claim);
+    await turn.decide();
+    const env = bindJev({ [FAUX_ENV]: "1", PARALLEL_API_KEY: CANARY,
+      AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname,
+      [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }) }, turn.held.child);
+    const search = () => searchFor(env, { query: "widgets delaware", n: 4 });
+    if (completed) assert.match((await bookedIn({ call: "first", paid }, search)).sift, /^jev ordered/);
+    const sent = f.gw.requests.length;
+    assert.ok(completed ? sent > 1 : sent === 1);
+    let interrupted = false;
+    const cut = { ...paid, async admit(request) {
+      const answer = await paid.admit(request);
+      if (request.chargedBy === "typesafe") {
+        interrupted = true;
+        throw new Error("Lost the claim after admission");
+      }
+      return answer;
+    } };
+    await bookedIn({ call: "last", paid: cut }, search);
+    assert.equal(interrupted, true);
+    assert.equal(f.gw.requests.length, sent);
+    await f.store.runs.update(claim, { state: "ended" });
+    const sample = await usageJournalSample(f.store, "run");
+    assert.equal(sample.complete, false, "the direct decision still lacks a price");
+    const usage = await runUsageOverStore(f.store, "run");
+    const lines = usage.lines.filter(line => line.charged_by === "typesafe");
+    assert.equal(lines.find(line => line.billable)?.unpriced, 1);
+    assert.equal(lines.find(line => line.absorbed === "cut_unpriced")?.quantity, sent);
+    assert.equal(usage.total.unpriced, sent + 1);
+  });
+}
+
 for (const [kind, absorbed] of [["unpriced", false], ["unpriced", true], ["priced", false], ["thrown", false]]) test(`operator ranking separates the admission hold from usage (${kind}, absorbed=${absorbed})`, async t => {
   const priced = kind === "priced", lost = kind === "thrown";
   const gateway = lost ? { unknown: true } : priced ? { cost: 0.000005 } : { omitUsage: true };
