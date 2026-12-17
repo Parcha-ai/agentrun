@@ -1058,6 +1058,17 @@ When all are off, a start that supplies `host_scope` returns 422. A delegated ca
 Clients should send a reference only when each feature they need is `true`. An absent feature is off.
 This version stores the reference and leaves all three features absent even with the settings enabled.
 
+### Reading an ended run with an unmeasured fal call
+
+For a host using `turn_budget_v1`, an ended run remains readable if fal ran on the model key and its cost
+is still unknown. The host's `GET /v2/runs/{run_id}` returns `turn_budget_unavailable` with
+`reason: "fal_cost_unknown"`, `turn_id` and `usage_sequence`. It omits `turn_budget`. The missing amount
+does not grant any room to spend.
+
+A follow-up returns HTTP 409 (`not_continuable`, `details.reason` of `fal_cost_unknown`). Start a new run
+if work must continue. If a receipt later confirms the cost, read the run again. The usual budget and
+follow-up checks apply once usage is complete.
+
 ## Start-time switches
 
 Some of what the server reaches is set only by its operator, in its environment when it starts. No route and no console
