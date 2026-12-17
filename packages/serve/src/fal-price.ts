@@ -30,6 +30,7 @@ import { voiceSeconds } from "./media-duration.js";
 import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
+import { FIT_TOLERANCE } from "./cap.js";
 import { RATE_TABLES } from "./fal-rate-tables.js";
 import { isGatewayPath } from "./mcp-probe.js";
 import { errLine } from "./line-out.js";
@@ -118,46 +119,72 @@ export const FAL_VERIFIED_UNITS: ReadonlySet<string> = new Set([
 /** What an estimated job's units are priced within (Priced.estimated): `limitUsd`, the provider dollars it was reserved
  *  at (its hold); `unitLimit`, the most units of fal's own its bound counts, kept apart from those dollars (a smaller
  *  reservation is not a smaller unit bound); `unitUsd`, fal's rate for one of those units at its tier, only where its
- *  endpoint's unit basis is verified (FAL_VERIFIED_UNITS). The kernel's ReceiptLimits plus that rate. */
-export type EstimatedLimits = { limitUsd: number; unitLimit: number; unitUsd?: number };
+ *  endpoint's unit basis is verified (FAL_VERIFIED_UNITS); and, for a length the model picks, what its output's stated
+ *  length costs at the rate it was held at (LengthBook). The kernel's ReceiptLimits plus that rate. */
+export type EstimatedLimits = { limitUsd: number; unitLimit: number; unitUsd?: number } & Partial<LengthBook>;
+/** A length the model picks, priced as it was held (tableHeld): `secondUsd` a whole second of the length its output
+ *  states, at least `leastSeconds`, plus `baseUsd` (its extras and fixed charge), all scaled as its hold was. */
+export type LengthBook = { secondUsd: number; baseUsd: number; leastSeconds: number };
+/** What `output`'s stated length costs by `book` (LengthBook), or undefined when it states none. */
+export function lengthBooked(book: Partial<LengthBook>, output: unknown): number | undefined {
+  if (book.secondUsd === undefined) return undefined;
+  const stated = unitsAfter("seconds", output);
+  return stated === undefined ? undefined : book.secondUsd * Math.max(wholeSeconds(stated), book.leastSeconds ?? 0) + (book.baseUsd ?? 0);
+}
 
-/** Why units fal stated for an estimated job price nothing: `unverified`, its endpoint's unit basis is not verified;
- *  `over_bound`, they are past the most its bound counts; `none`, it stated no positive count. */
-export type EstimatedUnitsUnpriced = "unverified" | "over_bound" | "none";
+/** Why an estimated job stays at its estimate (its hold), fal's answer lowering nothing: its units price nothing
+ *  (`unverified`, its endpoint's unit basis is not verified; `over_bound`, they are past the most its bound counts;
+ *  `none`, it stated no positive count), or fal stated a cost above the estimate (`over_estimate`), which is never
+ *  booked: a charge is lowered to fal's bill, never raised past it. */
+export type EstimateKept = "unverified" | "over_bound" | "none" | "over_estimate";
 
 /** The one step an estimated job's units alone (no cost stated) are priced by: `units` of fal's at its matching rate,
  *  never above the provider dollars it was reserved at, in provider dollars (the run's fal rate, limits.rates, is the
- *  payer's multiplier, applied once by the cap's readers and never here). Unknown, why, when its unit basis is not
- *  verified, or its units are not a positive count at most its bound's: absorbed at the run's end, never a charge. */
-export function estimatedUnitsUsd(units: unknown, limits: Partial<EstimatedLimits> | undefined): { usd: number } | { unpriced: EstimatedUnitsUnpriced } {
+ *  payer's multiplier, applied once by the cap's readers and never here). None, why, when its unit basis is not
+ *  verified, or its units are not a positive count at most its bound's: the job stays at its estimate. */
+export function estimatedUnitsUsd(units: unknown, limits: Partial<EstimatedLimits> | undefined): { usd: number } | { unpriced: EstimateKept } {
   if (typeof units !== "number" || !Number.isFinite(units) || !(units > 0)) return { unpriced: "none" };
   if (!limits || !positive(limits.unitUsd) || !positive(limits.limitUsd) || !positive(limits.unitLimit)) return { unpriced: "unverified" };
   if (micro(units) > micro(limits.unitLimit)) return { unpriced: "over_bound" };
   return { usd: Math.min(micro(units * limits.unitUsd), limits.limitUsd) };
 }
 
-/** The rate and limits an unknown charge's receipt carries (the kernel's AwaitingCharge): an estimated job's (`limits`)
- *  its verified rate alone, if any, and its ReceiptLimits, so a report read on any later claim is priced within the same
+/** The rate and limits a charge's receipt carries (the kernel's AwaitingCharge): an estimated job's (`limits`) its
+ *  verified rate alone, if any, and its ReceiptLimits, so a report read on any later claim is priced within the same
  *  limits and never at a rate its unit basis was not verified for; any other job's its rate `unitUsd`, if any. */
-export const receiptRates = (limits: EstimatedLimits | undefined, unitUsd: number | undefined): { unitUsd?: number; limitUsd?: number; unitLimit?: number } =>
-  limits ? { ...(limits.unitUsd === undefined ? {} : { unitUsd: limits.unitUsd }), limitUsd: limits.limitUsd, unitLimit: limits.unitLimit } : unitUsd === undefined ? {} : { unitUsd };
+export const receiptRates = (limits: EstimatedLimits | undefined, unitUsd: number | undefined): { unitUsd?: number; limitUsd?: number; unitLimit?: number } & Partial<LengthBook> =>
+  limits ? {
+    ...(limits.unitUsd === undefined ? {} : { unitUsd: limits.unitUsd }), limitUsd: limits.limitUsd, unitLimit: limits.unitLimit,
+    ...(limits.secondUsd === undefined ? {} : { secondUsd: limits.secondUsd, baseUsd: limits.baseUsd ?? 0, leastSeconds: limits.leastSeconds ?? 0 }),
+  } : unitUsd === undefined ? {} : { unitUsd };
 
-/** What a later answer's entry for an estimated job charges, read by its receipt alone (a claim that no longer holds its
- *  quote): a completed job's reported cost ($0 included), else its billed units priced within the receipt's limits
- *  (estimatedUnitsUsd, at its rate `unitUsd`); else undefined (its charge stays unknown), told to `unpriced`. */
-export function estimatedEntryCost(entry: Record<string, unknown>, unitUsd: number | undefined, limits: { limitUsd?: number; unitLimit?: number }, unpriced?: (why: EstimatedUnitsUnpriced) => void): number | undefined {
-  if (entry.status !== "completed" || entry.submission_replayed === true) return;
+/** What a later answer's entry for an estimated job charges, read by its receipt alone (any collection, on any claim): a
+ *  job fal refused on its input (refusedOnInput), $0; a completed job's reported cost ($0 included) at most the estimate
+ *  it was reserved at (`limitUsd`); else the length its
+ *  output states at the rate it was held at (lengthBooked, its receipt's LengthBook), up to that estimate; else its billed
+ *  units priced within the receipt's limits (estimatedUnitsUsd, at its rate `unitUsd`); else undefined (it stays at its
+ *  estimate), told to `kept`. */
+export function estimatedEntryCost(entry: Record<string, unknown>, unitUsd: number | undefined, limits: { limitUsd?: number; unitLimit?: number } & Partial<LengthBook>, kept?: (why: EstimateKept) => void): number | undefined {
+  if (entry.submission_replayed === true) return;
+  if (refusedOnInput(entry)) return 0;
+  if (entry.status !== "completed") return;
   const cost = reportedFalCost(entry.result, undefined);
+  if (cost !== undefined && limits.limitUsd !== undefined && cost > limits.limitUsd) {
+    kept?.("over_estimate");
+    return undefined;
+  }
   if (cost !== undefined) return cost;
+  const booked = lengthBooked(limits, entry.result);
+  if (booked !== undefined && limits.limitUsd !== undefined) return Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, limits.limitUsd);
   const priced = estimatedUnitsUsd(entry.billable_units ?? (isObject(entry.result) ? entry.result.billable_units : undefined), { ...limits, ...(unitUsd === undefined ? {} : { unitUsd }) });
   if ("usd" in priced) return priced.usd;
-  unpriced?.(priced.unpriced);
+  kept?.(priced.unpriced);
   return undefined;
 }
 
-/** An estimated job's units that priced nothing (estimatedUnitsUsd): counted, never with its input or fal's words. */
-export function logEstimatedUnitsUnpriced(run: string | undefined, route: "gateway" | "direct" | "mcp", why: EstimatedUnitsUnpriced): void {
-  errLine(logLine("fal_estimated_units_unpriced", { run: run ?? "unknown", route, why }), "info", run);
+/** An estimated job fal's answer left at its estimate (EstimateKept): counted, never with its input or fal's words. */
+export function logEstimateKept(run: string | undefined, route: "gateway" | "direct" | "mcp", why: EstimateKept): void {
+  errLine(logLine("fal_estimate_kept", { run: run ?? "unknown", route, why }), "info", run);
 }
 
 /** The top-level settings of one job, shared by the MCP and built-in fal tools. Keep the original input
@@ -1170,12 +1197,12 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
  *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
  *  most its OpenAPI lets the job run because no length was read for it (its audio's could not be read, a video's is
  *  never read, or the model picks it, "auto"), so its quote's words start "estimated:", as worstJob's do: a backend
- *  charging on POST /v2/fal/quote reads that as a hold, never a charge, and this server books it at $0 unless a cost is
- *  reported (Priced.estimated).
+ *  charging on POST /v2/fal/quote reads that as an estimate, and this server charges it that estimate, lowered once to
+ *  what fal bills (Priced.estimated).
  *  `inBaseUnits`: `units` count the bound's base rate, not fal's unit (a media-length hold at a rate over its base, as
  *  H3 Max lip-sync at 1080P: $0.16 a second × 901 s × 1.2 is 3459.84 units at $0.05), so its quote's words name them as
  *  units at that rate, never as seconds or minutes. */
-type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; inBaseUnits?: true } | { why: string };
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; inBaseUnits?: true; perSecond?: LengthBook } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
@@ -1619,14 +1646,14 @@ function byDollars(unit: string, base: number, usd: (input: Record<string, unkno
       const most = usd(input);
       if ("why" in most) return most;
       const held = heldIn(most.usd, base, most.words, most.book);
-      return most.estimated ? { ...held, estimated: true as const } : held;
+      return most.estimated ? { ...held, estimated: true as const, ...(most.perSecond ? { perSecond: most.perSecond } : {}) } : held;
     },
   };
 }
 /** A bound's most USD, in words, or why it has none. `book`: the USD its completed output costs at the same rates, read
  *  from what the output states (the length or sizes it left to the model, the images it returns; Held's book). */
 /** `estimated`: held at the longest its OpenAPI takes, the length left to the model ("auto"): Held.estimated. */
-type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true } | { why: string };
+type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; perSecond?: LengthBook } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
   let n = 0;
@@ -1762,6 +1789,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   let picked: ((output: unknown) => number | undefined) | undefined;
   // Held at the longest its OpenAPI takes, the length left to the model: an estimate (Held.estimated).
   let estimated = false;
+  let leastSeconds = 0;
   if (table.per === "second") {
     const length = table.seconds!;
     const raw = input[length.field] ?? length.default;
@@ -1770,6 +1798,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
       // booked at the length its output states (unitsAfter), up to that hold.
       times = Math.max(length.max, length.least ?? 0);
       estimated = true;
+      leastSeconds = length.least ?? 0;
       const given = input[length.field];
       words.push(`${length.field} ${given === undefined ? "left out" : shownJson(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
       picked = (output) => {
@@ -1799,14 +1828,13 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   // its hold.
   const lengthOf = picked;
   const perOutput = table.extras.some((extra) => extra.per_output);
-  const book = lengthOf ? (output: unknown) => {
-    const seconds = lengthOf(output);
-    return seconds === undefined ? undefined : rate * seconds + extraUsd + table.fixed_usd;
-  } : table.booked_by === "images" && table.per === "output" && !perOutput ? (output: unknown) => {
+  // The same price as data (LengthBook), carried on its receipt so a collection holding no quote books it alike.
+  const perSecond: LengthBook | undefined = lengthOf ? { secondUsd: rate, baseUsd: extraUsd + table.fixed_usd, leastSeconds } : undefined;
+  const book = perSecond ? (output: unknown) => lengthBooked(perSecond, output) : table.booked_by === "images" && table.per === "output" && !perOutput ? (output: unknown) => {
     const images = isObject(output) && Array.isArray(output.images) ? output.images.length : undefined;
     return images ? rate * images + extraUsd + table.fixed_usd : undefined;
   } : undefined;
-  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}), ...(estimated ? { estimated: true as const } : {}) };
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}), ...(estimated ? { estimated: true as const } : {}), ...(estimated && perSecond ? { perSecond } : {}) };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
@@ -2854,11 +2882,11 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
 /** `estimated`: held at the longest its OpenAPI takes because no length was read for it (Held.estimated, its words
- *  "estimated:"): its audio's could not be read, a video's is never read, or the model picks it ("auto"). Its hold is
- *  for the cap alone, never a charge: it is booked at the cost fal reports ($0 included), else, for "auto", at the length
- *  its output states (book), else at the units fal billed priced within `limits` (estimatedUnitsUsd), else unknown, absorbed
- *  at the run's end (estimatedJobCharge). */
-type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
+ *  "estimated:"): its audio's could not be read, a video's is never read, or the model picks it ("auto"). It is charged
+ *  its hold, its estimate, which the cap counts, lowered to the cost fal reports ($0 included), else, for "auto", to the
+ *  length its output states (book), else to the units fal billed priced within `limits` (estimatedUnitsUsd); never raised
+ *  past it (estimatedJobCharge). */
+type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; listedUsd?: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
 type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
 /** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
@@ -2867,11 +2895,11 @@ const pinnedUnits = (quote: Priced | Unpriced): number | undefined =>
   "holdUsd" in quote && !quote.admissionOnly && !quote.bounded && !quote.book && positive(quote.holdUsd) && positive(quote.units) &&
     !(quote.job.endpoint !== undefined && TOKEN_BILLED.has(quote.job.endpoint)) ? quote.units : undefined;
 
-/** What a job is booked at when nothing says what it cost (no reported cost, no units its output states): its hold; null
- *  for one with no price, held at an estimate of its settings (admissionOnly), or held at an estimated length
- *  (Priced.estimated), whose hold is the cap's alone: unknown, absorbed at the run's end. */
+/** What a job is booked at when nothing says what it cost (no reported cost, no units its output states): its hold, an
+ *  estimated length's (Priced.estimated) included, its estimate; null for one with no price or held at an estimate of
+ *  its settings (admissionOnly). */
 const atHoldOf = (quote: Priced | Unpriced): number | null =>
-  "holdUsd" in quote && !quote.admissionOnly && !quote.estimated ? quote.holdUsd : null;
+  "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null;
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
@@ -2892,6 +2920,8 @@ const ENDED = new Set(["completed", "failed", "rejected", "cancelled", "canceled
 const ended = (item: Record<string, unknown>): boolean => item.terminal === true || (item.terminal === undefined && typeof item.status === "string" && ENDED.has(item.status));
 /** A job fal ended unfinished: failed or rejected. */
 const failed = (item: Record<string, unknown>): boolean => ended(item) && (item.status === "failed" || item.status === "rejected");
+/** A job fal ended refusing its input (refusedInput), never on its content policy: it costs nothing, on any answer. */
+export const refusedOnInput = (item: Record<string, unknown>): boolean => failed(item) && !contentPolicy(item) && refusedInput(item);
 /** A job fal accepted and has not ended: it names its request_id and carries no result yet (submitted, queued, in
  *  progress). Its charge waits for a later answer that names it (falEnded). */
 const running = (item: Record<string, unknown>): boolean => typeof item.request_id === "string" && item.request_id !== "" && !ended(item) && !Object.hasOwn(item, "result") && item.submission_replayed !== true && !refusedInput(item) && !contentPolicy(item);
@@ -2916,6 +2946,56 @@ export function deliveredFalCost(units: unknown, unitUsd: number | undefined, ce
   return Number.isFinite(usd) ? Math.min(usd, ceilingUsd) : undefined;
 }
 
+/** fal's ElevenLabs Turbo v2.5 text to speech: billed per 1000 characters at $0.05, and the one model whose units fal
+ *  states as a fraction of its unit (34 characters: 0.034) that a known charge is lowered to (fractionalFalCost). */
+export const FAL_FRACTION_ENDPOINT = "fal-ai/elevenlabs/tts/turbo-v2.5";
+const FAL_FRACTION_UNIT = "1000 characters";
+const FAL_FRACTION_RATE_MICROS = 50_000;
+/** Units as fal states a fraction of them: digits, a point and digits, nothing else (no sign, exponent or comma). */
+const FRACTION_UNITS = /^[0-9]{1,20}\.[0-9]{1,20}$/;
+/** Why a job's fractional units left its charge as it was (fractionalFalCost), the reason its counted line names. */
+export type FalFractionKept = "no_evidence" | "unit" | "pin_mismatch" | "units";
+
+/** `usd` in whole micro-dollars, where it is one to within float noise (FIT_TOLERANCE); none otherwise. $0.0500001 is
+ *  50000.1 micro-dollars and is none, before any rounding could make it $0.05. */
+const exactMicros = (usd: unknown): number | undefined => {
+  if (!positive(usd)) return;
+  const x = usd * 1e6;
+  const whole = Math.round(x);
+  return Number.isSafeInteger(whole) && Math.abs(x - whole) <= FIT_TOLERANCE * 1e6 ? whole : undefined;
+};
+
+/** The fractional units fal stated for a job (`said`: its billable-units header, or an MCP reply's number written as
+ *  JavaScript writes it) when they read as FRACTION_UNITS; none for any other figure. */
+export function falFractionSaid(said: unknown): string | undefined {
+  const text = typeof said === "number" && Number.isFinite(said) ? String(said) : typeof said === "string" ? said.trim() : undefined;
+  return text !== undefined && FRACTION_UNITS.test(text) ? text : undefined;
+}
+
+/** What a FAL_FRACTION_ENDPOINT job charged `ceilingUsd` costs at the fractional units fal billed it (`said`,
+ *  falFractionSaid's), judged by the evidence its receipt kept from the quote it was charged at (ChargeEvidence, read at
+ *  its submit; a price read later is never evidence). Lowered only where all hold: that endpoint, fal's listed rate in
+ *  FAL_FRACTION_UNIT at exactly FAL_FRACTION_RATE_MICROS, whole quoted units, a charge of exactly those units at that
+ *  rate, and 0 < units billed < units quoted; then `{ usd }`, the charge × billed / quoted to the micro-dollar, always
+ *  below the charge. `{ kept }` with the first that fails; none for another model, or units that are no fraction. */
+export function fractionalFalCost(model: string | undefined, said: string | undefined, ceilingUsd: number, evidence?: { listedUsd: number; listedUnit: string; quotedUnits: number }): { usd: number } | { kept: FalFractionKept } | undefined {
+  if (model !== FAL_FRACTION_ENDPOINT || said === undefined || !FRACTION_UNITS.test(said)) return;
+  if (!evidence) return { kept: "no_evidence" };
+  if (evidence.listedUnit !== FAL_FRACTION_UNIT) return { kept: "unit" };
+  const quoted = evidence.quotedUnits;
+  const charged = exactMicros(ceilingUsd);
+  if (exactMicros(evidence.listedUsd) !== FAL_FRACTION_RATE_MICROS || !Number.isSafeInteger(quoted) || quoted < 1 || charged !== quoted * FAL_FRACTION_RATE_MICROS) return { kept: "pin_mismatch" };
+  const billed = Number(said);
+  if (!(billed > 0 && billed < quoted)) return { kept: "units" };
+  return { usd: Math.round((charged * billed) / quoted) / 1e6 };
+}
+
+/** One counted line for a FAL_FRACTION_ENDPOINT job whose fractional units left its charge as it was, and why. Never
+ *  its input, its figures or anything fal said. */
+export function logFalFractionKept(run: string | undefined, route: "gateway" | "direct" | "mcp", reason: FalFractionKept): void {
+  errLine(logLine("fal_fractional_units_kept", { run: run ?? "unknown", route, endpoint: FAL_FRACTION_ENDPOINT, reason }), "info", run);
+}
+
 export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
   if (item.status !== "completed") return;
   const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
@@ -2929,8 +3009,9 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
  *  steps for one billed so); else its hold (still running, failed otherwise, or nothing stated). Null for a job with no
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. One held at an estimated length
- *  (Priced.estimated) is booked by estimatedJobCharge. `unpriced`: told why an estimated job's units priced nothing. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown, unpriced?: (why: EstimatedUnitsUnpriced) => void): number | null {
+ *  (Priced.estimated) is booked by estimatedJobCharge, before any fractional-units judgment. `onKept`: told why a job's
+ *  fractional units left it at its charge. `unpriced`: told why an estimated job's units priced nothing. */
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): number | null {
   if ("holdUsd" in quote && quote.estimated) return estimatedJobCharge(quote, item, unpriced);
   const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
@@ -2944,6 +3025,15 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, unpriced?: (why: E
   if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (item.status === "completed") {
+    // Fractional units on FAL_FRACTION_ENDPOINT, judged by this job's own quote (its submit's read, held here since).
+    if ("holdUsd" in quote && !quote.admissionOnly) {
+      // A reply states its units as a JSON number: only a number is read (the text "0.034" is not one).
+      const stated = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
+      const said = typeof stated === "number" ? falFractionSaid(stated) : undefined;
+      const judged = fractionalFalCost(quote.job.endpoint, said, quote.holdUsd, quote.listedUsd === undefined || pinnedUnits(quote) === undefined ? undefined : { listedUsd: quote.listedUsd, listedUnit: quote.unit, quotedUnits: quote.units });
+      if (judged && "usd" in judged) return judged.usd;
+      if (judged) onKept?.(judged.kept);
+    }
     const cost = reportedJobCost(item, quote.unitUsd);
     if (cost !== undefined) return cost;
   }
@@ -2966,25 +3056,29 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, unpriced?: (why: E
 }
 
 /** What one job held at an estimated length (Priced.estimated) charged, by its reply `item`: $0 when the submission was
- *  replayed or fal refused its input; a completed job's reported cost ($0 included); else, for one whose length the model
- *  picked, the length its output states, up to its hold (book); else the units fal billed it, priced within its limits
- *  (estimatedUnitsUsd), never inferred from its output; else unknown (null): no answer, still running, failed otherwise,
- *  refused on fal's content policy, or units that price nothing (told to `unpriced`). Its hold is never its charge, and an
- *  unknown one is absorbed at the run's end. */
-function estimatedJobCharge(quote: Priced, item: unknown, unpriced?: (why: EstimatedUnitsUnpriced) => void): number | null {
-  if (!isObject(item)) return null;
+ *  replayed or fal refused its input; a completed job's reported cost ($0 included) at most its hold; else, for one whose
+ *  length the model picked, the length its output states, up to its hold (book); else the units fal billed it, priced
+ *  within its limits (estimatedUnitsUsd), never inferred from its output; else its hold, its estimate: no answer, still
+ *  running, failed otherwise, refused on fal's content policy, a cost above its hold, or units that price nothing (each
+ *  told to `kept`). A charge is lowered to fal's bill, never raised past the estimate. */
+function estimatedJobCharge(quote: Priced, item: unknown, kept?: (why: EstimateKept) => void): number {
+  if (!isObject(item)) return quote.holdUsd;
   if (item.submission_replayed === true) return 0;
   if (typeof item.request_id !== "string" && refusedInput(item)) return 0;
   if (typeof item.request_id === "string" && failed(item) && !contentPolicy(item) && refusedInput(item)) return 0;
-  if (item.status !== "completed") return null;
+  if (item.status !== "completed") return quote.holdUsd;
   const cost = reportedFalCost(item.result, undefined);
-  if (cost !== undefined) return cost;
+  if (cost !== undefined && cost <= quote.holdUsd) return cost;
+  if (cost !== undefined) {
+    kept?.("over_estimate");
+    return quote.holdUsd;
+  }
   const booked = quote.book?.(item.result);
   if (booked !== undefined) return Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   const priced = estimatedUnitsUsd(item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined), quote.limits);
   if ("usd" in priced) return priced.usd;
-  unpriced?.(priced.unpriced);
-  return null;
+  kept?.(priced.unpriced);
+  return quote.holdUsd;
 }
 
 /** `units` of `unit` (seconds or minutes) rounded up to a whole `step` of seconds, in `unit`. Rounded to the
@@ -3040,6 +3134,196 @@ export const FAL_RESULTS_DIR = "evidence/fal";
 /** fal's request ids: UUIDs. Only one names a file: anything else (a path, a dot name, a name past a filename's
  *  limit, a plain name fal never gives) is never filed. */
 export const FAL_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Queue receipts let the caller collect a paid job. A completed answer can carry the same handles,
+ *  so only known receipt fields, with no output, can stand outside result moderation. */
+const queueUrl = (value: unknown) => typeof value === "string" && value.length <= 512 && /^https:\/\/queue\.fal\.run\/[^\s\\\x00-\x1f\x7f]+$/.test(value);
+const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const flag = (value: unknown) => typeof value === "boolean";
+const empty = (value: unknown) => value === null || (Array.isArray(value) && !value.length);
+const queueStatus = (value: unknown) => value === "IN_QUEUE" || value === "IN_PROGRESS";
+const pendingStatus = (value: unknown) => queueStatus(value) || value === "submitted" || value === "queued" || value === "in_progress" || value === "pending";
+const RECEIPT_FIELDS: Record<string, (value: unknown) => boolean> = {
+  index: count, queue_position: count, position: count, poll_after_ms: count, retry_after_ms: count,
+  retry_after: value => typeof value === "number" && Number.isFinite(value) && value >= 0,
+  terminal: flag, all_terminal: flag, has_result: flag, submission_replayed: flag,
+  request_id: value => typeof value === "string" && FAL_REQUEST_ID.test(value),
+  endpoint_id: value => typeof value === "string",
+  submission_key: value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value),
+  status_url: queueUrl, response_url: queueUrl, cancel_url: queueUrl,
+  status: pendingStatus, queue_status: queueStatus, job_outcome: value => value === "pending",
+  next_action: value => value === "call wait_for_jobs with this request_id",
+  submission_journal_status: value => value === "confirmed",
+  result: value => value === null, media: empty, logs: empty,
+};
+const receiptField = (key: string, value: unknown): boolean => Object.hasOwn(RECEIPT_FIELDS, key) && RECEIPT_FIELDS[key]!(value);
+
+// Shadow keeps its existing check selection for unrecorded endpoints. Gate never delivers them on a receipt.
+const endpointPath = (value: string) => value.length <= 64 && value.includes("/") &&
+  value.split("/").every(part => /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part));
+
+const pendingReceipt = (row: unknown): row is Record<string, unknown> => isObject(row) && row.has_result !== true && !ended(row) &&
+  (!!row.request_id || !!row.status_url || pendingStatus(row.status)) &&
+  Object.entries(row).every(([key, value]) => receiptField(key, value));
+
+// Polls use the UUID. A queue path or query is not bound to the submitted endpoint.
+function receiptFields(row: Record<string, unknown>, recover: boolean) {
+  if (!recover && !row.status_url && !row.response_url && !row.cancel_url) return row;
+  const { status_url, response_url, cancel_url, ...safe } = row;
+  if (recover) delete safe.endpoint_id;
+  return safe;
+}
+
+type FalResultPart = { text: string; pending?: string; projected?: Record<string, unknown> };
+const projectedReceipt = (projected: Record<string, unknown>): FalResultPart =>
+  ({ text: "", pending: JSON.stringify(projected), projected });
+
+function answerBody(text: string): Record<string, unknown> | undefined {
+  try {
+    const body: unknown = JSON.parse(text);
+    return isObject(body) ? body : undefined;
+  } catch { return undefined; }
+}
+
+// Validate both representations before remembering any job. One sent index can name only one UUID,
+// even when the server includes both text and structured content.
+function validSubmit(bodies: (Record<string, unknown> | undefined)[], sent: ReadonlyMap<number, unknown>, localRejections?: ReadonlySet<string>) {
+  const ids = new Map<number, string>();
+  for (const body of bodies) {
+    if (!body) continue;
+    const rows = Array.isArray(body.jobs) ? body.jobs : Array.isArray(body.results) ? body.results : [body];
+    const seen = new Set<number>();
+    for (const row of rows) {
+      if (!isObject(row) || localRejections?.has(JSON.stringify(row))) continue;
+      const index = row.index === undefined && sent.size === 1 ? sent.keys().next().value : row.index;
+      if (typeof index !== "number" || !sent.has(index) || seen.has(index)) return false;
+      seen.add(index);
+      if (typeof row.request_id !== "string") continue;
+      const id = row.request_id.toLowerCase();
+      if (ids.has(index) && ids.get(index) !== id) return false;
+      ids.set(index, id);
+    }
+  }
+  return true;
+}
+
+type FalAnswer = { text: string; extra: string | undefined; gate: boolean; localRejections: ReadonlySet<string> | undefined };
+
+/** One gateway's recent submissions, independent of settlement. Only the sent jobs supply endpoint identities.
+ *  A compacted batch sends fewer jobs, and its projected answer uses the original indices. */
+export function falReceiptEndpoints() {
+  const recent = new Map<string, { endpoint: string; submission: string | undefined }>();
+  return (server: string, tool: string, args: Record<string, unknown>, answer: FalAnswer,
+    indices?: readonly number[], back?: McpKeys["back"]) => {
+    const { text, extra, gate, localRejections } = answer;
+    const jobs = falJobsOf(tool, args);
+    if (!jobs && !ENDS_JOBS.has(tool)) return;
+    const sent = new Map<number, string | undefined>();
+    const keys = new Map<number, string | undefined>();
+    // Answers have already passed through back. Compare in the same namespace, including each compacted job.
+    const [outer, ...inner] = keysOf(tool, args).map(value =>
+      typeof value === "string" && value && value.length <= KEY_MAX ? (back ? back(value) : value) : undefined);
+    jobs?.forEach((job, at) => {
+      const index = indices?.[at] ?? job.index ?? at;
+      sent.set(index, job.endpoint);
+      keys.set(index, inner[at]);
+    });
+    const single = jobs?.length === 1 ? jobs[0]!.endpoint : undefined;
+    const prefix = server + "\0";
+    const identity = (id: unknown) => typeof id === "string" && FAL_REQUEST_ID.test(id) ? prefix + id.toLowerCase() : undefined;
+    const ids = tool === "wait_for_jobs" && Array.isArray(args.request_ids) ? args.request_ids : [args.request_id];
+    const asked = new Set(ids.map(identity).filter(id => id !== undefined));
+    const byKey = tool === "get_submission" && args.request_id === undefined && !!outer;
+    // Look up a key in the same bounded records, so eviction also forgets its UUID.
+    if (byKey) {
+      for (const [id, record] of recent) if (id.startsWith(prefix) && record.submission === outer) asked.add(id);
+    }
+    const matchesEndpoint = (row: Record<string, unknown>, remember = true): boolean | "recover" => {
+      const key = row.request_id === undefined && !jobs && asked.size === 1 ? asked.values().next().value : identity(row.request_id);
+      if (byKey && asked.size !== 1) return false;
+      if (!jobs && row.request_id !== undefined && (!key || !asked.has(key))) return false;
+      const index = typeof row.index === "number" ? row.index : -1;
+      const record = key ? recent.get(key) : undefined;
+      const supplied = tool === "submit_jobs" && row.index !== undefined ? keys.get(index) : KEYED.has(tool) ? outer : undefined;
+      const recorded = jobs ? undefined : record?.submission;
+      const submission = supplied ?? recorded;
+      if (row.submission_key !== undefined && (row.submission_key !== submission || (recorded && row.submission_key !== recorded))) return false;
+      const expected = jobs ? single ?? sent.get(index) : record?.endpoint;
+      const endpoint = row.endpoint_id;
+      // Only a receipt with its own explicitly requested UUID may lose its unbound handles.
+      // An anonymous row or an envelope cannot borrow the sole ID from the arguments.
+      if (gate && !jobs && !record && (endpoint !== undefined || row.status_url || row.response_url || row.cancel_url)) {
+        return remember && row.request_id !== undefined && row.all_terminal !== true ? "recover" : false;
+      }
+      if (endpoint !== undefined) {
+        if (typeof endpoint !== "string" || !endpoint) return false;
+        if (jobs || expected) {
+          if (endpoint !== expected) return false;
+        } else if (!key || !endpointPath(endpoint)) return false;
+      }
+      if (remember && key && expected) {
+        recent.delete(key);
+        recent.set(key, jobs ? { endpoint: expected, submission } : record!);
+        if (recent.size > 256) recent.delete(recent.keys().next().value!);
+      }
+      return true;
+    };
+    // After a new claim the caller may only have its key. Recover the paid ID without trusting
+    // the endpoint or its queue paths. A conflicting identity or any output still needs a check.
+    const recoverable = (row: unknown): row is Record<string, unknown> => pendingReceipt(row) &&
+      row.all_terminal !== true && (row.submission_key === undefined || row.submission_key === outer);
+    const body = answerBody(text);
+    const other = extra ? answerBody(extra) : undefined;
+    if (gate && byKey && !asked.size && recoverable(body)) {
+      const id = identity(body.request_id);
+      if (id && !recent.has(id) && (!extra || (recoverable(other) && identity(other.request_id) === id))) {
+        return {
+          primary: projectedReceipt(receiptFields(body, true)),
+          secondary: other ? projectedReceipt(receiptFields(other, true)) : undefined,
+        };
+      }
+    }
+    if (jobs && !validSubmit([body, other], sent, localRejections)) return;
+    const split = (text: string, body: Record<string, unknown> | undefined) =>
+      falResultParts(tool, text, body, gate, matchesEndpoint, localRejections);
+    return { primary: split(text, body), secondary: extra ? split(extra, other) : undefined };
+  };
+}
+
+/** Split an already scrubbed answer for checking only. A mixed answer keeps its pending jobs on refusal. */
+function falResultParts(tool: string, text: string, body: Record<string, unknown> | undefined, gate: boolean,
+  matchesEndpoint: (row: Record<string, unknown>, remember?: boolean) => boolean | "recover",
+  localRejections?: ReadonlySet<string>): FalResultPart {
+  if (!body) return { text };
+  const receipt = (row: unknown) => {
+    if (!pendingReceipt(row)) return;
+    const match = matchesEndpoint(row);
+    if (match) return gate ? receiptFields(row, match === "recover") : row;
+  };
+  const single = receipt(body);
+  // Parsing discards duplicate keys. Gate delivers the parsed fields even when none need stripping.
+  if (single) return gate ? projectedReceipt(single) : { text: "", pending: text };
+  const key = Array.isArray(body.jobs) ? "jobs" : "results";
+  const rows = body[key];
+  if (!Array.isArray(rows)) return { text };
+  const pending: unknown[] = [], check: unknown[] = [];
+  const delivered = rows.map(row => {
+    const safe = receipt(row);
+    if (safe) pending.push(safe);
+    else check.push(row);
+    return safe ?? row;
+  });
+  if (!pending.length) return { text };
+  // A compacted submission can also include local budget rejections for jobs that never left.
+  const envelope = body.has_result !== true && !ended(body) && matchesEndpoint(body, false) &&
+    Object.entries(body).every(([name, value]) => name === key || (name === "status" && value === "resolved") || receiptField(name, value));
+  const header = gate && envelope ? receiptFields(body, false) : body;
+  const projected = gate ? { ...header, [key]: delivered } : undefined;
+  if (envelope && check.every(row => tool === "submit_jobs" && localRejections?.has(JSON.stringify(row)))) {
+    return projected ? projectedReceipt(projected) : { text: "", pending: text };
+  }
+  return { text: JSON.stringify({ ...header, [key]: check }), pending: JSON.stringify({ [key]: pending }), ...(projected && { projected }) };
+}
+
 /** fal's tools whose answers say how a job its submit left running ended: wait_for_jobs' entries, and get_submission's
  *  answer. */
 const ENDS_JOBS = new Set(["wait_for_jobs", "get_submission"]);
@@ -3387,7 +3671,9 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
   const { rated, drift } = ratedOf(endpoint, price, rate);
   const words = [`fal's price for ${endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
-  return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
+  // fal's listed rate as read (`listedUsd`), apart from the rate the job is held at: a receipt's evidence is the price
+  // read, never one worked out from it.
+  return { job, holdUsd: micro(rated * units.units), unitPrice: rated, listedUsd: price.unitPrice, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
 
 /** The image URLs `input` names in each of `fields` (a URL, or a list of them; none where it leaves one out), or why
@@ -3490,7 +3776,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
     bounded: true,
     // An estimated job's units alone are priced within its hold and its bound's units, at its tier's rate where its
     // endpoint's unit basis is verified (estimatedUnitsUsd); else they are no charge.
-    ...(held.estimated ? { estimated: true as const, limits: { limitUsd: holdUsd, unitLimit: held.units, ...((reads.verifiedUnits ?? FAL_VERIFIED_UNITS).has(endpoint) ? { unitUsd: unitPrice } : {}) } } : {}),
+    ...(held.estimated ? { estimated: true as const, limits: { limitUsd: holdUsd, unitLimit: held.units, ...((reads.verifiedUnits ?? FAL_VERIFIED_UNITS).has(endpoint) ? { unitUsd: unitPrice } : {}), ...(held.perSecond ? { secondUsd: held.perSecond.secondUsd * scale, baseUsd: held.perSecond.baseUsd * scale, leastSeconds: held.perSecond.leastSeconds } : {}) } } : {}),
     ...(copies ? { copies } : {}),
     // Its output's sizes at the same rates, scaled up as the hold is.
     ...(book ? { book: (output: unknown) => { const usd = book(output); return usd === undefined ? undefined : usd * scale; } } : {}),
@@ -3547,8 +3833,11 @@ function errorWordsOf(answer: Record<string, unknown>): string | undefined {
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
 export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false, verifiedUnits = FAL_VERIFIED_UNITS, run }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean; verifiedUnits?: ReadonlySet<string>; run?: string } = {}): McpMeter {
-  // An estimated job's units that priced nothing on the MCP route: counted.
-  const unpricedUnits = (why: EstimatedUnitsUnpriced) => logEstimatedUnitsUnpriced(run, "mcp", why);
+  /** Counts a job whose fractional units its own quote left at its charge. A job's charge is taken from the first answer
+   *  that says it ended (mcp-gateway.ts settleFrom), so each is judged, and counted, once. */
+  const kept = (reason: FalFractionKept) => logFalFractionKept(run, "mcp", reason);
+  // An estimated job fal's answer left at its estimate on the MCP route: counted.
+  const unpricedUnits = (why: EstimateKept) => logEstimateKept(run, "mcp", why);
   /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
    *  and a price fal comes to state is used from then on. */
   type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
@@ -3710,11 +3999,11 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
       const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
-        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, unpricedUnits) };
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept, unpricedUnits) };
         return {
           requestId: item.request_id as string,
           atHoldUsd: atHoldOf(quote),
-          chargeOf: (entry) => chargeOfJob(quote, entry, unpricedUnits),
+          chargeOf: (entry) => chargeOfJob(quote, entry, kept, unpricedUnits),
         };
       };
       return {
@@ -3740,19 +4029,20 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(quotes.length === 1 && "limits" in quotes[0]! && quotes[0].limits ? { limits: quotes[0].limits } : {}),
         ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
+        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined && (quotes[0] as Priced).listedUsd !== undefined ? { listedUsd: (quotes[0] as Priced).listedUsd!, listedUnit: (quotes[0] as Priced).unit } : {}),
         ...(estimates ? { estimates } : {}),
         ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price or was
-          // held at an estimate (of its settings, or of a length no one read).
-          if (!reply) return unpriced || estimates || estimatedLengths ? null : atHold;
+          // held at an estimate of its settings; one held at a length no one read is at its hold, its estimate.
+          if (!reply) return unpriced || estimates ? null : atHold;
           const items = itemsOf(reply);
-          if (!items) return unpriced || estimates || estimatedLengths ? null : atHold;
+          if (!items) return unpriced || estimates ? null : atHold;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
-            const charge = chargeOfJob(quote, items[at], unpricedUnits);
+            const charge = chargeOfJob(quote, items[at], kept, unpricedUnits);
             if (charge === null) return null;
             total += charge;
           }

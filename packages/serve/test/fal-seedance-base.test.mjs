@@ -54,8 +54,8 @@ for (const [path, input] of [
     assert.equal(q.chargeOf(reported(216.9)), 4.64166);
     assert.equal(q.chargeOf(reported(260.1)), 5.56614);
     assert.equal(q.chargeOf(reported(850.5)), q.holdUsd);
-    assert.equal(q.chargeOf(reported(850.501)), null);
-    assert.equal(q.chargeOf(reported(undefined, { video: { duration: 5 } })), null);
+    assert.equal(q.chargeOf(reported(850.501)), q.holdUsd);
+    assert.equal(q.chargeOf(reported(undefined, { video: { duration: 5 } })), q.holdUsd);
     assert.equal(q.chargeOf(reported(87.086, { usage: { cost: 0 } })), 0);
     const live = await metered(path, input, 0.03);
     assert.equal(live.chargeOf(reported(87.086)), 2.61258);

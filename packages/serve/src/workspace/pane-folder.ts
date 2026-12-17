@@ -13,14 +13,14 @@ import type { Agents, Runs, Settings } from "../store/index.js";
 import type { ArchilClaim } from "./archil-claim.js";
 import { FolderHeld } from "./folder-takeover.js";
 import type { ArchilDisk } from "./archil-disk.js";
-import { agentFolderKey, workspaceDiskOf } from "./workspace-disk.js";
+import { agentFolderKey, type WorkspaceDisk, workspaceDiskOf } from "./workspace-disk.js";
 
 /** The disk run `runId` of agent `agentId` keeps its pane on: its workspace's (the run's own, else its agent's), when that
  *  workspace has one made and available; undefined otherwise (the pane stays on the agent's own disk). */
-export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get">; readonly runs: Pick<Runs, "workspace">; readonly agents: Pick<Agents, "workspace"> }, runId: string, agentId: string): Promise<string | undefined> {
+export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get">; readonly runs: Pick<Runs, "workspace">; readonly agents: Pick<Agents, "workspace"> }, runId: string, agentId: string, defaultRegion: string, placement = false): Promise<WorkspaceDisk | undefined> {
   const workspace = (await store.runs.workspace(runId)) ?? (await store.agents.workspace(agentId)) ?? null;
-  const disk = await workspaceDiskOf(store, workspace);
-  return disk === undefined || disk.pending ? undefined : disk.diskId;
+  const disk = await workspaceDiskOf(store, workspace, defaultRegion, placement);
+  return disk?.pending ? undefined : disk;
 }
 
 /** Why a pane whose launch names Archil disk `named` (archil_disk) is refused where its workspace keeps its panes on disk

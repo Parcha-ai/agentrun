@@ -1666,11 +1666,16 @@ for (const [scenario, requests] of [["overlapping requests", 2], ["one long requ
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
-  const envs = [];
-  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  const envs = [], calls = [];
+  const webResult = { agentId: "agent-1", check: async q => { calls.push(q); return { verdict: "allow" }; } };
+  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { webResult, paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
   assert.equal(envs.length, 1);
   assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
+  const { webOf } = await import("../dist/web-run.js");
+  const web = webOf({ ...envs[0], AGENTRUN_PAGE_GUARD: "shadow" });
+  await web.guardRead({ url: "https://public.example/page", form: "text", text: "PAGE-A" });
+  assert.deepEqual(calls.map(q => [q.run_id, q.agent_id, q.result_text]), [[RUN, "agent-1", "PAGE-A"]]);
 });
 
 test("a pane's web tools get the web keys saved in Settings, as a headless run's web tools do", { timeout: 120_000 }, async (t) => {

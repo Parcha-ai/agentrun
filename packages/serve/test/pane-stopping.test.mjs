@@ -74,3 +74,20 @@ test("a pane with no stop asked of it is joined as before", { timeout: 120_000 }
   const second = await pane();
   assert.deepEqual([second.status, second.body.run_id, second.body.existing], [200, first.body.run_id, true]);
 });
+
+test("a scoped pane start joins only a pane with the same host reference", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" });
+  const { server, live } = await paneServer(t);
+  const start = (id) => server.api("POST", "/agents/coder/runs", {
+    input: { content: "" }, pane: "codex",
+    host_scope: { source: "example", kind: "session", id, version: "1" },
+  });
+  const first = await start("pane-one");
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const joined = await start("pane-one");
+  assert.deepEqual([joined.status, joined.body.run_id, joined.body.existing], [200, first.body.run_id, true]);
+  const other = await start("pane-two");
+  assert.equal(other.status, 409);
+  assert.equal(other.body.error.code, "agent_not_runnable");
+  assert.deepEqual(await live(), [first.body.run_id]);
+});

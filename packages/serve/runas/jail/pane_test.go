@@ -712,11 +712,50 @@ const runnerUID = 1000
 // its own, the metadata service and an outside :53, docker.sock, TIOCSTI, CLONE_PARENT), every need met, and the gate
 // says tier A.
 func TestPrivilegedPaneRowsUnderItsOwnUid(t *testing.T) {
+	ownUIDRows(t, false)
+}
+
+func TestPrivilegedPaneListenersUnderItsOwnUid(t *testing.T) {
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	ownUIDRows(t, true)
+}
+
+// A missing file rule after the listener setup must stop the pane before its program starts.
+func TestPrivilegedPaneListenersRequireFileRules(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	if err := listenGate(); err != nil {
+		t.Skipf("no pane listener here: %v", err)
+	}
+	missing := filepath.Join(s.scratch, "missing")
+	marker := filepath.Join(s.scratch, "started")
+	cmd := asPane(jail, "pane", "--parent", caller, "--listen", "2", "--read", missing,
+		"--read", "/usr", "--write", s.scratch, "--", "/usr/bin/touch", marker)
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "landlock: "+missing) {
+		t.Fatalf("expected the missing read rule to stop the launch, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected launch marker: %v", err)
+	}
+}
+
+func ownUIDRows(t *testing.T, listening bool) {
+	t.Helper()
 	s, jail := privilegedPaneScene(t)
 	// Its uid's alone: a terminal it makes is its own, so it opens the other end.
 	s.ptyPeer = true
-	cmd := asPane(jail, append([]string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
-		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", jail}, s.rowArgs()...)...)
+	args := []string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
+		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3"}
+	rows := s.rowArgs()
+	if listening {
+		args = append(args, "--listen", "2")
+		rows = append(rows, "--listens", "2")
+	}
+	cmd := asPane(jail, append(append(args, "--", jail), rows...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	null, err := os.Open(os.DevNull)
 	if err != nil {

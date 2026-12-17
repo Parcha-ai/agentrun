@@ -691,6 +691,10 @@ jobs:
         run: go vet ./... && go test ./...
       - run: pnpm --filter @parcha/agentrun-computer run build
       - run: pnpm --filter @parcha/agentrun-computer run build:daemon
+      # Docker Hub images through mirror.gcr.io, not docker.io, whose anonymous token fetch fails from the runners'
+      # shared addresses at times (scripts/ci-docker-hub-mirror.sh).
+      - name: Docker Hub images through a mirror
+        run: sh scripts/ci-docker-hub-mirror.sh
       - run: docker pull debian:bookworm-slim
       - run: pnpm --filter @parcha/agentrun-computer run test:docker
         env:
@@ -709,7 +713,7 @@ jobs:
       - uses: actions/checkout@v4
       # Docker's classic image store, so the image built next is kept as built, its layers not compressed and unpacked
       # again (about 54 s on the containerd store). The step prints the store and fails unless the switch took.
-      - name: Docker on its classic image store
+      - name: Docker on its classic image store, Docker Hub through a mirror
         run: sh scripts/ci-docker-classic-store.sh
       - name: The image built
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-server:ci .
@@ -741,7 +745,7 @@ jobs:
         with:
           node-version: '24.22.3'
       # The classic image store, as the server-image job's, so the image loads as it was saved.
-      - name: Docker on its classic image store
+      - name: Docker on its classic image store, Docker Hub through a mirror
         run: sh scripts/ci-docker-classic-store.sh
       - uses: actions/download-artifact@v4
         with:
@@ -1005,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # The classic image store, as the server-image job's, so the image loads as it was saved.
-      - name: Docker on its classic image store
+      - name: Docker on its classic image store, Docker Hub through a mirror
         run: sh scripts/ci-docker-classic-store.sh
       - uses: actions/download-artifact@v4
         with:
