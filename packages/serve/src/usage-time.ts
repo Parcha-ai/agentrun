@@ -54,7 +54,7 @@ function groups() {
       const id = createHash("sha256").update(JSON.stringify([group.turnId, group.attempt, group.provider,
         group.unit, group.resource, group.gpuType, group.absorbed])).digest("hex");
       const sum: Sum = sums.get(id) ?? { group, quantity: 0n, unheld: 0n, cost: 0n, open: 0 };
-      if (quantity === null || cost === null) complete = false;
+      if (cost === null || (quantity === null && !unmetered(group.provider))) complete = false;
       sum.quantity = sum.quantity === null || quantity === null ? null : sum.quantity + quantity;
       sum.unheld = sum.unheld === null || unheld === null ? null : sum.unheld + unheld;
       sum.cost = sum.cost === null || cost === null ? null : sum.cost + cost;
@@ -80,10 +80,8 @@ type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: nu
 // Meter stretches, not ledger settlements, delimit custody. Keep the same
 // lifetime allocation across attempts as the final usage read. Never extend
 // an abandoned meter past the claim that actually observed it.
-function idleMs(history: ComputeHistory, row: ComputerIntervalRow, end: number): number | undefined {
+function idleMs(history: ComputeHistory, row: ComputerIntervalRow, holds: ComputeHold[], end: number): number | undefined {
   if (unmetered(row.provider) || end === row.startedAt) return 0;
-  const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
-    .sort((a, b) => a.from - b.from);
   // The creating claim must have metered this computer. Later claims may skip
   // a kept computer entirely, for example when the provider refuses reattachment.
   const creator = history.attempts.findLast(a => a.claimedAt <= row.startedAt) ?? history.attempts[0];
@@ -103,25 +101,40 @@ function idleMs(history: ComputeHistory, row: ComputerIntervalRow, end: number):
 export function computeTime(history: ComputeHistory, rows: readonly ComputerIntervalRow[]): Evidence {
   const sums = groups();
   const tags = attemptTags(history.attempts, history.turns);
+  // Custody may survive a failed interval insert. Never publish a complete
+  // zero for a computer whose size or lifetime is missing.
+  if (history.holds.some(h => !rows.some(r => h.provider === r.provider && h.providerId === r.providerId))) sums.gap();
   for (const row of rows) {
     const end = row.endedAt ?? history.through;
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
-    const unheld = idleMs(history, row, end);
+    const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
+      .sort((a, b) => a.from - b.from);
+    const unheld = idleMs(history, row, holds, end);
     if (unheld === undefined) sums.gap();
-    const windows = tags.spans(row.startedAt, end);
-    for (const window of windows) {
-      const { ms } = window;
-      const at = origin(history, window.at);
-      for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
-        const rate = computeRate(row.provider, resource, gpuType, history.env);
-        const quantity = perSecond === null ? null : resource === "disk"
-          ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
-          : round(decimal(perSecond) * BigInt(ms), 1000n);
-        const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
-        sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
-          quantity, quantity === null || rate === null ? null : quantity * decimal(rate), unused,
-          row.endedAt === null && window === windows.at(-1));
+    // The creating run owns the whole provider interval, including a park.
+    // Keep the meter's rate until the next attachment sets a new one. Neither
+    // a restart nor a changed price setting can reprice an earlier stretch.
+    for (let i = 0; i < Math.max(1, holds.length); i++) {
+      const prices = holds[i]?.prices;
+      const from = i === 0 ? row.startedAt : holds[i]!.from;
+      const to = holds[i + 1]?.from ?? end;
+      if (from > to || from < row.startedAt || to > end) { sums.gap(); continue; }
+      const windows = tags.spans(from, to);
+      for (const window of windows) {
+        const { ms } = window;
+        const at = origin(history, window.at);
+        for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
+          const rate = prices ? prices.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null
+            : computeRate(row.provider, resource, gpuType, history.env);
+          const quantity = perSecond === null ? null : resource === "disk"
+            ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
+            : round(decimal(perSecond) * BigInt(ms), 1000n);
+          const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
+          const cost = unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
+          sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
+            quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
+        }
       }
     }
   }

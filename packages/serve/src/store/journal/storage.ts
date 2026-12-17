@@ -49,6 +49,7 @@ import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
+import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
 
@@ -517,7 +518,7 @@ export class RunStorage implements Journal {
             await requireTimeSample(writer, this.#dialect, this.#runId, "browser_time", this.#now());
             await writer.run("DELETE FROM settings WHERE key = ?", key);
           } else await writer.run(`INSERT INTO settings (key, value, updated_at)
-            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText("body", ["features", "live_usage_v1"])} IS NOT NULL
+            SELECT ?, ?, ? FROM run_launch WHERE run_id = ? AND ${this.#dialect.jsonText(readableJson(this.#dialect, "body"), ["features", "live_usage_v1"])} IS NOT NULL
             ON CONFLICT (key) DO NOTHING`, key, JSON.stringify({ runId: this.#runId }), this.#now(), this.#runId);
         }
         seqs.push(seq);

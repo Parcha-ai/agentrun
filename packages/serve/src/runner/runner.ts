@@ -1928,7 +1928,9 @@ export function startRunner(options: RunnerOptions): Runner {
       const sampling = liveUsage && store.usageSnapshots
         ? startTimeSampler(store, claim, usageClock, undefined, samplingFailed, stopSampling.signal).catch(samplingFailed)
         : undefined;
-      if (sampling) fence.initialSample = sampling;
+      // A pool wait can outlive the transaction deadline. Give the opening
+      // observation a head start without making a final journal write depend on it.
+      if (sampling) fence.initialSample = within(sampling, 1000);
       let end: LoopEnd;
       let threw = false;
       try {
@@ -1987,7 +1989,7 @@ export function startRunner(options: RunnerOptions): Runner {
       ({ end, threw } = computerRefusedBack(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
       // Finish the first observation under this claim before giving it back.
-      const sampler = sampling && await sampling;
+      if (fence.initialSample) await fence.initialSample;
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);
       try {
@@ -2000,7 +2002,7 @@ export function startRunner(options: RunnerOptions): Runner {
         handing.delete(claim.runId);
         // Finish may have committed an end, parked, or released the claim.
         // All three need a new read under the epoch left by the transition.
-        if (sampler) await sampler.finish();
+        if (sampling) await within(sampling.then(sampler => sampler?.finish()), 1000);
       }
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row

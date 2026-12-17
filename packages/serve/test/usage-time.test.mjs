@@ -53,7 +53,7 @@ test("claims and logical turns have independent identities across restart", () =
 });
 
 test("zero work is complete, a missing figure stays unknown, and fractions round only at the group", () => {
-  assert.deepEqual(computeTime(history, []), { complete: true, lines: [] });
+  assert.deepEqual(computeTime({ ...history, holds: [] }, []), { complete: true, lines: [] });
   const gap = computeTime(history, [{ ...open, cpus: null }]);
   assert.equal(gap.complete, false);
   assert.equal(gap.lines[0].providerMicros, null);
@@ -206,14 +206,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
-test("a parked browser and computer stay discoverable through restart, until each closes", async t => {
+test("a parked browser and computer stay discoverable with escaped launch text, until each closes", async t => {
   const { withEnv } = await import("./support.mjs");
   withEnv(t, env);
   const { store, file, clock } = await storeOn(t);
   const runId = "example";
   await agentWithRevision(store);
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
-    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    title: "Measure", input: { content: "Start.\u0000\ud800" }, place: { mode: "runner" },
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
     features: { live_usage_v1: true },
   } });
@@ -792,4 +792,97 @@ test("a paid three-second browser minimum stays open through run end and settles
     assert.equal(sample.openBrowsers ?? 0, openCount);
     assert.deepEqual(sample.lines.map(l => [l.quantity, l.providerMicros]), [[quantity, providerMicros]]);
   }
+});
+
+import { ratedTurn } from "../dist/turn-budget.js";
+
+function cpuSpend(lines) {
+  return ratedTurn({ turnId: "a", unmatched: [], lines: lines.filter(l => l.resource === "vcpu") }).runMicros;
+}
+
+test("the cap covers a run-created computer even while all its time is unheld", () => {
+  const holds = [{ ...history.holds[0], to: 0 }];
+  const sample = computeTime({ ...history, holds, through: 10000 }, [open]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "20", 2000, "20", 1]);
+  assert.equal(cpuSpend(sample.lines), 2000);
+});
+
+test("free local computers remain priced at zero without size evidence", () => {
+  const unknown = { ...open, cpus: null, memoryMb: null, gpuType: null, gpuCount: null };
+  const free = computeTime({ ...history, holds: [] }, [{ ...unknown, provider: "docker" }]);
+  assert.equal(free.complete, true);
+  assert.deepEqual(free.lines.map(line => [line.quantity, line.providerMicros, line.openComputers]),
+    [[null, 0, 1], [null, 0, 1]]);
+  assert.equal(cpuSpend(free.lines), 0);
+  assert.equal(computeTime(history, [unknown]).complete, false);
+});
+
+test("a custody record without its interval cannot certify zero spend", async t => {
+  const { store, clock, runId, claim } = await measuring(t);
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now);
+  clock.now += 5000;
+  await sampleTime(store, runId, () => clock.now, env);
+  const { missing } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.ok(missing.includes("compute_time"));
+  assert.equal(computeTime(history, [{ ...open, providerId: "other" }]).complete, false);
+});
+
+test("each meter attachment keeps its prices through the park and on later reads", async t => {
+  const { computeMeter } = await import("../dist/compute-cost.js");
+  const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+  const { store, runId, claim, clock } = await measuring(t);
+  const now = () => clock.now;
+  const figures = { cpus: 2, memoryMb: 1024, diskGb: null, gpuType: null, gpuCount: null };
+  const attach = async (owner, prices) => {
+    const writes = intervalWrites(store, assert.fail, now, owner);
+    const ledger = { paid: { admit: async () => {}, settle: async () => {} } };
+    const meter = computeMeter({ env: prices, runId, now, ledger, booked: writes.booked, custody: writes.custody,
+      every: () => () => {} });
+    await meter.start("sample", "test", figures);
+    clock.now += 5000;
+    await meter.stopAll();
+  };
+  const writes = intervalWrites(store, assert.fail, now, claim);
+  await writes.opened("sample", "test", runId, "sandbox", figures);
+  await attach(claim, env);
+  await writes.kept("sample", "test");
+  await store.release(claim, { state: "parked" });
+  clock.now += 5000;
+  await store.command(runId, { kind: "approve", body: { approval: "resume" } });
+  const next = await store.claim(runId, "next", { leaseMs: 30000 });
+  await attach(next, { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0002" });
+  await writes.ended("sample", "test");
+  for (const rate of ["0.001", "0.00001"]) {
+    await sampleTime(store, runId, now, { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate });
+    const { cut, missing } = await store.usageSnapshots.latest(runId, now());
+    assert.ok(!missing.includes("compute_time"));
+    const cpu = cut.lines.filter(l => l.resource === "vcpu");
+    assert.equal(cpu.reduce((n, l) => n + Number(l.unheldQuantity), 0), 10);
+    // 20 vCPU seconds at the original rate, then 10 at the second rate.
+    assert.equal(cpuSpend(cpu), 4000);
+  }
+});
+
+test("a stalled first sample cannot block the final journal commit", async t => {
+  const { until } = await import("./runner-support.mjs");
+  const clock = fakeClock(1_800_000_000_000);
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  const id = "slow-sample";
+  await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const blocked = Promise.withResolvers();
+  const head = store.usageSnapshots.head;
+  let waiting = false;
+  store.usageSnapshots.head = async run => {
+    waiting = true;
+    await blocked.promise;
+    return head(run);
+  };
+  const { createLoop } = fauxLoops({ turns: 0 });
+  const runner = startRunner({ store, createLoop, clock, ...STEADY_LEASE, name: "sampler" });
+  t.after(async () => { blocked.resolve(); await runner.close(); });
+  await until(async () => waiting && (await server.runs.get(id)).state === "ended", "end while sample is outstanding");
 });

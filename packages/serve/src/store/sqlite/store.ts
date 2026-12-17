@@ -1867,7 +1867,7 @@ class SqliteStore implements Store, LeaseStore {
           WHERE r.runner IS NULL AND r.purged_at IS NULL AND r.id IN (
             SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
             UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
-          ) AND ${d.jsonText("l.body", ["features", "live_usage_v1"])} IS NOT NULL`
+          ) AND ${d.jsonText(readableJson(d, "l.body"), ["features", "live_usage_v1"])} IS NOT NULL`
       )).map(r => ({ runId: r.id, epoch: Number(r.epoch) })),
       turnBudget: async (claim) => {
         // Rating loads the model catalog, which itself uses the store.
@@ -3198,7 +3198,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.computerIntervals = {
-      custody: (claim, provider, id, from, to) => recordCustody(db, now, claim, provider, id, from, to),
+      custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
         await db.write([{
           sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, provider_id) DO NOTHING",
