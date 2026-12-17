@@ -5,7 +5,7 @@ import { type CostBasis, joinedBasis } from "../runner/metrics.js";
 import type { Store } from "../store/store.js";
 import { metersOverStore } from "../store-reads/cap.js";
 import { learningSpendOverStore } from "../store-reads/learning.js";
-import type { RunRowView } from "../store-reads/runs.js";
+import { finalReadState, type RunReadState, type RunRowView } from "../store-reads/runs.js";
 import { runLines } from "../usage-lines.js";
 
 interface UsageDeps {
@@ -23,9 +23,10 @@ export function usageRoute({ store, ctx, agents }: UsageDeps) {
   // again is read again: a grade's round ends it again at the same end time (its look-back keeps the end), its cost moved
   // by the round's spend. A run whose journal cannot be read leaves it all tokens.
   const endedMeters = new Map<string, Awaited<ReturnType<typeof metersOverStore>>>();
-  const metersOf = async (row: { id: string; state: string; endedAt?: string | null; costUsd?: number | null }) => {
-    // Its final end's key-metered mark read only once it rests in a final state, as every reader of a closed run reads it.
-    const ended = ["completed", "failed", "stopped"].includes(row.state);
+  const metersOf = async (row: { id: string; state: RunReadState; endedAt?: string | null; costUsd?: number | null }) => {
+    // Its final end's key-metered mark read only once it rests in a final read state (escalated included), as every
+    // reader of a closed run reads it.
+    const ended = finalReadState(row.state);
     const key = `${row.id} ${row.state} ${row.endedAt} ${row.costUsd}`;
     let meters = endedMeters.get(key);
     if (!meters) {

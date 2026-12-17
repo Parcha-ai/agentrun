@@ -26,7 +26,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { END_PATCH_MS } = await import("../dist/runner/loop.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { listRuns } = await import("../dist/store-reads/runs.js");
+const { keptMetersOverStore, listRuns } = await import("../dist/store-reads/runs.js");
 const { usageRoute } = await import("../dist/routes/usage.js");
 const { commitWrites } = await import("@earendil-works/pi-durable/testing");
 const { closeCostOf, keyMeteredOf, KEY_METERED_CLOSE_ENV, KEY_METERED_RULE, runCostOf } = await import("../dist/runner/metrics.js");
@@ -55,7 +55,7 @@ let bases = 0;
  *  "lost-503", "lost-thrown", or the cost header the gateway states. `price`: the operator's price for FAL_MODEL (a priced
  *  job), else none (unpriced). `route`: "gateway" (the model gateway, on the run's key) or "direct" (fal's own queue).
  *  `cap`: the run's max_cost_usd. Returns the run's row once it rests, its view, its usage and its tools lines. */
-async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 }, runEnv }) {
+async function falRun(t, { submits, turns = [submits], price, route = "gateway", cap, on = true, launch = {}, stall, result = { seed: 7 }, runEnv, outcome }) {
   setSwitch(t, runEnv === undefined ? on : runEnv !== "on");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-close-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -119,7 +119,9 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
       },
     };
     const withTool = { ...spec, session: { ...spec.session, tools: [...(spec.session.tools ?? []), fal] } };
-    return stall ? stalledEnd(withTool, stall) : withTool;
+    // `outcome`: the outcome each end is written with (an escalation's: the run reads escalated, a final read state).
+    const ending = outcome === undefined ? withTool : { ...withTool, endPatch: async (...args) => ({ ...(await withTool.endPatch(...args)), outcome }) };
+    return stall ? stalledEnd(ending, stall) : ending;
   };
   runner = startRunner({
     store, env, name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
@@ -212,10 +214,14 @@ async function readRun(server, row, calls) {
   const rows = await runTimeline(server, "run-1", ctx, { settled: ended, ended });
   const worded = await runTimeline(server, "run-1", ctx, { settled: ended, ended, costWords: false });
   const timeline = { ...rows.findLast((r) => r.kind === "usage"), unworded: worded.findLast((r) => r.kind === "usage") };
-  // GET /usage by meter over the server's runs (routes/usage.ts), the one run in it.
+  const metered = await usageByMeter(server);
+  const readState = (await listRuns(server, {}, ctx)).find((run) => run.id === "run-1")?.state;
+  return { server, row, readState, stored: row.costUsd, mark, paidTurns, view, usage, lines, timeline, metered, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
+}
+/** GET /usage by meter over the server's runs (routes/usage.ts), purged ones included (their tombstones' kept meters). */
+async function usageByMeter(server) {
   const usageRead = usageRoute({ store: server, ctx, agents: { request: (read) => read(), store: { listRuns: () => listRuns(server, {}, ctx) } } });
-  const metered = await usageRead(new URL("http://agentrun.invalid/usage?group_by=meter&from=2000-01-01T00:00:00Z"));
-  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, timeline, metered, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
+  return usageRead(new URL("http://agentrun.invalid/usage?group_by=meter&from=2000-01-01T00:00:00Z"));
 }
 /** A closed run's figures, every reader agreeing: its stored cost, its view, its usage total and its run read. */
 function agreed(run, usd, what) {
@@ -482,6 +488,25 @@ for (const on of [true, false]) test(`marked X, reopened, the follow-up's end ti
   assert.equal(again.lines[0].usd, null, JSON.stringify(again.lines));
   assert.equal(again.lines[0].key_metered_unknown_calls, 1, "X on the key");
   timelineSays(again, { known: again.view.cost.so_far_usd, keyed: 1, unpriced: 1 }, "the next close");
+});
+
+for (const outcome of [undefined, "escalated"]) test(`switch on: a lost answer (503) closed ${outcome ?? "completed"}, a final read state: GET /usage counts its marked call on tools, and its purge keeps the count`, async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, outcome });
+  assert.equal(run.row.state, "ended");
+  assert.equal(run.readState, outcome ?? "completed");
+  assert.deepEqual(run.mark, { rule: KEY_METERED_RULE, turns: run.paidTurns });
+  assert.equal(typeof run.stored, "number");
+  agreed(run, run.stored, `closed ${outcome ?? "completed"}`);
+  // DELETE /runs/{id}'s purge keeps its meters on its tombstone as server.ts reads them (keptMetersOverStore).
+  const meters = await keptMetersOverStore(run.server, "run-1", ctx);
+  assert.equal(meters.keyMetered, 1, JSON.stringify(meters));
+  await run.server.runs.purge("run-1", { meters, spend: { usd: run.stored }, learning: null });
+  const purged = await usageByMeter(run.server);
+  near(purged.total_usd, run.stored, "after the purge: GET /usage's total");
+  assert.equal(purged.unpriced_runs, 0, JSON.stringify(purged));
+  near(purged.lines.reduce((sum, line) => sum + line.usd, 0), run.stored, `after the purge: its lines sum to its total: ${JSON.stringify(purged.lines)}`);
+  for (const line of purged.lines) assert.equal(line.unpriced_runs, 0, JSON.stringify(line));
+  assert.equal(purged.lines.find((line) => line.meter === "tools")?.key_metered_unknown_calls, 1, `after the purge: the count kept: ${JSON.stringify(purged.lines)}`);
 });
 
 test("near the cap, switch on: the lost job still holds the cap while live, so the next job is never sent; the close reads it at $0", async (t) => {

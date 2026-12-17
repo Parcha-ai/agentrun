@@ -8,7 +8,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { decodeRunLife } from "../store/run-life.js";
 import type { ImportedFrom, RunLabels, RunRow, Store } from "../store/store.js";
-import { type SpendJournal, spendOverStore, spendReads } from "./cap.js";
+import { metersOverStore, type SpendJournal, spendOverStore, spendReads } from "./cap.js";
 import { type CostBasis, storedBasisOf } from "../runner/metrics.js";
 
 /** A revision's kind, as the row names it. */
@@ -162,6 +162,16 @@ export async function runKindAndState(store: Store, runId: string): Promise<{ ki
   if (!run) return undefined;
   const kind = ((await store.agents.revision(run.revisionId))?.kind as RevisionKind) ?? "agentic";
   return { kind, state: runReadState(run, kind) };
+}
+
+/** Whether a run in read state `state` rests in a final one: any but running (an escalated run finished its work too).
+ *  Absent, its state unknown: not final. */
+export const finalReadState = (state: RunReadState | undefined): boolean => state !== undefined && state !== "running";
+
+/** Run `runId`'s /usage meters as a purge keeps them on its tombstone (PurgeKept.meters): metersOverStore's, its final
+ *  end's key-metered mark read when it rests in a final read state (finalReadState), as GET /usage reads it. */
+export async function keptMetersOverStore(store: Store, runId: string, context: Context): ReturnType<typeof metersOverStore> {
+  return metersOverStore(store, runId, context, { ended: finalReadState((await runKindAndState(store, runId))?.state) });
 }
 
 /** The run started under origin `key`, with the fingerprint recorded then (as the old runOfOrigin answered it); undefined
