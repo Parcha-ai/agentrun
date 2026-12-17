@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { launchBody } from "../dist/run-launch.js";
 import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -205,8 +206,9 @@ test("a pane start of an agent whose pane of the same CLI is live joins it befor
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
   const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });
   const paneDeps = (asked) => ({ ...startDeps(env, asked), pinnedOf: async () => ({ revision: { ...revisionOf(), body: paneBody }, version: 1 }) });
-  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
-  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: { pane: "agy" } });
+  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI): a launch body as
+  // a start writes it, which a join reads (its egress, run-egress.ts) as well as its CLI.
+  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: launchBody({ input: {}, title: "agy session", place: { mode: "runner" }, pane: "agy" }) });
   const asked = [];
   const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 });
   assert.deepEqual([joined.id, joined.existing], [live.id, true], JSON.stringify(joined));
