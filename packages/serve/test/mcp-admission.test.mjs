@@ -115,6 +115,42 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
+for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", Number.MAX_SAFE_INTEGER], ["absent", undefined]]) {
+  test("unknown MCP meter settles only with a safe price: " + mode, async t => {
+    const { bridge, invoke, sent, assessed, receipts, store, clock } = await setup(t, "unknown", true);
+    bridge.observe = async ({ call_id }) => actual === undefined ? [] : [
+      { call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual },
+    ];
+    const result = await invoke({ a: 4, b: 3 });
+    assert.equal(result.content[0].text, "7");
+    const pending = mode === "unpriceable" || mode === "absent";
+    const saved = await bridge.journal.lookup({ ...key, call_id: assessed[0].call_id });
+    assert.equal(saved.state, pending ? "uncertain" : "closed");
+    assert.deepEqual(receipts.map(e => [e.outcome, e.actual_provider_micros]), [[pending ? "uncertain" : "metered", actual]]);
+    const { run_id: runId, turn_id: turnId } = key;
+    const row = await store.settings.get("runner-ledger." + runId);
+    assert.equal(Object.keys(row.open).length, pending ? 1 : 0);
+    assert.equal(row.settled, mode === "positive" ? 20000 : 0);
+    assert.equal(bridge.paid.spentUsd(), mode === "positive" ? 0.01 : 0);
+    assert.equal((await invoke({ a: 4, b: 3 })).isError, true);
+    assert.equal(sent.length, 1);
+    if (!pending) return;
+
+    const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+    await store.runs.update({ runId, runner: "runner", epoch: 3 }, { state: "ended", costUsd: 0 });
+    const usage = store.usageSnapshots;
+    const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch, complete: true,
+      observedThrough: new Date(clock.now).toISOString() };
+    await usage.recordTimeSample({ ...base, source: "compute_time", revision: 1, lines: [] });
+    await usage.recordTimeSample({ ...base, source: "browser_time", revision: 2, lines: [] });
+    for (const source of ["tools", "gateway"]) {
+      await usage.reportCoverage(source, { ...base, hostScope: key.host_scope, revision: 1, coveredIds: [], unmatched: [] });
+    }
+    await usage.recordSource(await usageJournalSample(store, runId, clock.now));
+    assert.equal((await liveUsageOverStore(store, runId, clock.now, true)).final, false);
+  });
+}
+
 for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {
   test("a bad resolution fails before assessment and transport: " + change, async t => {
     const { invoke, assessed, sent, bridge } = await setup(t);
