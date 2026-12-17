@@ -9,7 +9,7 @@ name: Attestation
 # It runs on every head (pull_request), again whenever a review is submitted, edited or dismissed (pull_request_review),
 # and on each merge-queue candidate (merge_group), where it checks the queued pull request's head the same way. It reads
 # git objects and the reviews API only: it never builds or runs the pull request's code, and the checker script comes from
-# the base branch commit, not from the pull request. (This workflow file itself still comes from the pull request on
+# the base branch's tip, not from the pull request. (This workflow file itself still comes from the pull request on
 # pull_request events; pinning it needs a ruleset-level required workflow.) To list the files of a branch's own change
 # locally: python3 .github/attestation/attestation_current.py diff-id origin/main HEAD
 on:
@@ -35,11 +35,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Only the checker's directory, at the base commit (never the pull request's copy); the script fetches the base branch
-      # and the commits it compares without blobs, and git reads the blobs of the changed files on demand.
+      # Only the checker's directory, from the base branch's tip (never the pull request's copy); a merge-queue candidate
+      # uses its group's base commit. Not the event's pull_request.base.sha: that is the base as of the pull request's last
+      # push, so a pull request opened before the checker merged would load no checker at all. The script fetches the base
+      # branch and the commits it compares without blobs, and git reads the blobs of the changed files on demand.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_sha }}
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: .github/attestation
