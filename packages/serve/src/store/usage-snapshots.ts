@@ -6,6 +6,7 @@ import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
 
 export type UsageSequence = number;
+export type JournalThrough = Record<string, { through: number; rated: number }>;
 export type TimeSource = "compute_time" | "browser_time";
 
 export interface UsageTimeLine {
@@ -104,6 +105,7 @@ export interface PinnedUsageCut extends UsageHead {
   readonly complete: boolean;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly journalThrough?: JournalThrough;
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 }
@@ -127,6 +129,7 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly journalThrough?: JournalThrough;
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 };
@@ -159,6 +162,7 @@ type Evidence = {
   complete: boolean;
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
+  journalThrough?: JournalThrough;
   ledgerProof?: LedgerProof;
   ledgerCharges?: readonly LedgerCharge[];
 };
@@ -248,6 +252,7 @@ function pinned(value: Saved): PinnedUsageCut {
       return corrected === undefined ? line : { ...line, providerMicros: corrected };
     }),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
@@ -272,11 +277,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(journalThrough && { journalThrough }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
