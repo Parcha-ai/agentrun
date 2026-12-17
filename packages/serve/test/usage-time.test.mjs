@@ -315,7 +315,7 @@ test("cumulative readings replace open time in the real store and fence the old 
   } });
   const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
   await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
-  await store.computerIntervals.custody(claim, "sample", "test", clock.now);
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now, undefined, prices);
   const now = () => clock.now;
   const usage = store.usageSnapshots;
   clock.now += 5000;
@@ -325,7 +325,7 @@ test("cumulative readings replace open time in the real store and fence the old 
   assert.deepEqual(missing.sort(), ["gateway", "journal", "tools"]);
   assert.equal(cut.lines.find(l => l.resource === "vcpu").quantity, "10");
   assert.equal(cut.lines.find(l => l.resource === "gpu").providerMicros, 11920);
-  await store.computerIntervals.custody(claim, "sample", "test", clock.now - 5000, clock.now);
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now - 5000, clock.now, prices);
   await store.release(claim, { state: "parked" });
   clock.now += 5000;
   await sampleTime(store, runId, now, env, claim.epoch);
@@ -447,7 +447,7 @@ for (const source of ["browser_time", "compute_time"]) test(`a failed final ${so
   ], BACKGROUND_CONTEXT);
   else {
     await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
-    await store.computerIntervals.custody(claim, "sample", "test", clock.now);
+    await store.computerIntervals.custody(claim, "sample", "test", clock.now, undefined, prices);
   }
   clock.now += 5000;
   const save = store.usageSnapshots.recordTimeSample;
@@ -458,7 +458,7 @@ for (const source of ["browser_time", "compute_time"]) test(`a failed final ${so
   if (browserRun) await commitWrites(journal, [await entry(BROWSER_SESSION_ENDED,
     { tag: "session", provider: "sample", ended_at: new Date(clock.now).toISOString() })], BACKGROUND_CONTEXT);
   else {
-    await store.computerIntervals.custody(claim, "sample", "test", clock.now - 5000, clock.now);
+    await store.computerIntervals.custody(claim, "sample", "test", clock.now - 5000, clock.now, prices);
     await store.computerIntervals.ended("sample", "test", clock.now);
   }
   await store.release(claim, { state: "parked" });
@@ -493,11 +493,11 @@ test("an older observation cannot clear the retry of a second concurrent close",
   const { store, clock, runId, claim } = await measuring(t);
   for (const providerId of ["one", "two"]) {
     await store.computerIntervals.opened({ ...open, providerId, kind: "sandbox", startedAt: clock.now });
-    await store.computerIntervals.custody(claim, "sample", providerId, clock.now);
+    await store.computerIntervals.custody(claim, "sample", providerId, clock.now, undefined, prices);
   }
   clock.now += 5000;
   for (const providerId of ["one", "two"]) {
-    await store.computerIntervals.custody(claim, "sample", providerId, clock.now - 5000, clock.now);
+    await store.computerIntervals.custody(claim, "sample", providerId, clock.now - 5000, clock.now, prices);
   }
   const usage = store.usageSnapshots, save = usage.recordTimeSample;
   let second = false;
@@ -714,7 +714,7 @@ test("no evidence or a lost claim cannot certify an ordinary computer as idle or
   };
   clock.now += 5000;
   assert.equal(await missing(), true);
-  await store.computerIntervals.custody(claim, "sample", "test", from);
+  await store.computerIntervals.custody(claim, "sample", "test", from, undefined, prices);
   assert.equal(await missing(), false);
   clock.now += 30000;
   assert.equal(await missing(), true);
@@ -809,9 +809,9 @@ test("purge retains custody until final usage and removes it with the run conten
   const usage = store.usageSnapshots;
   const from = clock.now;
   await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
-  await store.computerIntervals.custody(claim, "sample", "test", from);
+  await store.computerIntervals.custody(claim, "sample", "test", from, undefined, prices);
   clock.now += 5000;
-  await store.computerIntervals.custody(claim, "sample", "test", from, clock.now);
+  await store.computerIntervals.custody(claim, "sample", "test", from, clock.now, prices);
   await store.computerIntervals.ended("sample", "test", clock.now);
   await store.runs.update(claim, { state: "ended", summary: "Done." });
   const { epoch } = await store.runs.get(runId);
@@ -979,9 +979,9 @@ for (const kept of [false, true]) test("queued cancellation samples " + (kept ? 
     const claim = await server.claim(runId, "first", { leaseMs: 30000 });
     const from = clock.now();
     await server.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
-    await server.computerIntervals.custody(claim, "sample", "test", from);
+    await server.computerIntervals.custody(claim, "sample", "test", from, undefined, prices);
     clock.advance(5000);
-    await server.computerIntervals.custody(claim, "sample", "test", from, clock.now());
+    await server.computerIntervals.custody(claim, "sample", "test", from, clock.now(), prices);
     await server.computerIntervals.kept("sample", "test");
     await server.runs.update(claim, { state: "ended", summary: "Done." });
     await server.runs.reopen(runId, { kind: "steer", body: { text: "Again." } });
@@ -1066,9 +1066,9 @@ test("the claim sampler uses the meter pricing environment", async t => {
   const claim = await server.claim(runId, "first", { leaseMs: 30000 });
   const from = clock.now();
   await server.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
-  await server.computerIntervals.custody(claim, "sample", "test", from);
+  await server.computerIntervals.custody(claim, "sample", "test", from, undefined, prices);
   clock.advance(5000);
-  await server.computerIntervals.custody(claim, "sample", "test", from, clock.now());
+  await server.computerIntervals.custody(claim, "sample", "test", from, clock.now(), prices);
   await server.release(claim, { state: "parked", wakeAt: clock.now() });
   const { createLoop } = fauxLoops({ turns: 0 });
   const runner = startRunner({ store, createLoop, clock, now: clock.now, ...STEADY_LEASE, name: "worker", usageEnv: env });
@@ -1145,7 +1145,7 @@ for (const cap of [0.05, undefined]) test("later computer time remains outside t
   const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
   const start = clock.now;
   await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: start });
-  await store.computerIntervals.custody(claim, "sample", "test", start);
+  await store.computerIntervals.custody(claim, "sample", "test", start, undefined, prices);
   const ledger = runnerLedger(store, claim, cap, undefined, undefined, () => store.runs.turnBudget(claim)).over(undefined);
   const book = async (id, ref) => {
     await ledger.admit({ id, name: "computer time", basis: "measured", holdUsd: 0.01307, owed: true, ref, tag: "meter" });
