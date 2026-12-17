@@ -74,9 +74,12 @@ function imageUses(input: PricedInput, ref: string): number {
   const questions = Object.values(input.questions ?? {}) as { instructions?: unknown; criteria?: unknown }[];
   return Math.max(1, questions.reduce((n, q) => n + count(q?.instructions) + count(q?.criteria), count(input.state)));
 }
-const inputOf = (params: PricedInput, jev = false): { tokens: number; images: number } => {
+export function decisionImages(params: PricedInput, jev: boolean) {
   const refs = Object.keys(params.images ?? {});
-  const images = jev ? refs.reduce((n, ref) => n + imageUses(params, ref), 0) : refs.length;
+  return jev ? refs.reduce((n, ref) => n + imageUses(params, ref), 0) : refs.length;
+}
+const inputOf = (params: PricedInput, jev = false): { tokens: number; images: number } => {
+  const images = decisionImages(params, jev);
   return { tokens: Buffer.byteLength(JSON.stringify({ state: params.state ?? null, questions: params.questions }), "utf8") + images * DECISION_IMAGE_TOKENS, images };
 };
 

@@ -24,6 +24,9 @@ type Verdict = { refuse?: string; forGood?: boolean; figures?: RefusalFigures; h
 export const DECISION_SESSION = "decisions";
 
 export interface RunCapOptions {
+  /** Keep this decision charger on its journal request even without provider allowances.
+   *  A host admitting the same step can then tell its own booking from other child work. */
+  readonly hostDecisionCharger?: string;
   /** The run's sessions: every key it has and each one's records (the journal's). */
   readonly sessions: RunSessions;
   /** The run's cap, read before every check, so a raise holds from the next one. Undefined: no cap. */
@@ -228,7 +231,9 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.
-    const by = !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
+    const host = options.hostDecisionCharger;
+    const by = host && deciding.get(request.model)?.chargedBy === host ? host
+      : !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
     if (!free) return charged;
     return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };

@@ -29,7 +29,8 @@ import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
-import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
+import { askedBefore, catalogPrice, decisionImages, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
+import { hostDecisionCharger } from "../jev-operator.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
@@ -583,7 +584,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         const absorbed = absorbedProviders(deps.env ?? process.env);
         // Its launch's rates (limits.rates), which a raise never changes: each charge counts at its provider's rate.
         const rateOf = rateOfLimits(claimed.limits);
-        const run = runCap({ ...turnAdmission(read.launch, deps.store, claim), sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), ...(rateOf ? { rateOf, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
+        const run = runCap({ ...hostDecisionCharger(claimedEnv), ...turnAdmission(read.launch, deps.store, claim), sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), ...(rateOf ? { rateOf, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -1333,7 +1334,7 @@ export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | 
 async function decisionRequestOf(provider: DecisionProvider, params: JudgeParams): Promise<DecisionCapRequest> {
   const id = params.decisionId ?? `decision:${params.executionPath ?? ""}:${params.label}${params.item ? `:${params.item.index}` : ""}`;
   const inputTokens = Buffer.byteLength(JSON.stringify({ state: params.state ?? null, questions: params.questions }), "utf8");
-  const images = Object.keys(params.images ?? {}).length;
+  const images = decisionImages(params, provider.id === "jev");
   const base = { kind: "decision" as const, id, inputTokens, images };
   // Parallel charges by the request, nothing by the token: priced at $0 a token and its request price, never as a model
   // with no price (which the cap refuses, failing every capped workflow's Parallel decision).

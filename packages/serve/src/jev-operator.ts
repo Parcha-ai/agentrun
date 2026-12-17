@@ -68,6 +68,7 @@ export interface HostedJev {
 
 const BOUND = Symbol("operator Jev");
 type Bound = { [BOUND]?: HostedJev };
+export const hostDecisionCharger = (env: NodeJS.ProcessEnv) => (env as Bound)[BOUND]?.provider ? { hostDecisionCharger: "typesafe" } : {};
 
 export function bindJev(env: NodeJS.ProcessEnv, binding: HostedJev | undefined): NodeJS.ProcessEnv {
   if (binding) Object.defineProperty(env, BOUND, { value: binding, enumerable: true, configurable: true });
