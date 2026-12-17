@@ -13,8 +13,8 @@
 // killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
 // next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, readlink, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -350,13 +350,16 @@ export class SlotHold {
     this.#helper = helper;
     this.#log = log;
   }
-  async kill(): Promise<void> {
+  async kill(requireSuccess = false): Promise<void> {
     if (this.#settled) return;
     const reaping = execText(this.#helper, ["reap", String(this.slot)], 120_000);
     this.#kills.add(reaping);
     try {
       const reaped = await reaping;
-      if (reaped.code !== 0) this.#log(`slot ${this.slot}'s kill said: ${reaped.stderr.trim()}`);
+      if (reaped.code !== 0) {
+        this.#log(`slot ${this.slot}'s kill said: ${reaped.stderr.trim()}`);
+        if (requireSuccess) throw new Error("the runner could not stop the pane's account");
+      }
     } finally {
       this.#kills.delete(reaping);
     }
@@ -430,15 +433,18 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
   return reaped.code === 0 && back;
 }
 
-/** A Codex app-server has one process tree per claim. The runner keeps the journal and the
- *  workspace, and gives only the freshly restored session and its working folder to the CLI. */
-export type CodexSlot = {
+/** One account per pane claim. The runner keeps the journal and workspace and gives
+ *  only the freshly restored session and its working folder to the CLI. */
+export type PaneSlot = {
   readonly root: string;
+  readonly uid: number;
   prepare(): Promise<PaneAccount>;
+  share(path: string): Promise<boolean>;
+  stopProcesses(): Promise<void>;
   release(): Promise<void>;
 };
 
-export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<CodexSlot | undefined> {
+export async function takePaneSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<PaneSlot | undefined> {
   const slot = await slots.take();
   if (slot === undefined) return undefined;
   if (!(await reapSlot(isolation, slot, [], log))) {
@@ -465,6 +471,35 @@ export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "ui
   };
   return {
     root,
+    uid: slotId(slot),
+    // A CLI can create a state file with 0600 even under the setgid home. Only
+    // that slot can add runner-group read permission. Pass the checked inode,
+    // never a path for chmod to look up again while a terminal is writing.
+    async share(path) {
+      if (!given || releasing || !path.startsWith(root + "/")) return false;
+      const O_PATH = 0o10000000;
+      const file = await open(path, O_PATH | constants.O_NOFOLLOW).catch(() => undefined);
+      if (!file) return false;
+      try {
+        const st = await file.stat();
+        if (!st.isFile() || st.nlink !== 1 || st.uid !== slotId(slot) || st.gid !== process.getgid?.() || !(st.mode & 0o400)) return false;
+        if (await readlink(`/proc/self/fd/${file.fd}`) !== path) return false;
+        if (releasing) return false;
+        if (st.mode & 0o040) return true;
+        return await new Promise<boolean>((resolve) => {
+          const child = spawn(isolation.helper, ["run", String(slot), "--keep-fd", "3", "--", "/bin/chmod", "g+r", "/proc/self/fd/3"], {
+            stdio: ["ignore", "ignore", "ignore", file.fd], env: {}, timeout: 5000,
+          });
+          child.on("error", () => resolve(false));
+          child.on("exit", (code) => resolve(code === 0));
+        });
+      } finally {
+        await file.close();
+      }
+    },
+    // Keep the root owned by the slot through the final mirror. Even if the runner
+    // exits during that write, the next holder's initial sweep still removes it.
+    stopProcesses: () => hold.kill(true),
     async prepare() {
       if (releasing || given) throw new Error("the pane's slot is no longer awaiting its home");
       const owned = await execText(isolation.helper, ["own", String(slot), root], 120_000);
@@ -1890,7 +1925,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   const deaths = new RunDeaths(options.deathResumes);
   const { isolation } = options;
   const host: PaneHost = isolation.kind === "uid" && slots
-    ? { ...options.deps, takeCodexSlot: () => takeCodexSlot(isolation, slots, options.log) }
+    ? { ...options.deps, takePaneSlot: () => takePaneSlot(isolation, slots, options.log) }
     : options.deps;
   const here = resolveRunnerLoop(host);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
