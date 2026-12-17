@@ -429,7 +429,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // Any other receipt (one this runner does not hold, or holds at its hold) takes no report of this one either.
               // The runner prices the source for the record usage reads (reportedTools: the source's line at this amount,
               // the other receipt's as it stands), commits nothing, and throws, so the child's ledger writes nothing on the
-              // other receipt: the run's cap and this ledger both keep the source at its hold, its receipt still awaiting.
+              // other receipt: the run's cap keeps the source at its hold and this ledger at its hold or the recorded amount,
+              // the higher (below), its receipt still awaiting.
               // An estimated job's source (its receipt names a unit bound) is the exception: its report is its stated cost,
               // only lowering its estimate within its limits, so it is committed as its own report, wherever it lands.
               if (matched !== key && held.unitLimit === undefined) {
@@ -482,7 +483,15 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               const observed = digest(matched!);
               const amount = redirect.amount;
               const recorded = amount !== undefined && !now.mismatches?.some((m) => m.intended === intended && m.observed === observed);
-              const next = recorded ? { ...now, mismatches: [...(now.mismatches ?? []), { intended, observed, usd: amount, refused: true as const }] } : now;
+              const base = recorded ? { ...now, mismatches: [...(now.mismatches ?? []), { intended, observed, usd: amount, refused: true as const }] } : now;
+              // Usage bills the source at its recorded amount, so this ledger counts it at that amount or its hold, the
+              // higher: each refused source's report above its hold is counted here (the run's cap keeps the hold, so this
+              // ledger is at or above it), and its own later report commits that same amount at no further delta.
+              const kept = base.awaiting?.[key];
+              const raise = amount !== undefined && kept ? Math.max(0, micro(amount * (kept.rate ?? 1)) - kept.usd) : 0;
+              const next = raise > 0 && kept ? { ...base, awaiting: { ...base.awaiting, [key]: { ...kept, usd: kept.usd + raise } }, settled: base.settled + raise,
+                ...(kept.ledgerId && kept.turnId && { charges: { ...base.charges, [kept.ledgerId]: { turnId: kept.turnId, micros: kept.usd + raise } } }),
+                ...(base.turn && base.turn.id === kept.turnId && { turn: { ...base.turn, settled: base.turn.settled + raise } }) } : base;
               await persist(next);
               row = next;
               if (recorded) log(`level=error event=charge_mismatch step=${held.step} receipt=${intended} child_receipt=${observed} runner_usd=${amount} child_usd=refused`);
