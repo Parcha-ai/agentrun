@@ -161,6 +161,9 @@ type Proof = { bookings: Booking[]; revision: number; digest: string; ids: reado
 type Sample = UsageTimeSample | UsageSourceSample;
 type Result = "stored" | "duplicate" | "stale";
 type Evidence = {
+  // An incomplete observation cannot replace a measured subtotal. Keep its
+  // unresolved identities privately so the operator can still account for them.
+  gaps?: UsageGap[];
   openBrowsers?: number;
   /** The latest journal observation can be incomplete even while its lines retain an earlier measurement. */
   falCostUnknown?: boolean;
@@ -308,6 +311,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
+    ...(keep && { gaps: distinctGaps(keep.gaps ?? [], unresolved(sample.source, lines, unmatched)) }),
     ...(journalThrough && { journalThrough }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
@@ -567,6 +571,26 @@ export interface UsageGap {
   providerMicros?: number | null;
 }
 
+function distinctGaps(...sets: UsageGap[][]) {
+  return [...new Map(sets.flat().map(gap => [canonical([gap.turnId, gap.lineHash, gap.reason]), gap])).values()];
+}
+
+function unresolved(source: Source, lines: readonly UsageCutLine[], unmatched: readonly UsageExposure[],
+  corrected?: Map<string, number | null>): UsageGap[] {
+  const gaps: UsageGap[] = [];
+  for (const line of lines) {
+    const providerMicros = corrected?.get(identity(line)) ?? line.providerMicros;
+    if (!line.open_computers && !(providerMicros === null && (line.billable || line.absorbed === "create_race"))) continue;
+    gaps.push({ source, turnId: line.turnId, lineHash: sha256(line.sourceLineId), providerMicros,
+      reason: line.open_computers ? "open" : line.absorbed === "create_race" ? "create_race" : "unpriced" });
+  }
+  for (const hold of unmatched) {
+    gaps.push({ source, reason: "unmatched", turnId: hold.turnId,
+      lineHash: sha256(hold.callId), heldMicros: hold.reservedProviderMicros });
+  }
+  return gaps;
+}
+
 type End = { id: string; epoch: number; ended_at: number };
 
 /** Include absent producers. A run can lack even the first resource observation.
@@ -586,16 +610,7 @@ async function driftCandidate(tx: Tx, run: End) {
     const part = value.evidence[source];
     if (!part) { gaps.push({ source, reason: "missing" }); continue; }
     const start = gaps.length;
-    for (const line of part.lines) {
-      const providerMicros = corrected.get(identity(line))!;
-      if (!line.open_computers && !(providerMicros === null && (line.billable || line.absorbed === "create_race"))) continue;
-      gaps.push({ source, turnId: line.turnId, lineHash: sha256(line.sourceLineId), providerMicros,
-        reason: line.open_computers ? "open" : line.absorbed === "create_race" ? "create_race" : "unpriced" });
-    }
-    for (const hold of part.unmatched) {
-      gaps.push({ source, reason: "unmatched", turnId: hold.turnId,
-        lineHash: sha256(hold.callId), heldMicros: hold.reservedProviderMicros });
-    }
+    gaps.push(...distinctGaps(part.gaps ?? [], unresolved(source, part.lines, part.unmatched, corrected)));
     if (part.openBrowsers) gaps.push({ source, reason: "open" });
     if (start !== gaps.length) continue;
     if (!part.complete) gaps.push({ source, reason: "incomplete" });

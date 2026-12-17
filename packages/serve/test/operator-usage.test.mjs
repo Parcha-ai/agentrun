@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
+import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
 import { answered, serve, withEnv } from "./support.mjs";
 
 const id = "example-run";
@@ -189,4 +189,42 @@ test("a partial observation after an empty sample retains the browser gap and an
   assert.equal(race.reason, "create_race");
   assert.equal(race.providerMicros, null);
   assert.ok(race.lineHash);
+});
+
+test("if audit storage fails, even the first cleanup step is withheld", async t => {
+  const steps = [];
+  const { operator, store, data, api } = await setup(t, approve, step => steps.push(step));
+  const db = await raw(PG_URL ? "pg:" + process.env.AGENTRUN_STORE_SCHEMA : data + "/store.sqlite");
+  t.after(() => db.close());
+  if (db.kind === "postgres") {
+    await db.exec(`CREATE FUNCTION reject_record() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'audit unavailable'; END $$;
+      CREATE TRIGGER reject_record BEFORE INSERT ON settings
+      FOR EACH ROW WHEN (NEW.key LIKE 'usage-drift.%') EXECUTE FUNCTION reject_record()`);
+  } else {
+    await db.exec(`CREATE TRIGGER reject_record BEFORE INSERT ON settings WHEN NEW.key LIKE 'usage-drift.%'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  }
+  const item = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, item.digest), /audit unavailable/);
+  assert.deepEqual(steps, []);
+  assert.ok(await store.runs.launch(id));
+  assert.equal((await store.runs.get(id)).purgedAt, null);
+  assert.equal(await operator.audit(id, item.digest), undefined);
+  await answered(api("DELETE", path), 409);
+});
+
+test("operator approval never covers descendants or implicitly authorizes a bulk delete", async t => {
+  const { store, api, operator } = await setup(t, () => assert.fail("must not ask the host"));
+  await store.runs.create({ id: "copy", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { ...body, replay: { of: id, workflow: "flow", digest: "copy" } } });
+  const claim = await store.claim("copy", "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended" });
+  const { digest } = await operator.inspect(id);
+  await assert.rejects(operator.purge(id, digest), /copy/);
+  await store.agents.archive("agent-1", true);
+  await answered(api("DELETE", "/agents/agent-1"), 409);
+  assert.ok(await store.runs.launch(id));
+  assert.ok(await store.runs.launch("copy"));
+  assert.equal(await operator.audit(id, digest), undefined);
 });

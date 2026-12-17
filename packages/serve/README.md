@@ -6717,6 +6717,27 @@ stays in every total.
   still arrive. Retry the DELETE when `GET /v2/runs/{id}/usage/live` reports `final: true`.
   On an API-only server, erasing an externally owned run can still proceed immediately. A host that needs
   the final bill should wait for it before erasing the run or deleting the external agent.
+- An embedding host can opt into an in-process operator action by supplying
+  `usageOperator.acknowledge(item)` to `startServe`. Only give this capability to the trusted operator service.
+  It has no HTTP route and is unavailable on a share host. No caller can opt in through a DELETE field.
+  - Poll `server.usageOperator.list(after)` for alerts. Start with no cursor and follow `next` until null, even on
+    empty pages. The list includes incomplete live runs that ended at least 24 hours ago on the store clock,
+    including those missing every time observation. The threshold only filters alerts.
+  - `inspect(runId)` returns the current unresolved evidence or undefined. Review each gap against the provider
+    records. A reserved amount is separate from a measured price. A missing browser duration stays unknown.
+    If a vendor reports it, publish the measurement through normal accounting before considering a purge.
+  - For one ended, unclaimed run, `purge(runId, item.digest)` calls the host with the pinned scope, epoch,
+    end, turn, sequence and gaps. Resolve descendants separately first. Authenticate the operator and durably
+    accept responsibility for every gap before answering. Use the digest as an idempotency key across lost
+    replies. Return the same `digest`, opaque `operator`, `acknowledgement` and `evidence` references
+    (1–128 ASCII letters, digits, underscores or hyphens, starting with a letter or digit), and `custody`
+    set to `"stopped"` or `"transferred"`. The host attests that resources have stopped or that it has taken
+    over reconciliation. Never include run content, personal data or credentials. Throw to refuse.
+  - The server records the acknowledgement before cleanup and checks the evidence again when writing the
+    tombstone. A new charge or a reopened run invalidates the old approval. `audit(runId, digest)` returns
+    the recorded decision. Only a record with `purgedAt` confirms completion. Retry interrupted cleanup with
+    the same digest if the evidence is unchanged. Purging this way neither certifies a final price nor releases
+    a host reservation. The host remains responsible for settling known charges and reconciling the difference.
 - A live run (queued, working, waiting on a person or an approval, or held by a runner), or a live run made from it,
   is `409 run_not_final` (`details.runs`), nothing purged: cancel it first. A run that ended and takes a follow-up
   (idle), or that a person stopped, is not live. Such a run reads idle a moment before its runner writes it ended: a
