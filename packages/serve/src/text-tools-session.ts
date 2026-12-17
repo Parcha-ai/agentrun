@@ -13,7 +13,9 @@
 // The reply is read whole before pi sees any of it: its text may hold a call block, which pi must never show or keep as
 // words the model said. A reply that opens a call block it never finishes (cut off, or a tag never closed) is asked
 // again, up to TEXT_TOOL_TRIES requests, as the route's translation does (runner/model-route.ts); each request is
-// booked by the proxy, and the answer's usage is all of them together.
+// booked by the proxy. The answer's tokens are the kept request's, the conversation's size as pi's turn budget reads it
+// (runner/adapters/pi.ts turnFactsOf), and its cost is all of them together, what the timeline counts as spent
+// (cap.ts costOf).
 import { randomUUID } from "node:crypto";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
@@ -34,11 +36,12 @@ async function finalOf(events: AssistantMessageEventStream): Promise<{ done: Ass
   return message.stopReason === "error" || message.stopReason === "aborted" ? { error: message, reason: message.stopReason } : { done: message, reason: message.stopReason };
 }
 
-/** `a` and `b`'s usage together, cost included: what a turn asked twice spent. */
-function summed(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): AssistantMessage["usage"] {
-  const cost = { input: a.cost.input + b.cost.input, output: a.cost.output + b.cost.output, cacheRead: a.cost.cacheRead + b.cost.cacheRead, cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite, ...(a.cost.total !== undefined && b.cost.total !== undefined ? { total: a.cost.total + b.cost.total } : {}) };
-  const reasoning = a.reasoning === undefined && b.reasoning === undefined ? {} : { reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0) };
-  return { ...b, input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite, totalTokens: a.totalTokens + b.totalTokens, ...reasoning, cost: cost as AssistantMessage["usage"]["cost"] };
+type Cost = AssistantMessage["usage"]["cost"];
+
+/** `a` and `b` together: what a turn asked twice cost. A re-asked request sends the same conversation again, so only its
+ *  cost adds up: its tokens counted twice would read as a conversation twice its size. */
+function costs(a: Cost, b: Cost): Cost {
+  return { input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite, ...(a.total !== undefined && b.total !== undefined ? { total: a.total + b.total } : {}) } as Cost;
 }
 
 /** An id for a call read from text, in the Responses form pi-ai writes (`<call_id>|<item id>`). */
@@ -49,27 +52,30 @@ const callId = (): string => {
 
 /** `start` (a session client's stream or streamSimple) taking its tools as text: a request that offers tools has them
  *  written into its system prompt and its history (toolsAsText), and its reply's calls read back as tool calls; one
- *  that offers none goes as it is. */
-export function toolsAsTextStream<O>(start: Start<O>): Start<O> {
+ *  that offers none goes as it is. `refuse`: a check of the request as it will be sent, the rewritten one, whose answer
+ *  (a stream) is the request's in its place, unsent (port-models.ts roomRefusal: the room it leaves for an answer). */
+export function toolsAsTextStream<O>(start: Start<O>, refuse?: (model: Model<Api>, context: TranscriptContext, options?: O) => AssistantMessageEventStream | undefined): Start<O> {
   return (model, context, options) => {
     // pi-ai carries the prompt and tools in the transcript's system messages: the tools now offered, and the prompt with
     // every later instruction folded in, are what those replay to (one system message leads what is sent, no tools).
     const tools = getCurrentTools(context.messages) as NonNullable<PiContext["tools"]>;
-    if (!tools.length) return start(model, context, options);
+    if (!tools.length) return refuse?.(model, context, options) ?? start(model, context, options);
     const flat = toolsAsText({ systemPrompt: getCurrentSystemPrompt(context.messages), messages: context.messages.filter((message) => message.role !== "system") as PiContext["messages"], tools });
     const asked = normalizeContext(flat as unknown as Context);
+    const refused = refuse?.(model, asked, options);
+    if (refused) return refused;
     const outer = createAssistantMessageEventStream();
     void (async () => {
-      let usage: AssistantMessage["usage"] | undefined;
+      let spent: Cost | undefined;
       for (let attempt = 1; ; attempt++) {
         const final = await finalOf(start(model, asked, options));
         if ("error" in final) {
-          if (usage) final.error.usage = summed(usage, final.error.usage);
+          if (spent) final.error.usage = { ...final.error.usage, cost: costs(spent, final.error.usage.cost) };
           outer.push({ type: "error", reason: final.reason as "error" | "aborted", error: final.error });
           break;
         }
         const message = final.done;
-        usage = usage ? summed(usage, message.usage) : message.usage;
+        spent = spent ? costs(spent, message.usage.cost) : message.usage.cost;
         const said = message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
         // A reply cut at its output limit may stop inside a call: a call block in it is never run, it is broken.
         const parsed = callsOfText(said, tools);
@@ -78,7 +84,7 @@ export function toolsAsTextStream<O>(start: Start<O>): Start<O> {
         const thinking = message.content.filter((part) => part.type === "thinking");
         const calls: ToolCall[] = read.calls.map((call) => ({ type: "toolCall", id: callId(), name: call.name, arguments: call.arguments as ToolCall["arguments"] }));
         const content = [...thinking, ...(read.text ? [{ type: "text" as const, text: read.text }] : []), ...calls];
-        const answer: AssistantMessage = { ...message, content, usage, stopReason: calls.length ? "toolUse" : message.stopReason === "toolUse" ? "stop" : message.stopReason };
+        const answer: AssistantMessage = { ...message, content, usage: { ...message.usage, cost: spent }, stopReason: calls.length ? "toolUse" : message.stopReason === "toolUse" ? "stop" : message.stopReason };
         // pi reads each block as a stream does: its start, its whole value at once, its end.
         const partial: AssistantMessage = { ...answer, content: [] };
         outer.push({ type: "start", partial });

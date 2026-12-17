@@ -125,17 +125,16 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, 
     keepOutcome ? withRequestOutcome(own.stream, model, context, withSession(options)) : own.stream(model, context, withSession(options));
   const sentSimple: ProviderStreams["streamSimple"] = (model, context, options) =>
     keepOutcome ? withRequestOutcome(own.streamSimple, model, context, withSession(options)) : own.streamSimple(model, context, withSession(options));
-  // A model that takes its tools as text: each request's tools written into it, and its reply's calls read back.
-  const stream = like?.toolsAsText ? toolsAsTextStream(sent) : sent;
-  const streamSimple = like?.toolsAsText ? toolsAsTextStream(sentSimple) : sentSimple;
-  return {
-    ...own,
-    stream,
-    streamSimple: (model, context, options) => {
-      const refusal = roomRefusal(model, context, options);
-      return refusal === undefined ? streamSimple(model, context, options) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
-    },
+  // pi's requests held to the room they leave for an answer (roomRefusal), as they will be sent.
+  const roomed = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => {
+    const refusal = roomRefusal(model, context, options);
+    return refusal === undefined ? undefined : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
   };
+  // A model that takes its tools as text: each request's tools written into it, and its reply's calls read back. Its
+  // room is checked on the request as rewritten, which its tools and calls written as text make longer.
+  const stream = like?.toolsAsText ? toolsAsTextStream(sent) : sent;
+  const streamSimple: ProviderStreams["streamSimple"] = like?.toolsAsText ? toolsAsTextStream(sentSimple, roomed) : (model, context, options) => roomed(model, context, options) ?? sentSimple(model, context, options);
+  return { ...own, stream, streamSimple };
 }
 
 const refusedByCap = new WeakSet<AssistantMessage>();
