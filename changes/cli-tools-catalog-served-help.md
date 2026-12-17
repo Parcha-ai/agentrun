@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun
-kind: feature
----
-`agentrun tools catalog` lists every tool an agent may be granted on AgentRun cloud (`GET /v2/tools/catalog`): each entry's grant, the auth it needs, whether you connected it and the route that connects it, filtered by `--source`, `--q`, `--category` and `--grant`, and `--connected true|false` for the Composio toolkits you have or have not connected. A server of your own has no catalog: the command says so (exit 5) and names `agentrun server capabilities` and `agentrun mcp-servers list` instead. `agentrun local list-mcp-server-names` now points at it, since a name alone says nothing of auth or connection. Help with a server named by `--base-url`, `AGENTRUN_BASE_URL` or a sign-in lists only the commands that server serves, read from its `GET /openapi.json`; on AgentRun cloud that leaves out the commands it answers 501 (`stats` among them). `agentrun help --all` lists every command, and help lists every one, saying why, when the document cannot be read.
