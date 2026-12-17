@@ -20,7 +20,7 @@ export type MediaEntry =
   | { type: "save"; index: number; digest: string; path: string; ref: string }
   | { type: "cancel"; cancel: boolean }
   | { type: "requested"; step: string }
-  | { type: "job"; job: MediaJobState }
+  | { type: "job"; job: MediaJobState; failedCall?: string }
   | { type: "delivery"; output: JsonValue; failedCall?: string; rejected?: string[] }
   | { type: "answer"; record: MediaRecord; receipt?: MediaReceipt };
 
@@ -292,12 +292,13 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
           runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway, ...(host.tools ? { tools: host.tools } : {}),
           paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
-          persist: (job) => host.persist({ type: "job", job }),
+          persist: (job) => host.persist({ type: "job", job, ...(host.tools?.rejectedCall ? { failedCall: host.tools.rejectedCall } : {}) }),
           input: async () => {
             // Only a proven unused decision can need fresh input on replay. Polls
             // never rerun the program, and the placeholder input must never leave.
             let original = input;
             if (prior) {
+              if (host.cancelled()) throw new Error("Media program stopped.");
               const replay = await execute();
               if (replay.status !== "pending" || replay.call.kind !== "run" || replay.call.index !== index ||
                   replay.call.digest !== digest || replay.call.args.model !== model) throw new Error("Media replay diverged.");
@@ -311,6 +312,9 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         });
         if (!prior || job.state === "complete") await checkCap();
         if (job.state === "parked") return job;
+        // Collection and its final meter refresh are complete. Do not let
+        // the program advance to another paid effect after a rejected receipt.
+        if (host.tools?.rejectedCall) throw new Error("Media receipt rejected.");
         receipt = job.receipt;
         const unsaved = job.answer.unsaved;
         if (unsaved?.length) {

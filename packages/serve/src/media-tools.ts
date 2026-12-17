@@ -19,16 +19,25 @@ export interface MediaToolAdapter {
 export type MediaTools = Omit<Admission, "paid" | "signal"> & {
   key: ToolKey & { claim_epoch: number };
   adapter: MediaToolAdapter;
+  rejectedCall?: string;
   onReceiptRejected?(callId: string): void;
 };
 
 export class MediaWait extends Error {
-  constructor(readonly reason: "retry" | "receipt" | "pause_budget" | "pause_balance", message: string) { super(message); }
+  constructor(readonly reason: "retry" | "route" | "receipt" | "pause_budget" | "pause_balance", message: string) { super(message); }
 }
 
-function terminal(tools: MediaTools, call: string, error: unknown) {
+/** Cancellation can stop a fresh attempt. An in-flight send still needs a receipt. */
+export class MediaLookupWait extends MediaWait {
+  constructor(message = "Media submit outcome unknown. The job was not sent again.") { super("retry", message); }
+}
+
+function terminal(tools: MediaTools, call: string, error: unknown, accepted = false) {
   if (!permanentDeliveryFailure(error)) return;
   tools.onReceiptRejected?.(call);
+  // The loop must collect an accepted job even if the host rejected its
+  // receipt. It records the rejection beside the handle and stops there.
+  if (accepted && tools.onReceiptRejected) return;
   throw error;
 }
 
@@ -43,7 +52,7 @@ async function deliver(tools: MediaTools, signal: AbortSignal, call: string) {
 }
 
 class Retired extends Error {}
-const unknown = () => new MediaWait("retry", "Media submit outcome unknown. The job was not sent again.");
+const unknown = () => new MediaLookupWait();
 
 function mediaCandidate(c: Candidate, model: string): asserts c is MediaCandidate {
   if ("items" in c || c.carrier !== "fal" || c.provider !== "fal" || c.operation !== model || c.route !== "gateway") {
@@ -88,8 +97,11 @@ export async function lookupMedia(tools: MediaTools, model: string, step: string
   try {
     await observe(tools, c, events);
   } finally {
-    const failure = await flushToolOutcomes(tools.journal, tools.host, c, signal, tools.log, [c.call_id]);
-    if (failure) terminal(tools, c.call_id, failure.error);
+    if (tools.rejectedCall !== c.call_id) {
+      const failure = await flushToolOutcomes(tools.journal, tools.host, c, signal, tools.log, [c.call_id]);
+      if (failure) terminal(tools, c.call_id, failure.error,
+        (await tools.journal.history(c)).some(e => e.decision_id === c.decision_id && e.outcome === "accepted"));
+    }
   }
   return receipt(tools, c);
 }
@@ -131,8 +143,9 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
   if (saved && "quote_id" in saved.candidate && saved.candidate.quote_id === item.quote_id && (await journal.history(key)).some(event =>
     event.decision_id === replace && event.outcome === "unsent" && event.reason === "stale_quote")) throw new Error("stale_quote");
   let pending: MediaWait | undefined;
+  let accepted = false;
   const onDeliveryFailure = (error: unknown) => {
-    terminal(tools, key.call_id, error);
+    terminal(tools, key.call_id, error, accepted);
     pending = new MediaWait("receipt", error instanceof Error ? error.message : "Media receipt pending.");
   };
   const answer = await admitTool({ ...tools, paid, signal, onDeliveryFailure }, { ...item, ...key }, async (c, booking, d) => {
@@ -140,11 +153,12 @@ export async function submitMedia(tools: MediaTools, model: string, step: string
     if ("items" in d || d.decision !== "allow" || d.call_id !== c.call_id) throw new Error("Invalid media decision.");
     const events = await adapter.dispatchTool(c, { ...d, decision: "allow" }, signal).catch(error => {
       signal.throwIfAborted();
-      throw new MediaWait("retry", error instanceof Error ? error.message : "Media submit outcome unknown.");
+      throw new MediaLookupWait(error instanceof Error ? error.message : undefined);
     });
     if (!events.length) throw unknown();
     await observe(tools, c, events);
     if (events.some(e => e.outcome === "accepted")) {
+      accepted = true;
       // Gateway receipts own this charge. Never debit the local tools ledger too.
       await booking.settle(c.call_id, 0);
     }
