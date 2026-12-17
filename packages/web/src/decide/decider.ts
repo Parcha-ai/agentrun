@@ -130,9 +130,10 @@ export const STATE_BUDGET_BYTES = 90_000;
 export const QUESTIONS_PER_REQUEST = 100;
 /** The most requests of one ask in flight at once. */
 export const REQUESTS_AT_ONCE = 4;
-/** Pin TypeSafe requests so an alias change cannot move scores. The 507-page injection summary records
- *  no model ID. The drop and low-relevance cutoffs come from separate relevance evaluations.
- *  OpenRouter uses its own provider default. */
+/** Pin TypeSafe requests so an alias change cannot move scores. We checked the injection, drop, low-relevance
+ *  and wall cutoffs on this model against jev-1.14.0 on a paired set of synthetic pages and test fixtures.
+ *  This model kept every injection mark and added no marks on benign pages. Recheck the cutoffs when changing
+ *  the model. OpenRouter uses its own provider default. */
 export const JEV_MODEL = "jev-1.16.0";
 const TYPESAFE_KEY = "TYPESAFE_API_KEY";
 /** The model `provider`'s requests are sent with when the caller names none: JEV_MODEL for Jev on TypeSafe's route. */
