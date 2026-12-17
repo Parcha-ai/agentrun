@@ -145,10 +145,20 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
   const sums = groups();
   const tags = attemptTags(history.attempts, history.turns);
   const starts = new Map<string, number>();
+  const prices = new Map<string, ReturnType<typeof browserPrice>>();
   for (const entry of entries) {
     const d = entry.data as Record<string, unknown> | undefined;
     if (entry.kind === BROWSER_SESSION_OPEN && typeof d?.tag === "string" && Number.isSafeInteger(d.opened_at)) {
       starts.set(d.tag, Number(d.opened_at));
+      // The release observer may run in another process with different prices.
+      // Only openings predating the recorded rate use the observer's settings.
+      if (d.price !== undefined) {
+        const { usdPerHour, minimumS } = d.price as Partial<ReturnType<typeof browserPrice>> ?? {};
+        if ((usdPerHour === null || (typeof usdPerHour === "number" && Number.isFinite(usdPerHour) && usdPerHour >= 0))
+          && typeof minimumS === "number" && Number.isFinite(minimumS) && minimumS >= 0) {
+          prices.set(d.tag, { usdPerHour, minimumS });
+        } else sums.gap();
+      }
     }
     if (entry.kind !== BROWSER_CHARGED || d?.tool !== "browser") continue;
     if (typeof d.charged_by !== "string" || typeof d.seconds !== "number") { sums.gap(); continue; }
@@ -171,7 +181,7 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
       sums.gap();
       continue;
     }
-    const { usdPerHour, minimumS } = browserPrice(provider, history.env);
+    const { usdPerHour, minimumS } = prices.get(session.tag) ?? browserPrice(provider, history.env);
     const charged = decimal(session.charged_seconds ?? 0);
     const duration = decimal(Math.max((end - from) / 1000, minimumS));
     if (charged >= duration) continue;
