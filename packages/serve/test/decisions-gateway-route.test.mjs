@@ -354,6 +354,29 @@ test("hosted Jev: the operator refuses a different workflow model before sending
   assert.deepEqual(gw.requests.map(r => r.model), [JEV_MODEL, JEV_MODEL]);
 });
 
+test("zero operator Jev ceiling also stops in-process decisions and both routes' operator guards", async t => {
+  clearEnv(t);
+  const { hostedJev } = await import("../dist/jev-operator.js");
+  const gw = await gatewayFor(t);
+  for (const route of ["operator_gateway", "run_gateway"]) {
+    const binding = hostedJev({ ...hosted(gw, route), AGENTRUN_JEV_OPERATOR_RUN_USD: "0.00" });
+    await assert.rejects(binding.guard("https://example.test", 200, "Page", CTX()), { code: "operator_jev_ceiling", retryable: false });
+    if (route === "operator_gateway") {
+      await assert.rejects(binding.provider.decide({ label: "x", kind: "judge", questions: QUESTION, state: {} }, CTX()), { code: "payment_required", unsent: true });
+    }
+  }
+  assert.equal(gw.requests.length, 0);
+});
+
+test("zero operator Jev ceiling leaves run-paid workflow decisions available", async t => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [RUN_KEY] });
+  const env = { ...hosted(gw, "run_gateway"), AGENTRUN_JEV_OPERATOR_RUN_USD: "0" };
+  const { rows } = await workflowRuns(t, { gw, env, runs: [{ id: "run-1", doc: "first", key: RUN_KEY }] });
+  assert.equal(rows["run-1"].state, "ended");
+  assert.deepEqual(gw.requests.map(r => r.bearer), [RUN_KEY]);
+});
+
 test("the beside runner binds the operator transport to this start's faux switches only", async t => {
   clearEnv(t);
   const { besideRunEnv } = await import("../dist/runner/main.js");

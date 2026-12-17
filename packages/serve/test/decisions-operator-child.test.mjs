@@ -145,8 +145,20 @@ for (const route of ["operator_gateway", "run_gateway"]) {
   });
 }
 
-test("the ceiling withholds in gate and leaves warn and shadow visibly unjudged without another send", async t => {
-  const f = await fixture(t, { ceiling: "0.000001" });
+test("zero operator Jev ceiling refuses the first decision without sending or booking", async t => {
+  const f = await fixture(t, { ceiling: "0" });
+  const answer = await f.start(({ decide, outcome }) => outcome(decide()));
+  assert.equal(answer.code, "payment_required");
+  assert.match(answer.message, /operator.*ceiling/i);
+  assert.equal(answer.unsent, true);
+  assert.equal(answer.retryable, false);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal((await f.operator()).spent, 0);
+  assert.equal(await f.customer(), 0);
+});
+
+for (const ceiling of ["0", "0.000001"]) test(`the ${ceiling} ceiling withholds in gate and leaves warn and shadow visibly unjudged without another send`, async t => {
+  const f = await fixture(t, { ceiling });
   const [gate, warn, shadow, off] = await f.start(async ({ read }) => [await read("gate"), await read("warn"), await read("shadow"), await read("off")]);
   assert.match(gate.withheld, /operator.*ceiling/i);
   assert.ok(!gate.retryable && !gate.shown);
@@ -157,8 +169,8 @@ test("the ceiling withholds in gate and leaves warn and shadow visibly unjudged 
   assert.equal(await f.customer(), 0);
 });
 
-test("200 full guard windows fit the default on a malformed setting and never charge the run", async t => {
-  const f = await fixture(t, { ceiling: "0.0001x", gateway: { inputTokens: 10000 } });
+test("200 full guard windows fit the unset default and never charge the run", async t => {
+  const f = await fixture(t, { gateway: { inputTokens: 10000 } });
   await f.start(async ({ page }) => { for (let i = 0; i < 200; i++) await page("x".repeat(16000)); });
   assert.equal(f.gw.requests.length, 200);
   assert.equal((await f.operator()).spent, 84000);
