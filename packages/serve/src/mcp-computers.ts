@@ -291,8 +291,8 @@ async function listRun(args: Json, context: Context): Promise<Json> {
   const held = await context.call({ method: "GET", path: "/computers/held", ...(name === undefined ? {} : { query: { name } }) });
   if (held.status >= 400 || held.tooBig) return resultOf(held);
   const computers = (json(held).computers as Json[] | undefined) ?? [];
-  const listed = new Set(computers.map((one) => one.id));
-  const starting = (await startsOnTheirWay(context)).filter(({ last, name: named }) => !listed.has(last) && (name === undefined || named === name));
+  const active = new Set(computers.filter((one) => one.state !== "ended").map((one) => one.id));
+  const starting = (await startsOnTheirWay(context)).filter(({ last, name: named }) => !active.has(last) && (name === undefined || named === name));
   // A start on its way says what a computer up says of its job: its name and limits, its age from the start's first
   // create, and no GPU-seconds yet (no computer of it is held).
   const now = Date.now();

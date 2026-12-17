@@ -342,6 +342,20 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
   assert.deepEqual(aged(answer.structuredContent.computers, want), want, "only the start within its deadline");
 });
 
+test("computers_list shows a failed attempt alongside its pending fallback under the original start id", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const runs = [walk("w-retry", 0, "failed", ago(30_000)), walk("w-retry", 1, "failed", ago(10_000))];
+  for (const run of runs) run.labels["agentrun.computer.plan"] = "first second third";
+  const ended = runs.map((run, i) => ({ id: run.run_id, provider: i ? "second" : "first", state: "ended", ended_by: "start_failed" }));
+  const list = scripted(({ method, path }) => {
+    if (method === "GET" && path === "/computers/held") return { computers: ended };
+    if (method === "GET" && path === "/runs") return { runs, next_cursor: null };
+    assert.fail(`unexpected step: ${method} ${path}`);
+  }, "computers_list");
+  const answer = await list.run({});
+  assert.deepEqual(answer.structuredContent.computers, [...ended, starting("w-retry", "third", 30_000)]);
+});
+
 test("computers_list counts a run once when GET /runs's offset pages list it twice (a start made between two pages pushes the last row of one onto the next): a failed first attempt with a provider left stays starting, on that provider", async () => {
   const row = walk("w-between", 0, "failed", ago(59_000));
   const list = scripted((request) => {
