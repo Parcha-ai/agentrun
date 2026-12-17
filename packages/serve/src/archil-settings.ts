@@ -245,21 +245,29 @@ export interface ArchilDiskRecord<K extends DiskKind = DiskKind> {
   readonly pending?: true;
 }
 
+/** The settings row's disk id, after checking that the row belongs to `scope`. Resolves no region. */
+async function savedDisk(store: { settings: Pick<Settings, "get"> }, key: string, scope: ArchilDiskRecord["scope"]) {
+  const read = await store.settings.get(key);
+  const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
+  if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
+  const saved = row.scope as { kind?: unknown; id?: unknown } | undefined;
+  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
+  return { read, row, diskId: row.diskId };
+}
+
 /** The settings key determines ownership. Keep track of whether the row actually named a region.
  *  Updating a flag must preserve that binding even after placement has been turned off, while
  *  legacy rows still use the default region without writing it back. */
 export async function storedDiskRow<K extends DiskKind>(
   store: { settings: Pick<Settings, "get"> }, key: string, scope: ArchilDiskRecord<K>["scope"], defaultRegion?: string, placement = false,
 ) {
-  const read = await store.settings.get(key);
-  const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
-  if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
-  const saved = row.scope as { kind?: unknown; id?: unknown } | undefined;
-  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
+  const saved = await savedDisk(store, key, scope);
+  if (!saved) return undefined;
+  const { read, row, diskId } = saved;
   const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   const disk: ArchilDiskRecord<K> & { readonly removing?: true } = {
-    diskId: row.diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}),
+    diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}),
   };
   return { disk, regional: nonEmpty(row.region), value: read };
 }
@@ -275,6 +283,12 @@ export const agentDiskKey = (agentId: string): string => `${ARCHIL_SETTINGS_KEY}
 
 export function agentDiskRow(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string, placement = false) {
   return storedDiskRow(store, agentDiskKey(agentId), { kind: "agent", id: agentId }, defaultRegion, placement);
+}
+
+/** The id of the disk stored on agent `agentId`, without resolving its region. A legacy row names no region and the
+ *  default region can live only in the runner's environment, so a reader that needs the identity alone must not ask. */
+export async function agentDiskIdOf(store: { settings: Pick<Settings, "get"> }, agentId: string): Promise<string | undefined> {
+  return (await savedDisk(store, agentDiskKey(agentId), { kind: "agent", id: agentId }))?.diskId;
 }
 
 /** The disk stored on agent `agentId`, or undefined when it has none yet (made on its first run that uses it). */
