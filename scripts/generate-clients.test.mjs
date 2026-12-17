@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
-import { commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { commandOf, commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { clientText } from './clients/typescript.mjs';
 import { offered } from './clients/offered.mjs';
 import { SDK_PATHS } from '../packages/serve/dist/sdk/schema.js';
 
@@ -95,4 +97,33 @@ test("the map's summaries give a command the CLI's own help line, the contract's
   assert.equal(ops.find((op) => op.operationId === 'stopThing').summary, 'End the current turn', "the clients read the operation's own summary");
   assert.deepEqual(problemsOf(ops, summaries), []);
   assert.match(problemsOf(ops, { ...map, summaries: { goneThing: 'x' } }).join('\n'), /names goneThing, which the document has no operation for/);
+});
+
+test('a closed empty alternative keeps the control flags optional', () => {
+  const control = object({ expected_turn_id: { type: 'string' }, stop_id: { type: 'string' } });
+  for (const oneOf of [[object({}), control], [control, object({})]]) {
+    const result = command({ oneOf });
+    assert.deepEqual(result.bodyFlags.map(({ name, required }) => [name, required]), [
+      ['expected_turn_id', false], ['stop_id', false],
+    ]);
+  }
+});
+
+test('an optional body preserves both previous call forms and explicit empty bodies', async () => {
+  const ops = operationsOf({ paths: { '/things/{id}': { post: {
+    operationId: 'updateThing', tags: ['things'], 'x-agentrun-options-second': 'legacy',
+    parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+      { name: 'Idempotency-Key', in: 'header', schema: { type: 'string' } }],
+    requestBody: { content: { 'application/json': { schema: { oneOf: [object({}), object({ label: { type: 'string' } })] } } } },
+    responses: {},
+  } } } });
+  const source = stripTypeScriptTypes(clientText(ops, map, commandOf));
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  const { updateThing } = resources((operation, path, ...args) => args).things;
+  const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
+  assert.deepEqual(updateThing('a', options), [undefined, undefined, options]);
+  assert.deepEqual(updateThing('a', params, options), [undefined, params, options]);
+  assert.deepEqual(updateThing('a', {}, params), [{}, params, undefined]);
+  assert.deepEqual(updateThing('a', {}, params, options), [{}, params, options]);
+  assert.deepEqual(updateThing('a', { label: 'blue' }), [{ label: 'blue' }, undefined, undefined]);
 });
