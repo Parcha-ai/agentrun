@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
+
+const script = fileURLToPath(new URL("thermometer/bridge.mjs", import.meta.url));
+const computer = "cmp-cccccccccccccccc";
+async function fixture(t) {
+  const home = await mkdtemp(join(tmpdir(), "thermometer-"));
+  const code = "K7PD-W3QX";
+  const token = "art_" + randomBytes(32).toString("base64url");
+  const requests = [], replies = [];
+  let response = 202, accept = true, previous;
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
+    res.setHeader("content-type", "application/json");
+    if (req.url.endsWith("/pair")) res.writeHead(201).end(JSON.stringify({ computer, token }));
+    else {
+      const newer = !previous || body.observed_at > previous.observed_at;
+      const crossed = newer && previous?.value <= 85 && body.value > 85;
+      if (newer) previous = body;
+      res.writeHead(response).end(JSON.stringify({ firings: crossed ? [{ key: "accepted" }] : [] }));
+    }
+  });
+  const ws = new WebSocketServer({ server, path: "/v2/embedded-device/attach" });
+  ws.on("connection", (client, request) => {
+    client.on("error", () => {});
+    if (!accept) return client.close(4401);
+    client.on("message", (bytes) => replies.push(JSON.parse(bytes.toString())));
+    assert.equal(request.headers.authorization, "Bearer " + token);
+    assert.equal(client.protocol, "agentrun.computer.0.3");
+    for (const [id, method] of ["hello", "ping", "wasm.run"].entries()) client.send(JSON.stringify({ id, method, jsonrpc: "2.0" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const connection of ws.clients) connection.terminate();
+    ws.close();
+    server.closeAllConnections();
+    server.close();
+    await rm(home, { force: true, recursive: true });
+  });
+  const endpoint = `http://127.0.0.1:${server.address().port}/v2/embedded-device`;
+  async function run(args, input, flags = []) {
+    const child = spawn(process.execPath, [...flags, script, ...args], { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, timeout: 15000 });
+    let output = "", errors = "";
+    child.stdout.on("data", (chunk) => output += chunk);
+    child.stderr.on("data", (chunk) => errors += chunk);
+    child.stdin.on("error", () => {});
+    const status = new Promise((resolve, reject) => child.once("close", resolve).once("error", reject));
+    if (typeof input === "function") await input(child);
+    else child.stdin.end(input);
+    const exit = await status;
+    for (const secret of [token, code]) assert.ok(!(output + errors).includes(secret), "pairing material must stay private");
+    return { exit, output, errors };
+  }
+  const pair = (url = endpoint, input = code + "\n") => run(["pair", url, computer], input);
+  const stream = (text, flags) => run(["stream", computer], text, flags);
+  const file = join(home, ".agentrun", "thermometers", computer + ".json");
+  return { requests, replies, file, pair, stream, refuse: () => { accept = false; }, setResponse: (status) => response = status };
+}
+
+test("thermometer CLI pairs once, advertises only events and sends typed readings in order", async (t) => {
+  const { requests, replies, file, pair, stream } = await fixture(t);
+  const paired = await pair();
+  assert.equal(paired.exit, 0, paired.errors);
+  assert.equal(requests[0].auth, undefined);
+  const hello = requests[0].body.hello;
+  assert.deepEqual(hello.groups, ["events"]);
+  assert.deepEqual(hello.features, { "events.temperature_f": true });
+  assert.equal(hello.os, process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform);
+  assert.equal(hello.arch, process.arch);
+  if (process.platform !== "win32") assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.ok(!("code" in JSON.parse(await readFile(file, "utf8"))));
+  assert.notEqual((await pair()).exit, 0);
+  assert.equal(requests.length, 1, "an existing pairing is never replaced");
+  const from = Date.now();
+  const result = await stream("84\n85\n86\n87\n85\n86\n");
+  assert.equal(result.exit, 0, result.errors);
+  const reports = requests.slice(1);
+  assert.deepEqual(reports.map(({ body }) => body.value), [84, 85, 86, 87, 85, 86]);
+  assert.equal(new Set(reports.map(({ body }) => body.id)).size, 6);
+  for (const { method, path, auth, body } of reports) {
+    assert.equal(method, "POST");
+    assert.equal(path, "/v2/embedded-device/events");
+    assert.match(auth, /^Bearer art_/);
+    assert.deepEqual(Object.keys(body).sort(), ["id", "metric", "observed_at", "type", "unit", "value"]);
+    assert.match(body.id, /^[a-f0-9]{32}$/);
+    assert.equal(body.metric, "temperature");
+    assert.equal(body.type, "sensor.reading");
+    assert.equal(body.unit, "F");
+    assert.ok(body.observed_at >= from && body.observed_at <= Date.now());
+  }
+  assert.deepEqual(result.output.trim().split("\n").map((line) => JSON.parse(line).firings), [0, 0, 1, 0, 0, 1]);
+  assert.deepEqual(replies[0].result, hello);
+  assert.deepEqual(replies[1].result, {});
+  assert.equal(replies[2].error.code, -32601);
+});
+
+test("interrupting the pairing prompt leaves the code and local reservation available", async (t) => {
+  const { pair, requests } = await fixture(t);
+  await pair(undefined, async child => {
+    const [prompt] = await once(child.stderr, "data");
+    assert.match(String(prompt), /Pairing code/);
+    child.kill("SIGTERM");
+  });
+  assert.equal(requests.length, 0);
+  assert.equal((await pair()).exit, 0);
+  assert.equal(requests.length, 1);
+});
+
+test("buffered readings retain their arrival time when the previous POST is slow", async (t) => {
+  const { pair, stream, requests } = await fixture(t);
+  assert.equal((await pair()).exit, 0);
+  const clock = `
+    const send = globalThis.fetch;
+    let tick = Date.now();
+    Date.now = () => tick++;
+    globalThis.fetch = async (...args) => {
+      const response = await send(...args);
+      tick += 11000;
+      return response;
+    };
+  `;
+  const result = await stream("85\n86\n", ["--import", "data:text/javascript," + encodeURIComponent(clock)]);
+  assert.equal(result.exit, 0, result.errors);
+  const [before, after] = requests.slice(1).map(({ body }) => body.observed_at);
+  assert.ok(after > before && after - before < 11000);
+  const stale = await stream("84\n86\n", ["--import", "data:text/javascript," + encodeURIComponent(clock.replace("11000", "121000"))]);
+  assert.equal(stale.exit, 1);
+  assert.match(stale.errors, /expired/);
+  assert.equal(requests.length, 4, "an expired second reading must not reach the receiver");
+  const rollback = await stream("84\n86\n", ["--import", "data:text/javascript," + encodeURIComponent(clock.replace("11000", "-100"))]);
+  assert.equal(rollback.exit, 1);
+  assert.match(rollback.errors, /backwards/);
+  assert.equal(requests.length, 5);
+});
+
+test("readings in the same clock tick still cross the threshold", async (t) => {
+  const { pair, stream, requests } = await fixture(t);
+  assert.equal((await pair()).exit, 0);
+  const clock = "const start = Date.now(); let tick = 0; Date.now = () => start + Math.floor(tick++ / 3);";
+  const result = await stream("85\n86\n", ["--import", "data:text/javascript," + encodeURIComponent(clock)]);
+  assert.equal(result.exit, 0, result.errors);
+  assert.ok(requests[2].body.observed_at > requests[1].body.observed_at);
+  assert.deepEqual(result.output.trim().split("\n").map((line) => JSON.parse(line).firings), [0, 1]);
+});
+
+test("the bridge stops on rejection and never replays an uncertain reading", async (t) => {
+  const { requests, pair, stream, setResponse } = await fixture(t);
+  for (const base of ["http://device.example", "https://device.example/path", "https://device.example?extra=1"]) assert.notEqual((await pair(base)).exit, 0);
+  assert.equal(requests.length, 0);
+  assert.equal((await pair()).exit, 0);
+  for (const bad of ["", "0x50", "nan", "Infinity", "20c", "-101", "251", "1 2"]) {
+    assert.notEqual((await stream(bad + "\n")).exit, 0);
+    assert.equal(requests.length, 1);
+  }
+  setResponse(503);
+  const failed = await stream("86.25\n90\n");
+  assert.notEqual(failed.exit, 0);
+  assert.match(failed.errors, /503/);
+  assert.equal(requests.length, 2);
+});
+
+
+test("a disconnected sensor sends no data on its closed pairing", async (t) => {
+  const { pair, stream, requests, refuse } = await fixture(t);
+  assert.equal((await pair()).exit, 0);
+  refuse();
+  const failed = await stream("89\n");
+  assert.equal(failed.exit, 1);
+  assert.match(failed.errors, /disconnected/);
+  assert.equal(requests.length, 1);
+});
