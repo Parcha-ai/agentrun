@@ -406,9 +406,9 @@ test("a timeout and its proxy observation share a single uncertainty sequence", 
   assert.equal(f.delivered.length, 1);
 });
 
-test("a terminal outcome denial fails closed with the original receipt intact", async t => {
+for (const status of [403, 422]) test("a terminal outcome denial keeps the accepted job collectible: " + status, async t => {
   const f = await fixture(t);
-  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status: 403, retryable: false });
+  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status, retryable: false });
   let posts = 0;
   f.tools.host.toolOutcome = async () => { posts++; throw denied; };
   await assert.rejects(f.run(), error => error === denied);
@@ -417,6 +417,8 @@ test("a terminal outcome denial fails closed with the original receipt intact", 
   const [sent] = f.sends;
   const { journal, key } = f.tools;
   const deniedCall = { ...sent, ...key };
+  await assert.rejects(journal.lookup(deniedCall), { status: 403, retryable: false });
+  assert.deepEqual(await journal.acceptedForCollection(deniedCall), sent);
   await assert.rejects(journal.begin(deniedCall, read), { status: 403 });
   await assert.rejects(journal.begin(deniedCall, read, sent.decision_id), { status: 403 });
   await assert.rejects(journal.acceptedForCollection({ ...sent, decision_id: "other" }), /no accepted job/);
@@ -426,11 +428,11 @@ test("a terminal outcome denial fails closed with the original receipt intact", 
   assert.equal((await f.tools.journal.history(f.sends[0]))[0].provider_request_id, "provider-01");
 });
 
-test("a denied provisional retirement never becomes evidence of non-execution", async t => {
+for (const status of [403, 422]) test("a denied provisional retirement never proves non-execution: " + status, async t => {
   const f = await fixture(t);
   f.adapter.dispatchTool = async c => { f.sends.push(c); return [proof(c)]; };
   let proposal;
-  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status: 403, retryable: false });
+  const denied = Object.assign(new Error("denied"), { hook: "toolOutcome", status, retryable: false });
   f.tools.host.toolOutcome = async event => { proposal = event; throw denied; };
   await assert.rejects(f.run(), error => error === denied);
   assert.equal(proposal.outcome, "unsent");
@@ -438,13 +440,21 @@ test("a denied provisional retirement never becomes evidence of non-execution", 
   const { journal, key } = f.tools;
   assert.deepEqual(await journal.pending(key), []);
   assert.deepEqual(await journal.history(f.sends[0]), []);
-  await assert.rejects(journal.acceptedForCollection(f.sends[0]), /no accepted job/);
-  await assert.rejects(journal.begin({ ...f.sends[0], ...key }, read), { status: 403 });
+  const candidate = { ...f.sends[0], ...key };
+  const refusal = { status: 403, retryable: false, hook: "toolOutcome" };
+  const checkDenied = async () => {
+    await assert.rejects(journal.acceptedForCollection(candidate), /no accepted job/);
+    await assert.rejects(journal.lookup(candidate), refusal);
+    await assert.rejects(journal.begin(candidate, read), refusal);
+    await assert.rejects(journal.begin(candidate, read, candidate.decision_id), refusal);
+  };
+  await checkDenied();
   await assert.rejects(journal.ack(proposal), /denied/);
+  await checkDenied();
   const db = await raw(f.file, { readOnly: true });
   try {
     const row = await db.get("SELECT acknowledged, event FROM tool_outcomes WHERE record_id = ?", proposal.record_id);
-    assert.equal(row.acknowledged, -3);
+    assert.equal(row.acknowledged, status === 403 ? -3 : -5);
     assert.deepEqual(JSON.parse(row.event), proposal);
   } finally {
     await db.close();
