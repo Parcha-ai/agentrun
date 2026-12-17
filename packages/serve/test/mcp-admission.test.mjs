@@ -115,14 +115,38 @@ test("an unknown price still uses one claim and one send", async t => {
   assert.equal(assessed[0].provider_micros, null);
 });
 
-for (const actual of [0, 1]) test("tiny positive booking rate on an unquoted MCP meter: " + actual, async t => {
+for (const [actual, rate] of [[0, 1e-9], [1, 1e-9], [1, 0.1]]) test("tiny positive booking rate on an unquoted MCP meter: " + actual + " at " + rate, async t => {
   const { bridge, invoke, store, receipts } = await setup(t, "unknown");
-  bridge.runner = runnerLedger(store, { runId: key.run_id, epoch: 3, runner: "runner" }, undefined, undefined, () => 1e-9);
+  bridge.runner = runnerLedger(store, { runId: key.run_id, epoch: 3, runner: "runner" }, undefined, undefined, () => rate);
   bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: actual }];
   await invoke({ a: 4, b: 3 });
   assert.equal(receipts[0].outcome, "metered");
   assert.equal(await bridge.runner.spentUsd(), actual / 1e6);
   assert.equal(bridge.paid.spentUsd(), actual / 1e6);
+});
+
+for (const check of ["final", "admission"]) test("MCP settle throws after the durable meter: " + check, async t => {
+  const { bridge, store, invoke, sent, clock } = await setup(t, "equality", true);
+  const { run_id: runId } = key;
+  const claim = { runId, epoch: 3, runner: "runner" };
+  const runner = runnerLedger(store, claim, 0.8, undefined, () => 2);
+  let failed = 0;
+  bridge.runner = { ...runner, over: (...args) => ({ ...runner.over(...args), async settle() {
+    failed++;
+    throw new Error("local settlement failed");
+  } }) };
+  bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: 384000 }];
+  await invoke({ a: 4, b: 3 });
+  assert.deepEqual([sent.length, failed], [1, 1]);
+  if (check === "final") {
+    const { usageJournalSample } = await import("../dist/run-usage.js");
+    await store.runs.update(claim, { state: "ended", costUsd: 0.192 });
+    assert.equal((await usageJournalSample(store, runId, clock.now)).complete, false);
+    return;
+  }
+  await assert.rejects(runner.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 }), /cap/);
+  assert.equal(await runner.spentUsd(), 0.768);
+  assert.equal(await bridge.journal.hasUnpricedMcp(runId), false);
 });
 
 for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
