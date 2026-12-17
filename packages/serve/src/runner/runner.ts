@@ -729,12 +729,21 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Whether `held`'s run, whose process is gone, is handed back for this runner's close: the runner closes, or begins
    *  to within RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor killed nor stopped by any stop but the
-   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). If so it is
-   *  marked stopped for the shutdown, so its release cuts it drain. */
+   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). A stop or
+   *  cancel a person sent that no delivery has handed on yet is one too, read as the close reads it (closingEnds), since
+   *  the close reads none for a run already stopping: it stops the loop as its delivery would, and the run is not handed
+   *  back. Else it is marked stopped for the shutdown, so its release cuts it drain. */
   const closesUnder = async (held: Held): Promise<boolean> => {
     const endsOtherwise = () => shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && held.fence.state.stoppedFor !== "shutdown");
     if (endsOtherwise()) return false;
     if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS)) || endsOtherwise()) return false;
+    const end = (await closingEnds([held])).get(held.claim.runId);
+    if (endsOtherwise()) return false;
+    if (end && !held.fence.state.stopping) {
+      held.cursor = Math.max(held.cursor, end.id);
+      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+      return false;
+    }
     advance(held.fence, { type: "stop", reason: "shutdown" });
     return true;
   };

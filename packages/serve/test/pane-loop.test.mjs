@@ -592,7 +592,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -649,10 +649,13 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
     ...hosted,
   };
   // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
-  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  // `unheard`: the runner hears no command written (a store in another process) and its command poll's tick never comes, so
+  // a row sent is handed on by no delivery: only a read of the close's own finds it.
+  const watched = (target) => (listen) => target.watchCommands((event) => (unheard && event.what === "written" ? undefined : listen(event)));
+  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : key === "watchCommands" ? watched(target) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   const runnerOf = (name, deps) => {
     const one = startRunner({
-      store: claimed, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+      store: claimed, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...(unheard ? { commandPollMs: 600_000 } : {}),
       // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
       // in its runner is a process of its own; else the pane loop alone, in this process.
       createLoop: ownProcesses || isolation
@@ -2405,6 +2408,30 @@ test("a pane whose Codex fetch on the runner fails with no runner closing fails 
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: Codex \\S+ on the runner: the Codex package fetched`), failing.logged.join("\n"));
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
   assert.deepEqual(failedView.error?.details, { reason: "harness_install" }, JSON.stringify(failedView.error));
+});
+
+test("a person's stop no delivery has handed on yet, when its runner's close hands back a pane whose Codex fetch a machine's stop ended, ends it at that close, stopped: no later claim fetches its CLI again", { timeout: 120_000 }, async (t) => {
+  const fetching = stalledFetch(t);
+  const { server, runner, another, logged, entries } = await paneRun(t, { unheard: true, hosted: { paneCodex: { fetch: fetching.fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  const pid = await fetchWaitedOn(fetching, logged);
+  // Written before the close, never handed on: the runner did not hear it and its command poll's tick has not come.
+  const sent = await sendCommand(server, RUN, { kind: "stop" });
+  process.kill(pid, "SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.outcome, row.summary, row.runner], ["stopped", "cancelled", "stopped by a person", null], `the queued stop ends the pane at the close: ${JSON.stringify(row)} ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === KINDS.end).length, 1, "its end is written once");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.id === sent.id);
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+  // A runner that starts after it never claims the run, so never fetches its Codex again.
+  let fetched = 0;
+  another({ paneCodex: { fetch: async () => (fetched++, APP_SERVER), boxBinary: "/fake/codex", jail: FAKE_JAIL } });
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  assert.equal(fetched, 0, `a later claim fetched the CLI again: ${said()}`);
+  const after = await server.runs.get(RUN);
+  assert.deepEqual([after.state, after.runner], ["stopped", null], JSON.stringify(after));
 });
 
 test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
