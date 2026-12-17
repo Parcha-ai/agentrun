@@ -261,6 +261,26 @@ export async function withWebApproval<T>(check: { spend?: () => Promise<string |
   }
 }
 
+// Direct fetch and keyless providers have no paid claim.
+// Check at dispatch so an unused fallback cannot consume the approval.
+async function claimWebSend() {
+  const approval = webApproval.getStore();
+  if (!approval) return;
+  await approval.claim();
+  if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
+  approval.sends++;
+}
+
+// Parallel adds a random session to each Web. A resumed claim gets a new
+// Web, but the same approved search or extract must still match its receipt.
+function replayBody(provider: string, path: string, body: unknown) {
+  if (provider !== "parallel" || (path !== "/v1/search" && path !== "/v1/extract") || typeof body !== "string") return body;
+  const input: unknown = JSON.parse(body);
+  if (!input || typeof input !== "object" || !Object.hasOwn(input, "session_id")) return body;
+  delete (input as Record<string, unknown>).session_id;
+  return JSON.stringify(input);
+}
+
 export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
   return async (fee, send, request) => {
     const tools = directWeb.get(env);
@@ -275,8 +295,10 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
     const { call, ordinal, paid } = webSlot();
     const call_id = "web-" + digest([call, ordinal]);
     const signal = request.signal ?? new AbortController().signal;
+    const snapshot = digest([request.path, request.body]);
+    const body = replayBody(fee.by, request.path, request.body);
     const action = { carrier: "web", provider: fee.by, operation: request.path, call_id,
-      input_digest: digest([request.path, request.body]) };
+      input_digest: body === request.body ? snapshot : digest([request.path, body]) };
     const provider_micros = fee.unpriced ? null : Math.round(fee.usd * 1e6);
     const approval = webApproval.getStore();
     try {
@@ -287,7 +309,7 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
       return await dispatchTool(direct, paid, signal, action,
         async () => ({ provider_micros, estimated: false, quote_basis: fee.unpriced ? "unknown" : fee.usd ? "catalog" : "free" }),
         async (c, booking) => {
-          if (approval?.blocked || signal.aborted || c.provider_micros !== provider_micros || c.input_digest !== digest([request.path, request.body])) {
+          if (approval?.blocked || signal.aborted || c.provider_micros !== provider_micros || snapshot !== digest([request.path, request.body])) {
             if (approval) approval.blocked = true;
             await booking.release();
             await tools.journal.record({ ...observation(c, "unsent"), reason: "request_changed", billable: false });
@@ -376,16 +398,12 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
+    beforeKeyless: claimWebSend,
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: { ...GUARD, async fetch(url, options) {
       // A failed admission must not fall through to a direct fetch and cache
       // its answer while the approved call is waiting to resume.
-      const approval = webApproval.getStore();
-      if (approval) {
-        await approval.claim();
-        if (approval.blocked) throw new PaidRefused("Web call stopped before dispatch.");
-        approval.sends++;
-      }
+      await claimWebSend();
       return GUARD.fetch(url, options);
     } },
     pay: webPay(env, firecrawlProxy !== undefined),

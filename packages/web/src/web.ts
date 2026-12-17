@@ -55,6 +55,8 @@ export type WebConfig = {
   native?: NativeSearch;
   guard?: Guard;
   pay?: Pay;
+  /** Checked immediately before a keyless provider searches or reads. A rejection prevents dispatch. */
+  beforeKeyless?: () => Promise<void>;
   endpoints?: Partial<Record<ProviderId, string>>;
   send?: Partial<Record<ProviderId, typeof fetch>>;
   words?: Words;
@@ -358,7 +360,8 @@ export function createWeb(config: WebConfig): Web {
       const send = config.send?.[id];
       const settings = (config.settings as Partial<Record<string, unknown>> | undefined)?.[id];
       const ownerPaid = key !== undefined && (config.ownerPaid as readonly string[] | undefined)?.includes(id) === true;
-      run = providerOf(id).make({
+      const provider = providerOf(id);
+      run = provider.make({
         ...(key === undefined ? {} : { key }),
         ...(ownerPaid ? { ownerPaid: true as const } : {}),
         ...(endpoint ? { endpoint } : {}),
@@ -372,6 +375,12 @@ export function createWeb(config: WebConfig): Web {
         pay,
         now,
       });
+      const check = config.beforeKeyless;
+      if (provider.keyless && check) {
+        const { search, read } = run;
+        if (search) run.search = async call => { await check(); return search(call); };
+        if (read) run.read = async (url, options) => { await check(); return read(url, options); };
+      }
       runs.set(id, run);
     }
     return run;

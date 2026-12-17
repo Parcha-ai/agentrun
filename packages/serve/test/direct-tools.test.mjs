@@ -613,7 +613,45 @@ for (const outcome of ["unsent", "uncertain", "not_charged"]) test(`web approval
   assert.deepEqual(steps, ["check", "spend", "attempt", ...(outcome === "unsent" ? ["release"] : [])]);
 });
 
-for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) for (const first of ["send", "pause", "lost claim"]) {
+test("Parallel replay keeps the objective and nested fields bound, and a changed wire body cannot dispatch", async t => {
+  const { direct, paid, assessed, events } = await fixture(t);
+  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
+  const web = {};
+  bindDirectWeb(web, direct);
+  const pay = webPay(web, false);
+  let sends = 0;
+  const body = { objective: "original", session_id: "first", options: { session_id: "nested" } };
+  const request = { path: "/v1/search", body: JSON.stringify(body) };
+  const run = () => bookedIn({ call: "same", paid }, () => pay(
+    { by: "parallel", name: "search", basis: "catalog", usd: 0.01 },
+    async () => { sends++; return { billed: false }; }, request));
+  direct.beforeClaim = async () => { request.body = JSON.stringify({ ...body, session_id: "changed in flight" }); };
+  assert.equal((await run()).kind, "unsent");
+  assert.equal(events[0]?.reason, "request_changed");
+  delete direct.beforeClaim;
+  for (const changed of [{ objective: "different" }, { options: { session_id: "different" } }]) {
+    request.body = JSON.stringify({ ...body, ...changed });
+    await assert.rejects(run());
+  }
+  assert.equal(assessed.length, 1);
+  assert.equal(sends, 0);
+});
+
+test("a refused approval prevents even the keyless provider handshake", async t => {
+  const { webOf, withWebApproval, FAUX_FIRECRAWL_ENV } = await import("../dist/web-run.js");
+  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+  const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
+  const provider = await firecrawlServer(t);
+  const web = webOf({ [FAUX_ENV]: "1", [FAUX_FIRECRAWL_ENV]: provider.url,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "firecrawl-keyless" }) });
+  const check = { spend: async () => "approval already spent" };
+  await assert.rejects(withWebApproval(check, () => web.search({ objective: "example" })), /approval already spent/);
+  assert.deepEqual(provider.got, []);
+});
+
+for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) for (const first of [
+  "send", "pause", "lost claim", "firecrawl-keyless", ...(tool === "web_search" ? ["exa-keyless"] : []),
+]) {
   test(`held ${path} ${tool} spends only the approved call ID and original tool arguments after ${first}`, async t => {
     const { duplexPair } = await import("node:stream");
     const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
@@ -627,14 +665,14 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
     const { bindDirectWeb } = await import("../dist/web-run.js");
     const { CANARY } = await import("./fixtures/faux-parallel.mjs");
-    const { store, direct, assessed, stops, events } = await fixture(t);
+    const { store, direct, assessed, stops, events, reclaim, restart } = await fixture(t);
     const { runnerApprovalsKey } = await import("../dist/runner/held-mcp-gate.js");
     const spent = async () => (await store.settings.get(runnerApprovalsKey(claim.runId)))?.calls ?? [];
     let retry = false;
     const assess = direct.host.assessTool;
     direct.host.assessTool = async c => {
       const grant = await assess(c);
-      return first === "pause" && !retry ? { ...grant, coverage_status: "empty", reserved_provider_micros: 0 } : grant;
+      return first === "pause" && !retry ? { ...grant, coverage_status: "empty", reserved_provider_micros: 0 } : { ...grant, valid_until: c.valid_until };
     };
     direct.roomRevision = () => first === "lost claim" && !retry ? 5 : 4;
     const args = tool === "web_search" ? { objective: "  example search  " }
@@ -642,44 +680,68 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     const approval = "approved";
     const card = approvalCardDigest(tool, args);
     const commands = async () => [{ id: 1, kind: "approve", body: { approval, card }, refused: null }];
-    const plane = { web_search: "parallel", web_fetch: "parallel" };
+    const keyless = first.endsWith("-keyless");
+    const firecrawl = first === "firecrawl-keyless" ? await (await import("./fixtures/fake-firecrawl.mjs")).firecrawlServer(t) : undefined;
+    const fakes = {
+      ...(firecrawl ? { AGENTRUN_SERVE_FAUX_FIRECRAWL: firecrawl.url } : {}),
+      ...(first === "exa-keyless" ? { AGENTRUN_SERVE_FAUX_EXA: new URL("./fixtures/faux-exa.mjs", import.meta.url).pathname } : {}),
+    };
+    const plane = { [tool]: keyless ? first : "parallel" };
     const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null },
       launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
       revision: { kind: "agentic", body: { tools: [tool], toolSettings: { [tool]: { permission: "ask" } } } },
       claimed: { ...env, PARALLEL_API_KEY: CANARY,
+        ...fakes,
         AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
         AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname } };
-    const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {},
-      directTools: (_, runner) => ({ ...direct, runner }) }, reads, heldRedactor(text => text), () => {});
-    const [left, right] = duplexPair();
-    const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
-    const child = new Channel(right, { context: carriedLedger });
-    runner.expose("held", (method, input) => side.held[method](...input));
-    setHeld(child.remote("held"));
-    t.after(() => { setHeld(undefined); runner.close(); child.close(); });
-    const childEnv = { [TOOL_PLANE_ENV]: JSON.stringify(plane), [FAUX_ENV]: "1" };
-    bindDirectWeb(childEnv, false);
     const paid = await toolLedger(1);
-    const { tools: [bound] } = await TOOLS[tool].bind({ env: childEnv, install() {} });
-    const ask = (callId, input) => path === "workflow"
-      ? TOOLS[tool].effect(input, { env: childEnv, ledger: { call: callId, paid } })
-      : bookedIn({ call: callId, paid }, () => bound.execute(input, { callId }, {}));
+    const open = async () => {
+      const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {},
+        directTools: (_, runner) => ({ ...direct, runner }) }, reads, heldRedactor(text => text), () => {});
+      const [left, right] = duplexPair();
+      const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
+      const child = new Channel(right, { context: carriedLedger });
+      runner.expose("held", (method, input) => side.held[method](...input));
+      setHeld(child.remote("held"));
+      t.after(() => { setHeld(undefined); runner.close(); child.close(); });
+      const childEnv = { [TOOL_PLANE_ENV]: JSON.stringify(plane), [FAUX_ENV]: "1", ...fakes };
+      bindDirectWeb(childEnv, false);
+      const { tools: [bound] } = await TOOLS[tool].bind({ env: childEnv, install() {} });
+      return (callId, input) => path === "workflow"
+        ? TOOLS[tool].effect(input, { env: childEnv, ledger: { call: callId, paid } })
+        : bookedIn({ call: callId, paid }, () => bound.execute(input, { callId }, {}));
+    };
+    let ask = await open();
     globalThis.fauxParallelBodies = [];
     await assert.rejects(ask("wrong", args));
     await assert.rejects(ask(approval, { ...args, objective: "changed" }));
     assert.deepEqual(assessed, []);
-    if (first !== "send") {
+    if (!keyless && first !== "send") {
       await ask(approval, args).catch(() => {});
       if (first === "pause") assert.equal(stops[0]?.decision, "pause_balance");
       else assert.equal(events[0]?.outcome, "unsent");
       assert.equal(globalThis.fauxParallelBodies.length, 0);
       assert.deepEqual(await spent(), []);
+      // A resumed run has a new claim, runner, Web and random Parallel session.
+      const epoch = await reclaim();
+      reads.claim = { ...claim, epoch };
+      direct.key = { ...key, claim_epoch: epoch };
+      direct.journal = await restart();
+      direct.quoteUntil = () => "2026-01-01T00:01:30Z";
+      direct.read = async () => ({ ...await read(), validUntil: direct.quoteUntil() });
+      ask = await open();
       retry = true;
     }
     await ask(approval, args);
     assert.deepEqual(await spent(), [approval]);
     await assert.rejects(ask(approval, args));
+    if (keyless) {
+      assert.deepEqual(assessed, []);
+      if (firecrawl) assert.equal(firecrawl.toolCalls().length, 1);
+      return;
+    }
     assert.equal(assessed.length, retry ? 2 : 1);
+    if (retry) assert.equal(assessed[0].input_digest, assessed[1].input_digest);
     assert.equal(globalThis.fauxParallelBodies.length, 1);
   });
 }
