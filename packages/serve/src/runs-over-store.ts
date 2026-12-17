@@ -1292,6 +1292,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's own cap, else the agent's default: the caller chose its own.
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
   const protectedTurn = !!hostScope && deps.runFeatures?.turn_budget_v1 === true;
+  if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
   if (mediaProgram) {
     if (!ownModelKey || (cap === undefined && !protectedTurn)) {

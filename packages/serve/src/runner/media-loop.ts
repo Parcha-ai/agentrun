@@ -22,7 +22,7 @@ import { ratedTurn } from "../turn-budget.js";
 import { roomOf } from "../paid-calls.js";
 import { GUARD_USD } from "../turn-limits.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
-import { MediaBudget, recoverMediaTurn, type MediaJobState } from "./media-job.js";
+import { MediaBudget, MediaUsageWait, recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falEstimating } from "../fal-price.js";
 import { servedProviderOfHost } from "../model-charger.js";
@@ -272,8 +272,9 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           if (entry.kind === MEDIA) all.push(entry.data as MediaEntry);
           // Keyed pauses retain the exact decision for replacement on raise.
           // A local refusal retries its unsubmitted intent from the program.
-          if (entry.kind !== KINDS.budget || !policy || launch.features?.tool_admission_v1) continue;
-          const unsent = (entry.data as { unsent?: string }).unsent;
+          if (!policy || launch.features?.tool_admission_v1) continue;
+          const unsent = (entry.data as { unsent?: string } | null)?.unsent;
+          if (entry.kind !== KINDS.budget && !(entry.kind === MEDIA_WAIT && unsent)) continue;
           const intent = all.at(-1);
           if (intent?.type !== "job" || "request_id" in intent.job || intent.job.step !== unsent) {
             throw new Error("Media pause does not match the unsent intent.");
@@ -442,6 +443,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
               : recovery && wait?.reason === reason ? wait.delayMs : undefined);
             const wake = reason === "pause_balance" ? {} : { wakeAt: Date.now() + delay };
             await append(journal, MEDIA_WAIT, { ...wake, reason, turn_id: activeTurn,
+              ...(error instanceof MediaUsageWait && { unsent: error.unsent }),
               ...(budget ? { budgetDelayMs: delay } : receipt ? { receiptDelayMs: delay } : recovery ? { delayMs: delay } : {}) }, { summary });
             return { state: "parked", again: true, ...wake };
           }

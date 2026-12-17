@@ -4,7 +4,7 @@ import { prepareLaunch } from "../dist/runs-over-store.js";
 
 function prepare(maxCostUsd, overrides, options = { features: { turn_budget_v1: true } }) {
   const revision = { id: "r", agentId: "a", kind: "agentic", body: {
-    instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, maxCostUsd,
+    instructions: "Read.", harness: "pi", tools: ["fal"], skills: {}, maxCostUsd, native: options.native,
   } };
   const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
   const deps = {
@@ -17,6 +17,12 @@ function prepare(maxCostUsd, overrides, options = { features: { turn_budget_v1: 
   };
   return prepareLaunch(deps, entry, { host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, input: { content: "Start." }, ...overrides }, options);
 }
+
+test("a protected native run cannot bypass the turn guard by omitting the cap", async () => {
+  const native = { runtime: "codex", project: "/project", selector: { kind: "project" }, machine_id: "example",
+    connected: true, fingerprint: "fixture", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  await assert.rejects(prepare(undefined, {}, { native, features: { turn_budget_v1: true } }), /[Nn]ative.*turn budget/);
+});
 
 test("the tighter explicit cap wins only on protected launches", async () => {
   assert.equal((await prepare(5, { max_cost_usd: 8 }, {})).launch.maxCostUsd, 8);
@@ -179,6 +185,20 @@ function ledgerFixture(initial, cap, rateOf) {
 }
 
 const job = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+
+for (const cap of [undefined, 100]) for (const reclaim of [false, true]) {
+  test(`measured computer time counts once under a ${cap ? "cap" : "guard"} on ${reclaim ? "reclaim" : "the same claim"}`, async () => {
+    const { claim, turn } = ledgerFixture(undefined, cap);
+    Object.assign(turn, { guardUsd: 100, baselineSequence: 0, ledgerCharges: {} });
+    const first = claim(1).over();
+    await first.admit({ ...job("computer", 40), basis: "measured", owed: true });
+    await first.settle("computer", 40);
+    turn.spentUsd = 40;
+    const next = reclaim ? claim(2).over() : first;
+    await assert.rejects(next.admit(job("over", 61)), e => e.figures?.spentUsd === 40 && !e.figures.heldUsd);
+    await next.admit(job("fits", 55));
+  });
+}
 
 for (const { name, guard, earlier, other, billed, spent, held, room } of [
   { name: "same id and price", billed: 0.4, spent: 0.4, held: 0, room: 0.6 },
