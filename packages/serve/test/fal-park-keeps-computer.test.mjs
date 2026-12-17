@@ -43,6 +43,21 @@ const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_FAUX_DESKTOP: "0.01", AGEN
 const USD_PER_S = 0.024;
 const COLLECTING = /Collecting fal output/;
 after(closeOpenSessions);
+/** The job's length rules are this file's: none, so nothing is read from fal's OpenAPI for them. */
+const NO_RULES = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "is not read in this test" }), worstFor: async () => ({ why: "is not read in this test" }) };
+// Nothing here reaches fal: a request to fal's own host (its OpenAPI, read for length rules) is refused and noted, and
+// the last test fails on any.
+const falReads = [];
+const fetchAsGiven = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+  if (url.hostname === "fal.ai" || url.hostname.endsWith(".fal.ai")) {
+    falReads.push(`${url.hostname}${url.pathname}`);
+    return Promise.reject(new Error("this test reads nothing from fal.ai"));
+  }
+  return fetchAsGiven(input, init);
+};
+after(() => { globalThis.fetch = fetchAsGiven; });
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -144,7 +159,7 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   const ready = (wake) => (readyAfterMs === undefined ? wake >= readyAt : now() >= job.sentAt + readyAfterMs);
   const falDeps = (claim, wake) => ({
     runId: claim.runId, base: "https://gateway.invalid", key: () => "fixture", models: [model], prices, work: localWorkspace(workDir), workspace: "original",
-    deadlineMs: 200,
+    deadlineMs: 200, lengths: NO_RULES,
     fetch: async (url, init = {}) => {
       const { method = "GET", signal } = init;
       signal?.throwIfAborted();
@@ -372,4 +387,8 @@ test("a park for a person's approval keeps its desktop as before, its gap booked
   const [interval] = await run.server.computerIntervals.forRun(RUN);
   const { unheldS } = timeOf(interval);
   assert.ok(unheldS >= 58, `the minute it waited is unheld: ${unheldS} s`);
+});
+
+test("nothing above read fal's OpenAPI, or anything else on fal.ai", () => {
+  assert.deepEqual(falReads, []);
 });

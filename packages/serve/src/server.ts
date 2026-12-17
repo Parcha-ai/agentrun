@@ -3945,6 +3945,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
+    heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
@@ -5001,6 +5002,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
+    heldUsageFor: async (runId) => {
+      const row = await store.runs.launch(runId).catch((error: unknown) => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      // Older walks need no current launch shape. A saved digest, however,
+      // must never lose its binding when a retry advances to another provider.
+      if (!isObject(row?.body) || !Object.hasOwn(row.body, "held_usage_digest")) return undefined;
+      const launch = readLaunchBody(row.body);
+      if (!launch?.heldUsageDigest || launch.hostScope?.kind !== "held_computer" ||
+          !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+        throw new Error("Incomplete held computer usage binding.");
+      }
+      return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
         (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));

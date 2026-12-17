@@ -295,3 +295,66 @@ for (const parked of [true, false]) test("expired claim recovery preserves " +
   assert.equal((await next()) !== null, !parked);
   assert.equal(await next(), null);
 });
+
+test("a restart with a clock rollback leaves release pending without recording a latency", async () => {
+  const { releasePending, releaseStats } = await import("../dist/balance-release.js");
+  let wall = Date.now();
+  const now = () => wall;
+  const { server, runners: [other] } = await stores({ time: now });
+  await setup(server, now);
+  wall += 2000;
+  await pauseForBalance(server, host, request, { now, monotonic: () => 0, processId: "one" });
+  wall -= 1000;
+  await releasePending(other, async ({ resource }) => ({ resource, billingStoppedAt: wall }),
+    { now, monotonic: () => 0, processId: "restart" });
+  const [command] = await server.commands(runId, 0);
+  assert.equal(command.body.finished, false);
+  assert.equal(command.body.resources[0].elapsedMs, undefined);
+  assert.deepEqual(releaseStats([command.body]), { count: 0, unresolved: 1, p99Ms: null, maximumMs: null, tailMs: [] });
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+});
+
+for (const delay of [0, 4000]) test(`a funded resume waits for the released computer sample even after ${delay}ms`, async t => {
+  const { balanceError, fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: "0.0001",
+    AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_SAMPLE: "0.00002", AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384" });
+  let wall = Date.now() - 5000;
+  const now = () => wall;
+  const { server, runners: [other] } = await stores({ time: now });
+  await setup(server, now, true);
+  const usage = server.usageSnapshots;
+  wall += 500;
+  for (const [i, source] of ["gateway", "tools", "journal"].entries()) {
+    assert.equal(await usage.recordSource({ runId, turnId: request.turnId, claimEpoch: 0, source, revision: i + 1,
+      observedThrough: new Date(wall).toISOString(), complete: true, lines: [], unmatched: [] }), "stored");
+  }
+  const pause = await pauseForBalance(server, host, request);
+  const before = await usage.head(runId);
+  assert.equal((await usage.cut(runId, before.sequence)).complete, true);
+  const resume = () => fundedResume(other, { verifyFundedResume: async () => ({ ok: true, revision: 2 }) },
+    runId, request.turnId, pause.pause_id, { scope: turnScope(runId), key: "retry", fingerprint: "retry", lifetimeMs: null },
+    () => other.runs.get(runId)).catch(balanceError);
+  wall += delay;
+  const entered = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const head = usage.head.bind(usage);
+  t.mock.method(usage, "head", async id => { entered.resolve(); await proceed.promise; return head(id); }, { times: 1 });
+  const closing = server.balance.confirm(runId, pause.release_id, { ...pause.resources[0], closedAt: wall, elapsedMs: delay });
+  try {
+    await entered.promise;
+    assert.ok(await other.usageSnapshots.pendingTime(runId, "compute_time"));
+    await assert.rejects(resume(), { status: 503, headers: { "retry-after": "1" } });
+    assert.equal((await other.commands(runId, 0)).some(c => c.kind === "balance_resume"), false);
+    assert.equal((await other.usageSnapshots.head(runId)).sequence, before.sequence);
+  } finally {
+    proceed.resolve();
+    await closing;
+  }
+  assert.equal((await resume()).body.resumed, true);
+  const after = await usage.head(runId);
+  const lines = (await usage.cut(runId, after.sequence)).lines.filter(l => l.meter === "compute_time");
+  // Two CPUs, 1.5 GiB and one GPU cost 2614 micros per second together.
+  assert.equal(lines.reduce((sum, line) => sum + line.providerMicros, 0), delay === 0 ? 1307 : 11763);
+  assert.equal((await other.commands(runId, 0)).filter(c => c.kind === "balance_resume").length, 1);
+});

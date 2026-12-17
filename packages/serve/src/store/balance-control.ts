@@ -306,7 +306,7 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
             !(revision > last.pause.revision) || !await hasActiveBalanceStop(tx, runId)) throw new TurnConflict();
         const ended = run.state === "ended";
         if (!last.pause.finished || last.taken_at === null || run.runner || (!ended && run.state !== "parked")) throw new ReleasePending();
-        const cut = await advanceUsageControl(tx, runId, turnId);
+        const cut = await advanceUsageControl(tx, runId, turnId, last.pause.resources);
         const body = JSON.stringify({ pause_id: input.pauseId, turn_id: turnId, revision });
         const row = await tx.get<{ id: number }>(
           "INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, 'balance_resume', ?, ?, ?) RETURNING id",

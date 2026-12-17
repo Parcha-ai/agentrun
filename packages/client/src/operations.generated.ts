@@ -10201,7 +10201,8 @@ export function resources(call: Call) {
       /** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). Omit the body for ordinary workflow control. */
       pause: (runId: string, ...args: [params?: PauseRunParams | RequestOptions, options?: RequestOptions] | [body: PauseRunBody, params?: PauseRunParams, options?: RequestOptions]): Promise<PauseRunResponse> => {
         const [first, second, third] = args;
-        if (first && Object.keys(first).some(k => ["expected_turn_id","stop_id"].includes(k))) {
+        if (args.length === 3 || (second && Object.keys(second).some(k => ["Idempotency-Key"].includes(k))) ||
+            (first && Object.keys(first).some(k => ["expected_turn_id","stop_id"].includes(k)))) {
           return call("pauseRun", [runId], first, second, third);
         }
         return call("pauseRun", [runId], undefined, ...paramsOrOptions(first as PauseRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
@@ -10213,7 +10214,8 @@ export function resources(call: Call) {
       /** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). Omit the body for ordinary workflow control. */
       resume: (runId: string, ...args: [params?: ResumeRunParams | RequestOptions, options?: RequestOptions] | [body: ResumeRunBody, params?: ResumeRunParams, options?: RequestOptions]): Promise<ResumeRunResponse> => {
         const [first, second, third] = args;
-        if (first && Object.keys(first).some(k => ["expected_turn_id","pause_id"].includes(k))) {
+        if (args.length === 3 || (second && Object.keys(second).some(k => ["Idempotency-Key"].includes(k))) ||
+            (first && Object.keys(first).some(k => ["expected_turn_id","pause_id"].includes(k)))) {
           return call("resumeRun", [runId], first, second, third);
         }
         return call("resumeRun", [runId], undefined, ...paramsOrOptions(first as ResumeRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
