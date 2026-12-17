@@ -116,7 +116,9 @@ test("receipts survive reclaim, redeliver in sequence and deduplicate by source 
   await assert.rejects(journal.record(evidence("outcome_conflict", candidate)), /idempotency_mismatch/);
   await assert.rejects(journal.record({ ...evidence("credit", candidate), credit_provider_micros: 1 }), /idempotency_mismatch/);
   const next = await restart();
-  await assert.rejects(next.ack(evidence("credit", candidate)), /gap/);
+  await assert.rejects(next.ack(evidence("credit", candidate)), { message: "gap", retryable: false });
+  await assert.rejects(next.ack({ ...evidence("accepted", candidate), record_id: "wrong" }),
+    { message: "idempotency_mismatch", retryable: false });
   for (const name of ["accepted", "metered", "credit"]) {
     const [event] = await next.pending(call);
     assert.deepEqual(event, evidence(name, candidate));
