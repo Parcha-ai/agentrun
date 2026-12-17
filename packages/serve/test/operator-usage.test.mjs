@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { answered, serve } from "./support.mjs";
+import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
+import { answered, serve, withEnv } from "./support.mjs";
 
 const id = "example-run";
 const scope = { source: "example", kind: "session", id: "opaque", version: "1" };
@@ -40,7 +41,12 @@ const approve = ({ digest }) => ({ digest, operator: "ops-1", acknowledgement: "
   evidence: "receipt-1", custody: "transferred" });
 
 async function setup(t, acknowledge = approve, at = undefined) {
-  const server = await serve(t, { runner: false, usageOperator: { acknowledge }, agentDeleteAt: at });
+  if (PG_URL) {
+    const schema = await freshSchema();
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    atTestEnd(() => dropSchema(schema));
+  }
+  const server = await serve(t, { runner: false, log() {}, usageOperator: { acknowledge }, agentDeleteAt: at });
   const { store, api, usageOperator: operator } = server;
   const row = await end(store);
   const usage = store.usageSnapshots;
