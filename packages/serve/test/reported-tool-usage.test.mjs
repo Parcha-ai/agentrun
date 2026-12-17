@@ -148,7 +148,7 @@ for (const [scenario, childUsd, expected] of [
   else {
     const observed = digest(redirected ? other : key);
     // A redirect is refused before the child names its amount, so its record keeps the runner's amount alone.
-    assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5 })));
+    assert.deepEqual(before.mismatches, sources.map((source) => ({ intended: digest(source), observed, usd: 1.5, ...(redirected ? { refused: true } : {}) })));
   }
 });
 

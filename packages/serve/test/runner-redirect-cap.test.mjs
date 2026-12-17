@@ -84,7 +84,7 @@ for (const hold of [1, 2, 3]) for (const order of ["redirect only", "C's own rep
     near(await run.ledger.spentUsd(), hold + c, "the runner's ledger: the same");
     const row = await run.row();
     assert.ok(row.awaiting[A], "the source's receipt still awaits its report");
-    assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: report }]);
+    assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: report, refused: true }]);
     assert.equal(count(run.logs, "charge_mismatch"), 1);
     const { line, records } = await run.usage();
     assert.deepEqual(charges(records, C), order === "redirect only" ? [] : [0.4], "the child booked nothing on C");
@@ -115,7 +115,7 @@ test("a source refused on a redirect, then reported on its own receipt at anothe
   near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: the same");
   const row = await run.row();
   assert.equal(row.awaiting[A], undefined, "the source's receipt is done");
-  assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: 1.5 }], "the one record, unchanged");
+  assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: 1.5, refused: true }], "the one record, unchanged");
   const { line, records } = await run.usage();
   assert.deepEqual(charges(records, A), [1.5]);
   assert.equal(line("fal").usd, 1.5, "usage bills what both ledgers count");
@@ -133,7 +133,7 @@ test("a source refused on C at 1.5, then on D with the runner pricing 0.4: one a
   assert.equal(await ontoD.amend(A, () => (reads++, 0.4)), undefined);
   assert.equal(reads, 0, "no second price: the source's recorded amount is reused");
   const row = await run.row();
-  assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: 1.5 }, { intended: digest(A), observed: digest(D), usd: 1.5 }], "one amount on both records");
+  assert.deepEqual(row.mismatches, [{ intended: digest(A), observed: digest(C), usd: 1.5, refused: true }, { intended: digest(A), observed: digest(D), usd: 1.5, refused: true }], "one amount on both records");
   assert.equal(await run.both.amend(A, () => (reads++, 0.4)), 1.5, "its own report commits that amount");
   assert.equal(reads, 0);
   near(run.paid.spentUsd(), 1.5 + 2 + 2, "the run's cap: the source at 1.5, C and D at their holds");
@@ -203,34 +203,33 @@ for (const [report, recorded] of [[0.5, true], [2, false], [3, false]]) test(`a 
   near(paid.spentUsd(), 4, "the run's cap: the job at its charge, C at its hold");
   near(await ledger.spentUsd(), 4, "the runner's ledger: the same");
   const row = await store.settings.get(runnerLedgerKey(runId));
-  assert.deepEqual(row.mismatches, recorded ? [{ intended: digest(A), observed: digest(C), usd: report }] : undefined);
+  assert.deepEqual(row.mismatches, recorded ? [{ intended: digest(A), observed: digest(C), usd: report, refused: true }] : undefined);
   assert.equal(logs.length, 1);
   assert.match(logs[0], recorded ? /event=charge_mismatch .* runner_usd=0.5 child_usd=refused$/ : /event=charge_redirected .* runner_usd=unknown$/);
 });
 
-// Through the run's ledger, C's own report at exactly the source's amount reads unknown, as on main (where the child's
-// copy is the one set aside and the ledger takes no second report on C).
-test("C's own report through the run's ledger at exactly the source's amount reads unknown, as before", async (t) => {
+// A refused redirect wrote nothing on C, so C's own report at exactly the source's refused amount is C's own and is billed,
+// once: nothing on C is set aside as a redirected copy, whatever its amount. Through the run's ledger, and written on its
+// turn beside the run's records; 0.4 is the control at another amount.
+test("C's own report through the run's ledger at exactly the source's refused amount is billed once", async (t) => {
   const run = await setup(t);
   assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined);
   assert.equal(await run.own(1.5), 1.5);
   near(run.paid.spentUsd(), 3.5, "the run's cap: the source at its hold 2, C at 1.5");
   near(await run.ledger.spentUsd(), 3.5, "the runner's ledger: the same");
-  const { line } = await run.usage();
+  const { line, total } = await run.usage();
   assert.equal(line("fal").usd, 1.5);
-  assert.deepEqual([line("other").usd, line("other").held_usd], [null, 2]);
+  assert.deepEqual([line("other").usd, line("other").absorbed, line("other").billable], [1.5, undefined, true], "C billed at its own report");
+  near(total.usd, 3, "the run's total: the source and C, each once");
 });
 
-// The equal-amount edge, the one billed line here that moves the other way from main: C's own report written on its turn
-// at exactly the source's amount is taken as the redirected one and set aside, so C reads unknown. Main set aside the
-// child's copy instead and billed C's own. Any other amount is billed as before.
-for (const [own, want] of [[1.5, null], [0.4, 0.4]]) test(`C's own report on its turn at ${own}, after a refused redirect at 1.5, reads ${want}`, async (t) => {
+for (const own of [1.5, 0.4]) test(`C's own report on its turn at ${own}, after a refused redirect at 1.5, is billed once`, async (t) => {
   const run = await setup(t);
   assert.equal(await run.redirect(1.5).amend(A, () => 1.5), undefined);
   const { line, total } = await run.usage(own);
   assert.equal(line("fal").usd, 1.5);
-  assert.equal(line("other").usd, want);
-  assert.equal(total.usd, want === null ? null : 1.9);
+  assert.deepEqual([line("other").usd, line("other").absorbed, line("other").billable], [own, undefined, true], "C billed at its own report");
+  near(total.usd, 1.5 + own, "the run's total: the source and C, each once");
 });
 
 const outcome = async (pending) => {
@@ -293,6 +292,7 @@ for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(
   const row = await store.settings.get(runnerLedgerKey(runId));
   assert.deepEqual(row.mismatches.map(({ intended, observed, usd }) => ({ intended, observed, usd })), [{ intended: digest(A), observed: digest(C), usd: 0.4 }]);
   assert.equal(row.mismatches[0].report !== undefined, estimated && child !== 0.4, "the child's report on the other receipt, at another amount, is recorded to undo");
+  assert.equal(row.mismatches[0].refused, estimated ? undefined : true, "only a refused redirect's record names no copy on the other receipt");
   near(await ledger.spentUsd(), estimated ? 2 + 0.4 : 2 + 2.6, "the runner's ledger");
   near(paid.spentUsd(), estimated ? 2.6 + child : 2 + 2.6, "the run's cap: what the kernel was told");
   assert.equal(logs.filter((line) => line.includes("event=charge_redirected")).length, 0);
@@ -389,8 +389,8 @@ for (const reclaim of [false, true]) test(`with a turn budget, an estimated job'
   const runDelta = committed.settled - before.settled;
   assert.notEqual(runDelta, 0, "the report committed");
   assert.equal(committed.turn.settled - before.turn.settled, runDelta, "the turn moves by the run's delta, once, not twice");
-  const rowNow = await r.row();
-  if (ledgerIdA && rowNow.charges?.[ledgerIdA]) assert.equal(rowNow.charges[ledgerIdA].micros, 400_000, "the step's charge holds the report, once");
+  assert.ok(ledgerIdA, "a turn budget mints a ledgerId for the step");
+  assert.equal((await r.row()).charges[ledgerIdA]?.micros, 400_000, "the step's charge holds the report, once");
   await onto(ledger, paid, C, 0.9).amend(A, () => 0.4);
   await ledger.over(paid).amend(A, () => 0.4);
   assert.deepEqual(turnFacts(await r.row()), committed, "a repeat redirect and the own report add nothing");

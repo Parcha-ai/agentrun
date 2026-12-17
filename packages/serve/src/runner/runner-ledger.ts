@@ -42,7 +42,9 @@ export { digest as receiptDigest };
 // When both fields differ, identify the misdirected acknowledgement without
 // storing the child's number as a second charge.
 export const reportDigest = (observed: string, usd: number) => digest(JSON.stringify([observed, usd]));
-type Mismatch = { intended: string; observed: string; usd: number; report?: string };
+// A refused redirect's record (`refused`) names no copy: the child wrote nothing on the other receipt, so usage sets
+// nothing aside there, whatever that receipt's own reports are.
+type Mismatch = { intended: string; observed: string; usd: number; report?: string; refused?: true };
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
@@ -480,7 +482,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               const observed = digest(matched!);
               const amount = redirect.amount;
               const recorded = amount !== undefined && !now.mismatches?.some((m) => m.intended === intended && m.observed === observed);
-              const next = recorded ? { ...now, mismatches: [...(now.mismatches ?? []), { intended, observed, usd: amount }] } : now;
+              const next = recorded ? { ...now, mismatches: [...(now.mismatches ?? []), { intended, observed, usd: amount, refused: true as const }] } : now;
               await persist(next);
               row = next;
               if (recorded) log(`level=error event=charge_mismatch step=${held.step} receipt=${intended} child_receipt=${observed} runner_usd=${amount} child_usd=refused`);

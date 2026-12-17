@@ -859,12 +859,15 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   const conversation = Number(paid.conversation);
   const intended = new Map(mismatches.map((m) => [m.intended, m.usd]));
   const redirected = new Map<string, Map<string, number>>();
-  for (const { observed, intended, usd, report } of mismatches) {
+  for (const { observed, intended, usd, report, refused } of mismatches) {
     if (observed === intended) continue;
     const misplaced = redirected.get(observed) ?? new Map<string, number>();
+    redirected.set(observed, misplaced);
+    // A refused redirect wrote no copy on the other receipt: its turn is folded again with nothing set aside, so a
+    // report there at the same amount is that receipt's own and counts.
+    if (refused) continue;
     const digest = report ?? reportDigest(observed, usd);
     misplaced.set(digest, (misplaced.get(digest) ?? 0) + 1);
-    redirected.set(observed, misplaced);
   }
   const tools = new Set<number>();
   const reports = new Map<number, EntryLike[]>();
