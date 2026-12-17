@@ -4,14 +4,21 @@
 # started at boot: a run starts them when it needs them.
 #
 #   agentrun-dev-services start    make the cluster on first use, start both, wait until each answers, then print env
-#   agentrun-dev-services stop     stop both
-#   agentrun-dev-services status   say whether each answers; exit 0 when both do
+#   agentrun-dev-services stop     stop both, the ones this folder started alone
+#   agentrun-dev-services status   say whether each of this folder's runs; exit 0 when both do
 #   agentrun-dev-services env      the lines to eval: DATABASE_URL, REDIS_URL, PGHOST, PGPORT, PGUSER
 #
-# AGENTRUN_DEV_SERVICES_DIR (default $HOME/.agentrun-dev-services) holds pg/ (the cluster), valkey/, run/ (the socket
-# and pid file) and the logs. AGENTRUN_DEV_PG_PORT (5432) and AGENTRUN_DEV_REDIS_PORT (6379) move the ports. The cluster's
-# superuser is postgres and it trusts every local connection: it listens on 127.0.0.1 and a socket in run/ alone, and a
-# box's programs reach no network but their own loopback. Valkey keeps nothing on disk.
+# Both servers detach, but a computer ends whatever a command started once that command ends, unless the command was
+# started to leave its daemons running. So an agent starts them with its background tool (bash_background
+# "agentrun-dev-services start"), or from a terminal or coding CLI that stays open; a plain bash call's servers end
+# with that call.
+#
+# AGENTRUN_DEV_SERVICES_DIR (default $HOME/.agentrun-dev-services) holds pg/ (the cluster), valkey/, run/ (the socket,
+# the pid file and the port Valkey listens on) and the logs. AGENTRUN_DEV_PG_PORT (5432) and AGENTRUN_DEV_REDIS_PORT
+# (6379) move the ports. A port another server already answers on is refused, never shared, and stop ends only the
+# servers this folder started. The cluster's superuser is postgres and it trusts every local connection: it listens on
+# 127.0.0.1 and a socket in run/ alone, and a box's programs reach no network but their own loopback. Valkey keeps
+# nothing on disk.
 set -eu
 
 PG_BIN=/usr/lib/postgresql/17/bin
@@ -29,47 +36,76 @@ envs() {
 	echo "export PGHOST=127.0.0.1 PGPORT=$pg_port PGUSER=postgres"
 }
 
-pg_up() { "$PG_BIN/pg_isready" -q -h 127.0.0.1 -p "$pg_port"; }
-redis_up() { [ "$(valkey-cli -h 127.0.0.1 -p "$redis_port" ping 2>/dev/null)" = PONG ]; }
+# Whether anything answers on the port.
+pg_answers() { "$PG_BIN/pg_isready" -q -h 127.0.0.1 -p "$1"; }
+redis_answers() { [ "$(valkey-cli -h 127.0.0.1 -p "$1" ping 2>/dev/null)" = PONG ]; }
+# Whether this folder's servers run, and on which port: the cluster's postmaster.pid says its port on its 4th line;
+# Valkey's pid file names a live valkey-server and run/valkey.port the port this script gave it.
+pg_ours() { [ -f "$dir/pg/PG_VERSION" ] && "$PG_BIN/pg_ctl" -D "$dir/pg" status >/dev/null 2>&1; }
+pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }
+valkey_pid() {
+	pid=$(cat "$dir/run/valkey.pid" 2>/dev/null) || return 1
+	case "$pid" in "" | *[!0-9]*) return 1 ;; esac
+	[ "$(cat "/proc/$pid/comm" 2>/dev/null)" = valkey-server ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+valkey_ours_port() { cat "$dir/run/valkey.port" 2>/dev/null; }
 
 start() {
 	# Postgres refuses to run as root, so the check is here, in words, before anything is made.
 	[ "$(id -u)" != 0 ] || { say "run it as the tool user, not root: PostgreSQL refuses root"; exit 2; }
 	mkdir -p "$dir/run" "$dir/valkey"
 	chmod 0700 "$dir"
-	if [ ! -f "$dir/pg/PG_VERSION" ]; then
-		"$PG_BIN/initdb" -D "$dir/pg" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >"$dir/initdb.log" 2>&1 ||
-			{ say "initdb failed; its log:"; cat "$dir/initdb.log" >&2; exit 1; }
-	fi
-	if ! "$PG_BIN/pg_ctl" -D "$dir/pg" status >/dev/null 2>&1; then
+	if pg_ours; then
+		[ "$(pg_ours_port)" = "$pg_port" ] || { say "this folder's postgres runs on port $(pg_ours_port), not $pg_port: run stop first, or set AGENTRUN_DEV_PG_PORT=$(pg_ours_port)"; exit 1; }
+	elif pg_answers "$pg_port"; then
+		say "another server answers on 127.0.0.1:$pg_port: set AGENTRUN_DEV_PG_PORT to a free port"
+		exit 1
+	else
+		if [ ! -f "$dir/pg/PG_VERSION" ]; then
+			"$PG_BIN/initdb" -D "$dir/pg" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >"$dir/initdb.log" 2>&1 ||
+				{ say "initdb failed; its log:"; cat "$dir/initdb.log" >&2; exit 1; }
+		fi
 		"$PG_BIN/pg_ctl" -D "$dir/pg" -l "$dir/postgres.log" -w -t 60 -o "-c listen_addresses=127.0.0.1 -p $pg_port -k '$dir/run'" start >/dev/null ||
 			{ say "postgres did not start; the end of its log:"; tail -n 20 "$dir/postgres.log" >&2; exit 1; }
 	fi
-	if ! redis_up; then
+	if valkey_pid >/dev/null; then
+		[ "$(valkey_ours_port)" = "$redis_port" ] || { say "this folder's valkey runs on port $(valkey_ours_port), not $redis_port: run stop first, or set AGENTRUN_DEV_REDIS_PORT=$(valkey_ours_port)"; exit 1; }
+	elif redis_answers "$redis_port"; then
+		say "another server answers on 127.0.0.1:$redis_port: set AGENTRUN_DEV_REDIS_PORT to a free port"
+		exit 1
+	else
+		echo "$redis_port" >"$dir/run/valkey.port"
 		valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$dir/valkey" --daemonize yes --pidfile "$dir/run/valkey.pid" \
 			--logfile "$dir/valkey.log" --save '' --appendonly no
 		i=0
-		until redis_up; do
+		until valkey_pid >/dev/null && redis_answers "$redis_port"; do
 			i=$((i + 1))
 			[ "$i" -le 100 ] || { say "valkey did not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; exit 1; }
 			sleep 0.1
 		done
 	fi
-	pg_up || { say "postgres started but does not answer on 127.0.0.1:$pg_port"; exit 1; }
+	pg_answers "$pg_port" || { say "postgres started but does not answer on 127.0.0.1:$pg_port"; exit 1; }
 	envs
 }
 
 stop() {
-	if [ -f "$dir/pg/PG_VERSION" ] && "$PG_BIN/pg_ctl" -D "$dir/pg" status >/dev/null 2>&1; then
-		"$PG_BIN/pg_ctl" -D "$dir/pg" -m fast -w stop >/dev/null
+	if pg_ours; then "$PG_BIN/pg_ctl" -D "$dir/pg" -m fast -w stop >/dev/null; fi
+	if pid=$(valkey_pid); then
+		kill -s TERM "$pid"
+		i=0
+		while kill -0 "$pid" 2>/dev/null; do
+			i=$((i + 1))
+			[ "$i" -le 100 ] || { say "valkey ($pid) did not end within 10 s of TERM"; exit 1; }
+			sleep 0.1
+		done
 	fi
-	if redis_up; then valkey-cli -h 127.0.0.1 -p "$redis_port" shutdown nosave >/dev/null 2>&1 || :; fi
+	rm -f "$dir/run/valkey.pid" "$dir/run/valkey.port"
 }
 
 status() {
 	code=0
-	if pg_up; then echo "postgres: up on 127.0.0.1:$pg_port"; else echo "postgres: down"; code=1; fi
-	if redis_up; then echo "valkey: up on 127.0.0.1:$redis_port"; else echo "valkey: down"; code=1; fi
+	if pg_ours; then echo "postgres: up on 127.0.0.1:$(pg_ours_port)"; else echo "postgres: down"; code=1; fi
+	if valkey_pid >/dev/null; then echo "valkey: up on 127.0.0.1:$(valkey_ours_port)"; else echo "valkey: down"; code=1; fi
 	return "$code"
 }
 

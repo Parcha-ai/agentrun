@@ -50,16 +50,24 @@ It pins every release download by version and sha256 (pnpm's npm tarball by sha5
 Postgres and Valkey are installed with no cluster and nothing running. `agentrun-dev-services start` starts both as
 whoever runs it, listening on 127.0.0.1 only. Their data goes in `$AGENTRUN_DEV_SERVICES_DIR`, which defaults to
 `$HOME/.agentrun-dev-services`. The command then prints `DATABASE_URL`, `REDIS_URL` and the `PG*` variables to eval.
-`stop`, `status` and `env` do what their names say.
+`stop`, `status` and `env` do what their names say. A port another server already answers on is refused rather than
+shared, and `stop` ends only the servers that folder started.
+
+A computer ends everything a command started when that command returns, daemons included, unless the command was
+started to keep them. So an agent runs `agentrun-dev-services start` with its background tool (`bash_background`), or
+from a terminal or coding CLI that stays open. Servers started from a plain `bash` call stop when that call returns.
 
 `op` in the image is a shim, not the 1Password CLI. 1Password's terms give no right to redistribute the binary, so the
 image doesn't carry it. On a user's first `op` call, the shim downloads the pinned release from
 `cache.agilebits.com`, checks its SHA-256, and unpacks it into `$HOME/.local/share/agentrun-op`. Later calls run it
-from there. A download whose sum doesn't match is removed, and nothing runs.
+from there. A download whose sum doesn't match is removed, and nothing runs. The first call needs egress to
+`cache.agilebits.com`, which the server's default box allow-list doesn't include: add it to `AGENTRUN_BOX_ALLOW` where
+boxes' hosts are limited.
 
 The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
-files in `dev/`, so a box change also makes a new dev image. Each release's `box-dev` job publishes it as
-`ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>`, passing the box image the `box` job published as `BOX_IMAGE`.
+files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as
+`ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>` after the box image and its template, passing the box image it
+just published as `BOX_IMAGE`.
 An agent picks it with `computer: { kind: "sandbox", provider: "archil", image: "dev" }`, and its sandbox starts from
 that image (`src/box-image.ts` `boxDevImageRef`). To build it locally from the repository's root:
 

@@ -311,12 +311,12 @@ test("build-e2b.mjs --image --public builds from the image, makes the template p
   assert.doesNotMatch(refused.stdout, /public=|template=/, "a template that is not public is not reported as made");
 });
 
-for (const [job, IMAGE] of [["box", "ghcr.io/parcha-ai/agentrun-box"], ["box-dev", "ghcr.io/parcha-ai/agentrun-box-dev"]]) test(`the ${job} job builds only on the registry's not found: a published recipe is tagged, and any other failed read stops the job`, async (t) => {
+for (const [id, IMAGE] of [["published", "ghcr.io/parcha-ai/agentrun-box"], ["dev-published", "ghcr.io/parcha-ai/agentrun-box-dev"]]) test(`the box job's ${id} step builds only on the registry's not found: a published recipe is tagged, and any other failed read stops the job`, async (t) => {
   const { mkdtempSync, writeFileSync, rmSync, chmodSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { parse } = await import("yaml");
   const workflow = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
-  const step = workflow.jobs[job].steps.find((step) => step.id === "published");
+  const step = workflow.jobs.box.steps.find((step) => step.id === id);
   const dir = mkdtempSync(join(tmpdir(), "box-published-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // A fake docker whose imagetools inspect prints what FAKE_DOCKER says, as buildx does, and exits with its code.

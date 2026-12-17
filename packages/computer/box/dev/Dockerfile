@@ -19,7 +19,7 @@
 # the helper and runs as root, as the box image's Dockerfile runs install.sh. USER and CMD are the box image's.
 #
 # BOX_IMAGE is the box image it is built FROM, the published ghcr.io/parcha-ai/agentrun-box:<box recipe hash>, which
-# release.yml's box-dev job passes. The build has no default for it, so it never starts from another box by accident.
+# release.yml's box job passes. The build has no default for it, so it never starts from another box by accident.
 # Its tag is the dev recipe's hash (../recipe.mjs devRecipeHash), which covers the box recipe's hash, so a changed box is
 # a new dev image too.
 ARG BOX_IMAGE

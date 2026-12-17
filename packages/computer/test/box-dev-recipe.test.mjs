@@ -1,5 +1,5 @@
 // The dev box image (box/dev/Dockerfile, which runs box/dev/install-dev.sh on the box image, published by release.yml's
-// box-dev job), read as text: no network and no docker (test/docker/box-dev.docker.test.mjs runs it). It is built FROM
+// box job), read as text: no network and no docker (test/docker/box-dev.docker.test.mjs runs it). It is built FROM
 // the box image the box job published, its tag covers the box recipe's hash, every release download is pinned by
 // sha256 (pnpm's by sha512) at the versions this repository builds with, and agentrun-dev-services serves 127.0.0.1
 // alone, as a user that is not root.
@@ -106,6 +106,12 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.ok(SERVICES.includes("valkey-server --bind 127.0.0.1"), "valkey binds loopback alone");
   assert.ok(SERVICES.includes("dir=${AGENTRUN_DEV_SERVICES_DIR:-${HOME:?HOME is not set}/.agentrun-dev-services}"), "the user's own folder");
   assert.ok(SERVICES.includes("--save '' --appendonly no"), "valkey keeps nothing on disk");
+  assert.ok(!SERVICES.includes("shutdown"), "stop ends the valkey this folder's pid file names, never whichever answers on the port");
+  assert.ok(SERVICES.includes('[ "$(cat "/proc/$pid/comm" 2>/dev/null)" = valkey-server ]'), "the pid file is trusted only while it names a live valkey-server");
+  assert.ok(SERVICES.includes('pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }'), "a running cluster's port comes from its postmaster.pid");
+  assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$pg_port/);
+  assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$redis_port/);
+  assert.match(SERVICES, /bash_background/, "it says to start them from a process whose daemons outlive the call");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const run = (args, env = {}) => spawnSync("sh", [fileURLToPath(dev("agentrun-dev-services")), ...args], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, ...env } });
@@ -151,20 +157,19 @@ test("op is a shim, never the 1Password CLI: its first call downloads the pinned
   assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
 });
 
-test("release.yml's box-dev job builds box/dev FROM the image the box job published for this tag, publicly, and the GitHub release waits for it", () => {
+test("release.yml's box job builds box/dev FROM the box image it published for this tag, after the template, publicly", () => {
   const workflow = parse(repo(".github/workflows/release.yml"));
-  const job = workflow.jobs["box-dev"];
-  assert.deepEqual(job.needs, ["box"]);
-  assert.equal(job.env.IMAGE, "ghcr.io/parcha-ai/agentrun-box-dev");
-  assert.equal(job.env.BOX_IMAGE, "ghcr.io/parcha-ai/agentrun-box:${{ needs.box.outputs.recipe }}");
-  assert.equal(job.environment, undefined, "no environment: it reads no secret");
-  const build = job.steps.find((step) => step.uses?.startsWith("docker/build-push-action@"));
-  assert.deepEqual([build.with.context, build.with.file, build.with["build-args"], build.with.platforms], ["packages/computer/box/dev", "packages/computer/box/dev/Dockerfile", "BOX_IMAGE=${{ env.BOX_IMAGE }}", "linux/amd64"]);
-  const recipe = job.steps.find((step) => step.id === "recipe");
-  assert.match(recipe.run, /devRecipeHash/);
-  assert.match(recipe.run, /\[ "\$box" = "\$BOX_RECIPE" \]/, "the checkout's box recipe is the one the box job published");
-  assert.ok(job.steps.some((step) => step.run?.includes("node scripts/ghcr-published.mjs")), "a private package fails the job, saying so");
-  assert.ok(workflow.jobs["github-release"].needs.includes("box-dev"));
+  const job = workflow.jobs.box;
+  assert.equal(workflow.jobs["box-dev"], undefined, "one job, under the box group: no second job the watchdog does not know or the group does not order");
+  assert.equal(job.env.DEV_IMAGE, "ghcr.io/parcha-ai/agentrun-box-dev");
+  const at = (find) => job.steps.findIndex(find);
+  const build = job.steps.find((step) => step.uses?.startsWith("docker/build-push-action@") && step.with.context === "packages/computer/box/dev");
+  assert.deepEqual([build.with.file, build.with["build-args"], build.with.platforms], ["packages/computer/box/dev/Dockerfile", "BOX_IMAGE=${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}", "linux/amd64"]);
+  assert.equal(build.if, "steps.dev-published.outputs.published != 'true'");
+  assert.match(job.steps.find((step) => step.id === "dev-recipe").run, /devRecipeHash/);
+  const template = at((step) => step.run?.includes("build-e2b.mjs"));
+  assert.ok(template < at((step) => step.id === "dev-recipe"), "a failed dev build leaves the box image and its template published");
+  assert.ok(at((step) => step === build) < at((step) => step.run?.includes('node scripts/ghcr-published.mjs "$DEV_REF"')), "a private dev package fails the job, saying so");
 });
 
 test("licenses.json lists each pinned tool at install-dev.sh's version", () => {

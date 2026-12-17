@@ -3,7 +3,7 @@
 // ships, so a server names the image its own release published. A provider whose computers start from it (Agent37
 // registers it in the owner's workspace, Modal pulls it) asks for it by this name; E2B starts from the public template
 // the release builds from it (boxE2bTemplate). The dev box image (box/dev/Dockerfile), built FROM it with a coding
-// agent's compilers, runtimes and databases, is published beside it by release.yml's box-dev job, and a provider that
+// agent's compilers, runtimes and databases, is published beside it by release.yml's box job, and a provider that
 // offers it (Archil) starts a computer from it when the agent's setting names image "dev" (boxDevImageRef).
 import { devRecipeHash, recipeHash } from "../box/recipe.mjs";
 import type { ProviderEntry } from "./kinds.js";
@@ -22,7 +22,7 @@ export function boxRecipeHash(): string {
 /** The published box image this package's recipe names: ghcr.io/parcha-ai/agentrun-box:<recipe hash>. */
 export const boxImageRef = (): string => `${BOX_IMAGE_REPOSITORY}:${boxRecipeHash()}`;
 
-/** Where the release publishes the dev box image (box/dev/Dockerfile, built FROM the box image): release.yml's box-dev job. */
+/** Where the release publishes the dev box image (box/dev/Dockerfile, built FROM the box image): release.yml's box job. */
 export const BOX_DEV_IMAGE_REPOSITORY = "ghcr.io/parcha-ai/agentrun-box-dev";
 
 /** The name an agent's computer setting asks for the dev box image by (`image: "dev"`), where a provider offers it. */

@@ -31,7 +31,7 @@ if [ ! -x "$dir/op" ]; then
 	trap 'rm -rf "$part"' EXIT
 	url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
 	say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
-	curl -fsSL --proto =https -o "$part/op.zip" "$url" || { say "the download failed"; exit 1; }
+	curl -fsSL --proto =https -o "$part/op.zip" "$url" || { say "the download failed: this computer needs egress to cache.agilebits.com (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"; exit 1; }
 	got=$(sha256sum "$part/op.zip" | cut -c1-64)
 	[ "$got" = "$sum" ] || { say "the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
 	unzip -q -o "$part/op.zip" op -d "$part/unpacked" || { say "the download holds no op"; exit 1; }

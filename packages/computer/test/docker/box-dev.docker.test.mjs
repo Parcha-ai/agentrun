@@ -1,7 +1,8 @@
 // The dev box image on real Docker (AGENTRUN_COMPUTER_LIVE_DOCKER=1 only): box/dev built FROM this release's published
 // box image (boxImageRef, pulled from GHCR), or AGENTRUN_BOX_DEV_IMAGE when it names one already built, then used as
 // a computer's tools use it: as agentrun-tool (uid 2510), with only PATH and HOME=/tmp, no root. It starts Postgres and
-// Valkey with agentrun-dev-services, then reads, writes and stops them. It also compiles C and Go, runs bun, uv, pnpm
+// Valkey with agentrun-dev-services, then reads, writes and stops them, and finds a port another server holds refused
+// and that server left running. It also compiles C and Go, runs bun, uv, pnpm
 // and both Nodes, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
 // A build takes a few minutes, so it runs only with AGENTRUN_BOX_DEV_LIVE=1 too (or AGENTRUN_BOX_DEV_IMAGE), and only on
 // amd64, the one platform the box image is published for. The image it tags is removed after.
@@ -50,6 +51,23 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			agentrun-dev-services status || echo down
 			id -u`);
 		assert.deepEqual(out.trim().split("\n"), ["CREATE EXTENSION", "1", "v", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379", "postgres: down", "valkey: down", "down", "2510"]);
+	});
+
+	it("refuses a port another server answers on, stops only its own servers, and names the port a running cluster is on", () => {
+		const out = asTool(image, `
+			valkey-server --port 6390 --bind 127.0.0.1 --daemonize yes --save '' --appendonly no --logfile /tmp/other.log
+			until [ "$(redis-cli -p 6390 ping 2>/dev/null)" = PONG ]; do sleep 0.1; done
+			if AGENTRUN_DEV_REDIS_PORT=6390 agentrun-dev-services start >/dev/null 2>/tmp/err; then echo started; else tail -n 1 /tmp/err; fi
+			agentrun-dev-services stop
+			redis-cli -p 6390 ping
+			agentrun-dev-services start >/dev/null
+			if AGENTRUN_DEV_PG_PORT=5433 agentrun-dev-services start >/dev/null 2>/tmp/err; then echo started; else tail -n 1 /tmp/err; fi
+			agentrun-dev-services stop`);
+		assert.deepEqual(out.trim().split("\n"), [
+			"agentrun-dev-services: another server answers on 127.0.0.1:6390: set AGENTRUN_DEV_REDIS_PORT to a free port",
+			"PONG",
+			"agentrun-dev-services: this folder's postgres runs on port 5432, not 5433: run stop first, or set AGENTRUN_DEV_PG_PORT=5432",
+		]);
 	});
 
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {

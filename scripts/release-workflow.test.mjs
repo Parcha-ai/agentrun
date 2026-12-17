@@ -134,7 +134,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'box-dev', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -183,7 +183,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-release box-dev chart chart-public', 'box is watched, not waited for; box-dev, which waits for box, is waited for');
+  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public', 'box is watched, not waited for');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged once npm lists the release\'s serve', async () => {
@@ -715,7 +715,7 @@ test('the merge queue smokes each cut\'s archives in a job of its own, once that
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
   const release = jobs['github-release'];
-  assert.deepEqual(needs('github-release').sort(), ['box', 'box-dev', 'chart', 'fresh-install', 'image-release', 'pypi'], 'after npm (published, then installed fresh), PyPI, the server image, the Helm chart, the box image and the dev box image');
+  assert.deepEqual(needs('github-release').sort(), ['box', 'chart', 'fresh-install', 'image-release', 'pypi'], 'after npm (published, then installed fresh), PyPI, the server image, the Helm chart and the box image');
   assert.equal(release.if, jobs.publish.if);
   assert.equal(release.environment, undefined, 'no secret: the approval was given to the jobs it waits for');
   assert.deepEqual(release.permissions, { contents: 'write' });
