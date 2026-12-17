@@ -3226,6 +3226,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
   /** What DELETE /agents/{id} does outside the store's rows, on this server (agent-delete.ts AgentDeleteHost). */
   const agentDeleteHost: AgentDeleteHost = {
+    apiOnly: options.apiOnly === true,
+    ...(log && { log }),
     store,
     deleteLearning: learningDelete,
     refuse: async (agentId) => void (await triggers.agentArchived(agentId)),
