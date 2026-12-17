@@ -30,6 +30,20 @@ const CLIENT = "fake-client";
 const PLAN_ROW = "chatgpt:plan";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Under every test's fake: a request to OpenAI that no fake answers (one made after its test's fake was taken down) is
+// refused here and noted, for the last test to read. It is never restored: this file runs in its own process, so it stays
+// under every fake until that process exits, teardown included.
+const openaiReads = [];
+const fetchAsGiven = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+  if (url.hostname === "openai.com" || url.hostname.endsWith(".openai.com")) {
+    openaiReads.push(`${init?.method ?? input?.method ?? "GET"} ${url.hostname}${url.pathname}`);
+    return Promise.reject(new Error("this test reaches nothing on openai.com but its fake"));
+  }
+  return fetchAsGiven(input, init);
+};
+
 /** A JWT-shaped token made at run time (no token literal in the source): OpenAI's claims for the person, no signature. */
 const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const jwtOf = (claims) => [part({ alg: "none", typ: "JWT" }), part(claims), randomBytes(16).toString("base64url")].join(".");
@@ -841,16 +855,18 @@ test("a second sign-in takes the first's place and revokes it: the row then hold
 });
 
 test("a sign-in is saved as soon as OpenAI answers its code: cut off by a stop while its models are listed, no pair is live at OpenAI and saved nowhere, and the next start lists them and revokes the sign-in it replaced", { timeout: 30_000 }, async (t) => {
+  let plan, release;
+  // Added before the fake, so it runs while the fake is still up (t.after runs in the order added): the cut-off sign-in,
+  // let go, revokes at the fake, and the close waits for it.
+  t.after(() => {
+    release?.();
+    return plan?.close();
+  });
   const openai = fakeOpenAI(t);
   const { ChatGPTPlan } = await import("../dist/chatgpt-plan.js");
   const store = mapStore();
   const sealKey = randomBytes(32);
-  const plan = new ChatGPTPlan({ store, sealKey });
-  let release;
-  t.after(() => {
-    release?.();
-    return plan.close();
-  });
+  plan = new ChatGPTPlan({ store, sealKey });
   const { authorize_url } = await plan.startSignIn();
   await plan.finishSignIn(callbackFor(authorize_url));
   const first = openai.issued.at(-1);
@@ -1988,10 +2004,16 @@ test("signing out through the API answers whether OpenAI confirmed the revocatio
 
 test("the server's stop waits a short while for a sign-in past its code's exchange: one that ends in time is saved before the store closes, one that doesn't end never holds the stop", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, MODEL_VARS);
-  const openai = fakeOpenAI(t);
-  let release;
+  let openai, release;
+  // Added before the fake, so it runs while the fake is still up: the sign-in the last stop gave up on, let go, revokes
+  // its pair at the fake.
+  t.after(async () => {
+    const revoked = openai.revoked.length;
+    release();
+    await until(() => openai.revoked.length > revoked, "the sign-in the stop gave up on revokes its pair");
+  });
+  openai = fakeOpenAI(t);
   openai.holdModels = new Promise((resolve) => (release = resolve));
-  t.after(() => release());
   const finishing = async (server) => {
     const started = await server.api("POST", "/settings/chatgpt/sign-in");
     assert.equal(started.status, 200, JSON.stringify(started.body));
@@ -2788,4 +2810,8 @@ test("closeStoreAfter drains renewals and closes the store after its work, even 
   done.length = 0;
   await assert.rejects(closeStoreAfter(async () => { throw new Error("a relay's close failed"); }, drain, store), /a relay's close failed/);
   assert.deepEqual(done, ["renewals drained", "store closed"], "after a throw too");
+});
+
+test("nothing above reached OpenAI but its fake: no request to openai.com was left for the network", () => {
+  assert.deepEqual(openaiReads, []);
 });
