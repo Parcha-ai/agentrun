@@ -899,6 +899,7 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  github?: "operator";
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
@@ -1148,6 +1149,12 @@ export type Run = {
     draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
 };
 
 export type RunResult = {
@@ -1194,6 +1201,12 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1209,6 +1222,7 @@ export type RunCreateInline = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1303,6 +1317,12 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  host_scope?: {
+    source: string;
+    kind: string;
+    id: string;
+    version: string;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1319,6 +1339,7 @@ export type RunCreate = {
     }>;
     rates?: Record<string, number>;
   };
+  github?: "operator";
   cap_pricing?: "expected";
   ceiling_usd?: number;
   raises?: "never";
@@ -1516,6 +1537,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  result_guard: {
+    mode: "off" | "shadow" | "gate";
+    injection: "off" | "direct" | "unavailable";
+  };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
     route: "direct" | "unavailable";
@@ -1760,6 +1785,9 @@ export type Features = {
   sign_ins: boolean;
   vault: boolean;
   query: boolean;
+  tool_admission_v1?: true;
+  live_usage_v1?: true;
+  turn_budget_v1?: true;
   archive?: {
     agents: boolean;
     runs: boolean;
@@ -1774,6 +1802,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  github_operator?: boolean;
   operator_system?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -3128,6 +3157,19 @@ export type GetHeldComputerResponse = {
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
   ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   until: string | null;
   image: {
     ref: string;
@@ -3170,6 +3212,19 @@ export type GetHeldComputerResponse = {
     ended_by: "itself" | "release" | "cap" | "idle" | null;
   }>;
 } | {
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
@@ -3228,6 +3283,19 @@ export interface ListHeldComputersParams {
 }
 export type ListHeldComputersResponse = {
   computers: Array<{
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     id: Id;
     provider: string | null;
     kind: string | null;
@@ -3287,6 +3355,19 @@ export interface ListComputerProvidersParams {
 export type ListComputerProvidersResponse = {
   kind: "sandbox" | "desktop" | "phone";
   picks: Array<{
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     provider: string;
     unmeasured: boolean;
     in_region: boolean;
@@ -3351,6 +3432,7 @@ export type ListComputerProvidersResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    billing?: string;
   }>;
   skipped: Array<{
     provider: string;
@@ -3360,6 +3442,19 @@ export type ListComputerProvidersResponse = {
   kinds: Array<{
     kind: "sandbox" | "desktop" | "phone";
     picks: Array<{
+      network: {
+        mode: "allow";
+        managed_by: "server";
+        hosts: Array<string>;
+      } | {
+        mode: "none";
+        managed_by: "server";
+      } | {
+        mode: "open";
+        managed_by: "server" | "vendor";
+      } | {
+        mode: "unknown";
+      };
       provider: string;
       unmeasured: boolean;
       in_region: boolean;
@@ -3424,6 +3519,7 @@ export type ListComputerProvidersResponse = {
       } | null;
       volumes: string | null;
       ports: "provider_token" | null;
+      billing?: string;
     }>;
     skipped: Array<{
       provider: string;
@@ -3471,7 +3567,10 @@ export type StartHeldComputerBody = {
     gpu?: {
       type: string;
       count: number;
-    };
+    } | Array<{
+      type: string;
+      count: number;
+    }>;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -3499,6 +3598,19 @@ export type StartHeldComputerResponse = {
   id: Id;
   provider: string;
   kind: "sandbox" | "desktop" | "phone";
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   until: string | null;
   image: {
     ref: string;
@@ -3524,6 +3636,19 @@ export type StartHeldComputerResponse = {
   age_s: number | null;
   gpu_seconds: number;
   why: {
+    network: {
+      mode: "allow";
+      managed_by: "server";
+      hosts: Array<string>;
+    } | {
+      mode: "none";
+      managed_by: "server";
+    } | {
+      mode: "open";
+      managed_by: "server" | "vendor";
+    } | {
+      mode: "unknown";
+    };
     provider: string;
     unmeasured: boolean;
     in_region: boolean;
@@ -3588,6 +3713,7 @@ export type StartHeldComputerResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    billing?: string;
   } | "named" | "volumes" | "replayed";
   tried: Array<{
     provider: string;
@@ -3598,6 +3724,19 @@ export type StartHeldComputerResponse = {
     left?: string;
   }>;
 } | {
+  network: {
+    mode: "allow";
+    managed_by: "server";
+    hosts: Array<string>;
+  } | {
+    mode: "none";
+    managed_by: "server";
+  } | {
+    mode: "open";
+    managed_by: "server" | "vendor";
+  } | {
+    mode: "unknown";
+  };
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";

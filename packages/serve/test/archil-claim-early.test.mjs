@@ -8,7 +8,8 @@
 // Over the control fake (archil-control-fake.mjs, a fetch with no port) and the in-memory disk: no call leaves this
 // machine.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -22,7 +23,7 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 // No host model setting or model key from this process reaches the run below: its model is the loopback gateway's.
 for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_|ARCHIL_)/.test(name)) delete process.env[name];
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { computerForClaim, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
@@ -30,7 +31,7 @@ const { childLoop, childLoops } = await import("../dist/runner/run-child-host.js
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
-const { agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { agentDiskKey, agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 
 const RUN = "run-1";
@@ -178,7 +179,8 @@ test("a Mode 2 claim handed back before its inputs releases the early disk read"
   await aborted.promise;
   assert.deepEqual(control.requests.map((request) => request.method), ["GET"]);
   assert.equal(await runDiskKept(store, RUN), undefined, "the abandoned read wrote no run binding");
-  assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
+  assert.deepEqual(await store.settings.get(agentDiskKey(AGENT)), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
+  assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId, region: DISK.region, scope: { kind: "agent", id: AGENT } });
 });
 
 test("a runner that closes while a Mode 2 run's first disk is still being made hands the run back, never fails it", { timeout: 60_000 }, async (t) => {
@@ -232,4 +234,91 @@ test("a runner that closes while a Mode 2 run's first disk is still being made h
   assert.notEqual(row.state, "failed", `a closing runner hands the run back: ${JSON.stringify(row)}\n${lines.slice(-20).join("\n")}`);
   assert.equal(row.runner, null, "the run is no runner's: another may claim it");
   assert.equal(await runDiskKept(store, RUN), undefined, "the handed-back claim bound no disk to the run");
+});
+
+for (const [model, placement] of [
+  ["fal-ai/flux/schnell", ""],
+  ["kling/v4.5-preview/image-to-video", "workspace=aws-us-east-1,agent=aws-us-east-1"],
+]) test(`an isolated fal call on a legacy agent disk reads only the disk id for ${model}`, { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "archil-fal-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const control = archilControlFetch({ region: DISK.region, strict: true, disks: [{ id: DISK.diskId, name: "agent-disk" }] });
+  const disk = new FakeArchilDisk();
+  disk.id = DISK.diskId;
+  let asked = false;
+  const gw = await startFauxGateway({
+    call(request) {
+      if (!asked && request.path.endsWith("/v1/messages")) {
+        asked = true;
+        return { name: "fal", input: { model, input: { prompt: "A teapot." } } };
+      }
+    },
+    text: "Done.",
+  });
+  const calls = [];
+  const request_id = "00000000-0000-4000-8000-0000000000a1";
+  const result = "/fal-requests/" + model.split("/").slice(0, 2).join("/") + "/requests/" + request_id;
+  const front = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const path = req.url.split("?")[0];
+    if (path.startsWith("/fal-")) {
+      calls.push([req.method, path]);
+      const body = req.method === "POST" ? { request_id } : path.endsWith("/status") ? { status: "COMPLETED" } : { seed: 7 };
+      res.writeHead(200, { "content-type": "application/json", "x-litellm-response-cost": req.method === "POST" ? "0.35" : "0" });
+      res.end(JSON.stringify(body));
+      return;
+    }
+    const answer = await fetch(gw.url + req.url, { method: req.method, headers: { "content-type": "application/json" }, body: req.method === "POST" ? Buffer.concat(chunks) : undefined });
+    res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise(resolve => front.listen(0, "127.0.0.1", resolve));
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    front.closeAllConnections();
+    await new Promise(resolve => front.close(resolve));
+    await gw.close();
+    await store.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const origin = "http://127.0.0.1:" + front.address().port;
+  const env = {
+    PATH: process.env.PATH, TMPDIR: dir, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TELEMETRY: "0",
+    AGENTRUN_ARCHIL_REGION: DISK.region, ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: placement } : {}),
+    AGENT_MODEL_BASE_URL: origin, AGENT_MODEL: "claude-sonnet-5-5", AGENT_FAL_PRICES: JSON.stringify({ [model]: 0.35 }),
+    // The run's process reads fal's input schema from a fixed answer, never fal.ai.
+    NODE_OPTIONS: `--import=${new URL("./fixtures/fal-openapi-offline.mjs", import.meta.url).href}`,
+  };
+  await server.agents.create({ id: AGENT, name: "Picture" }, { id: "rev-1", kind: "agentic", body: {
+    instructions: "Draw.", tools: ["fal"], toolSettings: { fal: { models: [model], only_listed: true } },
+  } });
+  await storeAgentDisk(server, AGENT, { diskId: DISK.diskId });
+  assert.deepEqual(await store.settings.get(agentDiskKey(AGENT)), { diskId: DISK.diskId });
+  assert.equal(await store.settings.get("archil"), undefined);
+  await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-archil-claim-early-0002"));
+  await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, {
+    body: { input: { content: "Draw." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    sealed: sealRunLaunch(SEAL_KEY, RUN, { model: { key: "synthetic-run-key-00000001", origin } }),
+  });
+  const computerDeps = { kinds: KINDS, providers: {}, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
+  const deps = {
+    env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, log,
+    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, makeArchilDisk: () => disk,
+  };
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
+  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
+  }, "the run rests");
+  assert.equal(row.state, "ended", lines.slice(-30).join("\n"));
+  assert.ok(asked);
+  assert.ok(readFileSync(join(dir, "fal-openapi-reads"), "utf8").split("\n").includes(model), "fal's schema came from the fixed answer");
+  assert.deepEqual(calls, [["POST", "/fal-submit/" + model], ["GET", result + "/status"], ["GET", result]], JSON.stringify(gw.requests.at(-1)?.body?.messages).slice(-560));
 });

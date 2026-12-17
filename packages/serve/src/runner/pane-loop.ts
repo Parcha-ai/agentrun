@@ -34,7 +34,7 @@ import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
-import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { archilPlacementEnabled, archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
@@ -75,6 +75,8 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { bashPolicyOf } from "../bash-read-only.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -407,7 +409,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Settings are scoped to the tools that use them (run-secrets.ts keysFor).
             const grants = (revision.body as { tools?: readonly string[] }).tools ?? [];
             const webRevision = { ...revision, body: { ...(revision.body as object), tools: [...new Set([...grants, "web_search", "web_fetch"])] } };
-            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
+            const toolEnv = await claimSecrets({ webResult: host.webResult, store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
             const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
             if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
             if (runKey) holdRunKey(deps.redact, runKey);
@@ -431,11 +433,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const noExec = noExecRegionOf(archilSettings);
             // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
             // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
-            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId);
+            const placement = archilPlacementEnabled(host.env);
+            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId, archilSettings.region, placement);
             // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
             // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
-            if (paneDisk !== undefined && launch.archilDisk?.kind === "launch" && launch.archilDisk.diskId !== paneDisk) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk));
-            const diskOfRun = paneDisk !== undefined ? { launch: { kind: "launch" as const, diskId: paneDisk } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
+            if (paneDisk && launch.archilDisk && launch.archilDisk.kind !== "agent" && launch.archilDisk.diskId !== paneDisk.diskId) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk.diskId));
+            const diskOfRun = paneDisk ? { launch: placement
+              ? { kind: "workspace" as const, diskId: paneDisk.diskId, region: paneDisk.region }
+              : { kind: "launch" as const, diskId: paneDisk.diskId } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
               : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
@@ -902,8 +907,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
               else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
             }
+            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
+            // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
+            // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
+            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              : undefined;
+            holds.hold({ github: operatorGithub });
             const common = {
               runId: claim.runId,
+              ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),

@@ -1,5 +1,5 @@
 // The legacy learning checkout lives at <data>/disk/agents/<agent>/learning. Only run purge opens the local checkout,
-// to remove the run's text (./scrub.ts). For an Archil disk, purge deletes the agent's whole learning folder
+// to remove the run's text (./scrub.ts). For a caller's own Archil disk, purge deletes the agent's whole learning folder
 // (archil-routes.ts removeLearningFolder).
 import { lstat, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";

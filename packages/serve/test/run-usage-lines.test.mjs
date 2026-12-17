@@ -752,3 +752,19 @@ test("a browser charge whose record sits in an end-of-run range the read leaves 
   // Read over the job alone, as before: the dollars stay, the seconds are unknown.
   assert.equal(usageLinesOf(job, undefined, new Map(), { rows: [], at: 0 }, attempts).lines.find((one) => one.meter === "browser_time").quantity, null);
 });
+
+test("the same attempt number on two logical turns keeps two cumulative groups", () => {
+  const entries = keys();
+  const a = reported(7, 1, "example/model", 0.03, usage(1, 1, 0, 0));
+  const b = reported(7, 2, "example/model", 0.02, usage(1, 1, 0, 0));
+  entries.push(...a, ...b);
+  const attempts = [a, b].map(([first], i) => ({
+    turn: i + 1, attempt: 1, epoch: 1 + i * 2, journalFrom: Number(first.id), claimedAt: i, from: "queued",
+  }));
+  const boundaries = [{ turnId: "first", afterEpoch: 0 }, { turnId: "second", afterEpoch: 1 }];
+  const live = usageLinesOf(entries, undefined, undefined, undefined, attempts, entries, { boundaries });
+  assert.deepEqual(live.lines.map(l => [l.turnId, l.attempt, l.usd]), [["first", 1, 0.03], ["second", 1, 0.02]]);
+  const ordinary = usageLinesOf(entries, undefined, undefined, undefined, attempts);
+  assert.equal(ordinary.lines.length, 1);
+  assert.equal(Object.hasOwn(ordinary.lines[0], "turnId"), false);
+});

@@ -47,7 +47,9 @@ identity or stored generated columns can rewrite an existing table and is refuse
 
 ## Build an index
 
-Use a numbered SQL file with this first line and exactly one statement, for example
+Ordinary upgrades end with `UPDATE store_meta SET schema_version = N WHERE singleton = 1`, using
+the file's version for `N`. A concurrent index is the only exception. Use a numbered SQL file with
+this first line and exactly one statement, for example
 
 ```sql
 -- index: concurrent
@@ -58,6 +60,8 @@ Use unqualified, unquoted names and plain columns in key order. Only non-unique 
 are supported. Leave out predicates, expressions and the usual `store_meta` update.
 The runner updates that version together with the ledger after it verifies the index. A companion
 `.check.sql` still runs in the preceding transaction. Ordinary index builds block writers and are refused.
+The release upgrade tests compare the full catalog. If the index is specific to Postgres, record it in
+[the expected schema differences](../packages/serve/test/store-schema-known-differences.mjs).
 
 Use a direct connection or session pooling. The migration lock spans the whole run. Before each index,
 the runner commits the preceding batch and validates outstanding registered checks after releasing the

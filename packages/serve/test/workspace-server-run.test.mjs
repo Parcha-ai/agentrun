@@ -106,6 +106,37 @@ test("Mode 2: the run's folder on its agent's Archil disk, its key opened from t
   assert.deepEqual(await (await serverRunWorkspace(store, "run-2", options)).list(""), [], "an empty folder that is there is a folder");
 });
 
+test("without placement run files and recordings use the current agent disk when the launch named none", async t => {
+  const { store, made, options } = await mode2(t);
+  // A run pinned its first claim for a later retry. Its agent has since replaced that disk.
+  await store.settings.put("archil.run.run-1", { diskId: "dsk-0000000000000fab" });
+  const local = { ...options, env: {} };
+  await reads(await serverRunWorkspace(store, "run-1", local));
+  await serverRecordingsWorkspace(store, "run-1", local);
+  assert.deepEqual(made.map(one => one.disk), [DISK, DISK]);
+});
+
+test("with placement run files and recordings use the stored account of the first claim", async t => {
+  const { store, made, options } = await mode2(t);
+  const diskId = "dsk-0000000000000fab", region = "gcp-us-central1", key = "fake-first-claim";
+  await store.settings.put("archil.run.run-1", { diskId, region });
+  const env = { AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1", ARCHIL_API_KEY_GCP_US_CENTRAL1: key };
+  await reads(await serverRunWorkspace(store, "run-1", { ...options, env }));
+  await serverRecordingsWorkspace(store, "run-1", { ...options, env });
+  assert.deepEqual(made.map(one => [one.disk, one.region, one.key()]), [[diskId, region, key], [diskId, region, key]]);
+});
+
+test("the server reads run files and recordings with the agent disk's saved region after placement changes", async (t) => {
+  const { store, made, options } = await mode2(t);
+  await storeAgentDisk(store, "agent-1", { diskId: DISK, region: "gcp-us-central1" }, true);
+  const env = { ARCHIL_API_KEY_GCP_US_CENTRAL1: "fake-regional-account", AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" };
+  await reads(await serverRunWorkspace(store, "run-1", { ...options, env }));
+  await serverRecordingsWorkspace(store, "run-1", { ...options, env });
+  assert.deepEqual(made.map((one) => [one.disk, one.region, one.s3BaseUrl, one.key()]), Array(2).fill([
+    DISK, "gcp-us-central1", "https://s3.blue.us-central1.gcp.prod.archil.com", "fake-regional-account",
+  ]));
+});
+
 test("Mode 2 with no saved account key, or no seal key: refused in words naming what to save, never a value", async (t) => {
   const { store, options } = await mode2(t, { saveKey: false });
   await assert.rejects(serverRunWorkspace(store, "run-1", options), (error) => error.code === "UNAVAILABLE" && error.message.includes(ARCHIL_API_KEY_ROW));

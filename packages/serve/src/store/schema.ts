@@ -521,6 +521,14 @@ export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEX
  *  open to a table an earlier build of this version made; a runner of this build waits for the server that adds it. */
 export const RUN_ATTEMPTS_VERSION = "ALTER TABLE run_attempts ADD COLUMN version TEXT";
 
+/** Trusted cumulative usage only. A purge keeps these rows with the run tombstone. */
+export const USAGE_CUTS = `CREATE TABLE IF NOT EXISTS usage_cuts (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  body TEXT NOT NULL CHECK (json_valid(body)),
+  PRIMARY KEY (run_id, sequence)
+) STRICT`;
+
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the
  *  revision that ran it, why it was not served alone, the job's own $ and its rounds' look-back, and whether its cost is
@@ -717,6 +725,41 @@ export function listingUpgrade(runColumns: ReadonlySet<string>): readonly string
     "UPDATE store_meta SET schema_version = 12 WHERE singleton = 1",
   ];
 }
+
+export const TOOL_ADMISSION: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS tool_intents (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  PRIMARY KEY (run_id, turn_id, call_id),
+  UNIQUE (run_id, turn_id, group_id, ordinal)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_decisions (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  decision_id TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  decision TEXT,
+  state TEXT NOT NULL,
+  PRIMARY KEY (run_id, turn_id, group_id, generation),
+  UNIQUE (run_id, turn_id, decision_id)
+)`,
+  `CREATE TABLE IF NOT EXISTS tool_outcomes (
+  run_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, turn_id, call_id, sequence),
+  UNIQUE (run_id, turn_id, call_id, record_id)
+)`,
+];
 
 export const STORE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS store_meta (
@@ -1101,7 +1144,9 @@ export const STORE_DDL: readonly string[] = [
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,
   ...COMPUTER_LEASES,
+  ...TOOL_ADMISSION,
   RUN_ATTEMPTS,
+  USAGE_CUTS,
   LEARNING_LEDGER,
   LEARNING_LEDGER_AGENT,
   LEARNING_LEDGER_BY_HAND,

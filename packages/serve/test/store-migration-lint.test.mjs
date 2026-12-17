@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
-import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { concurrentIndex } from "../dist/store/postgres/concurrent-index.js";
+import { breakingStatements, statements } from "../dist/store/postgres/migration-lint.js";
 import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
@@ -12,6 +13,29 @@ const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
 test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
   assert.deepEqual(migrationFindings(migrationsIn()), []);
+});
+
+function checkVersion(m) {
+  // Only an isolated concurrent index is recorded by the runner after catalog verification.
+  if (concurrentIndex(m)) return;
+  const last = statements(m.sql).at(-1);
+  assert.equal(last?.words.join(" ").toLowerCase(), `update store_meta set schema_version = ${m.version} where singleton = 1`, name(m));
+}
+
+test("every PostgreSQL upgrade records its own version in store_meta", () => {
+  for (const m of migrationsIn().slice(1)) checkVersion(m);
+});
+
+test("only the complete concurrent index form can omit the final version update", () => {
+  const version = migrationsIn().length + 1;
+  const check = (sql) => checkVersion({ version, name: "candidate", sql });
+  const index = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch);";
+  check(index);
+  for (const sql of [
+    "SELECT 1", `UPDATE store_meta SET schema_version = ${version - 1} WHERE singleton = 1`,
+    "-- index: concurrent\nSELECT 1", index.replace("CONCURRENTLY ", ""), index.replace("concurrent", "concurrent extra"),
+    index.replace("INDEX", "UNIQUE INDEX"), index + " SELECT 1",
+  ]) assert.throws(() => check(sql), assert.AssertionError, sql);
 });
 
 // From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the

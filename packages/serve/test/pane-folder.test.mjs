@@ -19,12 +19,16 @@ const storeOf = (rows, { runWs = null, agentWs = null } = {}) => ({
 });
 
 test("paneDiskOf: the run's workspace's disk when it has one made and available (the run's own workspace first, else its agent's); else none", async () => {
-  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK } }, { runWs: "acme" }), "r1", "a1"), DISK);
-  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK } }, { agentWs: "acme" }), "r1", "a1"), DISK, "the agent's workspace when the run names none");
-  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey(null)]: { diskId: DISK } }), "r1", "a1"), DISK, "the requests with no workspace share one");
-  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK, pending: true } }, { runWs: "acme" }), "r1", "a1"), undefined, "made, not yet available: the agent's own disk");
-  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("other")]: { diskId: DISK } }, { runWs: "acme" }), "r1", "a1"), undefined, "another workspace's disk is never this pane's");
-  assert.equal(await paneDiskOf(storeOf({}, { runWs: "acme" }), "r1", "a1"), undefined);
+  const region = "gcp-us-central1";
+  const record = { diskId: DISK, region, scope: { kind: "workspace", id: "acme" } };
+  const saved = { ...record, region: "aws-us-east-1" };
+  const read = (rows, scope) => paneDiskOf(storeOf(rows, scope), "r1", "a1", region);
+  assert.deepEqual(await read({ [workspaceDiskKey("acme")]: saved }, { runWs: "acme", agentWs: "other" }), saved);
+  assert.deepEqual(await read({ [workspaceDiskKey("acme")]: { diskId: DISK } }, { agentWs: "acme" }), record, "the agent's workspace when the run names none");
+  assert.deepEqual(await read({ [workspaceDiskKey(null)]: { diskId: DISK } }), { ...record, scope: { kind: "workspace", id: null } }, "the requests with no workspace share one");
+  assert.equal(await read({ [workspaceDiskKey("acme")]: { ...saved, pending: true } }, { runWs: "acme" }), undefined, "made, not yet available");
+  assert.equal(await read({ [workspaceDiskKey("other")]: { diskId: DISK } }, { runWs: "acme" }), undefined, "another workspace's disk is never this pane's");
+  assert.equal(await read({}, { runWs: "acme" }), undefined);
 });
 
 /** A claim whose takeOverFolder answers each of `answers` in turn (an Error is thrown), recording each call. */

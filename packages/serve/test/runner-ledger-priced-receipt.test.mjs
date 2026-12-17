@@ -7,13 +7,14 @@ import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { estimatedEntryCost } from "../dist/fal-price.js";
 
 const CHARGE = 2.292;
 const RATE = CHARGE / 764;
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 const delivered = (units) => (unitUsd, _receipt, ceilingUsd) => ceilingUsd === undefined ? undefined : Math.min(ceilingUsd, Math.round(units * unitUsd * 1e6) / 1e6);
 
-async function run({ capUsd = 10, hold = CHARGE, receipt = { key: "receipt", unitUsd: RATE, ceilingUsd: CHARGE } } = {}) {
+async function run({ capUsd = 10, hold = CHARGE, charge = CHARGE, receipt = { key: "receipt", unitUsd: RATE, ceilingUsd: CHARGE } } = {}) {
   const sessions = memorySessionStore();
   let row;
   const settings = {
@@ -30,7 +31,7 @@ async function run({ capUsd = 10, hold = CHARGE, receipt = { key: "receipt", uni
   const first = await claim(1);
   const booking = first.booking;
   await booking.admit({ id: "job", name: "fal fal-ai/flux/schnell", holdUsd: hold, basis: "quote", chargedBy: "fal" });
-  await booking.settle("job", CHARGE, { awaitingCharge: receipt });
+  await booking.settle("job", charge, { awaitingCharge: receipt });
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge");
   return { ...first, booking, claim, charges, row: () => row };
 }
@@ -159,4 +160,68 @@ test("a superseded claim's first read after the next claim's is refused: the nex
   assert.equal(row().epoch, 2, "the ledger still names the next claim");
   assert.equal(await holder.booking.amend("receipt", delivered(16)), 0.048);
   near(await holder.own.spentUsd(), 0.048, "lowered once");
+});
+
+// A priced receipt's evidence (its quote's listed rate, unit and units, read at its submit) is kept beside it as written,
+// carried to the next claim, and handed to its report exactly so: never worked out again from the charge.
+const EVIDENCE = { listedUsd: 0.05, listedUnit: "1000 characters", quotedUnits: 2 };
+
+test("a priced receipt's evidence survives its close and a reclaim, and its report is handed it byte for byte", async () => {
+  const { claim, row } = await run({ hold: 0.1, receipt: { key: "receipt", unitUsd: 0.05, ceilingUsd: CHARGE, ...EVIDENCE } });
+  assert.deepEqual([row().awaiting.receipt.listedUsd, row().awaiting.receipt.listedUnit, row().awaiting.receipt.quotedUnits], [0.05, "1000 characters", 2], "kept on the row as written");
+  const next = await claim(2);
+  const handed = [];
+  assert.equal(await next.booking.amend("receipt", (unitUsd, _receipt, ceilingUsd, evidence) => (handed.push(evidence), ceilingUsd === undefined ? undefined : 0.05005)), 0.05005);
+  assert.ok(handed.length >= 1 && handed.every((evidence) => JSON.stringify(evidence) === JSON.stringify(EVIDENCE)), JSON.stringify(handed));
+});
+
+test("a receipt with no evidence, or with some of its fields missing, hands its report none", async () => {
+  for (const partial of [{}, { listedUsd: 0.05 }, { listedUsd: 0.05, listedUnit: "1000 characters" }, { listedUsd: "0.05", listedUnit: "1000 characters", quotedUnits: 2 }]) {
+    const { booking } = await run({ receipt: { key: "receipt", unitUsd: RATE, ceilingUsd: CHARGE, ...partial } });
+    const handed = [];
+    await booking.amend("receipt", (_unitUsd, _receipt, _ceilingUsd, evidence) => (handed.push(evidence), undefined));
+    assert.ok(handed.length >= 1 && handed.every((evidence) => evidence === undefined), `${JSON.stringify(partial)}: ${JSON.stringify(handed)}`);
+  }
+});
+
+test("an open step's remembered receipt carries its evidence to the next claim's row", async () => {
+  const sessions = memorySessionStore();
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value), replaceIf: async (_, old, value) => row === old && Boolean(row = value) };
+  const claim = async (epoch) => {
+    const own = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch }, 10);
+    const paid = await runCap({ sessions, capUsd: () => 10, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    return { own, booking: own.over(paid) };
+  };
+  const { booking } = await claim(1);
+  await booking.admit({ id: "job", name: "fal fal-ai/elevenlabs/tts/turbo-v2.5", holdUsd: 0.05, basis: "quote", chargedBy: "fal" });
+  await booking.rememberCharge("job", { key: "receipt", ...EVIDENCE });
+  await (await claim(2)).own.spentUsd();
+  const kept = row.awaiting.receipt;
+  assert.deepEqual([kept.listedUsd, kept.listedUnit, kept.quotedUnits], [0.05, "1000 characters", 2]);
+});
+
+// A fal job held at an estimate (LTX 2.5 fast at its longest, 20 s at $0.13: $2.60) settled at that hold, its receipt's
+// ceiling, beside the limits it was reserved within (ReceiptLimits): the runner's ledger keeps those limits when it closes
+// the step and hands them to the report's price, on this claim and the next, so an answer that states only its length, or
+// a refusal of its input, lowers it once.
+const LIMITS = { limitUsd: 2.6, unitLimit: 260, secondUsd: 0.13, baseUsd: 0, leastSeconds: 0 };
+const finished = (result) => ({ request_id: "r1", status: "completed", terminal: true, result });
+for (const [what, entry, lowered] of [
+  ["a stated 5 s", finished({ video: { url: "https://v3.fal.media/r1.mp4", duration: 5 } }), 0.65],
+  ["a refusal of its input", { request_id: "r1", status: "failed", terminal: true, error: { type: "validation_error", field_errors: [{ loc: ["body", "prompt"], type: "string_too_long" }] } }, 0],
+]) for (const next of [false, true]) test(`an estimated job settled at its hold keeps its limits: ${what} lowers it to $${lowered} on ${next ? "the next claim" : "the same claim"}`, async () => {
+  const held = await run({ hold: 2.6, charge: 2.6, receipt: { key: "receipt", ceilingUsd: 2.6, ...LIMITS } });
+  const { own, paid, booking } = next ? await held.claim(2) : held;
+  const seen = [];
+  const amount = await booking.amend("receipt", (unit, _receipt, ceiling, _evidence, limits) => {
+    seen.push(limits);
+    return limits ? estimatedEntryCost(entry, unit, limits) : undefined;
+  });
+  assert.deepEqual(seen, [LIMITS], "its price is handed the limits it was reserved within");
+  near(amount, lowered, "lowered once");
+  near(await own.spentUsd(), lowered, "the runner's tally");
+  near(paid.spentUsd(), lowered, "the run's ledger");
+  assert.equal(await booking.amend("receipt", () => 0), undefined, "no second report");
+  assert.equal((await held.charges()).length, 1);
 });

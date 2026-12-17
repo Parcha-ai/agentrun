@@ -396,20 +396,22 @@ test("a trigger's registration upstream goes before its row: a Composio failure 
 });
 
 test("an agent's stored Archil disk with Archil off keeps the delete from finishing: 503, the agent kept and refusing runs; with Archil on again the next DELETE deletes the disk there, then 204", { timeout: 120_000 }, async (t) => {
-  const disk = "dsk-a9de1e7e00000001";
-  const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: disk, name: "its-disk" }] });
+  const disk = "dsk-a9de1e7e00000001", region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk, name: "its-disk" }] });
   const FAKE_ARCHIL_KEY = "fake-test-key-archil-a9-0001";
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL_KEY },["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const { api, store } = await serve(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
   const { agentId, runId } = await finishedAgent(api);
-  // The disk an earlier Archil mode made for it; Archil was turned off since, which leaves the disk stored on the agent.
-  await storeAgentDisk(store, agentId, { diskId: disk });
+  // Turning Archil off leaves the disk and its placement stored on the agent.
+  await storeAgentDisk(store, agentId, { diskId: disk, region }, true);
 
   await notYet(api, agentId, runId, /Archil is off/);
   assert.ok(control.disks.has(disk), "the disk is still at Archil");
-  assert.deepEqual(await store.settings.get(agentDiskKey(agentId)), { diskId: disk }, "and stored on the agent");
+  assert.deepEqual(await store.settings.get(agentDiskKey(agentId)), {
+    diskId: disk, region, scope: { kind: "agent", id: agentId },
+  }, "the failed delete preserves the agent's disk and placement");
 
-  await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  await saveArchilSettings(store, { region, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const done = await api("DELETE", `/agents/${agentId}`);
   assert.equal(done.status, 204, JSON.stringify(done.body));
   assert.equal(control.disks.has(disk), false, "its disk deleted at Archil");
@@ -433,7 +435,7 @@ async function launchOnDisk(data, runId, diskId) {
 test("a run's folder on the Archil disk its launch named (the caller's) is deleted there, the agent's own folder only and never the disk; while Archil refuses, 503 with the agent kept and refusing runs, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
   const customer = "dsk-c0570e4e00000001";
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: customer, name: "a-customers-disk" }] });
-  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   // The caller's disk, as the server's file API reaches it (archil-disk.ts): every disk the server makes is this one.
   const disk = new FakeArchilDisk();
   disk.id = customer;
@@ -445,7 +447,8 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   // What the run wrote there (its work folder and its exec spill folder, runKey's and spillFolderOf's), beside what is the
   // caller's own and another agent's run.
   const own = `agents/${agentDir(agentId)}`;
-  const its = [`${own}/runs/${runId}/work/notes.md`, `${own}/runs/${runId}/work/deep/out.json`, `${own}/runs/${runId}/exec-out/spill.txt`];
+  const its = [`${own}/runs/${runId}/work/notes.md`, `${own}/runs/${runId}/work/deep/out.json`, `${own}/runs/${runId}/exec-out/spill.txt`,
+    `${own}/learning/corrections.md`, `${own}/learning.exec-out/spill.txt`];
   const theirs = ["shared/customers.csv", `agents/${agentDir("another-agent")}/runs/run-other/work/kept.md`];
   for (const key of [...its, ...theirs]) await disk.putObject(key, Buffer.from("bytes"));
 
@@ -479,6 +482,48 @@ function goneWithControl(disk, control) {
         return value.apply(target, args);
       };
     },
+  });
+}
+
+for (const fromHost of [false, true]) {
+  test(`deleting an ${fromHost ? "external" : "archived"} agent explains how to resolve a launch disk owned in another workspace`, async t => {
+    const disk = new FakeArchilDisk(), region = "aws-us-east-1", key = "fake-east-account";
+    withEnv(t, { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: key, ARCHIL_API_KEY_AWS_US_EAST_1: key },
+      ["AGENTRUN_ARCHIL_PLACEMENT", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+    const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+    const opened = [];
+    const { api, store } = await serve(t, { runner: false, archilControl: {
+      fetch: control.fetch, makeDisk: options => { opened.push(options.disk); return disk; },
+    } });
+    if (!fromHost) assert.equal((await api("POST", "/agents", agent("notes"))).status, 201);
+    const body = fromHost ? inline("Answer.") : { input: { content: "Answer." } };
+    const start = await api("POST", fromHost ? "/runs" : "/agents/notes/runs", { ...body, archil_disk: { disk_id: disk.id } });
+    assert.equal(start.status, 202, JSON.stringify(start.body));
+    const agentId = fromHost ? start.body.agent_id : "notes", run = start.body.run_id;
+    await store.runs.update(await store.claim(run, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
+    if (!fromHost) assert.equal((await api("POST", `/agents/${agentId}/archive`)).status, 200);
+    assert.equal((await api("POST", "/agents", agent("owner"))).status, 201);
+    await storeAgentDisk(store, "owner", { diskId: disk.id, region }, true);
+    await store.agents.adoptWorkspace("owner", "east");
+    const file = `agents/${agentDir(agentId)}/runs/${run}/work/notes.md`;
+    await disk.putObject(file, Buffer.from("data"));
+    const calls = control.requests.length;
+    const blocked = await api("DELETE", `/agents/${agentId}`);
+    assert.equal(blocked.status, 403, JSON.stringify(blocked.body));
+    assert.equal(blocked.body.error.retryable, false);
+    assert.ok(blocked.body.error.message.includes(`agent ${agentId}`), blocked.body.error.message);
+    assert.match(blocked.body.error.message, /another workspace.*operator.*workspace assignment/);
+    assert.equal(control.requests.length, calls);
+    assert.deepEqual(opened, []);
+    assert.ok(disk.files.has(file));
+    assert.equal((await store.runs.launch(run)).body.archil_disk.disk_id, disk.id);
+    // Only after the operator verifies that both agents belong together can deletion finish.
+    await store.agents.adoptWorkspace(agentId, "east");
+    const deleted = await api("DELETE", `/agents/${agentId}`);
+    assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+    assert.equal(disk.files.has(file), false);
+    assert.deepEqual(opened, [disk.id]);
+    assert.ok(control.disks.has(disk.id));
   });
 }
 

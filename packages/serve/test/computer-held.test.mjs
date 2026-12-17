@@ -899,3 +899,35 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
   const call = await api("POST", `/runs/${plain.body.run_id}/computer/call`, { method: "hello" });
   assert.deepEqual([call.status, call.body.error.code], [409, "computer_not_live"], "a run that holds nothing takes calls too, once it is up");
 });
+
+test("a capped exec survives a missed process listing and repeated idle periods, but release, the cap and a cut still win", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  for (const end of ["release", "cap", "cut"]) {
+    const written = [];
+    let probes = 0;
+    const held = journalHeld({ minutes: 1, cap: { at: Date.now() + 180_000, seconds: 180 } }, async (rows) => void written.push(...rows), Date.now, async (ids) => {
+      assert.deepEqual(ids, ["training"]);
+      if (++probes === 1) throw new Error("listing temporarily unavailable");
+      return ids;
+    });
+    await held.up([]);
+    held.ownerStarted("training");
+    const cut = Promise.withResolvers();
+    const wait = held.untilStarted(cut.promise);
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise((done) => setImmediate(done));
+    };
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    await advance(60_000);
+    assert.equal(held.state(), "waiting");
+    assert.ok(probes >= 2);
+    if (end === "cap") await advance(60_000);
+    else if (end === "release") await held.decide({ id: 7, kind: "computer_release", body: {} }).write();
+    else cut.resolve();
+    assert.equal(await wait, end === "cut" ? "cut" : "moved");
+    if (end !== "cut") assert.equal(held.state(), "released");
+    if (end === "cap") assert.equal(held.lapse(), "cap");
+  }
+});
