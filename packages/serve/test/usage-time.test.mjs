@@ -162,3 +162,24 @@ test("free local computers remain priced at zero without size evidence", () => {
   assert.equal(cpuSpend(free.lines), 0);
   assert.equal(computeTime(history, [unknown]).complete, false);
 });
+
+test("a provider billing disk needs its size as well as CPU and memory", () => {
+  const read = (provider, diskGb, end = 5000) => {
+    const recorded = prices.slice(0, 2);
+    if (diskGb !== null) recorded.push({ resource: "disk", gpuType: null, rate: 0.08, perSecond: diskGb / (730 * 3600) });
+    const holds = [{ ...history.holds[0], provider, to: end, prices: recorded }];
+    return computeTime({ ...history, holds }, [{ ...open, provider, gpuType: null, gpuCount: null, diskGb, endedAt: end }]);
+  };
+  const missing = read("agent37", null);
+  assert.deepEqual(missing.lines.map(line => [line.resource, line.providerMicros]), [["vcpu", 1000], ["memory", 150]]);
+  assert.equal(missing.complete, false);
+  const known = read("agent37", 100);
+  assert.equal(known.complete, true);
+  assert.deepEqual(known.lines.map(line => line.providerMicros), [1000, 150, 15]);
+  const other = read("sample", null);
+  assert.equal(other.complete, true);
+  assert.deepEqual(other.lines.map(line => line.providerMicros), [1000, 150]);
+  const closed = read("agent37", null, 0);
+  assert.equal(closed.complete, true);
+  assert.deepEqual(closed.lines.map(line => line.providerMicros), [0, 0]);
+});

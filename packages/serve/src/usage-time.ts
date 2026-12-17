@@ -1,6 +1,7 @@
 // Full source replacements. A reading covers the run from launch, including
 // earlier turns, so it survives a claim handoff without a process-local offset.
 import { createHash } from "node:crypto";
+import { DESCRIPTORS } from "@parcha/agentrun-computer";
 import { browserPrice, BROWSER_CHARGED, BROWSER_SESSION_OPEN } from "./browser-cost.js";
 import { browserSessionsOf } from "./browser-sessions.js";
 import { attemptTags, type AttemptTag } from "./run-usage.js";
@@ -108,6 +109,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
     const end = row.endedAt ?? history.through;
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
+    if (row.diskGb === null && (row.endedAt === null || lifetime > 0) &&
+        DESCRIPTORS.some(d => d.id === row.provider && d.metered && "billableDisk" in d && d.billableDisk)) sums.gap();
     const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
       .sort((a, b) => a.from - b.from);
     const unheld = idleMs(history, row, holds, end);
