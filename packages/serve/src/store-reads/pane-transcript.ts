@@ -40,7 +40,9 @@ const CHILD_BASE = 2 ** 40;
 /** One mirrored file: its path under the CLI's sessions folder, its whole text, and what its reader read of it. */
 type PaneFile = { readonly path: string; readonly text: string; readonly session: Conversation | null };
 /** A sub-agent's file (by its index), with the file and call that started it when they are found. */
-type ChildLink = { readonly parent?: number; readonly callId?: string };
+/** A sub-agent's file's link: the file and call that started it, and whether that call's answer came as it started
+ *  (`spawnOnly`: a Codex spawn, a Claude Code agent run in the background) rather than as it ended. */
+type ChildLink = { readonly parent?: number; readonly callId?: string; readonly spawnOnly?: boolean };
 
 const objectOf = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
 const jsonOf = (text: string): unknown => {
@@ -77,48 +79,68 @@ export function codexThreadOf(text: string): { id?: string; parent?: string; pat
 export function paneChildren(cli: string, files: readonly PaneFile[]): Map<number, ChildLink> {
   const out = new Map<number, ChildLink>();
   const calls = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "assistant" ? turn.calls : []));
+  const answers = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "toolResult" ? [turn] : []));
   // Only a call that succeeded starts a nested child: the timeline adopts a child under a result that is no error
   // (timeline.ts adopt), so a child linked to a failed one would show at the top. A failed spawn's child stays hidden.
-  const results = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "toolResult" && !turn.isError ? [turn] : []));
+  const results = (i: number) => answers(i).filter((result) => !result.isError);
   const taken = new Set<string>();
-  const link = (child: number, parent: number | undefined, callId: string | undefined) => {
+  const link = (child: number, parent: number | undefined, callId: string | undefined, spawnOnly = false) => {
     if (callId) taken.add(`${parent}:${callId}`);
-    out.set(child, { ...(parent !== undefined ? { parent } : {}), ...(callId ? { callId } : {}) });
+    out.set(child, { ...(parent !== undefined ? { parent } : {}), ...(callId ? { callId } : {}), ...(spawnOnly ? { spawnOnly } : {}) });
   };
   if (cli === CODEX_CLI) {
     const threads = files.map((file) => codexThreadOf(file.text));
     const spawn = (name: string) => name === "spawn_agent" || name.endsWith(".spawn_agent");
     threads.forEach((thread, child) => {
       if (!thread.parent) return;
-      const parent = threads.findIndex((other, i) => i !== child && other.id === thread.parent);
+      // Every rollout of the parent thread: a thread resumed in a later rollout may spawn its child there.
+      const parents = threads.flatMap((other, i) => (i !== child && other.id === thread.parent ? [i] : []));
       const named = (text: string) => {
         const answer = objectOf(jsonOf(text));
         return (thread.path !== undefined && answer?.task_name === thread.path) || (thread.id !== undefined && text.includes(thread.id));
       };
-      const call = parent < 0 ? undefined : results(parent).find((result) => spawn(result.name) && !taken.has(`${parent}:${result.callId}`) && named(result.text));
-      link(child, parent < 0 ? undefined : parent, call?.callId);
+      for (const parent of parents) {
+        const call = results(parent).find((result) => spawn(result.name) && !taken.has(`${parent}:${result.callId}`) && named(result.text));
+        // A spawn's answer names the child as it starts, not as it ends (Codex's sub-agents run beside their parent).
+        if (call) return link(child, parent, call.callId, true);
+      }
+      link(child, parents[0], undefined);
     });
   } else if (cli === CLAUDE_CLI) {
-    files.forEach((file, child) => {
+    const agentCall = (name: string) => name === "Agent" || name === "Task";
+    const children = files.flatMap((file, child) => {
       const at = file.path.indexOf("/subagents/");
-      if (at < 0) return;
+      if (at < 0) return [];
       const session = file.path.slice(0, at);
-      const agent = /(?:^|\/)agent-([A-Za-z0-9_-]+)\.jsonl$/.exec(file.path)?.[1];
-      const prompt = file.session?.turns.find((turn) => turn.role === "user")?.text;
       // The session's own file, then its other sub-agents' (a sub-agent's own Agent call is in its file).
-      const candidates = files.map((other, i) => ({ other, i })).filter(({ other, i }) => i !== child && (other.path === `${session}.jsonl` || other.path.startsWith(`${session}/subagents/`)));
-      const agentCall = (name: string) => name === "Agent" || name === "Task";
-      for (const { i } of candidates) {
-        const byId = agent ? results(i).find((result) => agentCall(result.name) && !taken.has(`${i}:${result.callId}`) && new RegExp(`agentId: ${agent}\\b`).test(result.text)) : undefined;
-        if (byId) return link(child, i, byId.callId);
+      const candidates = files.flatMap((other, i) => (i !== child && (other.path === `${session}.jsonl` || other.path.startsWith(`${session}/subagents/`)) ? [i] : []));
+      const agent = /(?:^|\/)agent-([A-Za-z0-9_-]+)\.jsonl$/.exec(file.path)?.[1];
+      return [{ child, candidates, agent, prompt: file.session?.turns.find((turn) => turn.role === "user")?.text }];
+    });
+    const namedBy = (agent: string, text: string) => new RegExp(`agentId: ${agent}\\b`).test(text);
+    // First every child its call names by agent id, so a prompt that matches two calls (a failed one and its retry) never
+    // takes the call that names another child. A child a failed call names stays hidden.
+    const left = children.filter(({ child, candidates, agent }) => {
+      if (!agent) return true;
+      for (const i of candidates) {
+        const byId = answers(i).find((result) => agentCall(result.name) && !taken.has(`${i}:${result.callId}`) && namedBy(agent, result.text));
+        if (!byId) continue;
+        if (byId.isError) link(child, undefined, undefined);
+        // An agent run in the background is answered as it starts ("Async agent launched"), not as it ends.
+        else link(child, i, byId.callId, /^Async agent launched/.test(byId.text.trim()));
+        return false;
       }
-      for (const { i } of candidates) {
+      return true;
+    });
+    for (const { child, candidates, prompt } of left) {
+      let found: { i: number; id: string } | undefined;
+      for (const i of candidates) {
         const answered = new Set(results(i).map((result) => result.callId));
         const byPrompt = prompt === undefined ? undefined : calls(i).find((call) => agentCall(call.name) && answered.has(call.id) && !taken.has(`${i}:${call.id}`) && typeof call.arguments.prompt === "string" && call.arguments.prompt.trim() === prompt.trim());
-        if (byPrompt) return link(child, i, byPrompt.id);
+        if (byPrompt) { found = { i, id: byPrompt.id }; break; }
       }
-      link(child, undefined, undefined);
-    });
+      link(child, found?.i, found?.id);
+    }
   }
   return out;
 }
@@ -309,11 +331,12 @@ export async function withPaneTranscripts(store: Store, runId: string, entries: 
   const journaled = new Set(entries.flatMap((entry) => (entry.kind === KINDS.callStart && typeof (entry.data as { tool?: unknown } | undefined)?.tool === "string" ? [(entry.data as { tool: string }).tool] : [])));
   const conversationId = sessions.conversationId;
   // A sub-agent's file is a conversation of its own, its rows nested under the call that started it: that call's result
-  // names the child's conversation (`details.conversationId`), which the timeline adopts as a subagent's (timeline.ts).
+  // names the child's conversation (`details.conversationId`), which the timeline adopts as a subagent's (timeline.ts),
+  // and says when it answered as the child started (`details.spawnOnly`): the timeline then says no "Subagent done".
   const children = paneChildren(String(cli), sessions.files);
   const conversationOf = (file: number) => (children.has(file) ? CHILD_BASE + file : conversationId);
-  const spawned = new Map<string, number>();
-  for (const [child, link] of children) if (link.parent !== undefined && link.callId) spawned.set(`${link.parent}:${link.callId}`, CHILD_BASE + child);
+  const spawned = new Map<string, { readonly conversationId: number; readonly spawnOnly?: true }>();
+  for (const [child, link] of children) if (link.parent !== undefined && link.callId) spawned.set(`${link.parent}:${link.callId}`, { conversationId: CHILD_BASE + child, ...(link.spawnOnly ? { spawnOnly: true } : {}) });
   const said: EntryLike[] = [];
   sessions.files.forEach(({ session }, file) => {
     const base = ID_BASE + file * PER_FILE;
@@ -322,7 +345,7 @@ export async function withPaneTranscripts(store: Store, runId: string, entries: 
     entriesOf({ ...session, turns: ownTurns(session.turns, journaled, String(cli) === AGY_CLI ? agyCallKey : mcpCallKeyOf) }).forEach((entry, i) => {
       const message = entry.model?.[0] as { role?: string; toolCallId?: string; details?: unknown } | undefined;
       const child = message?.role === "toolResult" && message.toolCallId ? spawned.get(`${file}:${message.toolCallId}`) : undefined;
-      const model = child === undefined ? entry.model : [{ ...message, details: { ...objectOf(message!.details), conversationId: child } }, ...(entry.model ?? []).slice(1)];
+      const model = child === undefined ? entry.model : [{ ...message, details: { ...objectOf(message!.details), ...child } }, ...(entry.model ?? []).slice(1)];
       said.push({ ...entry, ...(model ? { model: model as EntryLike["model"] } : {}), id: base + i, ...(conv !== undefined ? { conversationId: conv } : {}) });
     });
   });

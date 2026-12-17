@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve, whenFree } from "./support.mjs";
 
-const { resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
+const { claimSubagents, resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
 
 const reasons = (issues) => issues.map((issue) => [issue.field, issue.reason]);
@@ -21,9 +21,9 @@ test("the default is on, depth 1, four at once; the operator's AGENTRUN_SUBAGENT
 test("each field is the run's, else the revision's, else the server's", () => {
   const offEnv = { AGENTRUN_SUBAGENTS_DEFAULT: "off" };
   assert.deepEqual(resolveSubagents(undefined, { max_threads: 2 }, {}), { enabled: true, maxDepth: 1, maxThreads: 2 }, "the revision's thread cap, the server's switch");
-  assert.deepEqual(resolveSubagents(undefined, { enabled: true }, offEnv), { enabled: true, maxDepth: 1, maxThreads: 4 }, "a revision turns on what the server's default leaves off");
+  assert.deepEqual(resolveSubagents(undefined, { enabled: true }, serverSubagents(offEnv)), { enabled: true, maxDepth: 1, maxThreads: 4 }, "a revision turns on what the server's default leaves off");
   assert.deepEqual(resolveSubagents({ enabled: false }, { enabled: true, max_threads: 2 }, {}), { enabled: false, maxDepth: 1, maxThreads: 2 }, "the run turns off what its revision turns on, its other fields kept");
-  assert.deepEqual(resolveSubagents({ max_threads: 8 }, { max_threads: 2 }, offEnv), { enabled: false, maxDepth: 1, maxThreads: 8 }, "the run's thread cap over its revision's");
+  assert.deepEqual(resolveSubagents({ max_threads: 8 }, { max_threads: 2 }, serverSubagents(offEnv)), { enabled: false, maxDepth: 1, maxThreads: 8 }, "the run's thread cap over its revision's");
   assert.deepEqual(resolveSubagents({}, {}, {}), { enabled: true, maxDepth: 1, maxThreads: 4 }, "an empty setting is the next place's");
   assert.deepEqual(resolveSubagents({ enabled: "no" }, { max_threads: 99 }, {}), { enabled: true, maxDepth: 1, maxThreads: 4 }, "a value that is not a checked setting counts as unset");
 });
@@ -43,10 +43,20 @@ test("the launch keeps the run's setting and reads it back; a hand-written bad o
   assert.deepEqual(readLaunchBody(launchBody({ ...base, subagents: { enabled: false } })).subagents, { enabled: false });
   assert.equal(readLaunchBody(launchBody(base)).subagents, undefined);
   assert.equal(readLaunchBody({ ...launchBody(base), subagents: { max_threads: 0 } }).subagents, undefined);
+  assert.deepEqual(readLaunchBody(launchBody({ ...base, subagentsDefault: { enabled: false, max_depth: 1, max_threads: 4 } })).subagentsDefault, { enabled: false, max_depth: 1, max_threads: 4 });
+});
+
+test("a claim resolves over the server's default its launch carries, not its runner's environment: a runner configured apart follows the server", () => {
+  const off = { AGENTRUN_SUBAGENTS_DEFAULT: "off" };
+  assert.deepEqual(claimSubagents({ subagentsDefault: serverSubagents(off) }, undefined, {}), { enabled: false, maxDepth: 1, maxThreads: 4 }, "the server said off; the runner's environment says nothing");
+  assert.deepEqual(claimSubagents({ subagentsDefault: serverSubagents({}) }, undefined, off), { enabled: true, maxDepth: 1, maxThreads: 4 }, "the server said on; the runner's off is not read");
+  assert.deepEqual(claimSubagents({}, undefined, off), { enabled: false, maxDepth: 1, maxThreads: 4 }, "an older launch with none: the runner's environment, as before");
+  assert.deepEqual(claimSubagents({ subagents: { enabled: true }, subagentsDefault: serverSubagents(off) }, { max_threads: 2 }, {}), { enabled: true, maxDepth: 1, maxThreads: 2 }, "the run's, then the revision's, over it");
+  assert.deepEqual(resolveSubagents(undefined, undefined, { max_threads: 2 }), { enabled: true, maxDepth: 1, maxThreads: 2 }, "a partial default from another build: the rest is the built-in default's");
 });
 
 test("a definition and a run's start take subagents, refuse a bad one by field, and capabilities and the document say so", { timeout: 60_000 }, async (t) => {
-  const { api } = await serve(t);
+  const { api, store } = await serve(t);
   const made = await whenFree(() => api("POST", "/agents", agent("helper", { subagents: { enabled: false, max_threads: 2 } })));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.deepEqual((await api("GET", "/agents/helper")).body.definition.subagents, { enabled: false, max_threads: 2 });
@@ -65,6 +75,8 @@ test("a definition and a run's start take subagents, refuse a bad one by field, 
   }
   const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" }, subagents: { enabled: true } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
+  const launch = readLaunchBody((await store.runs.launch(started.body.run_id)).body);
+  assert.deepEqual([launch.subagents, launch.subagentsDefault], [{ enabled: true }, { enabled: true, max_depth: 1, max_threads: 4 }], "the run's setting, and the server's default its claims resolve over");
 
   assert.deepEqual((await api("GET", "/capabilities")).body.features.subagents, { default: { enabled: true, max_depth: 1, max_threads: 4 }, max_depth: 1, max_threads: 16, panes: ["codex", "claude"], harnesses: [] });
   const doc = (await api("GET", "/openapi.json")).body;

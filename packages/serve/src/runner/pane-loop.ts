@@ -78,7 +78,7 @@ import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { resolveSubagents } from "../subagents-setting.js";
+import { claimSubagents } from "../subagents-setting.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 /** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
@@ -942,7 +942,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
               // Its sub-agents: the run's setting, then its revision's, then the server's (subagents-setting.ts).
-              subagents: resolveSubagents(launch.subagents, (revision.body as { subagents?: unknown }).subagents, host.env),
+              subagents: claimSubagents(launch, (revision.body as { subagents?: unknown }).subagents, host.env),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,
               clock,

@@ -388,6 +388,31 @@ test("with collaboration (a pane whose sub-agents are on) a code-mode request al
   assert.equal(forwarded[0].body.parallel_tool_calls, false, 'still one exec at a time');
 });
 
+test("with collaboration, a sub-agent's own request (Codex's x-openai-subagent and x-codex-parent-thread-id, as 0.172 sends them) is offered no sub-agent tools: the session's sub-agents go one level deep, a V2 model's too", async () => {
+  const HEADERS = { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream', 'session-id': 'sid', 'thread-id': 'tid', 'x-client-request-id': 'rid', 'x-codex-window-id': 'wid', originator: 'codex_exec' };
+  const fn = (name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } });
+  const subagent = ['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent'];
+  const { p, forwarded } = await proxy({ collaboration: true, tools: ['lookup', ...subagent] });
+  // A classic model's: its sub-agent tools in Codex's multi_agent_v1 namespace.
+  const classic = { ...RECORDED_REQUEST, tools: [fn('lookup'), { type: 'namespace', name: 'multi_agent_v1', description: '', tools: subagent.map(fn) }, fn('spawn_agent')] };
+  // A code-mode model's: its collaboration namespace in the request's additional_tools.
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: ['spawn_agent', 'wait_agent'].map(fn) }] };
+  const codeMode = { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] };
+  const toolsOf = (body) => body.tools.map((t) => t.type === 'namespace' ? t.name : t.name);
+  const carried = (body) => body.input.find((item) => item.type === 'additional_tools').tools.map((t) => t.name);
+  for (const [who, headers] of [['the root', HEADERS], ['a spawned sub-agent', { ...HEADERS, 'x-openai-subagent': 'collab_spawn', 'x-codex-parent-thread-id': 'parent-thread' }], ['a sub-agent by either header alone', { ...HEADERS, 'x-openai-subagent': 'collab_spawn' }]]) {
+    const root = who === 'the root';
+    assert.equal((await send(p.url, { body: classic, headers })).status, 200, who);
+    assert.deepEqual(toolsOf(forwarded.at(-1).body), root ? ['lookup', 'multi_agent_v1', 'spawn_agent'] : ['lookup'], `${who}: classic`);
+    assert.equal((await send(p.url, { body: codeMode, headers })).status, 200, who);
+    assert.deepEqual(carried(forwarded.at(-1).body), root ? ['functions', 'collaboration'] : ['functions'], `${who}: code mode`);
+  }
+  // Without collaboration a sub-agent's headers change nothing: the session is as before the setting.
+  const off = await proxy({ tools: ['lookup', ...subagent] });
+  assert.equal((await send(off.p.url, { body: classic, headers: { ...HEADERS, 'x-openai-subagent': 'collab_spawn' } })).status, 200);
+  assert.deepEqual(toolsOf(off.forwarded.at(-1).body), ['lookup', 'multi_agent_v1', 'spawn_agent']);
+});
+
 test("a code-mode request has parallel tool calls off: written false when the CLI says nothing, false kept, true refused; a classic request is as sent", async () => {
   const { p, forwarded } = await proxy();
   const codeMode = { ...RECORDED_REQUEST, input: [...RECORDED_REQUEST.input, CODE_MODE_CARRIER] };

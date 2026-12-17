@@ -362,6 +362,21 @@ function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = fals
   return { ...item, tools: kept };
 }
 
+/** Whether a request came from one of a session's sub-agents, as Codex's client says on each (x-openai-subagent, and
+ *  x-codex-parent-thread-id on a spawned thread's, as Codex 0.172 sends them). */
+export function subagentRequest(context: ProxyRequestContext | undefined): boolean {
+  const headers = context?.headers;
+  return headers !== undefined && (headers["x-openai-subagent"] !== undefined || headers["x-codex-parent-thread-id"] !== undefined);
+}
+
+/** The namespaces Codex offers its sub-agent tools in: a code-mode model's `collaboration`, a classic one's
+ *  `multi_agent_v1` (0.172). */
+const SUBAGENT_NAMESPACES: ReadonlySet<string> = new Set(["collaboration", "multi_agent_v1"]);
+
+/** Whether a request's tool is one that starts or steers a sub-agent: a namespace of them, or one by its own name. */
+const subagentTool = (tool: unknown): boolean =>
+  isPlain(tool) && typeof tool.name === "string" && ((tool.type === "namespace" && SUBAGENT_NAMESPACES.has(tool.name)) || (tool.type === "function" && (COLLABORATION_TOOLS as readonly string[]).includes(tool.name)));
+
 /** Codex's sub-agent tools in a code-mode request's `collaboration` namespace, as the pinned pane CLI (0.172.0) offers them
  *  to a multi-agent V2 model with `[agents] enabled = true` (recorded with `codex debug prompt-input`), and the V1 names a
  *  classic model's request carries as plain tools (test/tool-off.test.mjs). Kept only with `collaboration`. */
@@ -573,11 +588,16 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (out.text !== undefined) out.text = textOptions(out.text);
     // Without the search now, its tool is dropped as a session without one drops it (DROPPED_TOOLS).
     if (out.tools !== undefined) out.tools = ownTools(out.tools, own, searchNow);
+    // A sub-agent's own request is offered no sub-agent tools, so a session's sub-agents go one level deep (the setting's
+    // one depth): Codex keeps that for a V1 model (max_depth) and not for a V2 one. Its client says so on every request of
+    // a sub-agent's thread (x-openai-subagent, with x-codex-parent-thread-id for a spawned one).
+    const child = options.collaboration === true && subagentRequest(context);
+    if (child && Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => !subagentTool(tool));
     if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own, searchNow);
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);
-      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true));
+      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.collaboration === true && !child));
       // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a code-mode request that allows
       // parallel calls is refused, and one that says nothing is sent with them off. A classic request is as the CLI sent it.
       if (out.parallel_tool_calls !== undefined && typeof out.parallel_tool_calls !== "boolean") throw new ProxyRefusal(400, "parallel_tool_calls is not a boolean");

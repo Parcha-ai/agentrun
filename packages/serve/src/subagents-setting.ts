@@ -80,12 +80,19 @@ export function subagentsSettingOf(value: unknown): SubagentsSetting | undefined
   return { ...(v.enabled !== undefined ? { enabled: v.enabled } : {}), ...(v.max_depth !== undefined ? { max_depth: v.max_depth } : {}), ...(v.max_threads !== undefined ? { max_threads: v.max_threads } : {}) };
 }
 
-/** The policy a run's harness is handed: each field the run's start gives, else its revision's, else the server's. A value
- *  that is not a checked setting (a record written by another build) counts as unset. */
-export function resolveSubagents(run: unknown, revision: unknown, env: NodeJS.ProcessEnv): SubagentPolicy {
-  const layers = [subagentsSettingOf(run), subagentsSettingOf(revision), serverSubagents(env)].filter((layer): layer is SubagentsSetting => layer !== undefined);
+/** The policy a run's harness is handed: each field the run's start gives, else its revision's, else the server's default
+ *  (`server`: the one its launch carries, RunLaunch.subagentsDefault, else serverSubagents), else SUBAGENTS_DEFAULT's. A
+ *  value that is not a checked setting (a record written by another build) counts as unset. */
+export function resolveSubagents(run: unknown, revision: unknown, server: SubagentsSetting): SubagentPolicy {
+  const layers = [subagentsSettingOf(run), subagentsSettingOf(revision), subagentsSettingOf(server), SUBAGENTS_DEFAULT].filter((layer): layer is SubagentsSetting => layer !== undefined);
   const pick = <K extends keyof SubagentsSetting>(key: K) => layers.find((layer) => layer[key] !== undefined)![key] as NonNullable<SubagentsSetting[K]>;
   return { enabled: pick("enabled"), maxDepth: pick("max_depth"), maxThreads: pick("max_threads") };
+}
+
+/** The policy a claim of run `launch` hands its pane: the run's setting over its revision's (`revision`) over the server's
+ *  default its launch carries, else (a launch written before it carried one) the runner's own environment's (`env`). */
+export function claimSubagents(launch: { readonly subagents?: SubagentsSetting; readonly subagentsDefault?: SubagentsSetting }, revision: unknown, env: NodeJS.ProcessEnv): SubagentPolicy {
+  return resolveSubagents(launch.subagents, revision, launch.subagentsDefault ?? serverSubagents(env));
 }
 
 /** What capabilities say of the setting (`features.subagents`): the server's default, the bounds a setting takes, and the

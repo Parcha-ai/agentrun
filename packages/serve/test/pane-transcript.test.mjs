@@ -193,8 +193,60 @@ test("a Codex pane's child thread is nested under the parent's spawn_agent call,
   const inner = nestedUnder(rows, "call_spawn");
   assert.deepEqual(inner.map((row) => `${row.kind} ${row.text ?? ""}`.trim()), ["user_message Count the files.", "final_answer Two."]);
   const top = rows.filter((row) => row.parent_tool_use_id === undefined && row.kind !== "usage");
-  assert.deepEqual(top.map((row) => `${row.kind}${row.tool_name ? ` ${row.tool_name}` : ""}`), ["user_message", "tool_use spawn_agent", "tool_result spawn_agent", "subagent_started", "subagent_completed", "final_answer"]);
+  assert.deepEqual(top.map((row) => `${row.kind}${row.tool_name ? ` ${row.tool_name}` : ""}`), ["user_message", "tool_use spawn_agent", "tool_result spawn_agent", "subagent_started", "final_answer"], "a spawn's answer comes as its child starts: no completion said for it");
   assert.notEqual(inner[0].conversation_id, top[0].conversation_id);
+});
+
+test("a Codex child spawned after its parent thread resumed in a later rollout is nested under that rollout's spawn_agent call", async (t) => {
+  const meta = (s, id, extra = {}) => ({ type: "session_meta", timestamp: at(s), payload: { id, cwd: "/workspace", model_provider: "openai", ...extra } });
+  const ctx = (s) => ({ type: "turn_context", timestamp: at(s), payload: { model: "gpt-x", cwd: "/workspace" } });
+  const item = (s, payload) => ({ type: "response_item", timestamp: at(s), payload });
+  const first = lines([meta(0, "thread-1"), ctx(1), item(2, { type: "message", role: "user", content: [{ type: "input_text", text: "Hello" }] }), item(3, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Hi." }] })]);
+  const resumed = lines([meta(10, "thread-1"), ctx(11), item(12, { type: "message", role: "user", content: [{ type: "input_text", text: "Now count with a helper" }] }),
+    item(13, { type: "function_call", name: "spawn_agent", namespace: "collaboration", call_id: "call_spawn", arguments: JSON.stringify({ task_name: "counter", message: "Count the files." }) }),
+    item(14, { type: "function_call_output", call_id: "call_spawn", output: JSON.stringify({ task_name: "/root/counter" }) })]);
+  const child = lines([meta(15, "thread-2", { source: { subagent: { thread_spawn: { parent_thread_id: "thread-1", depth: 1, agent_path: "/root/counter" } } } }), ctx(15),
+    item(16, { type: "message", role: "user", content: [{ type: "input_text", text: "Count the files." }] }), item(17, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Two." }] })]);
+  const rows = await (await paneTimeline(t, "codex", [
+    rollout(3, "2026/01/01/rollout-2026-01-01T00-00-00-thread-1.jsonl", first),
+    rollout(4, "2026/01/01/rollout-2026-01-01T00-00-10-thread-1.jsonl", resumed),
+    rollout(5, "2026/01/01/rollout-2026-01-01T00-00-15-thread-2.jsonl", child),
+  ]))();
+  assert.deepEqual(nestedUnder(rows, "call_spawn").map((row) => `${row.kind} ${row.text ?? ""}`.trim()), ["user_message Count the files.", "final_answer Two."]);
+});
+
+test("a Claude Code Agent call that failed and its retry of the same prompt: the retry's child is nested under the retry, the failed one's stays hidden, whichever file is read first", async (t) => {
+  const prompt = "Count the files in /workspace.";
+  const sidechain = (agent, s, text) => lines([{ ...claudeUser(`${agent}-1`, s, prompt), isSidechain: true, agentId: agent }, { ...claudeAnswer(`${agent}-2`, s + 1, `m-${agent}`, { type: "text", text }), isSidechain: true, agentId: agent }]);
+  for (const failedText of ["Agent failed. agentId: a1", "Agent failed."]) {
+    const parent = lines([
+      claudeUser("u1", 1, "Count the files"),
+      claudeAnswer("p1", 2, "m1", { type: "tool_use", id: "toolu_first", name: "Agent", input: { prompt } }),
+      claudeUser("u2", 5, [{ type: "tool_result", tool_use_id: "toolu_first", is_error: true, content: failedText }]),
+      claudeAnswer("p2", 6, "m2", { type: "tool_use", id: "toolu_retry", name: "Agent", input: { prompt } }),
+      claudeUser("u3", 9, [{ type: "tool_result", tool_use_id: "toolu_retry", content: [{ type: "text", text: "Two files." }, { type: "text", text: "agentId: a2 (use SendMessage with to: 'a2' to continue this agent)" }] }]),
+    ]);
+    // The failed child's file is read first.
+    const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-a1.jsonl", sidechain("a1", 3, "Partial.")), rollout(5, "-workspace/s1/subagents/agent-a2.jsonl", sidechain("a2", 7, "Two."))]))();
+    assert.deepEqual(nestedUnder(rows, "toolu_retry").map((row) => `${row.kind} ${row.text ?? ""}`.trim()), [`user_message ${prompt}`, "final_answer Two."], failedText);
+    assert.deepEqual(nestedUnder(rows, "toolu_first"), [], `${failedText}: nothing under the failed call`);
+    assert.equal(rows.some((row) => (row.text ?? "").includes("Partial.")), false, `${failedText}: the failed child stays hidden`);
+    assert.equal(rows.filter((row) => row.kind === "user_message" && row.parent_tool_use_id === undefined).length, 1, `${failedText}: no child's prompt at the top`);
+  }
+});
+
+test("a Claude Code agent run in the background is nested under its Agent call, which answered as it started: no completion said for it", async (t) => {
+  const prompt = "Watch the logs.";
+  const parent = lines([
+    claudeUser("u1", 1, "Watch the logs in the background"),
+    claudeAnswer("p1", 2, "m1", { type: "tool_use", id: "toolu_bg", name: "Agent", input: { prompt, run_in_background: true } }),
+    claudeUser("u2", 3, [{ type: "tool_result", tool_use_id: "toolu_bg", content: [{ type: "text", text: "Async agent launched successfully. agentId: b1 (internal ID - do not mention to user. Use SendMessage with to: 'b1')" }] }]),
+  ]);
+  const sub = lines([{ ...claudeUser("b-1", 4, prompt), isSidechain: true, agentId: "b1" }, { ...claudeAnswer("b-2", 5, "m-b", { type: "text", text: "Watching." }), isSidechain: true, agentId: "b1" }]);
+  const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", parent), rollout(4, "-workspace/s1/subagents/agent-b1.jsonl", sub)]))();
+  assert.deepEqual(nestedUnder(rows, "toolu_bg").map((row) => `${row.kind} ${row.text ?? ""}`.trim()), [`user_message ${prompt}`, "final_answer Watching."]);
+  assert.equal(rows.some((row) => row.kind === "subagent_started"), true);
+  assert.equal(rows.some((row) => row.kind === "subagent_completed"), false);
 });
 
 test("a Codex rollout's thread is read from its session_meta: its id, its parent and its task path", () => {
