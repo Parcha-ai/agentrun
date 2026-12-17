@@ -282,7 +282,9 @@ test("purge and agent removal delete only their own browser index and pending ti
       return (await db.all("SELECT key FROM settings WHERE key LIKE 'usage-entry.%' OR key LIKE 'usage-release.%' ORDER BY key")).map(r => r.key);
     } finally { await db.close(); }
   };
-  store.usageSnapshots.recordTimeSample = async () => { throw new Error("sample unavailable"); };
+  const usage = store.usageSnapshots;
+  const recordTimeSample = usage.recordTimeSample;
+  usage.recordTimeSample = async () => { throw new Error("sample unavailable"); };
   const seed = async id => {
     const args = inline("agent-" + id, id);
     args.launch.body.features = { live_usage_v1: true };
@@ -306,6 +308,19 @@ test("purge and agent removal delete only their own browser index and pending ti
   assert.equal(sibling.filter(k => k.startsWith("usage-entry.")).length, 3, "two entries and the index marker");
   assert.equal(sibling.filter(k => k.startsWith("usage-release.")).length, 2, "both sources pending");
   await seed("purge");
+  assert.equal((await keys()).length, 2 * sibling.length);
+  await assert.rejects(store.runs.purge("purge", KEPT), { name: "UsageNotFinal" });
+  // Publish a final cut independently of the failed release samples. Their
+  // unacknowledged retry markers must still be there for purge to remove.
+  usage.recordTimeSample = recordTimeSample;
+  const { epoch } = await store.runs.get("purge");
+  for (const source of ["journal", "tools", "gateway", "compute_time", "browser_time"]) {
+    const { turnId, sequence } = await usage.head("purge");
+    const sample = { runId: "purge", turnId, source, claimEpoch: epoch, revision: sequence + 1,
+      observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [] };
+    if (source === "compute_time" || source === "browser_time") await usage.recordTimeSample(sample);
+    else await usage.recordSource({ ...sample, unmatched: [] });
+  }
   assert.equal((await keys()).length, 2 * sibling.length);
   await store.runs.purge("purge", KEPT);
   assert.deepEqual(await keys(), sibling);
