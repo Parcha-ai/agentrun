@@ -3943,8 +3943,9 @@ class SqliteStore implements Store, LeaseStore {
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
       if (await parkBalance(tx, claim.runId, this.#now(), state === "parked" || final?.state === "parked")) {
+        // Keep the attempt cut. A funded retry redoes the interrupted request
+        // on this same turn, so the first copy is infrastructure usage.
         state = "parked";
-        cut = undefined;
         backoffUntil = null;
       }
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
