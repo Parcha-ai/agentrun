@@ -586,7 +586,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The run's repository kept as a full bare mirror at repos/<owner>/<name>.git on the workspace's disk, in
             // generations (repo-mirror.ts keepMirrors), told in the runner's log. Only where Archil runs the exec: in a
             // region with none, no mirror is kept (no computer is started for it). The pane waits for it only when its
-            // workspace has no .git yet: then the clone borrows from the newest whole generation (agent-repo.ts).
+            // workspace has no .git yet: then the clone borrows from the generation this keep fetched with the run's own token
+            // (agent-repo.ts), and from none when the keep failed.
             let mirrored: Promise<string | undefined> | undefined;
             if (paneDisk !== undefined && archil !== undefined && !noExec && launch.repo !== undefined && mirrorKey(launch.repo) !== undefined) {
               const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);

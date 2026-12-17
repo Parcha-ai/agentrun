@@ -6143,9 +6143,11 @@ key for it and hands the operator no compute provider key.
    git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
    same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
    minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
-   branch, and a pull request only from a branch the pane pushed. A workspace's pane run without `github: "operator"`,
-   or one whose hook gives no token, clones only a public repository, and its pushes and pull requests are refused in
-   words that say why.
+   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
+   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. A
+   workspace's pane run without `github: "operator"`, or one whose hook gives no token, clones only a public repository,
+   and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
