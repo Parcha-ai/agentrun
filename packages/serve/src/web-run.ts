@@ -391,7 +391,7 @@ export function robotsOf(env: NodeJS.ProcessEnv): Robots {
  *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
  *  keyless, any hold known then, and its classifier (Jev's model and that it ranks, or off); never a key. A search's deadlines
  *  are its call's (web-search.ts), never the Web's. */
-export function webOf(env: NodeJS.ProcessEnv): Web {
+export function webOf(env: NodeJS.ProcessEnv, runnerBudget?: ReturnType<typeof admitFetchOf>): Web {
   const made = webs.get(env);
   if (made) return made;
   const order = ordersOf(env);
@@ -410,7 +410,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const ownerPaid = firecrawlProxy !== undefined && firecrawlTokenPaidBy(keys.firecrawl!) === "owner";
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
-  const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
+  const budget = runnerBudget ?? admitFetchOf(fetchRunOf(env) ?? randomUUID());
   const pageGuard = pageGuardFrom(env);
   const resultGuard = webResultGuardFrom(env);
   const web = createWeb({

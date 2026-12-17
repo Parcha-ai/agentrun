@@ -6,4 +6,6 @@ On runs with tool admission enabled, Monid and paid web calls require host cover
 
 Keyless searches and reads spend the same one-use approval as other web calls. A paused Parallel search or extract can resume with a new provider session when the approved request is unchanged.
 
+Protected web fetches count toward the same per-host limits as other reads by the run and by its workspace or fetch group.
+
 After a restart, a media run remembers permanent receipt rejections and finishes delivering other calls before reporting failure. If the provider already accepted the job, the runner still collects it and records its meter and credits locally. It never resubmits the job or posts later receipts for the rejected call. A temporary rejection remains eligible for retry.

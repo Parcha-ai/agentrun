@@ -1134,7 +1134,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let monidPin: Promise<MonidPinBody | undefined> | undefined;
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
-  let paidWeb: NodeJS.ProcessEnv | undefined;
+  let paidWeb: ReturnType<typeof webOf> | undefined;
   const webFor = async <T>(tool: "web_search" | "web_fetch", args: unknown, use: (web: ReturnType<typeof webOf>) => Promise<T>) => {
     if (modelRefused || !launch.features?.tool_admission_v1 || launch.toolsLeftOut?.some(t => t.tool === tool) ||
         !paidLedger() || !launch.plane?.[tool]) throw refusedSpend();
@@ -1145,14 +1145,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     if (!paidWeb) {
       const tools = direct;
       if (!tools) throw refusedSpend();
-      paidWeb = withFetchRun(copyEnv(claimed), claim.runId);
-      paidWeb[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
+      const env = withFetchRun(copyEnv(claimed), claim.runId);
+      env[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
       // Protected fetches run in the parent, so bind the result check here
       // with the same trusted identity used for checks relayed by the child.
-      if (deps.resultCheck) withWebResult(paidWeb, { agentId: run.agentId, labels: run.labels ?? {}, check: deps.resultCheck });
-      bindDirectWeb(paidWeb, tools);
+      if (deps.resultCheck) withWebResult(env, { agentId: run.agentId, labels: run.labels ?? {}, check: deps.resultCheck });
+      bindDirectWeb(env, tools);
+      // This path bypasses the child's fetchBudget channel. Count the same
+      // store-backed workspace or fetch group on the claim's own Web.
+      paidWeb = webOf(env, runnerAdmit(claim.runId, () => store.runs.fetchScope(claim.runId)));
     }
-    const web = webOf(paidWeb);
+    const web = paidWeb;
     return withWebApproval(checked, () => use(web));
   };
   const held: Held = {
