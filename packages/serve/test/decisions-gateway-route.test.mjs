@@ -604,3 +604,12 @@ for (const absorbed of ["", "typesafe"]) test(`three workflow decisions still ap
   const [line] = usage.lines;
   assert.deepEqual([line.charged_by, line.requests, line.usd, line.billable], ["typesafe", 3, 0.03, !absorbed]);
 });
+
+test("a workflow with room for exactly one Jev hold does not reserve the same decision twice", async t => {
+  const gw = await gatewayFor(t);
+  const env = { PATH: process.env.PATH, ...hosted(gw), TYPESAFE_BASE_URL: undefined };
+  const { rows, journal } = await workflowRuns(t, { gw, env, isolated: [], runs: [{ id: "run-1", doc: "sample", cap: 0.000006 }] });
+  assert.equal(gw.requests.length, 1, rows["run-1"].summary);
+  assert.equal(rows["run-1"].state, "ended");
+  assert.equal(journal.entries.find(e => e.kind === "runner.request").data.charged_by, "typesafe");
+});
