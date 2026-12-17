@@ -434,7 +434,7 @@ test("a malformed Parallel snapshot blocks fallback without spending approval", 
 });
 
 for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "workflow"]) for (const first of [
-  "send", "pause", "lost claim", "firecrawl-keyless", ...(tool === "web_search" ? ["exa-keyless"] : []),
+  "send", "pause", "lost claim", "firecrawl-keyless", ...(path === "agent" && tool === "web_search" ? ["capped provider"] : []), ...(tool === "web_search" ? ["exa-keyless"] : []),
 ]) {
   test(`held ${path} ${tool} spends only the approved call ID and original tool arguments after ${first}`, async t => {
     const { approvalCardDigest } = await import("../dist/approval-card.js");
@@ -468,7 +468,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
       return { verdict: "refuse", text: "Page withheld by host", reason_class: "sample" };
     };
     const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null, labels: { batch: "blue" } },
-      launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
+      launch: { plane: first === "capped provider" ? { web_search: "exa-keyless" } : plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
       revision: { kind: "agentic", body: { tools: [tool], toolSettings: { [tool]: { permission: "ask" } } } },
       claimed: { [FAUX_ENV]: "1", PARALLEL_API_KEY: CANARY, AGENTRUN_WEB_RESULT_GUARD: "gate",
         ...fakes,
@@ -476,7 +476,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
         AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname } };
     const paid = await toolLedger(1);
     const open = async () => {
-      const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {}, resultCheck,
+      const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {}, resultCheck, claimedPlane: plane,
         directTools: (_, runner) => ({ ...direct, runner }) }, reads, heldRedactor(text => text), () => {});
       const [left, right] = duplexPair();
       const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
@@ -496,7 +496,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
     await assert.rejects(ask("wrong", args));
     await assert.rejects(ask(approval, { ...args, objective: "changed" }));
     assert.deepEqual(assessed, []);
-    if (!keyless && first !== "send") {
+    if (!keyless && first !== "send" && first !== "capped provider") {
       await ask(approval, args).catch(() => {});
       if (first === "pause") assert.equal(stops[0]?.decision, "pause_balance");
       else assert.equal(events[0]?.outcome, "unsent");
@@ -773,4 +773,33 @@ test("a protected Monid grant cannot dispatch through a web-only runner", async 
   const revision = tools => ({ kind: "agentic", body: { tools } });
   await checkProtectedRoutes(deps, launch, revision(["web_search"]));
   await assert.rejects(checkProtectedRoutes(deps, launch, revision(["web_search", "monid:search/*"])), /direct tool route/);
+});
+
+test("a hidden Monid search does not require a separate carrier", async () => {
+  const { checkProtectedRoutes } = await import("../dist/runner/harness-loops.js");
+  const check = (name, plane) => checkProtectedRoutes({ directTools: assert.fail, sealKey: Buffer.alloc(32) },
+    { features: { tool_admission_v1: true }, hostScope: key.host_scope, plane: { web_search: plane } },
+    { kind: "agentic", body: { tools: ["web_search", name] } });
+  await check("monid:exa/answer", "parallel");
+  await assert.rejects(check("monid:exa/contents", "parallel"), /direct tool route/);
+  await assert.rejects(check("monid:exa/answer", "unavailable"), /direct tool route/);
+});
+
+for (const raises of ["never", undefined]) test(`local web cap records a refusal or parks with raises ${raises}`, async t => {
+  const { direct, paid, store, assessed, booked } = await fixture(t);
+  direct.runner = runnerLedger(store, claim, 0.01);
+  const web = {}, pauses = [], refused = [];
+  bindDirectWeb(web, direct);
+  const ledger = { call: "query", paid, raises, pause: async r => pauses.push(r), refused: async r => refused.push(r) };
+  let sends = 0;
+  await assert.rejects(bookedIn(ledger, () => webPay(web, false)(
+    { by: "parallel", name: "search", basis: "catalog", usd: 0.02 }, async () => { sends++; return { billed: true }; },
+    { path: "/search", body: {} })));
+  assert.equal(assessed.length, 1);
+  assert.equal(sends, 0);
+  assert.deepEqual(booked, []);
+  assert.equal(pauses.length, raises ? 0 : 1);
+  assert.equal(refused.length, raises ? 1 : 0);
+  if (raises) assert.equal(refused[0].call, "query");
+  else assert.equal(pauses[0].code, "spend_cap_reached");
 });
