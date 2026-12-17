@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { falMeter, falQuote } from "../dist/fal-price.js";
+import { falMeter, falQuote, falTable } from "../dist/fal-price.js";
 import { quoteFalJob } from "../dist/fal-quote.js";
 
 const endpoint = "elevenlabs/music/v2.5";
@@ -49,4 +49,9 @@ test("Music v2.5 uses the stated minute rate and refuses a different unit", asyn
   const quote = (unit) => falQuote(endpoint, prompt(65_000), { unit, unitPrice: 0.7 });
   assert.equal((await quote("minutes")).usd, 1.4);
   for (const unit of ["seconds", "images"]) assert.ok((await quote(unit)).unpriceable);
+});
+
+test("the price table lists only minutes for Music v2.5", () => {
+  const entry = falTable().endpoints.find((row) => row.endpoint === endpoint);
+  assert.deepEqual(entry.units, ["minutes"]);
 });

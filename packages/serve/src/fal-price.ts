@@ -1038,7 +1038,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
     entries.set(endpoint, entry);
   };
   const length = ["seconds", "minutes"];
-  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", length);
+  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", endpoint === MUSIC_V25 ? ["minutes"] : length);
   for (const endpoint of BY_INPUT_MEDIA) add(endpoint, "BY_INPUT_MEDIA", length);
   for (const endpoint of TALKING_HEADS) add(endpoint, "TALKING_HEADS", length);
   for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
