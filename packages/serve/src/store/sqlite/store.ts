@@ -1860,7 +1860,7 @@ class SqliteStore implements Store, LeaseStore {
       await tx.run("UPDATE triggers SET last_run_id = ?, failures_in_a_row = 0, updated_at = ? WHERE id = ?", last, at, triggerId);
     };
 
-    this.usageSnapshots = usageSnapshots(db);
+    this.usageSnapshots = usageSnapshots(db, clock);
     this.runs = {
       timeSources: async () => {
         const at = clock();

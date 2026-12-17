@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
-import { canonical } from "./agent-body.js";
+import type { StoreNow } from "./fence.js";
+import { FINAL_SQL } from "./run-states.js";
+import { canonical, sha256 } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
 import type { RunUsageLine } from "../run-usage.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
@@ -555,7 +557,73 @@ export async function requireFinalUsage(tx: Tx, ids: readonly string[], apiOnly 
   if (runs.length) throw new UsageNotFinal(runs, sources.filter(source => missing.has(source)));
 }
 
-export function usageSnapshots(db: StoreConnection) {
+export interface UsageGap {
+  source: Source;
+  reason: "missing" | "incomplete" | "stale" | "open" | "unpriced" | "unmatched" | "create_race";
+  turnId?: string;
+  lineHash?: string;
+  heldMicros?: number | null;
+  providerMicros?: number | null;
+}
+
+type End = { id: string; epoch: number; ended_at: number };
+
+/** Include absent producers. A run can lack even the first resource observation.
+ * Only opaque identities and accounting evidence go into the operator record. */
+async function driftCandidate(tx: Tx, run: End) {
+  const value = await saved(tx, run.id);
+  if (!value?.live) return;
+  const cut = pinned(value);
+  const { epoch, ended_at: endedAt } = run;
+  if (isUsageFinal({ epoch, endedAt }, cut, value.completedTurn)) return;
+
+  const gaps: UsageGap[] = [];
+  const latest = Math.max(...Object.values(value.evidence).map(p => Date.parse(p.observedThrough)));
+  const corrected = new Map(cut.lines.map(line => [identity(line), line.providerMicros]));
+  for (const source of sources) {
+    if (nonparticipant(value, source)) continue;
+    const part = value.evidence[source];
+    if (!part) { gaps.push({ source, reason: "missing" }); continue; }
+    const start = gaps.length;
+    for (const line of part.lines) {
+      const providerMicros = corrected.get(identity(line))!;
+      if (!line.open_computers && !(providerMicros === null && (line.billable || line.absorbed === "create_race"))) continue;
+      gaps.push({ source, turnId: line.turnId, lineHash: sha256(line.sourceLineId), providerMicros,
+        reason: line.open_computers ? "open" : line.absorbed === "create_race" ? "create_race" : "unpriced" });
+    }
+    for (const hold of part.unmatched) {
+      gaps.push({ source, reason: "unmatched", turnId: hold.turnId,
+        lineHash: sha256(hold.callId), heldMicros: hold.reservedProviderMicros });
+    }
+    if (part.openBrowsers) gaps.push({ source, reason: "open" });
+    if (start !== gaps.length) continue;
+    if (!part.complete) gaps.push({ source, reason: "incomplete" });
+    else if (Date.parse(part.observedThrough) < endedAt || (!cut.complete && Date.parse(part.validUntil) <= latest) ||
+      (source === "journal" && value.completedTurn !== epoch + "." + endedAt)) gaps.push({ source, reason: "stale" });
+  }
+  if (!gaps.length) throw new UsageCutUnavailable(run.id);
+  const { runId, turnId, sequence, hostScope } = cut;
+  const pin = { runId, epoch, endedAt, turnId, sequence, hostScope, gaps };
+  return { ...pin, digest: sha256(canonical({ pin, value })) };
+}
+
+export type UsageDrift = NonNullable<Awaited<ReturnType<typeof driftCandidate>>>;
+
+async function driftPage(tx: Tx, after: string, clock: StoreNow) {
+  // This age is for the operator alert only. It never closes or prices a cut.
+  const rows = await tx.all<End>(`SELECT id, epoch, ended_at FROM runs
+    WHERE id > ? AND state IN (${FINAL_SQL}) AND runner IS NULL AND purged_at IS NULL
+      AND ended_at <= ${clock.sql} - 86400000 AND EXISTS (SELECT 1 FROM usage_cuts WHERE run_id = runs.id)
+    ORDER BY id LIMIT 100`, after, ...clock.params);
+  const items: UsageDrift[] = [];
+  for (const row of rows) {
+    const item = await driftCandidate(tx, row);
+    if (item) items.push(item);
+  }
+  return { items, next: rows.length === 100 ? rows[99]!.id : null };
+}
+
+export function usageSnapshots(db: StoreConnection, clock: () => StoreNow) {
   const publish = (sample: Sample, pending?: string) => db.transaction(async tx => {
     await tx.dialect.lockRow(tx, "runs", "id", sample.runId, "update");
     const result = await recordUsageSample(tx, sample);
@@ -567,6 +635,7 @@ export function usageSnapshots(db: StoreConnection) {
   }, { full: true });
   return {
     ...timeEvidence(db),
+    driftPage: (after: string) => db.transaction(tx => driftPage(tx, after, clock()), { read: true }),
     checkPurge: (ids: readonly string[], apiOnly = false) =>
       db.transaction(tx => requireFinalUsage(tx, ids, apiOnly), { read: true }),
     reportCoverage: (owner: CoverageOwner, report: CoverageReport) => db.transaction(async tx => {
