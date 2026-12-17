@@ -921,6 +921,30 @@ test("take-over waits for a second call that starts returning while the first re
   assert.ok(Math.abs(paid.heldUsd() - 0.018) < 1e-9);
 });
 
+test("take-over asks the ledger in the same turn as the last return check", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const paid = await toolLedger(0.05);
+  const admit = paid.admit.bind(paid);
+  const order = [];
+  paid.admit = request => {
+    if (request.name === "taking over the browser") order.push("asked");
+    return admit(request);
+  };
+  const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, undefined, { paid });
+  let person;
+  await callOpening(spend, () => {
+    // A tool can start returning at the next microtask. The ledger must already
+    // have the take by then, so the call keeps its hold through that check.
+    person = ownerTime(spend);
+    order.push("tool finished");
+  });
+  const take = await person;
+  assert.deepEqual(order, ["asked", "tool finished"]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  await take.drop();
+  assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
 test("take-over during a running browser call is judged beside the call without waiting for it to finish", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: T0 });
   const paid = await toolLedger(0.045);
