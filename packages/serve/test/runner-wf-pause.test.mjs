@@ -288,6 +288,7 @@ test("a request cut by runner shutdown stays in cost but only its completed retr
     assert.equal(excluded.length, 1);
     const [cut] = excluded;
     assert.equal(cut.absorbed, undefined);
+    assert.equal(cut.upper_bound, true);
     assert.equal(cut.usd, PRICED.outputCeiling * PRICED.price.output / 1e6);
     const billed = eight(usage.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0));
     assert.equal(billed, eight(3 * PER_REQUEST));
@@ -295,6 +296,8 @@ test("a request cut by runner shutdown stays in cost but only its completed retr
     assert.equal(cost.upper_bound, true);
     assert.equal(eight(cost.usd), eight(billed + cut.usd));
     assert.equal(eight(usage.total.usd), eight(cost.usd));
+    assert.equal(usage.total.unpriced, 1);
+    assert.equal(usage.total.so_far_usd, billed, "the three answered requests supply the entire known amount");
     assert.equal(cost.billable_usd, billed);
     assert.equal(cost.learning_spend.bill_usd, null, "the job still has only a bound");
   } finally {
