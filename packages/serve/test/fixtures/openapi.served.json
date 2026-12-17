@@ -67015,8 +67015,8 @@
               "null"
             ],
             "minimum": 0,
-            "description": "On GET /v2/runs/{run_id}, `usd` less every usage line with `billable: false`, counted once whether or not it has an `absorbed` tag. This excludes an unfinished request retried on a later attempt. The full cost stays in `usd`, `total` and `all_in_usd`. A bound stays a bound. Null if `usd` or any excluded cost is unknown.",
-            "x-agentrun-serve": "billable/2"
+            "description": "On GET /v2/runs/{run_id}, `usd` less every usage line with `billable: false`, counted once whether or not it has an `absorbed` tag. This excludes an unfinished request retried on a later attempt. The full cost stays in `usd`, `total` and `all_in_usd`. A bound stays a bound. As in billable/2, when an ended run's only unknowns are paid calls marked `cut_unpriced` and all remaining costs are exact, this is the sum of the known billable lines even though `usd` is null. Otherwise null if `usd` or any excluded cost is unknown.",
+            "x-agentrun-serve": "billable/3"
           },
           "all_in_usd": {
             "type": [

@@ -7535,12 +7535,14 @@ and says how its figure was reached.
   Since `toolsusd/6`, nor is a paid call the run ended with no figure for (its charge unknown: cut by a stop or a lost
   claim, or settled with none): it is absorbed (`absorbed: "cut_unpriced"` on its usage line) and never billed, so an
   ended run's `tools_usd` is what its calls with a figure cost, where before it read null.
-- `billable_usd` (on `GET /runs/{id}` alone, `billable/2`) excludes every usage line with `billable: false` from
+- `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
   `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
   the unfinished request is excluded even without an `absorbed` tag. The full cost stays in `usd`, `total` and
   `all_in_usd`. While the run is active the deduction uses the same snapshot as `usd`. A bound stays a bound.
-  If `usd` or any excluded cost is unknown, `billable_usd` is null. Learning still uses the full job cost to
-  determine how much room remains under the cap.
+  The `billable/2` exception still applies when an ended run's only unknowns are paid calls marked
+  `cut_unpriced` and the remaining costs are exact. Then `billable_usd` gives the known billable lines while
+  `usd` stays null. Otherwise an unknown total or excluded cost makes `billable_usd` null. Excluding a retry
+  from the bill leaves the room for learning unchanged.
 - `GET /stats` (`cost.basis`) and `GET /usage` (`basis`) say the same words over the runs they sum: `estimate` when any
   run's is, else `reported` when any run's is, else `unpriced`. A run whose end stored no basis (one that ended before
   this, or a workflow run: its run read still says its basis from its booking) counts as `estimate` when it cost anything.
