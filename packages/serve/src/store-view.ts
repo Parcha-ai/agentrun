@@ -59,10 +59,10 @@ import {
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { infraUsdOf, nonBillableUsdOf, unpricedPaidCalls, usageLinesOf, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
+import { billAtBound, infraUsdOf, nonBillableUsdOf, unpricedPaidCalls, usageLinesOf, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -914,10 +914,12 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
 
+type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: number };
+
 /** The job's tool cost and its non-billable cost. The internal absorbed_usd includes every line
  *  with billable false, including retries without an absorbed tag. An unknown excluded cost makes
  *  the deduction unknown. Imported, native and SDK runs have no such lines. */
-export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null): Promise<{ tools_usd: number | null; absorbed_usd: number | null }> {
+export async function paidPartsOverStore(store: Store, runId: string, atWork?: number | null, bound?: CostWords): Promise<PaidParts> {
   const runRow = await store.runs.get(runId);
   if (!runRow) return { tools_usd: null, absorbed_usd: null };
   const launch = await launchOf(store, runId);
@@ -929,13 +931,18 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   // cut of a held value, so its ends are the fixed floor's, never the view's.
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
-  const absorbed_usd = await nonBillableOfRecords(store, runId, records, ended);
+  const attempts = store.runAttempts ? await store.runAttempts.forRun(runId) : [];
+  const booked = ended && bound && runRow.costAtMostUsd === bound.usd
+    ? usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended })
+    : undefined;
+  const exactBill = booked && bound ? billAtBound(bound, booked) : undefined;
+  const absorbed_usd = booked ? infraUsdOf(booked.lines) : nonBillableUsdOf(entries, attempts, ended);
   if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   const words = costWordsOf([bookedSpend(withoutModelKeyed(withoutAbsorbed(entries, true)), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
-  return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
+  return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd, ...(exactBill !== undefined ? { exactBill } : {}) };
 }
 
 /** A run's job and follow-up turns (each round's end-of-run turn left out), as its `usd` reads them (learn/ledger.ts
@@ -998,18 +1005,19 @@ export function billableUsdOf(usd: unknown, nonBillable: number | null): number 
  *  connection, never grows with the agent's runs. `atWork`: what the view's own read found absorbed while the run was
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
  *  that ended since reads both from the snapshot. */
-export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null; known_lines?: { usd: number; billable_usd: number } }> {
+export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false, bound?: CostWords): Promise<PaidParts & { all: RunAllIn | undefined; known_lines?: { usd: number; billable_usd: number } }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
   const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
-    const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null };
+    const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork, bound) : { tools_usd: null, absorbed_usd: null };
     // A cost unknown (`unpriced`) with an absorbed line of no figure: its known lines, when those calls are all it lacks.
     const known_lines = unpriced && parts.absorbed_usd === null ? await knownLinesOverStore(snapshot, runId) : undefined;
     return { mine, ...parts, ...(known_lines ? { known_lines } : {}) };
   }, readAheadSaid("cost", runId));
-  return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd, ...(read.known_lines ? { known_lines: read.known_lines } : {}) };
+  const { mine, ...parts } = read;
+  return { all: mine && (await runAllInOf(store, mine)), ...parts };
 }
 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures

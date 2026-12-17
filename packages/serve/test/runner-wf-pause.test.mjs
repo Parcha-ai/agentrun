@@ -267,7 +267,7 @@ test("the control: a run never paused ends with each request sent once, its cost
 
 test("a request cut by runner shutdown stays in cost but only its completed retry is billed", { timeout: 90_000 }, async t => {
   const { serve } = await import("./support.mjs");
-  const { api, store } = await serve(t, { runner: false });
+  const { api, store, data } = await serve(t, { runner: false });
   await createWorkflowRun(store, twoNodes());
   const origin = scriptedOrigin();
   origin.hold("first.1");
@@ -307,6 +307,27 @@ test("a request cut by runner shutdown stays in cost but only its completed retr
     assert.equal(cost.learning_spend.bill_usd, billed);
     assert.equal(cost.cap_usd, 100);
     assert.equal(cost.learning_spend.room_usd, eight(cost.cap_usd - gross), "reserve even the excluded hold against learning room");
+
+    // Two controls on the same journal. A stored total that disagrees, or missing retry
+    // evidence that leaves the hold billable, must keep both the bound and the held bill.
+    const { raw } = await import("./store-target.mjs");
+    const db = await raw(join(data, "store.sqlite"), { timeout: 15_000 });
+    try {
+      const stillHeld = async amount => {
+        const { cost } = (await api("GET", "/runs/run-1")).body;
+        assert.equal(cost.upper_bound, true);
+        assert.equal(eight(cost.usd), amount);
+        assert.equal(cost.learning_spend.bill_usd, null);
+      };
+      await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", 2, "run-1");
+      await stillHeld(2);
+      await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", gross, "run-1");
+      await db.run("DELETE FROM run_attempts WHERE run_id = ?", "run-1");
+      await stillHeld(gross);
+      assert.equal((await api("GET", "/runs/run-1")).body.cost.billable_usd, gross);
+    } finally {
+      await db.close();
+    }
   } finally {
     origin.releaseAll();
     await runner.close();

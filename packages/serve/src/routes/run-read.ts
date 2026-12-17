@@ -12,6 +12,7 @@ import { logLine } from "../print.js";
 import { ExportFailed, restoreIdsOf } from "../run-export.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunTrace } from "../run-trace.js";
+import type { CostWords } from "../runner/metrics.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
@@ -53,35 +54,44 @@ export function runReadRoutes({
    *  A cost known only as a bound keeps its bound, and all-in is unknown.
    *  `tools_usd`: the part of `usd` its paid tool calls cost (store-view.ts toolsUsdOverStore), read with `usd` at one
    *  moment (store-view.ts runCostOverStore). The bill excludes every non-billable usage line.
-   *  Only an ended run with cut_unpriced calls as its sole unknown costs can bill the remaining
-   *  exact lines (knownLinesOverStore). A bound stays a bound. While the run
+   *  An ended job can have an exact bill with absorbed unpriced calls (knownLinesOverStore)
+   *  or with a matching bound entirely on excluded lines (billAtBound). While the run
    *  is at work, `atWork` supplies the deduction from the same snapshot as the total. */
   const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
-    const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
+    const cost = (view.cost ?? {}) as Partial<CostWords> & { repair?: string };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
     const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
-    const { all, tools_usd, absorbed_usd, known_lines } = await runCostOverStore(from, runId, own, atWork, unpriced);
+    const bound = cost.upper_bound && typeof cost.usd === "number" && cost.repair !== "pending" ? { ...cost, usd: cost.usd } : undefined;
+    const { all, tools_usd, absorbed_usd, known_lines, exactBill } = await runCostOverStore(from, runId, own, atWork, unpriced, bound);
     if (!all) return {};
-    // A bound stays the view's bound. Otherwise usd is the job's (its ledger row's, the same figure the cost series
+    // Use the full bound to reserve room. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
     const { learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } = all;
     const usd = cost.upper_bound === true ? cost.usd : all.usd;
-    const { billable_usd, usd: jobUsd } = billableOfRead(usd, all.usd, absorbed_usd, known_lines);
+    // Keep the whole hold reserved against learning room even if the bill excludes it.
+    const { billable_usd, usd: jobUsd } = exactBill !== undefined && bound
+      ? { billable_usd: exactBill, usd: bound.usd }
+      : billableOfRead(usd, all.usd, absorbed_usd, known_lines);
     // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
     // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
-    // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
+    // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A bound on a billable charge leaves the split unknown.
     // `bill_usd` takes the job's `billable_usd` at most up to the cap: a cache miss can book the job alone past it.
     // An end whose cost or metrics its runner still reads again (`repair: "pending"`, runner/end-repair.ts) splits nothing
     // yet: what the repair writes may still move it, so its bill is held (null) until the repair lands, never $0.
     const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
     const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
-    const held = cost.upper_bound === true || (cost as { repair?: unknown }).repair === "pending";
+    const held = (cost.upper_bound && exactBill === undefined) || cost.repair === "pending";
     const learning_spend = learningSpendOf({ capUsd, usd: held ? null : jobUsd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
     // The view's own figure was known (the run's whole cost: its job and its compile turn together), but its end could
     // not split the job's part from learning's (a job request booked after its compile turn read the job's cost, reflect-
     // hook.ts), so `usd` reads null from the job's row: said in `unknown` (costunknown/2: `job_unsplit`), never a bare null.
     const unsplit = cost.upper_bound !== true && own !== null && all.usd === null && (cost as { unknown?: unknown }).unknown === undefined && (cost as { unpriced?: unknown }).unpriced === undefined ? { unknown: "job_unsplit" as const } : {};
-    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
+    const display = { ...cost, usd: cost.upper_bound ? cost.usd : all.usd };
+    if (exactBill !== undefined) {
+      delete display.upper_bound;
+      display.usd = null;
+    }
+    return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */

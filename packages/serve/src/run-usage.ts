@@ -814,6 +814,18 @@ export function nonBillableUsdOf(entries: readonly EntryLike[], attempts: readon
   return infraUsdOf(lines);
 }
 
+/** A gross bound can still give an exact bill. Require both the journal and the grouped
+ *  lines to reproduce the view's entire bound, including the number and value of holds.
+ *  Return only the sum of exact billable charges, never the difference of two bounds. */
+export function billAtBound(view: CostWords, { total, lines }: ReturnType<typeof usageLinesOf>): number | undefined {
+  if (!view.upper_bound || view.usd === null || !view.unpriced || view.so_far_usd === undefined) return undefined;
+  if (lines.some(line => line.usd === null || (line.upper_bound && line.billable))) return undefined;
+  for (const read of [total, costWordsOf(lines.map(usageParts))]) {
+    if (!read.upper_bound || read.usd !== view.usd || read.so_far_usd !== view.so_far_usd || read.unpriced !== view.unpriced) return undefined;
+  }
+  return costWordsOf(lines.filter(line => line.billable).map(usageParts)).usd ?? undefined;
+}
+
 /** The sum of the lines no customer is charged for (`billable: false`): null when one of them has no known figure. */
 export function infraUsdOf(lines: readonly RunUsageLine[]): number | null {
   let sum = 0;
