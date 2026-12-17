@@ -85,6 +85,7 @@ import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "
 import { type NetworkPolicy, networkPolicy } from "./computer-network.js";
 import { unavailableHere } from "./workspace-held-providers.js";
 import { workspaceNow } from "./workspace-scope.js";
+import { sizeForCreate } from "./workspace/resolve-computer.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
 registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
@@ -755,13 +756,13 @@ function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fi
 
 /** What an attempt on `entry` starts, for `needs` (offerOf, as the router read it): the image and GPUs its run names (an
  *  exact type's pinned image in place of the one asked, with the type), the CPUs and memory its create is asked for
- *  (where its provider sizes per call: a range, or named sizes its create picks by them), and the size it gets; or why
+ *  (a fitted range or named size, or minimums for a live GPU choice), and the size it gets; or why
  *  it gives none. */
 function attemptOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs): { setting: HeldSetting; got?: SizeFit } | { reason: string } {
   const offered = offerOf({ kind, ...routeAsk(needs) }, entry);
   if ("reason" in offered) return offered;
   const { setting, size } = offered;
-  const sent = size?.via === "range" || size?.via === "type" ? { ...(size.cpus === undefined ? {} : { cpus: size.cpus }), ...(size.memoryGb === undefined ? {} : { memoryMb: Math.ceil(size.memoryGb * 1024) }) } : {};
+  const sent = sizeForCreate(entry, size, needs);
   const image = setting?.image ?? needs.image;
   const got = gotOf(entry, kind, needs, size, setting?.type);
   return {
