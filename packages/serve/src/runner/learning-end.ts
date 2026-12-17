@@ -303,11 +303,15 @@ export const guardBound = (launch: Pick<RunLaunch, "maxCostUsd" | "features">): 
   launch.maxCostUsd === undefined && launch.features?.turn_budget_v1 === true;
 
 /** What the turn guard leaves run `runId`'s learning work at its end: the guard, less what the turn spent and holds (the
- *  ledger's turn counter, store/turn-limits.ts readClaimBudget; in a run's own process, its runner's read, Held.turnBudget)
- *  and what its learning work took beside it (childrenBesideOf). Never what the run spent over earlier turns. On a run
- *  with rates (`rateOf`), the guard counts the host's dollars, and what is left is given in the child's own dollars at
- *  the highest rate. A counter that can't be read, or children whose spend is unknown, leave 0: the work drops. */
-export async function guardRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, rateOf?: RateOf): Promise<number> {
+ *  ledger's turn counter, store/turn-limits.ts readClaimBudget; in a run's own process, its runner's read, Held.turnBudget),
+ *  what the run booked that the counter's cut does not prove yet, and what its learning work took beside it
+ *  (childrenBesideOf). Never what the run spent over earlier turns. The run's own bookings are read from `entries`, its
+ *  journal (read now when not given): a usage refresh may not have caught up with its last requests, so what they booked
+ *  past the journal prefix the cut proves (its journalThrough) is counted on top, as an admission counts it (the kernel's
+ *  beforeRequestOf). That can only count high, never low. On a run with rates (`rateOf`), the guard counts the host's
+ *  dollars, and what is left is given in the child's own dollars at the highest rate. A counter that can't be read, a
+ *  booking of unknown cost, or children whose spend is unknown leave 0: the work drops. */
+export async function guardRoomOf(store: Store, runId: string, rateOf?: RateOf, entries?: readonly EntryLike[]): Promise<number> {
   const rate = rateOf ? rateOf(undefined) : 1;
   try {
     const runner = held();
@@ -318,9 +322,13 @@ export async function guardRoomOf(store: Pick<Store, "runs" | "settings">, runId
       if (!run) return 0;
       turn = await store.runs.turnBudget({ runId, epoch: run.epoch });
     }
+    const booked = bookedCapSpend(entries ?? await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
+    if (booked === null) return 0;
+    const proven = Object.values(turn.journalThrough ?? {}).reduce((sum, one) => sum + one.rated / 1e6, 0);
     const beside = await childrenBesideOf(store, runId);
     if (beside === null) return 0;
-    const left = Math.max(0, turn.guardUsd - turn.spentUsd - turn.heldUsd - beside * rate) / rate;
+    const spent = turn.spentUsd + Math.max(0, booked - proven);
+    const left = Math.max(0, turn.guardUsd - spent - turn.heldUsd - beside * rate) / rate;
     return Number.isFinite(left) ? left : 0;
   } catch {
     return 0;
@@ -335,7 +343,7 @@ export async function learningRoomOf(store: Store, runId: string, launch: RunLau
   if (launch.maxCostUsd !== undefined) {
     return entries ? auditRoomOf(store, runId, launch.maxCostUsd, entries, rateOf) : roomAtEndOf(store, runId, launch.maxCostUsd, rateOf);
   }
-  return guardBound(launch) ? guardRoomOf(store, runId, rateOf) : undefined;
+  return guardBound(launch) ? guardRoomOf(store, runId, rateOf, entries) : undefined;
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel

@@ -3,6 +3,7 @@
 // leaves its turn, never more. An explicit cap keeps learning's ceiling past it, as before.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { agent, answered, serve, withEnv } from "./support.mjs";
 import { prepareLaunch } from "../dist/runs-over-store.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -32,9 +33,14 @@ function prepare(body, { features = { turn_budget_v1: true }, ...options } = {})
 const BUDGET = { guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
 
 /** A store with run `run-1` on its turn's counter (`turn`, or a read that throws) and learning children of its own. */
-function storeOf({ turn = BUDGET, children = [], rows = {} } = {}) {
+function storeOf({ turn = BUDGET, children = [], rows = {}, journal = [] } = {}) {
   const read = [];
   const store = {
+    // The run's journal: one conversation holding `journal`'s booking records.
+    readJournal: () => ({
+      scanConversations: async () => ({ items: journal.length ? [{ id: 1 }] : [] }),
+      scanEntries: async () => ({ items: journal.map((entry, i) => ({ id: i + 1, conversationId: 1, ...entry })) }),
+    }),
     runs: {
       get: async (id) => (id === "run-1" ? { id, epoch: 3, state: "running" } : rows[id]?.row),
       launch: async (id) => ({ body: rows[id]?.body ?? {} }),
@@ -99,6 +105,31 @@ test("the guard's room is the guard less what the turn spent and holds and what 
   assert.equal(await learningRoomOf(store, "run-1", { ...guarded, limits: { rates: { first: 2, second: 1.5 } } }), (1000 - 200 - 50 - 100 * 2) / 2);
   const spent = storeOf({ turn: { ...BUDGET, spentUsd: 990, heldUsd: 20 } });
   assert.equal(await guardRoomOf(spent.store, "run-1"), 0);
+});
+
+/** A model request of the run booked at `usd`, as its runner writes it (RUNNER_RECORDS request then turn). */
+const booking = (turn, usd) => [{ kind: RUNNER_RECORDS.request, data: { turn, model: "cap-model" } }, { kind: RUNNER_RECORDS.turn, data: { turn, usd } }];
+
+test("what the run booked past the prefix the turn's cut proves counts against the guard: a refresh behind its last requests never frees room", async () => {
+  // The cut proves $200 of the run's journal and counts it as the turn's spend; the run booked $100 more after it.
+  const behind = storeOf({
+    turn: { ...BUDGET, spentUsd: 200, journalThrough: { model: { through: 1, rated: 200_000_000 } } },
+    journal: [...booking(1, 200), ...booking(2, 100)],
+  });
+  assert.equal(await guardRoomOf(behind.store, "run-1"), 1000 - 200 - 100);
+  assert.equal(await learningRoomOf(behind.store, "run-1", guarded), 700);
+  assert.equal(await keyedCapOf({ store: behind.store, runId: "run-1", launch: guarded }, 7), 100);
+  // Caught up: the same bookings, all proven, count once.
+  const caught = storeOf({
+    turn: { ...BUDGET, spentUsd: 300, journalThrough: { model: { through: 2, rated: 300_000_000 } } },
+    journal: [...booking(1, 200), ...booking(2, 100)],
+  });
+  assert.equal(await guardRoomOf(caught.store, "run-1"), 700);
+  // Entries already read (the audit's) are used as given.
+  assert.equal(await guardRoomOf(behind.store, "run-1", undefined, [...booking(1, 200), ...booking(2, 100), ...booking(3, 50)].map((e, i) => ({ id: i + 1, conversationId: 1, ...e }))), 650);
+  // A booking whose cost is unknown leaves no room.
+  const unknown = storeOf({ journal: [{ kind: RUNNER_RECORDS.request, data: { turn: 1, model: "cap-model" } }, { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: null } }] });
+  assert.equal(await guardRoomOf(unknown.store, "run-1"), 0);
 });
 
 test("a turn counter that cannot be read, or learning work whose spend is unknown, leaves no room", async () => {
