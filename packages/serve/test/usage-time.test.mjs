@@ -485,6 +485,7 @@ for (const seconds of [3, 4]) test(`an open browser blocks final usage and a new
   const observe = () => usage.recordTimeSample({ ...sample, source: "browser_time", revision: ++revision,
     ...browserTime({ ...history, through: clock.now, turns: [{ turnId, afterEpoch: 0 }] }, entries) });
   await observe();
+  await assert.rejects(usage.checkPurge([runId]), { name: "UsageNotFinal", missingSources: ["browser_time"] });
   const live = await liveUsageOverStore(store, runId, clock.now);
   assert.equal(live.complete, true);
   assert.equal(live.lines[0].provider_micros, 400);
@@ -496,6 +497,7 @@ for (const seconds of [3, 4]) test(`an open browser blocks final usage and a new
   await assert.rejects(consumeUsageEndCut(tx, request), { name: "UsageCutUnavailable" });
   entries.push({ id: 3, kind: BROWSER_SESSION_ENDED, data: { tag: "session", ended_at: sample.observedThrough } });
   await observe();
+  await usage.checkPurge([runId]);
   assert.equal((await liveUsageOverStore(store, runId, clock.now)).final, true);
   assert.equal((await consumeUsageEndCut(tx, request)).baselineSequence, revision);
 });
@@ -659,6 +661,112 @@ test("no evidence or a lost claim cannot certify an ordinary computer as idle or
   assert.equal(await missing(), true);
   await store.computerIntervals.custody(claim, "sample", "late", clock.now);
   assert.equal((await store.usageSnapshots.computeHolds(runId)).length, 1, "expired claim cannot start another meter");
+});
+
+for (const failed of [false, true]) test(failed
+  ? "a failed custody start cannot turn the creating claim into idle time"
+  : "a resumed meter cannot fill missing custody for the creating claim", async t => {
+  const { store, clock, runId, claim } = await measuring(t);
+  const intervals = store.computerIntervals;
+  const from = clock.now;
+  await intervals.opened({ ...open, kind: "sandbox", startedAt: from });
+  if (failed) {
+    const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+    const logs = [];
+    t.mock.method(intervals, "custody", async () => { throw new Error("write unavailable"); }, { times: 1 });
+    const writes = intervalWrites(store, line => logs.push(line), () => clock.now, claim);
+    await writes.custody("sample", "test", from);
+    assert.match(logs[0], /custody.*write unavailable/);
+  }
+  clock.now += 10000;
+  if (failed) await intervals.custody(claim, "sample", "test", from, clock.now);
+  await intervals.kept("sample", "test");
+  await store.release(claim, { state: "parked" });
+  clock.now += 2000;
+  await store.command(runId, { kind: "approve", body: { approval: "resume" } });
+  const next = await store.claim(runId, "next", { leaseMs: 30000 });
+  await intervals.custody(next, "sample", "test", clock.now);
+  assert.deepEqual((await store.usageSnapshots.computeHolds(runId)).map(h => h.epoch), [next.epoch]);
+  clock.now += 8000;
+  await sampleTime(store, runId, () => clock.now, env);
+  const { cut, missing } = await store.usageSnapshots.latest(runId, clock.now);
+  const cpu = cut.lines.filter(line => line.resource === "vcpu");
+  assert.equal(cpu.reduce((total, line) => total + Number(line.quantity), 0), 40);
+  assert.ok(missing.includes("compute_time"));
+  for (const line of cpu) assert.equal(line.unheldQuantity, null);
+});
+
+test("a later creator needs custody even when a kept computer can skip a middle claim", () => {
+  const attempts = [...history.attempts, { epoch: 2, attempt: 2, claimedAt: 2000 }, { epoch: 3, attempt: 3, claimedAt: 4000 }];
+  const first = { ...history.holds[0], to: 1000 };
+  const resumed = { ...first, epoch: 3, from: 4000, to: 5000 };
+  const evidence = { ...history, attempts, holds: [first, resumed] };
+  const kept = computeTime(evidence, [open]);
+  assert.equal(kept.complete, true);
+  assert.equal(kept.lines.filter(l => l.resource === "vcpu").reduce((n, l) => n + Number(l.unheldQuantity), 0), 6);
+  const later = { ...open, startedAt: 2000 };
+  assert.equal(computeTime({ ...evidence, holds: [resumed] }, [later]).complete, false);
+  assert.equal(computeTime({ ...evidence, holds: [{ ...first, epoch: 2, from: 2000, to: 3000 }, resumed] }, [later]).complete, true);
+});
+
+test("custody from another provider with the same computer ID cannot prove a hold", () => {
+  const holds = [{ ...history.holds[0], provider: "other" }];
+  assert.equal(computeTime({ ...history, holds }, [open]).complete, false);
+});
+
+test("overlapping custody cannot certify a complete sample", () => {
+  const holds = [{ ...history.holds[0], to: 4000 }, { ...history.holds[0], from: 3000 }];
+  assert.equal(computeTime({ ...history, holds }, [open]).complete, false);
+});
+
+test("provider close bounds custody even if the meter stops later", () => {
+  const sample = computeTime(history, [{ ...open, endedAt: 4000 }]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "8", 800, "0", 0]);
+});
+
+test("a launch without live usage records no custody", async t => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: open.runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Measure", input: { content: "Start." }, place: { mode: "runner" },
+  } });
+  const claim = await store.claim(open.runId, "runner", { leaseMs: 30000 });
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now);
+  assert.deepEqual(await store.usageSnapshots.computeHolds(open.runId), []);
+});
+
+test("a second stop cannot rewrite closed custody", async t => {
+  const { store, clock, runId, claim } = await measuring(t);
+  const from = clock.now;
+  await store.computerIntervals.custody(claim, "sample", "test", from);
+  await store.computerIntervals.custody(claim, "sample", "test", from, from + 1000);
+  await store.computerIntervals.custody(claim, "sample", "test", from, from + 2000);
+  assert.deepEqual((await store.usageSnapshots.computeHolds(runId)).map(h => h.to), [from + 1000]);
+});
+
+test("purge retains custody until final usage and removes it with the run content", async t => {
+  const { store, clock, runId, claim } = await measuring(t);
+  const usage = store.usageSnapshots;
+  const from = clock.now;
+  await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: from });
+  await store.computerIntervals.custody(claim, "sample", "test", from);
+  clock.now += 5000;
+  await store.computerIntervals.custody(claim, "sample", "test", from, clock.now);
+  await store.computerIntervals.ended("sample", "test", clock.now);
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const { epoch } = await store.runs.get(runId);
+  const purge = () => store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+  await assert.rejects(purge(), { name: "UsageNotFinal" });
+  assert.equal((await usage.computeHolds(runId)).length, 1);
+  await sampleTime(store, runId, () => clock.now, env, epoch);
+  for (const source of ["tools", "gateway", "journal"]) {
+    const { turnId, sequence } = await usage.head(runId);
+    await usage.recordSource({ runId, turnId, source, claimEpoch: epoch, revision: sequence + 1, complete: true,
+      observedThrough: new Date(clock.now).toISOString(), unmatched: [], lines: [] });
+  }
+  await purge();
+  assert.deepEqual(await usage.computeHolds(runId), []);
 });
 
 test("a standalone computer has no claim, so its entire interval stays unheld", () => {

@@ -34,7 +34,7 @@ import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
-import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
+import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
@@ -302,7 +302,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
       : replaced.refused
         ? ` ${computerRefusedWords(kind)}`
         : replaced.lapsed
-          ? ` ${computerLapsedWords(kind)}`
+          ? ` ${keptExpiredWords(kind)}`
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";

@@ -84,7 +84,10 @@ function idleMs(history: ComputeHistory, row: ComputerIntervalRow, end: number):
   if (unmetered(row.provider) || end === row.startedAt) return 0;
   const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)
     .sort((a, b) => a.from - b.from);
-  if (!holds.length && history.attempts.length) return undefined;
+  // The creating claim must have metered this computer. Later claims may skip
+  // a kept computer entirely, for example when the provider refuses reattachment.
+  const creator = history.attempts.findLast(a => a.claimedAt <= row.startedAt) ?? history.attempts[0];
+  if (creator && !holds.some(h => h.epoch === creator.epoch)) return undefined;
   let cursor = row.startedAt, idle = 0;
   for (const { epoch, from, to } of holds) {
     if (to === undefined && (epoch !== history.activeEpoch || row.endedAt !== null)) return undefined;

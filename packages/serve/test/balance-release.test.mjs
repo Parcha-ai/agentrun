@@ -10,12 +10,16 @@ import { fauxLoops, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 const runId = "held";
 const request = { runId, turnId: "first", stopId: "empty" };
 const host = { verifyBalanceStop: async () => ({ ok: true, revision: 1 }) };
-async function setup(store, now, live = false) {
+async function createRun(store, live) {
   await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
     title: "Hold", input: { content: "Continue." }, place: { mode: "runner" },
     host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
     turn_id: "first", features: { turn_budget_v1: true, ...(live ? { live_usage_v1: true } : {}) },
   } });
+}
+
+async function setup(store, now, live = false) {
+  await createRun(store, live);
   await store.computerIntervals.opened({ runId, provider: "sample", providerId: "gpu", startedAt: now(),
     kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
 }
@@ -94,6 +98,38 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   assert.deepEqual(await server.runs.timeSources(), proven ? [] : [{ runId, epoch: (await server.runs.get(runId)).epoch }]);
   assert.ok((await server.usageSnapshots.head(runId)).sequence >= 4);
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
+});
+
+test("browser time ends at provider confirmation after journal deletion", async t => {
+  const { withEnv } = await import("./support.mjs");
+  const { releasePending } = await import("../dist/balance-release.js");
+  const { sampleTime } = await import("../dist/usage-sampler.js");
+  const env = { AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36" };
+  withEnv(t, env);
+  const start = Date.now();
+  let wall = start;
+  const now = () => wall;
+  const clock = { now, monotonic: () => wall - start, processId: "runner" };
+  const { server } = await stores({ time: now });
+  await createRun(server, true);
+  const claim = await server.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = server.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
+      data: { provider: "sample", opened_at: start, tag: "browser" } } }], BACKGROUND_CONTEXT);
+  wall += 1000;
+  const stop = await pauseForBalance(server, host, request, clock);
+  assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "browser");
+  wall += 1000;
+  await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
+    kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString() } } }], BACKGROUND_CONTEXT);
+  wall += 3000;
+  await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
+  wall += 1000;
+  await sampleTime(server, runId, now, env);
+  const { cut, missing } = await server.usageSnapshots.latest(runId, wall);
+  assert.ok(!missing.includes("browser_time"));
+  assert.deepEqual(cut.lines.filter(l => l.meter === "browser_time").map(l => [l.quantity, l.providerMicros]), [["5", 500]]);
 });
 
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {

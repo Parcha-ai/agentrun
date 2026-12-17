@@ -406,6 +406,9 @@ for (const ended of [false, true]) test("a missing interval cannot hide a paid G
   const purge = () => store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
   if (ended) {
     await store.runs.update(claim, { state: "ended", costUsd: 0 });
+    await assert.rejects(purge(), { name: "UsageNotFinal" });
+    // Even a final usage cut cannot release the provider handle.
+    await observe(["journal"]);
     await assert.rejects(purge(), /pending provider releases/);
   } else {
     await observe();
@@ -463,7 +466,7 @@ test("GPU classes share the provider key while browser and ordinary computer gen
 
 for (const confirmed of [false, true]) test("late GPU interval after fallback capture " +
   (confirmed ? "after confirmation" : "before confirmation") + " leaves one release and permits purge", async t => {
-  const { store, claim, clock, timer, open, watch, commands } = await setup(t, { count: 0 });
+  const { store, claim, clock, timer, open, watch, commands, observe } = await setup(t, { count: 0 });
   const watcher = await watch();
   const provider = gpuGuard({ create: async () => ({ ok: true, value: { id: "paid" } }) }, store, claim, "example");
   const result = await provider.create({ gpu: { type: "h100", count: 1 } }, { requestId: "request" });
@@ -490,6 +493,7 @@ for (const confirmed of [false, true]) test("late GPU interval after fallback ca
   await store.command(runId, { kind: "cancel" });
   const final = await store.claim(runId, "cancel", { leaseMs: 60000 });
   await store.runs.update(final, { state: "ended", costUsd: 0 });
+  await observe();
   await store.runs.purge(runId, { meters: null, spend: { usd: 0 } });
 });
 
@@ -572,9 +576,19 @@ for (const [mode, ended] of [
   ["final", true], ["unpriced", false], ["missing initial cut", true], ["no cuts", true],
   ["missing initial cut", false], ["no cuts", false],
 ]) test("verified release for " + mode + (ended ? " before purge" : " while running"), async t => {
-  const { store, watch, claim, commands, timer, open, tx } = await setup(t, { count: 0 });
+  const { store, watch, claim, commands, timer, open, tx, observe } = await setup(t, { count: 0 });
   await open("unknown", mode === "unpriced" ? null : 1);
-  if (ended) await store.runs.update(claim, { state: "ended", costUsd: 0 });
+  if (ended) {
+    // The release samples the closed interval again, even at zero duration.
+    const { withEnv } = await import("./support.mjs");
+    withEnv(t, {
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_EXAMPLE: "0.0001",
+      AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_EXAMPLE: "0.00002",
+      AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_EXAMPLE_H100: "0.002384",
+    });
+    await store.runs.update(claim, { state: "ended", costUsd: 0 });
+    await observe(["journal"]);
+  }
   if (mode === "no cuts") await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
   if (mode === "missing initial cut") await tx.run("DELETE FROM usage_cuts WHERE run_id = ? AND sequence = 0", runId);
   if (ended) {
