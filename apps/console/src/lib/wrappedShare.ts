@@ -1,5 +1,6 @@
 import type { WrappedSharePayload, WrappedShareVariant } from "@parcha/agentrun-wrapped";
-import { UNWRAPPED_CAMPAIGN_URL, UNWRAPPED_COPY, wrappedStyleWords } from "@/lib/wrappedCopy";
+import { renderWrappedCardPng } from "@parcha/agentrun-wrapped/wall";
+import { UNWRAPPED_CAMPAIGN_URL } from "@/lib/wrappedCopy";
 
 export type WrappedCardLayout = "portrait" | "square";
 export type RenderedWrappedCard = { src: string; blob: Blob };
@@ -28,58 +29,17 @@ export function wrappedVariant(storage: Pick<Storage, "getItem" | "setItem"> | u
 
 export const wrappedCampaignLink = (variant: WrappedShareVariant) => `${UNWRAPPED_CAMPAIGN_URL}?variant=${variant}`;
 
-const token = (className: string, property: "color" | "backgroundColor", fallback: string) => {
-  const sample = document.createElement("span");
-  sample.className = className;
-  document.body.appendChild(sample);
-  const value = getComputedStyle(sample)[property];
-  sample.remove();
-  return value || fallback;
-};
+const blobDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
+  const reader = new FileReader();
+  reader.addEventListener("load", () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("PNG data URL is unavailable")));
+  reader.addEventListener("error", () => reject(reader.error ?? new Error("PNG data URL could not be read")));
+  reader.readAsDataURL(blob);
+});
 
-const linesFor = (payload: WrappedSharePayload): string[] => {
-  const words = wrappedStyleWords(payload.work_style.shift.id, payload.work_style.role.id);
-  const lines = [UNWRAPPED_COPY.cardStyleName(words.shift, words.role), String(payload.year)];
-  if (payload.stats?.active_days !== undefined) lines.push(UNWRAPPED_COPY.cardActiveDays(payload.stats.active_days));
-  if (payload.stats?.qualifying_sessions !== undefined) lines.push(UNWRAPPED_COPY.cardSessions(payload.stats.qualifying_sessions));
-  if (payload.stats?.harness_mix) {
-    for (const item of payload.stats.harness_mix.filter((entry) => entry.qualifying_sessions > 0).slice(0, 3)) {
-      lines.push(UNWRAPPED_COPY.cardHarness(item.harness === "unknown" ? UNWRAPPED_COPY.notRecorded : item.harness, item.qualifying_sessions));
-    }
-  }
-  lines.push(UNWRAPPED_COPY.cardBrand);
-  return lines;
-};
-
-/** Plain local placeholder for the package renderer. Preview and download use the same PNG bytes. */
-export const renderPlaceholderWrappedCard: WrappedCardRenderer = async (payload, layout) => {
-  const canvas = document.createElement("canvas");
-  canvas.width = 1080;
-  canvas.height = layout === "portrait" ? 1350 : 1080;
-  let context: CanvasRenderingContext2D | null = null;
-  try { context = canvas.getContext("2d"); } catch { context = null; }
-  if (!context) throw new Error("Canvas rendering is unavailable");
-
-  const foreground = token("text-foreground", "color", "CanvasText");
-  const background = token("bg-background", "backgroundColor", "Canvas");
-  const primary = token("bg-primary", "backgroundColor", "Highlight");
-  context.fillStyle = background;
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.strokeStyle = primary;
-  context.lineWidth = 18;
-  context.strokeRect(54, 54, canvas.width - 108, canvas.height - 108);
-  context.fillStyle = primary;
-  context.fillRect(90, 90, 42, 42);
-  context.fillStyle = foreground;
-  context.textBaseline = "top";
-  const lines = linesFor(payload);
-  lines.forEach((line, index) => {
-    context!.font = index === 0 ? "600 68px monospace" : index === 1 ? "600 46px monospace" : "400 34px monospace";
-    context!.fillText(line, 90, 210 + index * 94, canvas.width - 180);
-  });
-  const src = canvas.toDataURL("image/png");
-  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("PNG encoding failed")), "image/png"));
-  return { src, blob };
+/** Render the approved LED share card. Preview and download use the same PNG bytes. */
+export const renderLedWrappedCard: WrappedCardRenderer = async (payload, layout) => {
+  const blob = await renderWrappedCardPng({ cardId: "share", format: layout, data: payload });
+  return { src: await blobDataUrl(blob), blob };
 };
 
 export function downloadWrappedCard(card: RenderedWrappedCard, name: string) {

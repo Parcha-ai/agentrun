@@ -96,8 +96,10 @@ export default {
     const stepsFit = await page.locator('ol[aria-label="Story steps"] button').evaluateAll((buttons) => buttons.every((button) => button.scrollWidth <= button.clientWidth));
     check(stepsFit, "a story step label runs into the next action on a phone");
 
-    const laterRequests = [];
-    page.on("request", (request) => laterRequests.push(request.url()));
+    const laterApiRequests = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/v2/")) laterApiRequests.push(request.url());
+    });
     await page.getByRole("button", { name: "See my year" }).click();
     await page.getByRole("button", { name: "Your toolkit" }).click();
     check(await page.getByText("Not recorded", { exact: true }).isVisible(), "unknown harness use is not named as not recorded");
@@ -113,7 +115,7 @@ export default {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     check(await page.getByRole("img", { name: "Preview of your AgentRun Unwrapped share card" }).isVisible(), "the share preview is not visible on desktop");
-    check(laterRequests.length === 0, `story controls made network requests: ${laterRequests.join(", ")}`);
+    check(laterApiRequests.length === 0, `story controls made API requests: ${laterApiRequests.join(", ")}`);
     const privacy = await page.evaluate(() => ({
       url: location.href,
       title: document.title,

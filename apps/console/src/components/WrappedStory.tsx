@@ -7,7 +7,7 @@ import type { Wrapped } from "@/lib/v2";
 import { UNWRAPPED_COPY as copy, wrappedLowDataWords, wrappedStyleWords } from "@/lib/wrappedCopy";
 import {
   downloadWrappedCard,
-  renderPlaceholderWrappedCard,
+  renderLedWrappedCard,
   wrappedCampaignLink,
   wrappedShareFile,
   wrappedVariant,
@@ -236,7 +236,7 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
   );
 }
 
-export function WrappedStory({ data, go, cards = renderPlaceholderWrappedCard }: { data: Wrapped; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
+export function WrappedStory({ data, go, cards = renderLedWrappedCard }: { data: Wrapped; go: (hash: string) => void; cards?: WrappedCardRenderer }) {
   const [step, setStep] = useState(0);
   const shareEligible = data.summary.cards.share.eligible;
   const lastStep = shareEligible ? steps.length - 1 : steps.length - 2;
