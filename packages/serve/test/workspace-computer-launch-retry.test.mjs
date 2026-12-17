@@ -90,7 +90,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId = HERE, startNow, compute, spec = { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" } } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -108,7 +108,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, server: serverId, startedAt: STARTED, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}) },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ ...spec }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}), ...(compute ? { compute } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -388,4 +388,67 @@ test("a create refused for its spec is never tried again, says what to change an
   // A provider's own refusal keeps its reason, without the mark.
   const other = errorOfRow("computer_unavailable: Docker could not start a sandbox computer: Docker refused its key. Check the Docker key in Settings.");
   assert.deepEqual(other.details, { reason: "start_refused" });
+});
+
+/** A run's ledger with room under its cap for one held stretch at a time: a hold admitted while another is held is
+ *  refused at the cap (`room` 0: every hold is). A hold given back leaves the ledger `settleMs` after it is asked (never,
+ *  with `settleMs` Infinity). A stretch owed (a made computer's first) is never refused. */
+function oneStretchLedger({ room = 1, settleMs = 60 } = {}) {
+  const held = new Set();
+  const record = { admitted: [], refused: [], givenBack: [] };
+  const paid = {
+    admit: async (request) => {
+      if (request.hold && !request.owed && held.size >= room) {
+        record.refused.push(request.id);
+        throw Object.assign(new Error("This run reached its spend cap of $0.05."), { code: "spend_cap_reached", forGood: true });
+      }
+      if (request.hold) held.add(request.id);
+      record.admitted.push(request.id);
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      if (options?.givenBack) {
+        if (settleMs === Number.POSITIVE_INFINITY) return new Promise(() => {});
+        await new Promise((resolve) => setTimeout(resolve, settleMs));
+        record.givenBack.push(id);
+      }
+      held.delete(id);
+      return usd;
+    },
+  };
+  return { record, compute: { ledger: { paid }, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.0001" }, every: () => () => {} } };
+}
+
+const PRICED = { provider: "e2b", mode: 2, keys: { E2B_API_KEY: "opaque0key0for0the0priced0rows" }, spec: { image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 2048 } };
+const GONE_404 = { code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 };
+
+test("a run with room under its cap for one stretch: the retry after a failed create holds its stretch once the failed one's is given back, and the run starts", async () => {
+  const { record: ledger, compute } = oneStretchLedger();
+  const { answer, made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`], "one more try");
+  assert.deepEqual(ledger.refused, [], "the retry's hold is never refused for the failed try's");
+  assert.equal(ledger.givenBack[0], "compute:e2b#hold-1", "the failed try's hold given back first");
+  assert.ok(ledger.admitted.indexOf("compute:e2b#hold-2") > -1, "the retry held its own stretch");
+  await answer.release();
+});
+
+test("a run with no room under its cap is still refused at it, before any create", async () => {
+  const { record: ledger, compute } = oneStretchLedger({ room: 0 });
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute });
+  await assert.rejects(made, /spend cap/);
+  assert.deepEqual(record.requests, [], "nothing is made");
+  assert.deepEqual(ledger.refused, ["compute:e2b#hold-1"]);
+});
+
+test("a failed try's hold that is never given back ends the start at its budget, in words, with no other create", async () => {
+  const { compute } = oneStretchLedger({ settleMs: Number.POSITIVE_INFINITY });
+  const startedAt = Date.now();
+  const { made, record } = await claim({ creates: [GONE_404] }, { ...PRICED, compute, retry: { pausesMs: [1, 1], leastMs: 1, totalMs: 400 } });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "no other create");
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.match(thrown.message, /^computer_unavailable: E2B could not start a sandbox computer: the run's spend held for its computer's try that failed was not given back within the start's budget, so no other computer was started/);
+  assert.ok(Date.now() - startedAt < 400 + 1_000, "ends at the budget, never held past it");
 });
