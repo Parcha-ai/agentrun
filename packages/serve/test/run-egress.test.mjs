@@ -167,3 +167,19 @@ test("a pane start that asks open joins no live pane held to the list, 409 and n
     assert.deepEqual([joined.body.run_id, joined.body.existing, joined.body.egress], [open.body.run_id, true, "open"], JSON.stringify(extra));
   }
 });
+
+test("under AGENTRUN_BOX_ALLOW=none, where open is no network either, a pane start that asks open joins the live pane started without it", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  await mkdir(join(dir, "bin"));
+  await mkdir(join(dir, "state"));
+  await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker", AGENTRUN_BOX_ALLOW: "none" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "DAYTONA_API_KEY"]);
+  const { api } = await serve(t, { runner: false });
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("offline-pane", { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+  const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const first = await pane();
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const joined = await pane({ egress: "open" });
+  assert.equal(joined.status, 200, JSON.stringify(joined.body));
+  assert.deepEqual([joined.body.run_id, joined.body.existing], [first.body.run_id, true]);
+});

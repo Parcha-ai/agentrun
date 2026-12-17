@@ -1005,8 +1005,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
           throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
         }
         // Its computer's egress is fixed at its start: a start that asks open joins no pane held to the list, which would
-        // answer it a computer that reaches less than it asked. A start that asks nothing joins the live pane as it is.
-        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN) {
+        // answer it a computer that reaches less than it asked. A start that asks nothing joins the live pane as it is, and
+        // under the operator's none, where open is no network either (computer-deps.ts networkOf), any start joins.
+        if (launch.egress === RUN_EGRESS_OPEN && heldLaunch?.egress !== RUN_EGRESS_OPEN && heldLaunch?.boxAllow !== "none") {
           throw new ApiError("agent_not_runnable", `The live pane's computer has this server's list, and this start asks for open egress. End it (run ${error.runId}) before starting a pane with egress "open".`);
         }
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
