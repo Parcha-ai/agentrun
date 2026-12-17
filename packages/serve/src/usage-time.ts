@@ -1,6 +1,7 @@
 // Full source replacements. A reading covers the run from launch, including
 // earlier turns, so it survives a claim handoff without a process-local offset.
 import { createHash } from "node:crypto";
+import { DESCRIPTORS } from "@parcha/agentrun-computer";
 import { browserPrice, BROWSER_CHARGED, BROWSER_SESSION_OPEN } from "./browser-cost.js";
 import { browserSessionsOf } from "./browser-sessions.js";
 import { attemptTags, type AttemptTag } from "./run-usage.js";
@@ -116,7 +117,15 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
     // Keep the meter's rate until the next attachment sets a new one. Neither
     // a restart nor a changed price setting can reprice an earlier stretch.
     for (let i = 0; i < Math.max(1, holds.length); i++) {
+      // Only agentless intervals can use the observer's configured prices.
+      const agentless = !holds.length && !history.attempts.length;
       const prices = holds[i]?.prices;
+      if (row.diskGb === null && (row.endedAt === null || lifetime > 0) &&
+          DESCRIPTORS.some(d => d.id === row.provider && d.metered && "billableDisk" in d && d.billableDisk)) {
+        const rate = agentless ? computeRate(row.provider, "disk", null, history.env)
+          : prices?.find(p => p.resource === "disk")?.rate;
+        if (rate != null) sums.gap();
+      }
       const from = i === 0 ? row.startedAt : holds[i]!.from;
       const to = holds[i + 1]?.from ?? end;
       if (from > to || from < row.startedAt || to > end) { sums.gap(); continue; }
@@ -125,13 +134,13 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
         const { ms } = window;
         const at = origin(history, window.at);
         for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
-          const rate = prices ? prices.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null
-            : computeRate(row.provider, resource, gpuType, history.env);
+          const rate = agentless ? computeRate(row.provider, resource, gpuType, history.env)
+            : prices?.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null;
           const quantity = perSecond === null ? null : resource === "disk"
             ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
             : round(decimal(perSecond) * BigInt(ms), 1000n);
           const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
-          const cost = unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
+          const cost = (quantity === 0n && row.endedAt !== null) || unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
           sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
             quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
         }
@@ -185,9 +194,21 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
     const charged = decimal(session.charged_seconds ?? 0);
     const duration = decimal(Math.max((end - from) / 1000, minimumS));
     if (charged >= duration) continue;
-    const quantity = duration - charged;
-    sums.add({ ...origin(history, tags.atTime(from)), provider, unit: "second" },
-      quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+    const estimate = (at: AttemptTag, quantity: bigint) => {
+      if (quantity > 0n) sums.add({ ...origin(history, at), provider, unit: "second" },
+        quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+    };
+    // Journal entries own the charged prefix. Each claim owns the time that
+    // accrues in its window. Any minimum beyond elapsed time is due at open.
+    let elapsed = 0n;
+    let covered = charged;
+    for (const { at, ms } of tags.spans(from, end)) {
+      elapsed += decimal(ms) / 1000n;
+      if (elapsed <= covered) continue;
+      estimate(at, elapsed - covered);
+      covered = elapsed;
+    }
+    estimate(tags.atTime(from), duration - covered);
   }
   return openBrowsers ? { ...sums.result(), openBrowsers } : sums.result();
 }

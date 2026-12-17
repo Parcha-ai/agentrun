@@ -71,3 +71,24 @@ test("a park whose computer was turned off by then keeps nothing, and says nothi
   const rows = timelineOf(await rootEntries(store), { settled: true });
   assert.equal(rows.some((r) => String(r.summary ?? "").includes(KEPT)), false, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
 });
+
+for (const persistent of [false, true]) test(`model admission waits for fresh usage, persistent=${persistent}`, async t => {
+  let reads = 0;
+  const { row, sent, store } = await capRun(t, {
+    script: [{ say: "done" }], cap: specCap(100), ms: 30000,
+    runCap: { capUsd: () => 100, modelOf: () => SONNET, async turnBudget() {
+      if (++reads === 1 || persistent) throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
+      return { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+    } },
+  });
+  if (persistent) {
+    assert.equal(row.state, "parked", row.summary);
+    assert.match(row.summary, /usage.*stale/i);
+    assert.ok(reads >= 2 && reads <= 3, String(reads));
+    assert.equal(sent.length, 0);
+    assert.deepEqual(await rootEntries(store, "agentrun.budget"), []);
+  } else {
+    assert.equal(row.state, "ended", row.summary);
+    assert.deepEqual([reads, sent.length], [2, 1]);
+  }
+});

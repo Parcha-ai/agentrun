@@ -133,10 +133,31 @@ export interface RunnerLedger {
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
+  /** Price an unquoted meter or overage at the rate stamped on its open booking. */
+  measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
+  /** Waits for every change and write of this claim's ledger asked for so far (a settle's write is never waited for by
+   *  the settle), for `boundMs` at most: true once each has landed or failed (a failed one logged as it fails), false when
+   *  the bound ran out first, said on the log. The claim's release asks it before the run is given back, so the run's next
+   *  claim reads what this claim settled: a write still on its way then would be refused under the next claim, and a
+   *  receipt it carried lost. One the bound cuts leaves the store as a crash does: the step open at its hold, which the
+   *  next claim counts. No timer when nothing is waiting. While an amend waits on the run's process (its report's charge,
+   *  `amend`), only the writes asked so far are waited for: what that amend holds lands only through the process's next
+   *  commit, which may be the very commit a flush holds (run-child-host.ts journalTarget), so neither it nor the changes
+   *  queued behind it are. */
+  flush(boundMs: number): Promise<boolean>;
 }
 
 const micro = (usd: number): number => Math.round(usd * 1e6);
+
+function measuredCharge(step: Open, providerMicros: number) {
+  const rate = step.rate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) return undefined;
+  const rated = Math.round(providerMicros * rate);
+  // Keep the admitted floor. The rate cannot reconstruct sponsorship,
+  // so this cap bound can exceed the payer's share on an overage.
+  return Number.isSafeInteger(rated) ? Math.max(providerMicros > 0 ? 1 : 0, rated, step.usd) : undefined;
+}
 
 /** A refusal shaped as the run's cap refuses a step for room (paid-calls.ts reads `code`, `forGood` and `figures`). */
 class CapRefusal extends Error {
@@ -160,18 +181,27 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
   let stored: unknown;
   let loading: Promise<Row> | undefined;
+  let unpricedMeter = false;
   /** The refs the runner booked on this claim: a second step of one books nothing new. */
   const refs = new Set<string>();
   /** Every change runs in turn, so a check and the hold it takes have nothing between them. */
   let queue: Promise<unknown> = Promise.resolve();
+  /** How many changes and writes are asked for and not yet done (flush). */
+  let pending = 0;
+  const done = () => void (pending -= 1);
+  /** Amends waiting on the run's process (child.amend), and each flush to tell when one begins (flush). */
+  let amending = 0;
+  const amendBegun = new Set<() => void>();
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    pending += 1;
     const next = queue.then(work, work);
+    next.then(done, done);
     queue = next.catch(() => undefined);
     return next;
   };
@@ -179,7 +209,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   /** Writes go one at a time, each the whole row as it stood when it was asked for, in the order asked. */
   let writes: Promise<unknown> = Promise.resolve();
   const persist = (next: Row): Promise<void> => {
+    pending += 1;
     const turn = writes.then(() => write(next));
+    turn.then(done, done);
     writes = turn.catch(() => undefined);
     return turn;
   };
@@ -193,6 +225,38 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       if (now === undefined || typeof now.epoch !== "number" || now.epoch !== claim.epoch || !(await store.settings.replaceIf(key, now, value, claim))) throw new Error("the runner's ledger of this run was written by another claim");
     }
     stored = value;
+  };
+
+  // The receipt is durable before local settlement. A crash or a failed
+  // settle can leave it ahead of this ledger, even within the same claim.
+  // Only open steps can change, so concurrent or repeated closes are inert.
+  const replayMcp = async (at: Row): Promise<Row> => {
+    if (!store.toolAdmissions) return at;
+    const keyed = Object.keys(at.open).filter(id => at.open[id]!.admittedUsd !== undefined);
+    if (!keyed.length) return at;
+    const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
+    let open: Record<string, Open> | undefined;
+    let charges: Charges | undefined;
+    const turn = at.turn && { ...at.turn };
+    let settled = at.settled;
+    for (const [id, step] of Object.entries(at.open)) {
+      const meter = meters.get(id);
+      if (step.admittedUsd === undefined || !meter) continue;
+      const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+        ? measuredCharge(step, meter.actual) : step.usd;
+      if (charge === undefined) { unpricedMeter = true; continue; }
+      open ??= { ...at.open };
+      settled += charge;
+      // Match close(): the turn guard counts the charge until its ledger
+      // id shows up in measured usage.
+      if (turn) turn.settled += charge;
+      if (step.ledgerId && turn && charge > 0) {
+        charges ??= { ...at.charges };
+        charges[step.ledgerId] = { turnId: turn.id, micros: charge };
+      }
+      delete open[id];
+    }
+    return open ? { ...at, open, settled, ...(turn && { turn }), ...(charges && { charges }) } : at;
   };
 
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
@@ -228,8 +292,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       const ceiling = kept !== undefined && micro(step.rate === undefined ? kept : kept * step.rate) === step.usd ? { ceilingUsd: kept } : {};
       if (receipt) awaiting[receipt.key] ??= { ...amount, ...(turn && { turnId: turn.id }), step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...ceiling, ...evidenceFields(receipt) };
     }
-    const fresh: Row = { ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
-      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) };
+    const fresh = await replayMcp({ ...(compute && { compute }), ...(was?.folded && { folded: was.folded }), ...(Object.keys(charges).length && { charges }), ...(turn && { turn }), epoch: claim.epoch, settled, open, ...(Object.keys(awaiting).length ? { awaiting } : {}),
+      ...(was?.mismatches ? { mismatches: was.mismatches } : {}) });
     if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
     return (row = fresh);
   })().catch((error: unknown) => {
@@ -247,7 +311,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const owed = request.owed === true;
     let at: Row;
     try {
-      at = row ?? (await load());
+      at = row ? await replayMcp(row) : await load();
+      if (at !== row) {
+        await persist(at);
+        row = at;
+      }
     } catch (error) {
       if (!owed) throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
       at = row ?? { epoch: claim.epoch, settled: 0, open: {} };
@@ -261,6 +329,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
     const bookedMicros = ratedMicros ?? micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
     if (!owed) {
+      if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const turn = await turnBudget?.();
       const explicit = await capNow();
       const { row: compact, included } = turn ? reconcileBookings(at, turn, explicit === undefined) : { row: at, included: 0 };
@@ -406,6 +475,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           let misdirected = false;
           let usd: number | undefined;
           let writing: Promise<void> | undefined;
+          amending += 1;
+          for (const begun of amendBegun) begun();
+          let waiting = true;
           try {
             const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
               if (!live || matched !== undefined) return;
@@ -438,6 +510,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             })).catch((error: unknown) => {
               if (!misdirected) throw error;
               return undefined;
+            }).finally(() => {
+              waiting = false;
+              amending -= 1;
             });
             if (misdirected) {
               // Written under the claim's fence though nothing changed: a claim that lost the run gets its loss, as a
@@ -461,6 +536,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
             return usd;
           } finally {
+            if (waiting) {
+              waiting = false;
+              amending -= 1;
+            }
             live = false;
             await writing;
           }
@@ -515,6 +594,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         },
       };
     },
+    measuredToolMicros(id, providerMicros) {
+      const step = row?.open[id];
+      if (step?.admittedUsd === undefined) return undefined;
+      const charge = measuredCharge(step, providerMicros);
+      if (charge === undefined) unpricedMeter = true;
+      return charge;
+    },
     async releaseUnusedTool(id) {
       const current = row ?? await load();
       if (current.open[id]?.admittedUsd !== undefined) await close(id, 0, { givenBack: true });
@@ -525,6 +611,33 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       await writes;
       const at = row ?? (await load());
       return spentOf(at) / 1e6;
+    },
+    async flush(boundMs) {
+      if (pending === 0) return true;
+      let timer: NodeJS.Timeout | undefined;
+      const cut = new Promise<false>((resolve) => {
+        timer = setTimeout(resolve, boundMs, false);
+        timer.unref?.();
+      });
+      try {
+        // A change in its turn may ask for a write, and a write's answer may come after the change is done: wait until
+        // none is left. An amend waiting on the run's process is not waited for, nor what is queued behind it (`flush`):
+        // the writes asked so far are, and an amend that begins while the queue is waited for ends that wait.
+        while (pending > 0) {
+          let begun: () => void = () => undefined;
+          const amend = new Promise<"amend">((resolve) => amendBegun.add((begun = () => resolve("amend"))));
+          const landed = amending > 0 ? writes : Promise.all([queue, writes]);
+          const outcome = await Promise.race([landed.then(() => true as const), cut, amend]).finally(() => amendBegun.delete(begun));
+          if (outcome === false) {
+            log(`level=error event=runner_ledger_unflushed run=${claim.runId} epoch=${claim.epoch} pending=${pending} bound_ms=${boundMs}`);
+            return false;
+          }
+          if (outcome === true && amending > 0) return true;
+        }
+        return true;
+      } finally {
+        clearTimeout(timer);
+      }
     },
   };
 }

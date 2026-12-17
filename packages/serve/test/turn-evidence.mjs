@@ -25,3 +25,17 @@ export async function evidence(store, runId, count, observedThrough = defaultObs
   }
   return usage.cut(runId, count);
 }
+
+export async function publishModelCost(store, runId, providerMicros, observedThrough = defaultObservation) {
+  const usage = store.usageSnapshots;
+  const { epoch: claimEpoch } = await store.runs.get(runId);
+  const { turnId, sequence } = await usage.head(runId);
+  const complete = providerMicros !== null;
+  const lines = [{ sourceLineId: "fal", turnId, meter: "tools", model: null, provider: "fal", charged_by: "fal",
+    unit: "call", attempt: 1, billable: true, on_model_key: true, quantity: "1", providerMicros,
+    basis: complete ? "reported" : "unpriced" }];
+  assert.equal(await usage.recordSource({ source: "journal", runId, turnId, claimEpoch, revision: sequence + 1,
+    observedThrough, complete, lines, unmatched: [], ...(complete && { journalThrough: { model: { through: 1, rated: providerMicros } } }),
+  }), "stored");
+  return usage.cut(runId, sequence + 1);
+}

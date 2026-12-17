@@ -313,7 +313,7 @@ test("a held answer makes a second answer stale inside its write turn", { timeou
     details: { reason: "question_not_pending", question_asked_at: null },
   }));
   assert.deepEqual(seen, [["sample", "east"]]);
-  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: winner.json.message_id } }]);
+  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: winner.json.message_id, reopens: false } }]);
 });
 
 test("a firing needs the host and replays its own message id", async (t) => {
@@ -389,4 +389,91 @@ test("approval with a withheld note is refused before writing, blank notes still
   assert.equal(commands.length, 1);
   assert.equal(commands[0].kind, "deny");
   assert.equal(Object.hasOwn(commands[0].body, "note"), false);
+});
+
+test("a keyed answer replays its receipt after the question closes and a different answer cannot reuse it", async (t) => {
+  const { store, seed, post, token, rows } = await fixture(t);
+  await seed();
+  await park(store, true);
+  const headers = { ...token, "idempotency-key": "answer-a" };
+  const body = { content: "east", question_asked_at: asked, expect_mode: "answer" };
+  const first = await post(messages, body, headers);
+  sent(first, first.json.message_id, "answer");
+  for (const retry of [body, { ...body, resolve_only: true }]) {
+    const reply = await post(messages, retry, headers);
+    sent(reply, first.json.message_id, "answer", true);
+    assert.deepEqual(reply.json, first.json);
+  }
+  const other = await post(messages, { ...body, content: "west" }, headers);
+  assert.equal(other.json.error.code, "idempotency_mismatch");
+  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: first.json.message_id, reopens: false } }]);
+});
+
+for (const race of ["answer", "cancel", "fence"]) {
+  test(`a competing ${race} after the question read prevents a stale answer from committing`, async (t) => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const { store, seed, post, token, rows } = await fixture(t, {
+      beforeSubmit: async () => { entered.resolve(); await release.promise; },
+    });
+    await seed();
+    await park(store, true);
+    const headers = { ...token, "idempotency-key": "answer-a" };
+    const body = { content: "late", question_asked_at: asked, expect_mode: "answer" };
+    const pending = post(messages, body, headers);
+    try {
+      await Promise.race([entered.promise, pending.then((r) => assert.fail(r.text))]);
+      if (race === "fence") {
+        assert.equal((await post(messages, { ...body, resolve_only: true }, headers)).status, 412);
+      } else {
+        // A separate writer shares the store but never enters this server's process-local queue.
+        await store.command("sample", race === "answer" ? { kind: "steer", body: { text: "winner" } } : { kind: "cancel" });
+      }
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await pending).status, 412);
+    assert.equal((await rows()).length, race === "fence" ? 0 : 1);
+  });
+}
+
+test("a replacement server resolves the original answer without a process-local replay file", async (t) => {
+  const { server, store, seed, post, token } = await fixture(t);
+  await seed();
+  await park(store, true);
+  const body = { content: "east", question_asked_at: asked, expect_mode: "answer" };
+  const key = { "idempotency-key": "restart-answer" };
+  const first = await post(messages, body, { ...token, ...key });
+  sent(first, first.json.message_id, "answer");
+  await server.stop();
+  const next = await serve(t, { data: server.data, runner: false, accounts: true, openSetup: true });
+  const recovered = await next.api("POST", messages, { ...body, resolve_only: true }, key);
+  assert.equal(recovered.status, 202, JSON.stringify(recovered.body));
+  assert.equal(recovered.headers.get("idempotent-replayed"), "true");
+  assert.deepEqual(recovered.body, first.json);
+  assert.equal((await next.store.commands("sample", 0)).length, 1);
+});
+
+test("an answer without expect_mode waits until no earlier runner can reopen the run", async (t) => {
+  const { server, store, seed, post, token, rows } = await fixture(t);
+  await seed();
+  await park(store, true);
+  const headers = { ...token, "idempotency-key": "answer-floor" };
+  const body = { content: "east", question_asked_at: asked };
+  await store.runners.put({ runner: "old", incarnation: "first", refused: null, slots: 1, version: "0.1.0-beta.569" });
+  const blocked = await post(messages, body, headers);
+  assert.equal(blocked.status, 503);
+  assert.match(blocked.json.error.message, /expect_mode/);
+  assert.deepEqual(await rows(), []);
+  await store.runners.remove("old", "first");
+  // A different incarnation under the server's own runner name is still a
+  // separate process, even when its version matches the source checkout.
+  const name = server.beside.runner;
+  await store.runners.put({ runner: name, incarnation: "replacement", refused: null, slots: 1, version: "0.1.0-beta.83" });
+  assert.equal((await post(messages, body, headers)).status, 503);
+  assert.deepEqual(await rows(), []);
+  await store.runners.remove(name, "replacement");
+  const accepted = await post(messages, body, headers);
+  sent(accepted, accepted.json.message_id, "answer");
+  assert.equal((await rows())[0].body.reopens, false);
 });

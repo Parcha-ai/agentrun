@@ -123,6 +123,15 @@ export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: 
   };
 }
 
+/** A reclaimed booking continues from the number of request records. A
+ * duplicate or skipped number can alias a later request, so none of the
+ * session can be matched to a sample. Never log the session identifier. */
+export function bookingNumbersValid(turns: readonly number[]): boolean {
+  if (new Set(turns).size === turns.length && turns.every(n => Number.isSafeInteger(n) && n > 0 && n <= turns.length)) return true;
+  console.warn("Invalid journal request numbers. Counting all session spend without overlap credit.");
+  return false;
+}
+
 /** The error a waiter leaves with when its client goes. */
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
 
@@ -157,6 +166,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
       let freeRequestsMade = 0;
       let localRequestsMade = 0;
+      const journal: { key: string; turn: number; usd: number; by?: string }[] | undefined = options.identifyFlights ? [] : undefined;
       const recorded = new Set<string>();
       const answered = new Set<string>();
       for (const key of await sessions.keys()) {
@@ -170,10 +180,12 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
         const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
+        const proven = journal && bookingNumbersValid(spend.turns);
         for (const { turn, usd } of spend.figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           own = own === null || usd === null ? null : own + usd;
           const by = chargers?.get(turn);
+          if (proven && usd !== null) journal.push({ key, turn, usd, by });
           if (by !== undefined && usd !== null) spentByUsd[by] = (spentByUsd[by] ?? 0) + usd;
         }
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
@@ -197,7 +209,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
-      const verdict = await before({ ...request, spentUsd, ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
+      const verdict = await before({ ...request, spentUsd, ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
         const chargedBy = charging ? (request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined)) : undefined;

@@ -31,7 +31,7 @@
 // Time no claim holds (a computer kept
 // past its claim for a follow-up, one deleted after its run ended, one whose delete failed) is booked by none: it is on the
 // usage read (`unheld_quantity`) and in no cap.
-import { PROVIDERS } from "@parcha/agentrun-computer";
+import { DESCRIPTORS, PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { COMPUTE_TOOL } from "./cap.js";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
@@ -313,7 +313,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
    *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { custody?: boolean; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+  type Held = { custody?: boolean; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
   /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
@@ -382,7 +382,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // cancel money already owed or prevent release of the advance hold.
       if (one.custody) {
         try {
-          await options.custody?.(provider, providerId, one.since, to, one.priced.map(owedPriceOf));
+          await options.custody?.(provider, providerId, one.since, to, one.custodyPrices);
         } catch (error) {
           log(`Could not close custody for ${provider} ${providerId}: ${String(error)}`);
         }
@@ -418,7 +418,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         return;
       }
       const since = now();
-      const one: Held = { provider, providerId, priced, since, from: since, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
+      // Keep the rate as evidence only. Without a disk size there is no quantity to reserve or book.
+      const custodyPrices = priced.map(owedPriceOf);
+      if (figures.diskGb === null && DESCRIPTORS.some(d => d.id === provider && "billableDisk" in d && d.billableDisk)) {
+        const rate = computeRate(provider, "disk", null, env);
+        if (rate !== null) custodyPrices.push({ resource: "disk", gpuType: null, perSecond: 0, rate });
+      }
+      const one: Held = { provider, providerId, priced, custodyPrices, since, from: since, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
       held.set(k, one);
       // Its first stretch held at what it was made with (owed: it is made, so never refused), then the hold taken before
       // its create let go. The stretch's ticks wait for it, so a tick never drops a hold this has not set yet. Made
@@ -441,7 +447,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         one.cancel = () => {};
       };
       if (endingNow) one.cancel();
-      return options.custody?.(provider, providerId, since, undefined, priced.map(owedPriceOf))
+      return options.custody?.(provider, providerId, since, undefined, custodyPrices)
         .then(recorded => { one.custody = recorded !== false; });
     },
     stop,
