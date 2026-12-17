@@ -44,6 +44,7 @@ async function paneAsking(t, asked) {
   const lines = [];
   const out = join(base, "cli.json");
   const pane = await startPtyPane({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-pane-refused",
     makeBox: async () => {
       throw new Error("no sandbox in this test");

@@ -43,6 +43,7 @@
     "archiveAgent": ["agents", "archive"],
     "unarchiveAgent": ["agents", "unarchive"],
     "listRuns": ["agents", "runs"],
+    "listAgentPanes": ["agents", "panes"],
     "listRevisions": ["revisions", "list"],
     "getAgentPackage": ["agents", "package"],
     "getRevisionSkills": ["revisions", "skills"],

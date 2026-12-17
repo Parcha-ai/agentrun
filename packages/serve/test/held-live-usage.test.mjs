@@ -53,17 +53,50 @@ test("switch off keeps strict held fields and a legacy start has no live read", 
   await answered(api("DELETE", path + "/" + body.id), 200);
 });
 
+test("the runner samples both time sources for a held computer through release", async t => {
+  const { until } = await import("./runner-support.mjs");
+  liveUsageReady(t);
+  enable(t);
+  const seam = claimSeam(await scratch(t));
+  const observed = new Map();
+  const { api } = await serve(t, { mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim,
+    async runnerIntervals(id, read) {
+      const rows = await read(id);
+      observed.set(id, rows);
+      return rows;
+    } });
+  const { body: { id } } = await answered(api("POST", path, request, key), 201);
+  const read = async () => (await answered(api("GET", live(id)), 200)).body;
+  await until(async () => (await read()).complete, "held time samples");
+  const open = await read();
+  assert.deepEqual(observed.get(id), []);
+  assert.equal(open.final, false);
+  assert.deepEqual(open.coverage.map(c => c.source).sort(), ["browser_time", "compute_time", "gateway", "journal", "tools"]);
+  await answered(api("DELETE", path + "/" + id), 200);
+  assert.ok(await letGoSeen(seam, id));
+  await until(async () => (await read()).final, "final held time samples");
+  const final = await read();
+  assert.deepEqual([final.state, final.turn_id], ["released", open.turn_id]);
+  assert.ok(final.sequence > open.sequence);
+  assert.deepEqual(await read(), final);
+});
+
 test("a held binding survives capacity fallback and replay, with only nonparticipants certified", async t => {
   liveUsageReady(t);
   enable(t);
   const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
-  const { server: { api, store } } = await heldServer(t, { seam });
+  // Supply observations manually below, after proving failed reads never certify zero usage.
+  const failed = new Set();
+  const { api, store } = await serve(t, { mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim,
+    async runnerIntervals(id) { failed.add(id); throw new Error("intervals unavailable"); } });
   const { body } = await answered(api("POST", path, request, key), 201);
   assert.equal(body.provider, "faux-desktop");
   assert.equal(body.tried.length, 2);
   assert.ok(!JSON.stringify(body).includes(host_scope.id));
   const { id } = body;
   const { body: usage } = await answered(api("GET", live(id)), 200);
+  assert.ok(failed.has(id));
+  assert.equal(usage.sequence, 0);
   assert.deepEqual(usage.host_scope, host_scope);
   assert.ok(usage.turn_id);
   assert.equal(usage.baseline_sequence, 0);
@@ -94,6 +127,8 @@ test("a held binding survives capacity fallback and replay, with only nonpartici
   assert.ok(await letGoSeen(seam, id));
   const read = async () => (await answered(api("GET", live(id)), 200)).body;
   const ended = await read();
+  assert.equal(ended.sequence, 0);
+  assert.equal(ended.complete, false);
   assert.equal(ended.final, false);
   assert.deepEqual(ended.missing_sources, ["compute_time", "browser_time"]);
   const run = await store.runs.get(id);
