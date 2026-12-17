@@ -348,10 +348,20 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
   // With a pool, every source is listed first and all their files queued at once, in the import's order: a source's last
   // files then share the threads with the next source's, and the largest files of every source are read first (pool.ts).
   const ahead = new Map<string, Listing>();
+  const unavailableSources = new Set<string>();
   if (pool) {
     // The pool reads the line sources (LINE_READERS) alone. Another (OpenCode: a session is rows of a database, or JSON
     // files, its size not its file's) is read here, on this thread, as without a pool: the same totals either way.
-    for (const source of sources) if (Object.hasOwn(LINE_READERS, source)) ahead.set(source, await listSource(home, source, readers, env, true));
+    for (const source of sources) if (Object.hasOwn(LINE_READERS, source)) {
+      try {
+        ahead.set(source, await listSource(home, source, readers, env, true));
+      } catch (error) {
+        if (!sourceOutcomes) throw error;
+        sourceOutcomes.set(source, { status: "unavailable", unreadFiles: 0 });
+        unavailableSources.add(source);
+        resetSource(state, source);
+      }
+    }
     const items = [...ahead].flatMap(([source, { listed, childList }]) => [...listed.map(({ locator, stats }) => ({ source, locator, size: stats.size })), ...childList.map(({ locator, size }) => ({ source, locator, size }))]);
     const ids = pool.readAll(items);
     let at = 0;
@@ -365,6 +375,7 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
   const mirroring: { source: string; read: { tops: Part[]; children: (Part & { of: Locator })[] } }[] = [];
   const sourceDeadlines = new Map<string, number>();
   for (const source of sources) {
+    if (unavailableSources.has(source)) continue;
     let read;
     const deadlineAt = sourceTimeoutMs === undefined ? undefined : Date.now() + sourceTimeoutMs;
     if (deadlineAt !== undefined) sourceDeadlines.set(source, deadlineAt);

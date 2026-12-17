@@ -252,7 +252,7 @@ test("a built-in history folder that cannot be listed is unavailable, never a co
   await mkdir(join(home, ".claude"), { recursive: true });
   await writeFile(join(home, ".claude", "projects"), "not a directory");
 
-  const wrapped = await wrappedHome(home, 2026, nothing);
+  const wrapped = await wrappedHome(home, 2026, { ...nothing, threads: 2 });
   const claude = wrapped.coverage.find(({ source }) => source === "claude-code");
   assert.deepEqual([claude.status, claude.sessions, claude.requests], ["unavailable", 0, 0]);
 });
