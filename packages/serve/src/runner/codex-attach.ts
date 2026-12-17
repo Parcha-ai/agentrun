@@ -321,7 +321,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const stopped = new AbortController();
   let started = false;
   // The frames not yet written: those before the process's start, and those that came while a write was on its way.
-  const queued: string[] = [];
+  const queued: (() => string)[] = [];
   let writing = false;
   // Codex's requests still unanswered, by id.
   const waiting = new Set<string>();
@@ -364,13 +364,16 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     writing = true;
     try {
       while (queued.length && !stopped.signal.aborted) {
-        const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        const batch = queued.splice(0);
         const target = client;
-        const encoded = b64(data);
         await guarded(async () => {
           // The pane may have ended while this write waited for the claim or an earlier frame.
           opts.secrets?.tokenInBox?.throwIfAborted();
-          await call(target, "process.write", { id, data: encoded }, { signal: stopped.signal });
+          const data = batch.map((deliver) => {
+            const frame = deliver();
+            return frame.endsWith("\n") ? frame : `${frame}\n`;
+          }).join("");
+          await call(target, "process.write", { id, data: b64(data) }, { signal: stopped.signal });
         });
       }
     } catch (e) {
@@ -442,7 +445,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     asked(frame);
     inbound = inbound.then(async () => {
       if (stopped.signal.aborted) return;
-      queued.push(await relay.inbound(frame));
+      queued.push(await relay.prepare(frame));
       void flush();
     });
   });
@@ -798,17 +801,21 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
       // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
-      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
+      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }, onDispatch) => {
         const { client } = await box.get(() => undefined);
         let dispatched = false;
         try {
           const r = await longCall((held) => {
             opts.secrets?.tokenInBox?.throwIfAborted();
+            const active = signal ? AbortSignal.any([held, signal]) : held;
+            active.throwIfAborted();
             dispatched = true;
-            return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
+            const answer = call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
               client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
-              { signal: signal ? AbortSignal.any([held, signal]) : held },
+              { signal: active },
             );
+            onDispatch();
+            return answer;
           });
           return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
         } catch (error) {

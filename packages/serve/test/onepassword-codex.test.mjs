@@ -350,6 +350,128 @@ test("a Codex command failure cannot reflect the connection into a view or a ref
   assert.ok(!JSON.stringify(refused).includes(fx.token));
 });
 
+// Finish the lookup in time, then advance the clock before the caller can deliver it or a timer gets a turn.
+function expireBeforeDelivery(t, secrets) {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const grant = secrets.grant;
+  t.mock.method(secrets, "grant", async (...args) => {
+    const got = await grant(...args);
+    assert.ok("env" in got);
+    assert.equal(args[1].aborted, false);
+    now += 1_001;
+    return got;
+  }, { times: 1 });
+}
+
+test("the Codex relay refuses a token one millisecond past delivery time before its timer fires", async (t) => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const { secrets, fx, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  expireBeforeDelivery(t, secrets);
+  const relay = codexRelay(secrets, 1_000);
+  const frame = JSON.stringify(startFrame(1, "p1", "pwd", "/tmp", []));
+  const late = JSON.parse(await relay.inbound(frame));
+  assert.deepEqual(late.params.argv.slice(0, 2), ["/bin/sh", "-c"]);
+  assert.match(late.params.argv[2], /keys did not answer in 1 s; run the command again/);
+  assert.ok(!JSON.stringify(late).includes(fx.token));
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+  const next = JSON.parse(await relay.inbound(JSON.stringify(startFrame(2, "p2", "pwd", "/tmp", []))));
+  assert.equal(next.params.env.OP_SERVICE_ACCOUNT_TOKEN, fx.token);
+  assert.deepEqual(audit.map((line) => line.outcome), ["refused", "granted"]);
+});
+
+test("the Codex front audits only the dispatched grant when a previous lookup expired before delivery", async (t) => {
+  const { secrets, fx, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  expireBeforeDelivery(t, secrets);
+  let starts = 0;
+  const run = secretRun(async ({ env }) => {
+    starts++;
+    assert.equal(env.OP_SERVICE_ACCOUNT_TOKEN, fx.token);
+    assert.ok(!audit.some((line) => line.outcome === "granted"), "no grant before dispatch");
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  }, secrets);
+  const command = { argv: ["pwd"], cwd: "/tmp", timeoutMs: 1_000 };
+  assert.equal((await run(command)).timedOut, true);
+  assert.equal(starts, 0);
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+  assert.equal((await run(command)).exitCode, 0);
+  assert.equal(starts, 1);
+  assert.deepEqual(audit.map((line) => line.outcome), ["refused", "granted"]);
+});
+
+test("a late named grant gets the relay timeout refusal even when the lookup notices expiry first", async (t) => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { secrets, audit } = await paneKeys(t, GRANTS, { readMs: (n) => {
+    if (n === 2) now = 1_001;
+    return 0;
+  } });
+  const frame = JSON.stringify(startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- true", "/tmp"));
+  const sent = JSON.parse(await codexRelay(secrets, 1_000).inbound(frame));
+  assert.match(sent.params.argv[2], /keys did not answer in 1 s; run the command again/);
+  assert.equal(sent.params.env.GH_TOKEN, undefined);
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+});
+
+test("the Codex front records a grant on handoff even if the reply is lost, never on a failed box acquisition", async (t) => {
+  const { CommandOutcomeUnknown } = await import("../dist/runner/codex-front.js");
+  const { secrets, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  const command = { argv: ["pwd"], cwd: "/tmp", timeoutMs: 1_000 };
+  const failed = secretRun(async () => { throw new Error("box unavailable"); }, secrets);
+  await assert.rejects(failed(command), /box unavailable/);
+  assert.deepEqual(audit, []);
+  const lost = secretRun(async (_command, dispatched) => {
+    dispatched();
+    assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
+    throw new CommandOutcomeUnknown();
+  }, secrets);
+  await assert.rejects(lost(command), CommandOutcomeUnknown);
+});
+
+test("the Codex relay expires a queued grant behind an earlier sandbox write", { timeout: 10_000 }, async (t) => {
+  const { GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
+  const { secrets, fx, audit } = await paneKeys(t, [], { tokenInBox: new AbortController().signal });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const writing = Promise.withResolvers(), release = Promise.withResolvers(), sent = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const grant = secrets.grant;
+  t.mock.method(secrets, "grant", async (...args) => {
+    const answer = await grant(...args);
+    ready.resolve();
+    return answer;
+  });
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.read") return sent.promise.then(() => ({ ok: true, value: { data: "", exited: true } }));
+      if (method === "process.write") {
+        const frame = JSON.parse(Buffer.from(params.data, "base64").toString());
+        if (frame.method === "initialize") {
+          writing.resolve();
+          await release.promise;
+        } else sent.resolve(frame);
+      }
+      return { ok: true, value: {} };
+    },
+  };
+  const ws = fakeSocket();
+  t.after(() => { ws.close(); release.resolve(); sent.resolve(); });
+  bridgeConnection(ws, { get: async () => ({ client, codex: "/codex" }) }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), secrets });
+  ws.emit("message", JSON.stringify({ id: 1, method: "initialize" }));
+  await writing.promise;
+  ws.emit("message", JSON.stringify(startFrame(2, "p1", "pwd", "/tmp", [])));
+  await ready.promise;
+  await new Promise(setImmediate);
+  now = GRANT_MS + 1;
+  release.resolve();
+  const frame = await sent.promise;
+  assert.match(frame.params.argv.at(-1), /keys did not answer in 30 s/);
+  assert.ok(!JSON.stringify(frame).includes(fx.token));
+  assert.deepEqual(audit.map(({ outcome, reason }) => [outcome, reason]), [["refused", LATE]]);
+});
+
 test("the Codex front gives the sandbox only the time left after looking up named keys", async (t) => {
   const { secrets } = await paneKeys(t, GRANTS, { readMs: () => 50 });
   const run = secretRun(async ({ timeoutMs }) => {

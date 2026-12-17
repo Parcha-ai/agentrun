@@ -3129,6 +3129,47 @@ async function bridgeSession(t, underClaim, makeBox, options = {}) {
   return { session, hand };
 }
 
+test("the Codex bridge withholds a grant interrupted while acquiring the box and audits the next command", { timeout: 20_000 }, async (t) => {
+  const { WebSocket } = await import("ws");
+  const { paneSecrets } = await import("../dist/onepassword/pane-secrets.js");
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const value = crypto.randomUUID(), starts = [], audit = [];
+  const secrets = paneSecrets({
+    agentId: "coder", tokenInBox: new AbortController().signal, settings: {},
+    lease: () => ({ paneToken: async () => ({ value }) }), carry() {}, audit: (lines) => audit.push(...lines),
+  });
+  const client = {
+    async call(method, params) {
+      if (method !== "exec.run") return { ok: false };
+      starts.push(params.env.OP_SERVICE_ACCOUNT_TOKEN);
+      return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+    },
+  };
+  const { hand } = await bridgeSession(t, (operation) => operation(), async () => {
+    await release.promise;
+    return { client, release: async () => {} };
+  }, { boxBinary: "/fake/codex", secrets });
+  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
+  t.after(() => ws.terminate());
+  const got = [];
+  ws.on("message", (data) => got.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  const threadId = "th-1";
+  ws.send(JSON.stringify({ id: 1, method: "thread/shellCommand", params: { threadId, command: "pwd" } }));
+  const turnId = await until(() => secrets.shown().length && got.find((m) => m.method === "turn/started")?.params.turn.id, "grant before handoff");
+  ws.send(JSON.stringify({ id: 2, method: "turn/interrupt", params: { threadId, turnId } }));
+  await until(() => got.find((m) => m.id === 2), "interrupt acknowledged");
+  release.resolve();
+  await until(() => got.find((m) => m.method === "turn/completed"), "interrupted turn");
+  assert.equal(starts.length, 0);
+  assert.deepEqual(audit, []);
+  ws.send(JSON.stringify({ id: 3, method: "command/exec", params: { command: ["pwd"] } }));
+  await until(() => got.find((m) => m.id === 3), "next command");
+  assert.deepEqual(starts, [value]);
+  assert.deepEqual(audit.map((line) => line.outcome), ["granted"]);
+});
+
 test("the Codex bridge does not install Codex on a computer delivered after a handoff", { timeout: 15_000 }, async (t) => {
   const making = Promise.withResolvers();
   const deliver = Promise.withResolvers();

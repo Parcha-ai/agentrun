@@ -95,7 +95,7 @@ async function bridged(t, secrets, wrap = (client) => client) {
     }
     return { output, done };
   };
-  return { sh, made: () => made, root, call };
+  return { sh, made: () => made, root, call, env: bridge.env };
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
@@ -254,7 +254,7 @@ test("a connection read that finishes after pane or claim release can no longer 
   }
 });
 
-for (const change of ["rotation", "second rotation", "disconnect", "new account lacks access", "no change"]) {
+for (const change of ["rotation", "second rotation", "lease swap", "disconnect", "new account lacks access", "no change"]) {
   test(`a pane command gets named keys and its token from one account: ${change}`, { timeout: 15_000 }, async (t) => {
     const { putSealedKey } = await import("../dist/server-keys.js");
     const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], { lease: () => lease, tokenInBox: new AbortController().signal });
@@ -284,7 +284,7 @@ for (const change of ["rotation", "second rotation", "disconnect", "new account 
         environments: { getVariables: (id) => (environments.push(token), client.environments.getVariables(id)) },
       };
     };
-    const lease = new VaultLease({ env: {}, store, sealKey, maker });
+    let lease = new VaultLease({ env: {}, store, sealKey, maker });
     await save(fx.token);
     const starts = [];
     const { sh } = await bridged(t, secrets, (client) => ({
@@ -299,11 +299,19 @@ for (const change of ["rotation", "second rotation", "disconnect", "new account 
     await started.promise;
     if (change === "disconnect") row = undefined;
     else if (change !== "no change") await save(next.token);
+    if (change === "lease swap") {
+      // The replacement lease reaches the same generation independently, with a rotation of its own.
+      const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+      lease = new VaultLease({ env, store, sealKey, maker: (token) => {
+        env.OP_SERVICE_ACCOUNT_TOKEN = next.token;
+        return maker(token);
+      } });
+    }
     release.resolve();
     const { code } = await pending;
-    const runs = change === "rotation" || change === "no change";
+    const runs = change === "rotation" || change === "lease swap" || change === "no change";
     if (runs) {
-      const account = change === "rotation" ? next : fx;
+      const account = change === "no change" ? fx : next;
       assert.equal(code, 0);
       assert.equal(starts.length, 1);
       assert.equal(starts[0].OP_SERVICE_ACCOUNT_TOKEN, account.token);
@@ -437,6 +445,20 @@ test("what the CLI is sent of the sandbox is cut of every value the pane was giv
   const split = await sh(`head -c 12 held.txt; sleep 0.3; tail -c +13 held.txt`);
   assert.deepEqual(split, { code: 0, out: `${stars}\n` });
   assert.deepEqual(await sh("echo nothing secret"), { code: 0, out: "nothing secret\n" });
+});
+
+test("pi recognises a GIF from its original header while the probe and displayed read mask the granted bytes", async (t) => {
+  const { sandboxOperations } = await import("../dist/runner/pi-pane-extension.js");
+  const value = "GIF89aAA";
+  const { root, call, env } = await bridged(t, { shown: () => [value] });
+  const path = "/workspace/picture";
+  const content = value + "\x01\x00" + Buffer.from(value).toString("base64");
+  writeFileSync(join(root, "picture"), content);
+  const ops = sandboxOperations(undefined, "r", env);
+  assert.equal(await ops.detectImageMimeType(path), "image/gif");
+  const masked = "*".repeat(value.length) + "\x01\x00" + "*".repeat(Buffer.from(value).toString("base64").length);
+  assert.equal(Buffer.from((await call("/probe", { path })).done.head, "base64").toString(), masked);
+  assert.equal((await ops.readFile(path)).toString(), masked);
 });
 
 test("a file read to be shown is cut; one read to be written back (an edit's) is not, so an edit of a file that holds a key keeps the key", async (t) => {

@@ -18,7 +18,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
-import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
+import { BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask, commandMask, streamMask } from "../onepassword/screen-mask.js";
@@ -98,7 +98,9 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
   const operations: Record<string, Operation> = {
     "/probe": (body, _output, signal) => inBox(async (client) => {
       const got = await boxProbe(client, pathOf(body), signal);
-      return { readable: got.readable, writable: got.writable, head: byteMask(values)(got.head).toString("base64") };
+      // Masking may cover the image signature. Classify here so only the type and masked bytes reach pi.
+      const mime = imageMimeType(got.head);
+      return { readable: got.readable, writable: got.writable, mime, head: byteMask(values)(got.head).toString("base64") };
     }),
     "/read": (body, output, signal) => {
       const mask = byteMask(values);

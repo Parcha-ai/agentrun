@@ -127,7 +127,7 @@ function isBmp(head: Uint8Array): boolean {
   return planes === 1 && [1, 4, 8, 16, 24, 32].includes(bits);
 }
 
-type Probe = { readable: boolean; writable: boolean; head: Buffer };
+type Probe = { readable: boolean; writable: boolean; head: string; mime?: string | null };
 
 /** The operations of one tool call, in the sandbox through the bridge. A path's probe (whether it is there, readable,
  *  writable, and its first bytes) is asked once per call, so a read is two programs in the sandbox: its probe, then
@@ -137,7 +137,7 @@ export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "
   const probe = (path: string) => {
     let asked = probes.get(path);
     if (!asked) {
-      asked = bridgeCall<{ readable: boolean; writable: boolean; head: string }>("/probe", { path }, signal, undefined, env).then((got) => ({ ...got, head: Buffer.from(got.head, "base64") }));
+      asked = bridgeCall<Probe>("/probe", { path }, signal, undefined, env);
       probes.set(path, asked);
     }
     return asked;
@@ -147,7 +147,10 @@ export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "
       const got = await probe(path);
       if (!got.readable || (mode === "rw" && !got.writable)) throw Object.assign(new Error(`EACCES: permission denied, access '${path}'`), { code: "EACCES" });
     },
-    detectImageMimeType: async (path) => imageMimeType((await probe(path)).head),
+    detectImageMimeType: async (path) => {
+      const { mime, head } = await probe(path);
+      return mime === undefined ? imageMimeType(Buffer.from(head, "base64")) : mime;
+    },
     // pi's read shows what it reads, so the bridge cuts any key a command of the pane was given from it (`shown`). A
     // write or an edit reads the file to write it back: it gets the bytes as they are, so a key in the file stays.
     readFile: async (path) => {

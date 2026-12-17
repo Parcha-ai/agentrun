@@ -8,6 +8,9 @@ import type { Granted, VaultLease } from "./lease.js";
 import { resolveSlots, type SecretAudit } from "./resolve.js";
 import { TOKEN_ENV } from "./vault.js";
 
+/** A caller with a deadline confirms whether it handed these keys to the command. Masking starts before handoff. */
+export type PaneGrant = { readonly env: Record<string, string>; readonly audit?: (delivered: boolean) => void };
+
 export interface PaneSecrets {
   /** Present only for a host-authorized pane. Its commands ask even with no named grants. Aborted at pane end. */
   readonly tokenInBox?: AbortSignal;
@@ -16,7 +19,7 @@ export interface PaneSecrets {
   /** `names`' values for one command, in its environment; or, when any is not granted or has no value, why (every one
    *  named) and the fix, in one line, and nothing is run. An answer after cancellation or the command's deadline
    *  (on the performance.now() clock) gives no value and is on the timeline as refused (LATE). */
-  grant(names: readonly string[], signal?: AbortSignal, deadline?: number): Promise<{ env: Record<string, string> } | { refused: string }>;
+  grant(names: readonly string[], signal?: AbortSignal, deadline?: number): Promise<PaneGrant | { refused: string }>;
   /** Every value a command of the pane was given so far, and every value prime read: what the pane's views cut
    *  (screen-mask.ts). */
   shown(): readonly string[];
@@ -58,6 +61,16 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   // Each name's last outcome on the timeline: a line when it changes (a first grant, a refusal, a grant again), never at
   // every command that asks for it again.
   const audited = new Map<string, string>();
+  const record = (audit: readonly SecretAudit[], reason?: string) => {
+    const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
+    const changed = lines.filter((line) => {
+      const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
+      if (audited.get(line.name) === outcome) return false;
+      audited.set(line.name, outcome);
+      return true;
+    });
+    if (changed.length) deps.audit(changed);
+  };
   const given = new Set<string>();
   const held = new Set<string>();
   const { tokenInBox } = deps;
@@ -105,7 +118,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
     },
-    grant: async function grant(names, signal, deadline, retryAt?: number): ReturnType<PaneSecrets["grant"]> {
+    grant: async function grant(names, signal, deadline, retry?: { lease: VaultLease; generation: number }): ReturnType<PaneSecrets["grant"]> {
       if (tokenInBox?.aborted) return { refused: "the pane has ended" };
       if (tokenInBox && names.includes(TOKEN_ENV)) return { refused: `${TOKEN_ENV} is reserved for this pane's 1Password connection` };
       const granted = names.length ? grantedTo(await readGrants(deps.settings), deps.agentId) : new Map<string, string>();
@@ -119,8 +132,9 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         if (withdrawn.length) deps.audit(withdrawn.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: WITHDRAWN })));
         return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
       }
-      const lease = deps.lease();
-      const generation = retryAt ?? lease.connectionGeneration;
+      // Generations are local to a lease. Keep the same one across the retry.
+      const lease = retry?.lease ?? deps.lease();
+      const generation = retry?.generation ?? lease.connectionGeneration;
       const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease, carry: deps.carry, to: PANE_TO });
       const audit = [...got.audit];
       // A lookup can finish after its deadline before the timer's callback gets a turn.
@@ -130,7 +144,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         // Rotation purges the lease, but the named values above may still belong to the previous account.
         // Recheck the owner's grants and both reads once, within the original command's deadline.
         if (names.length && "value" in token && generation !== lease.connectionGeneration && !stopped()) {
-          if (retryAt === undefined) return grant(names, signal, deadline, lease.connectionGeneration);
+          if (!retry) return grant(names, signal, deadline, { lease, generation: lease.connectionGeneration });
           token = { refused: "the 1Password connection changed again while reading the named keys" };
         }
         const slot = { name: TOKEN_ENV, to: PANE_TO, source: "1password" as const };
@@ -149,19 +163,14 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const reason = late ? LATE
         : tokenInBox && refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
         : undefined;
-      const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
-      const changed = lines.filter((line) => {
-        const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
-        if (audited.get(line.name) === outcome) return false;
-        audited.set(line.name, outcome);
-        return true;
-      });
-      if (changed.length) deps.audit(changed);
+      // Only a delivered grant can suppress a later grant of the same name.
+      if (late || refused.length || deadline === undefined) record(audit, reason);
       if (late) return { refused: `1Password answered after the command was refused: ${audit.map((line) => line.name).join(", ")} given to no command` };
       if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
       // Each value is cut from what the pane is shown before the command that gets it runs.
       for (const value of Object.values(got.values)) given.add(value);
-      return { env: got.values };
+      if (deadline === undefined) return { env: got.values };
+      return { env: got.values, audit: (delivered) => record(audit, delivered ? undefined : LATE) };
     },
   };
 }
