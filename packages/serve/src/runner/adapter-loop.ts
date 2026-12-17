@@ -4270,8 +4270,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const late = loopStop.snapshot.reason as StopReason | undefined;
     const lateStop = late?.kind === "command" && !take.includes(late.commandId) ? late : undefined;
     if (lateStop) take = [...take, lateStop.commandId];
+    // A cost null for want of an answer: its read came late (`repair.cost`), or an admission was not withdrawn, its durable
+    // booking still to decide it. The one predicate for the end's EndData.costUnread and its repair's cost (`unread`).
+    const costUnreadOf = (cost: number | null | undefined) => cost === null && (!admissionsComplete || repair?.cost === true);
     // An end that keeps the job's takes it too, and stays the job's.
-    const shaped: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}), ...(keyMetered ? { keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(repair?.cost === true && costUsd === null ? { costUnread: true as const } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    const shaped: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}), ...(keyMetered ? { keyMetered } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(costUnreadOf(costUsd) ? { costUnread: true as const } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // A person's stop keeps no mark: its cost is the one with none (metrics.ts endCloseOf), as its run reads live.
     const closed = keyMetered ? endCloseOf({ costUsd: costUsd ?? null, costUpperBound: costUpperBound === true, keyMetered, unmarked: patch.unmarked }, shaped) : undefined;
     const { keyMetered: _mark, costUpperBound: _bound, ...unmarkedEnd } = shaped;
@@ -4280,7 +4283,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
     const unread = {
       ...repair,
-      cost: data.costUsd === null && (!admissionsComplete || repair?.cost === true),
+      cost: costUnreadOf(data.costUsd),
       metrics: data.metrics === null && repair?.metrics === true,
     };
     const endRepair = unread.cost || unread.metrics ? unread : undefined;
