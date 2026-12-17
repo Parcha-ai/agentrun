@@ -23,7 +23,7 @@ import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
-import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, paneRaiseIssue, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
@@ -423,23 +423,38 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   }
 }
 
-/** The raise command rows this run already has, newest last: the cap each names, and whether its runner has taken it. */
-async function raiseRows(store: RunsStore, runId: string): Promise<{ capUsd: number; taken: boolean }[]> {
-  return (await store.commands(runId, 0))
-    .filter((c) => c.kind === "raise")
-    .map((c) => ({ capUsd: Number((c.body as { capUsd?: unknown })?.capUsd), taken: c.takenAt !== null }))
-    .filter((row) => Number.isFinite(row.capUsd));
+/** The last raise for the retry check. On a pane with a ceiling, account for earlier raises even before the runner
+ *  takes them. A queued raise can tighten the ceiling, so the next write must still follow the row we read. */
+async function raiseState(store: RunsStore, moment: RunMoment) {
+  let last: { capUsd: number; taken: boolean } | undefined;
+  let boundUsd = moment.paneCeilingUsd;
+  let newest = 0;
+  for (const row of await store.commands(moment.id, 0)) {
+    if (row.kind !== "raise") continue;
+    newest = row.id;
+    const body = row.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
+    const capUsd = Number(body?.capUsd);
+    if (!Number.isFinite(capUsd)) continue;
+    if (boundUsd !== undefined) {
+      if (row.refused !== null || typeof body?.capUsd !== "number" || capUsd <= 0) continue;
+      if (paneRaiseIssue(boundUsd, capUsd, body.ceilingUsd)) continue;
+      if (last && capUsd <= last.capUsd + CAP_TOLERANCE) continue;
+      if (typeof body.ceilingUsd === "number") boundUsd = body.ceilingUsd;
+    }
+    last = { capUsd, taken: row.takenAt !== null };
+  }
+  return { last, boundUsd, newest };
 }
 
 /** Raises the cap of an agentic or workflow run that names one, to `cap`: above its own (by more than CAP_TOLERANCE), or the
  *  same as its newest raise (a retry, which changes nothing). A raise command row the run's runner reads: it resumes a run
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
- *  row `limits` were built on (0: none), the row written only while it is still the newest (CommandRaced). */
+ *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
 export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
-  const from = moment.maxCostUsd;
+  let from = moment.maxCostUsd;
   if (from === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
   // A run whose cap is split into budgets is raised by its budgets (raiseBudgets): a cap alone would not say which. The
   // fix says the body to send: the same cap, as a raise of the run's other budget.
@@ -449,8 +464,14 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
     const body = cap > from ? `Send {"limits":{"other_usd":${sent}}}: the run's other budget raised by ${money(cap - from)}, its cap then ${money(cap)}.` : `Send {"limits":{"other_usd":<more than ${other}>}}.`;
     throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run's cap is split into budgets (limits): a cap alone does not say which of them to raise.", fix: `${body} Or raise time_usd or an allowance the same way: a budget left out keeps its own, and the cap is their new sum.` }]);
   }
-  const raises = await raiseRows(store, moment.id);
-  const last = raises.at(-1);
+  const { last, boundUsd, newest } = await raiseState(store, moment);
+  if (boundUsd !== undefined) {
+    const issue = paneRaiseIssue(boundUsd, cap, ceilingUsd);
+    if (issue) throw invalid([issue]);
+    ceilingUsd ??= boundUsd;
+    after = newest;
+    if (last) from = Math.max(from, last.capUsd);
+  }
   // An agentic run paused at its cap goes on with one follow-up turn the runner sends under its pause's id
   // (raiseFollowUpId): the answer names it, so every raise of this pause (a retry, two sent at once) names the same message.
   // A workflow run sends none (the step that waits is judged again), so its answer names no message.
@@ -463,9 +484,10 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   }
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
   try {
-    // `ceilingUsd`: the ceiling the run stands under from this raise (ceiling/1); a raise naming none leaves it the cap alone.
+    // A pane with a ceiling carries it on every raise, even when the caller omitted it.
     await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
+    if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next
     // process; that waits for a stopped run's reopen here.)
@@ -474,6 +496,7 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   }
   // A run paused at its cap is brought back by the raise (its runner claims it and sends its continuation).
   if (moment.paused) return resumed();
+  if (moment.live && boundUsd !== undefined) return { resumed: false, note: `The $${cap} cap applies to new requests once the pane takes the raise. Requests already in flight keep their original holds.` };
   // A run its runner holds takes the raise as its next command: its next step is admitted under the raised cap (the
   // runner's loop holds the run to its newest raise), and a step already under way keeps the cap it was admitted at.
   return { resumed: false, ...(moment.live ? { note: `The ${money(cap)} cap holds from the run's next step; a step already under way keeps the ${money(from)} cap it was admitted at.` } : {}) };
@@ -1250,7 +1273,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinned = await pinnedOf();
   if (!pinned) throw invalid([{ field: "revision", reason: "not_an_option", message: typeof body.revision === "string" ? `${body.revision} is not a revision of the agent ${entry.agent.id}` : `the agent ${entry.agent.id} has no current revision` }]);
   const { revision } = pinned;
-  const hostScope = hostScopeOf(body.host_scope);
+  const heldUsage = internal && !("media" in internal) ? internal.heldUsage : undefined;
+  const hostScope = heldUsage?.hostScope ?? hostScopeOf(body.host_scope);
   if (body.host_scope !== undefined && !hostScope) {
     throw invalid([{ field: "host_scope", reason: "wrong_type", message: "Send only source and kind names, an id (1–255 characters) and a text version (1–128 characters)." }]);
   }
@@ -1423,7 +1447,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
-    ...(hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
+    ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
+      : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),

@@ -101,8 +101,9 @@ test("shadow files the full body and logs bounded sizes on every read, including
   assert.deepEqual(filed.map(r => r.body), [long + "X", long + "YY"]);
   assert.equal(reads.length, 2);
   for (const [i, row] of reads.entries()) {
-    assert.deepEqual([row.windows, row.judged_chars, row.delivered_chars, row.would_truncate, row.error],
+    assert.deepEqual([row.windows, row.judged_chars, row.delivered_chars, row.would_truncate, row.guard_error],
       ["4", "64000", String(prefix.length + filed[i].body.length), "true", "none"]);
+    assert.equal("error" in row, false, "a read with no failure logs no error field");
     assert.equal(row.form, "html");
     assert.match(row.latency_ms, /^\d+$/);
     assert.doesNotMatch(JSON.stringify(row), /Notes|Guide/);
@@ -127,7 +128,8 @@ test("a failed shadow read still delivers and records the failure without the er
   const { reads, read } = browser("shadow", () => { throw new Error("private"); });
   assert.match(await read(clean), /Notes/);
   assert.equal(reads.length, 1);
-  assert.match(reads[0].error, /^(?!none$)[a-z0-9_.-]+$/i);
+  assert.match(reads[0].guard_error, /^(?!none$)[a-z0-9_.-]+$/i);
+  assert.equal("error" in reads[0], false, "shadow telemetry is not a logged failure");
   assert.equal(reads[0].judged_chars, "0");
   assert.equal(reads[0].would_truncate, "false");
   assert.doesNotMatch(JSON.stringify(reads), /private/);
