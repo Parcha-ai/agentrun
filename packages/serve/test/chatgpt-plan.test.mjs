@@ -2005,12 +2005,15 @@ test("signing out through the API answers whether OpenAI confirmed the revocatio
 test("the server's stop waits a short while for a sign-in past its code's exchange: one that ends in time is saved before the store closes, one that doesn't end never holds the stop", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, MODEL_VARS);
   let openai, release;
+  // Whether the last stop has a sign-in to give up on: set once the second sign-in's models are being listed.
+  let heldAtStop = false;
   // Added before the fake, so it runs while the fake is still up: the sign-in the last stop gave up on, let go, revokes
-  // its pair at the fake.
+  // its pair at the fake. A test that failed before that sign-in began owes no revocation: its held list is let go and
+  // nothing is waited for, so the hooks after this one (the fake's, the servers' stops) still run.
   t.after(async () => {
-    const revoked = openai.revoked.length;
-    release();
-    await until(() => openai.revoked.length > revoked, "the sign-in the stop gave up on revokes its pair");
+    const revoked = openai?.revoked.length ?? 0;
+    release?.();
+    if (heldAtStop) await until(() => openai.revoked.length > revoked, "the sign-in the stop gave up on revokes its pair");
   });
   openai = fakeOpenAI(t);
   openai.holdModels = new Promise((resolve) => (release = resolve));
@@ -2038,6 +2041,7 @@ test("the server's stop waits a short while for a sign-in past its code's exchan
   openai.holdModels = new Promise((resolve) => (release = resolve));
   await finishing(again);
   await until(() => openai.modelLists === 2, "the second sign-in's models are being listed");
+  heldAtStop = true;
   await again.stop();
 });
 
