@@ -796,7 +796,7 @@ void typedConsumer;
   await writeFile(join(consumer, 'jev-consumer.ts'), `import { createJevRunner, type JevJudge, type JevImage } from '@parcha/agentrun-jev';
 import type { WorkflowDeps } from '@parcha/agentrun-dsl';
 const image: JevImage = { bytes: new Uint8Array([0x89]), mime: 'image/png' };
-const judge: JevJudge = createJevRunner({ model: 'jev-1.14.0' });
+const judge: JevJudge = createJevRunner({ model: 'jev-1.16.0' });
 const asDep: NonNullable<WorkflowDeps['runJudge']> = judge;
 const call = (): ReturnType<JevJudge> => judge({ label: 'door', kind: 'judge', state: '<photo>', questions: { door: { type: 'box', instructions: 'the door in <photo>' } }, assets: { '<photo>': image } });
 void [asDep, call];

@@ -1,5 +1,5 @@
 // serve's web tools with Jev: where the run's process holds TypeSafe's key as it was handed (the claim's own environment
-// here, as the runner hands it), web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, each request
+// here, as the runner hands it), web_search's results are ranked by Jev on jev-1.16.0 under rerank+label, each request
 // booked on the run's ledger at the cost Jev reported, never above its hold. No TypeSafe key (an OpenRouter one alone,
 // or one only in this process's environment), or AGENTRUN_WEB_JEV_OFF=1, and there is no decider. A failing Jev leaves
 // the results unsifted; a fetch without an objective asks only the page guard. The runner hands the key only to
@@ -32,10 +32,10 @@ const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).p
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 /** What capabilities' why must say for a web_search the run's own Web runs, where Jev runs on TypeSafe's key: Jev and its
  *  model, TypeSafe, and that each result's URL goes there. Facts, never the sentence, so a rewording keeps them. */
-const ON = [/\bJev\b/, /jev-1\.14\.0/, /TypeSafe/, /\bURL\b/];
+const ON = [/\bJev\b/, /jev-1\.16\.0/, /TypeSafe/, /\bURL\b/];
 /** What it must say for a web_fetch the run's own Web serves, where Jev runs on TypeSafe's key: Jev and its model,
  *  TypeSafe, and that the page's text goes there. */
-const FETCH_ON = [/\bJev\b/, /jev-1\.14\.0/, /TypeSafe/, /page's text/];
+const FETCH_ON = [/\bJev\b/, /jev-1\.16\.0/, /TypeSafe/, /page's text/];
 /** Whether `why` says each of `facts`. */
 const says = (why, facts) => facts.every((fact) => fact.test(why));
 
@@ -93,7 +93,7 @@ async function onLedger(fn) {
 
 const search = (env) => searchFor(env, { query: "widgets delaware", n: 4 });
 
-test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, and the key is in no log, answer, filed call or argv", async (t) => {
+test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-1.16.0 under rerank+label, and the key is in no log, answer, filed call or argv", async (t) => {
   const calls = jevCalls(t);
   const env = claimEnv({ TYPESAFE_API_KEY: JEV_KEY });
   const { got, lines } = await withStderr(t, () => onLedger(() => search(env)));
@@ -103,11 +103,11 @@ test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-
   assert.ok(found.results.length > 0 && found.results.every((r) => typeof r.relevance === "number"), "every result is kept, each with its relevance");
   const sent = calls();
   assert.ok(sent.length >= 1, "Jev was asked");
-  assert.deepEqual([...new Set(sent.map((c) => c.model))], ["jev-1.14.0"], "every Jev request's wire body names jev-1.14.0");
+  assert.deepEqual([...new Set(sent.map((c) => c.model))], ["jev-1.16.0"], "every Jev request's wire body names jev-1.16.0");
   assert.ok(sent.every((c) => c.authorized), "each carried the handed key");
   const start = lines.filter((line) => line.includes("event=web_destinations"));
   assert.equal(start.length, 1, lines.join("\n"));
-  assert.match(start[0], / classifier="jev jev-1\.14\.0 rerank\+label"$/, "the start line names the classifier");
+  assert.match(start[0], / classifier="jev jev-1\.16\.0 rerank\+label"$/, "the start line names the classifier");
   for (const [where, text] of [["the server's log", lines.join("\n")], ["the answer", JSON.stringify(found)], ["the filed calls", calls.raw()], ["the ledger", JSON.stringify(got.rows)], ["argv", process.argv.join(" ")]]) {
     assert.ok(!text.includes(JEV_KEY), `the key is in ${where}`);
   }
