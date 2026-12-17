@@ -18,7 +18,7 @@ import { JEV_MODEL } from "@parcha/agentrun-web";
 import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
-import { hostedJev, jevGatewayBase } from "./jev-operator.js";
+import { gatewayDecision, hostedJev, jevGatewayBase } from "./jev-operator.js";
 export { JEV_GATEWAY_PATH, jevGatewayBase } from "./jev-operator.js";
 
 export const JEV_KEY_ENV = "TYPESAFE_API_KEY";
@@ -134,14 +134,6 @@ export const jevGatewayRouteNote = (env: NodeJS.ProcessEnv) => `Jev runs through
  *  and no other key is tried. */
 export const jevRunKeyBudgetSpent = `Jev runs on this server through the model gateway at AGENT_MODEL_BASE_URL, on this run's own model key (model_key), and the gateway refused it: that key has no budget left. Its judge, pick, sift, route and ask nodes are not asked again, and no other key is tried in its place. Raise the key's budget, or send the run a model key with budget left.`;
 
-/** Whether `response` is a model gateway's refusal of a key whose budget is spent: LiteLLM answers one with a 400 (or 429)
- *  whose body's error type is `budget_exceeded`, before any upstream call. Read from a clone: the body stays the SDK's. */
-async function budgetSpent(response: Response): Promise<boolean> {
-  if (response.status !== 400 && response.status !== 429) return false;
-  const body = (await response.clone().json().catch(() => undefined)) as { error?: { type?: unknown } } | undefined;
-  return body?.error?.type === "budget_exceeded";
-}
-
 /** A stand-in key for gatewayJevProvider's shape, never a key and never sent. */
 const JEV_SHAPE_PROBE = "agentrun-jev-shape-probe";
 
@@ -163,21 +155,7 @@ export function gatewayJevProvider(make: JevFactory, base: string, read: RunKeyR
     async decide(request, ctx) {
       const key = read?.();
       if (typeof key !== "string" || key.trim() === "") throw new DecisionProviderError("configuration", jevNoRunKey, { unsent: true });
-      // Each decision its own provider, so what the gateway answered is this decision's alone.
-      let spent: number | undefined;
-      const send: typeof fetch = async (input, init) => {
-        if (spent !== undefined) throw new DecisionProviderError("payment_required", jevRunKeyBudgetSpent, { status: spent });
-        // The request carries the run's key and its state: a redirect is an error and is never followed (as Jev's own fetch).
-        const response = await (fetcher ?? fetch)(input, { ...init, redirect: "error" });
-        if (await budgetSpent(response)) spent = response.status;
-        return response;
-      };
-      try {
-        return await on(key, send).decide(request, ctx);
-      } catch (error) {
-        if (spent !== undefined) throw new DecisionProviderError("payment_required", jevRunKeyBudgetSpent, { status: spent, attempts: 1, cause: error });
-        throw error;
-      }
+      return gatewayDecision(fetcher ?? fetch, jevRunKeyBudgetSpent, send => on(key, send).decide(request, ctx));
     },
   };
 }

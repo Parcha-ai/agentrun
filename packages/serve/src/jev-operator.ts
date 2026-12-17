@@ -26,6 +26,31 @@ export function jevGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
   }
 }
 
+/** Whether `response` is a model gateway's refusal of a key whose budget is spent: LiteLLM answers one with a 400 (or 429)
+ *  whose body's error type is `budget_exceeded`, before any upstream call. Read from a clone: the body stays the SDK's. */
+async function budgetSpent(response: Response): Promise<boolean> {
+  if (response.status !== 400 && response.status !== 429) return false;
+  const body = (await response.clone().json().catch(() => undefined)) as { error?: { type?: unknown } } | undefined;
+  return body?.error?.type === "budget_exceeded";
+}
+
+/** Keep the gateway's budget refusal local to one decision, including any retry the SDK requests. */
+export async function gatewayDecision<T>(fetcher: typeof fetch, message: string, ask: (send: typeof fetch) => Promise<T>): Promise<T> {
+  let spent: number | undefined;
+  const send: typeof fetch = async (input, init) => {
+    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent });
+    const response = await fetcher(input, { ...init, redirect: "error" });
+    if (await budgetSpent(response)) spent = response.status;
+    return response;
+  };
+  try {
+    return await ask(send);
+  } catch (error) {
+    if (spent !== undefined) throw new DecisionProviderError("payment_required", message, { status: spent, attempts: 1, cause: error });
+    throw error;
+  }
+}
+
 export const OPERATOR_KEY = "AGENTRUN_JEV_OPERATOR_KEY";
 
 /** The runner owns the transport. A child gets callable methods over its channel, never a key or a choice of destination.
@@ -55,20 +80,21 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   if (!base || new URL(base).hostname === "api.typesafe.ai" || (route !== "operator_gateway" && route !== "run_gateway")) return { route: "unavailable" };
   const key = ownKey ?? (savedIn(env).has(OPERATOR_KEY) ? undefined : env[OPERATOR_KEY]);
   if (!key?.trim()) return route === "run_gateway" ? { route, base } : { route: "unavailable" };
-  const transport = jevProvider({
-    provider: "typesafe", apiKey: key, baseURL: base, longContext: false,
-    async fetch(url, init) {
-      const send = env[FAUX_ENV] ? await import("./decisions.js").then(d => d.fauxFetch(env, d.FAUX_JEV_ENV)) : undefined;
-      return (send ?? fetch)(url, { ...init, redirect: "error" });
-    },
+  const transport = (send: typeof fetch) => jevProvider({
+    provider: "typesafe", apiKey: key, baseURL: base, longContext: false, fetch: send,
   });
+  const fetcher: typeof fetch = async (url, init) => {
+    const send = env[FAUX_ENV] ? await import("./decisions.js").then(d => d.fauxFetch(env, d.FAUX_JEV_ENV)) : undefined;
+    return (send ?? fetch)(url, init);
+  };
   const provider: DecisionProvider = {
-    ...transport,
+    ...transport(fetcher),
     async decide(request, ctx) {
       if (request.model !== undefined && request.model !== JEV_MODEL) {
         throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });
       }
-      return transport.decide({ ...request, model: JEV_MODEL }, ctx);
+      return gatewayDecision(fetcher, "The Jev operator account has no budget left at the model gateway.",
+        send => transport(send).decide({ ...request, model: JEV_MODEL }, ctx));
     },
   };
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
