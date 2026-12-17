@@ -305,7 +305,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
-    pay: (fee, send) => paidRequest(operatorRank && fee.by === "jev" ? { ...fee, by: "typesafe" } : fee, send),
+    pay: (fee, send) => paidRequest(operatorRank && fee.by === "jev" ? { ...fee, by: "typesafe", operatorRank: true } : fee, send),
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),

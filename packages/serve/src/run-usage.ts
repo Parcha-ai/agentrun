@@ -381,7 +381,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; absorbedRanks?: Map<number, number>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -502,6 +502,11 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const epoch = claimAt?.(Number(e.id))?.epoch;
     const operator = epoch === undefined ? undefined : options.operator?.[epoch];
     const group = groups.get(turnOf(e));
+    // The ended run already carries this unpriced rank on an absorbed tools line, outside its original payer group.
+    if (options.absorbedRanks && epoch !== undefined && operator?.unpriced && group?.absorbed === "cut_unpriced" &&
+        group.name === "typesafe" && d.tag === "operator_jev_rank") {
+      options.absorbedRanks.set(epoch, (options.absorbedRanks.get(epoch) ?? 0) + 1);
+    }
     if (operator && group && !group.absorbed && ((group.meter === "tools" && group.name === "typesafe") ||
         (group.provider === "jev" && named(d.model)?.startsWith("decision:")))) {
       group.at = { ...group.at, billable: group.at.billable && operator.billable };
@@ -949,7 +954,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 /** The host settles every operator decision. An ordinary workflow also records its tokens and a
  *  ranking records a paid call. Keep those details and supply only the missing calls from the
  *  same attempt's host total. Only priced, billable settlements carry booking evidence. */
-function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
+function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf> & { absorbedRanks: ReadonlyMap<number, number> }, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
   const charges: LedgerCharge[] = [];
@@ -969,9 +974,10 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decis
     }
     const key = attemptKey(tag);
     const group = groups.get(key) ?? { tag, missing: 0, balance: 0, unpriced: 0 };
-    group.missing += cost.calls;
+    const absorbed = Math.min(cost.unpriced ?? 0, booked.absorbedRanks.get(Number(epoch)) ?? 0);
+    group.missing += cost.calls - absorbed;
     group.balance += cost.usd ?? cost.so_far_usd ?? 0;
-    group.unpriced += cost.unpriced ?? 0;
+    group.unpriced += (cost.unpriced ?? 0) - absorbed;
     groups.set(key, group);
   }
   for (const line of booked.lines) {
@@ -1031,7 +1037,8 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
-  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator });
+  const absorbedRanks = new Map<number, number>();
+  const booked = { absorbedRanks, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes, operator, absorbedRanks }) };
   if (prefixes) prefixes.write(entries, journalThrough!);
   const hostCharges = includeOperatorDecisions(booked, operator, attempts, boundaries);
   if (hostCharges && ledgerCharges) ledgerCharges.push(...hostCharges);
