@@ -134,7 +134,7 @@ for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", 
     assert.equal(bridge.paid.spentUsd(), mode === "positive" ? 0.01 : 0);
     assert.equal((await invoke({ a: 4, b: 3 })).isError, true);
     assert.equal(sent.length, 1);
-    if (!pending) return;
+    if (mode === "positive") return;
 
     const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
     await store.runs.update({ runId, runner: "runner", epoch: 3 }, { state: "ended", costUsd: 0 });
@@ -147,9 +147,28 @@ for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", 
       await usage.reportCoverage(source, { ...base, hostScope: key.host_scope, revision: 1, coveredIds: [], unmatched: [] });
     }
     await usage.recordSource(await usageJournalSample(store, runId, clock.now));
-    assert.equal((await liveUsageOverStore(store, runId, clock.now, true)).final, false);
+    assert.equal((await liveUsageOverStore(store, runId, clock.now, true)).final, !pending);
   });
 }
+
+test("unknown MCP meter in one batch slot keeps only its own booking open until proven free", async t => {
+  const { bridge, invoke, sent, receipts, restart } = await setup(t, "unknown", true);
+  const reply = response("unknown");
+  bridge.host.assessTool = async c => ({
+    decision_id: c.decision_id, coverage_status: "exempt", room_revision: reply.room_revision, valid_until: reply.valid_until,
+    items: c.items.map(({ call_id }) => ({ ...reply, call_id })),
+  });
+  bridge.observe = async c => [{ call_id: c.items[0].call_id, outcome: "metered", actual_provider_micros: 10000, record_id: "first" }];
+  assert.equal((await invoke()).content[0].text, "received");
+  assert.equal(sent.length, 1);
+  assert.equal(await bridge.runner.spentUsd(), 0.02);
+  assert.equal(bridge.paid.spentUsd(), 0.01);
+  const journal = await restart();
+  assert.equal(await journal.hasUnpricedMcp(key.run_id), true);
+  const missing = receipts.find(e => e.outcome === "uncertain");
+  await journal.record({ ...missing, sequence: 2, record_id: "proof", outcome: "not_charged" });
+  assert.equal(await journal.hasUnpricedMcp(key.run_id), false);
+});
 
 for (const change of ["subset", "reordered", "digest", "estimate", "carrier", "items", "batch_id"]) {
   test("a bad resolution fails before assessment and transport: " + change, async t => {
@@ -242,6 +261,8 @@ test("a mixed or incomplete runner pool cannot advertise a protected plan", asyn
   assert.equal(runFeatures(enabled, { tool_admission_v1: await ready(current) }).tool_admission_v1, true);
   assert.deepEqual(runFeatures(runFeatureSwitches({}), { tool_admission_v1: await ready(current) }), {});
   assert.deepEqual(requiredCarriers({ ...pinned, mediaProgram: {} }, { tools: ["fal"] }), ["fal"]);
+  assert.throws(() => requiredCarriers({ ...pinned, mediaProgram: {} }, { tools: ["web_search"] }), /unsupported/i);
+  assert.throws(() => requiredCarriers({ ...pinned, mediaProgram: {} }, { workflow: true, tools: ["fal"] }), /unsupported/i);
   assert.deepEqual(requiredCarriers(pinned, { tools: ["web_search", "monid:search/*", "mcp:fake/add"] }), ["web", "monid", "mcp"]);
   assert.deepEqual(requiredCarriers(pinned, { workflow: true, tools: ["web_fetch"] }), ["web"]);
   for (const name of ["fal", "browser", "unregistered", "mcp:invalid"]) {

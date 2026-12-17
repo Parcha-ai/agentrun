@@ -122,8 +122,19 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
           : r.actual_provider_micros != null && !(r.outcome === "not_charged" && r.actual_provider_micros === 0))
         || (r.outcome === "accepted" && !r.provider_request_id))) throw invalid();
       // Persist all the evidence before attempting any local settlement.
-      for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
-        const event = seen.get(call_id) ?? { outcome: "uncertain" as const, record_id: randomUUID() };
+      const measured = new Map<string, number>();
+      for (const { call_id, input_digest, quote_id, provider_micros } of itemsOf(c)) {
+        let event: Result = seen.get(call_id) ?? { call_id, outcome: "uncertain", record_id: randomUUID() };
+        // A null quote booked no amount. It is not evidence of a free call.
+        // Preserve the provider observation even if the runner cannot rate it.
+        if (provider_micros === null && event.outcome === "metered") {
+          const actual = event.actual_provider_micros!;
+          const rated = actual === 0 ? 0 : booking.measuredMicros(call_id, actual);
+          if (rated === undefined) {
+            event = { ...event, outcome: "uncertain" };
+            seen.set(call_id, event);
+          } else measured.set(call_id, rated);
+        }
         await journal.record({ ...event, ...key, decision_id: c.decision_id, call_id, input_digest, quote_id,
           ...(batch_id ? { batch_id } : {}) });
       }
@@ -133,7 +144,7 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
         if (!event) continue;
         try {
           if (event.outcome === "not_charged") await booking.settle(call_id, 0, 0);
-          if (event.outcome === "metered") await booking.settle(call_id, route === "gateway" ? 0 : event.actual_provider_micros!);
+          if (event.outcome === "metered") await booking.settle(call_id, route === "gateway" ? 0 : event.actual_provider_micros!, measured.get(call_id));
         } catch { unsettled = true; }
       }
       if (unsettled) throw unknown();

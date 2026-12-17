@@ -318,6 +318,10 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   }
   return {
     release,
+    measuredMicros(call: string, actualMicros: number) {
+      const id = open.get(call);
+      return id === undefined ? undefined : runner.measuredToolMicros?.(id, actualMicros);
+    },
     async settle(call: string, actualMicros: number, correctedRatedMicros?: number) {
       const id = open.get(call);
       if (!id || !Number.isSafeInteger(actualMicros) || actualMicros < 0) throw new Error("invalid tool settlement");

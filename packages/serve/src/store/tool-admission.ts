@@ -487,6 +487,33 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
+    // Delivery acknowledgement alone cannot price a call. A batch stays
+    // dispatching even after some members settle, so check each member of
+    // the exact generation, including a crash before the first observation.
+    async hasUnpricedMcp(runId: string) {
+      const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
+        WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
+      const pending = new Set<string>();
+      for (const row of decisions) {
+        const c: Candidate = JSON.parse(row.candidate);
+        for (const item of itemsOf(c)) {
+          if (item.carrier === "mcp" && item.provider_micros === null) {
+            pending.add(JSON.stringify([c.turn_id, c.decision_id, item.call_id]));
+          }
+        }
+      }
+      if (!pending.size) return false;
+      const rows = await db.all<{ event: string }>(`SELECT event FROM tool_outcomes
+        WHERE run_id = ? AND call_id LIKE 'mcp-%'`, runId);
+      for (const row of rows) {
+        const e: Receipt = JSON.parse(row.event);
+        if (e.outcome === "metered" || e.outcome === "not_charged") {
+          pending.delete(JSON.stringify([e.turn_id, e.decision_id, e.call_id]));
+        }
+      }
+      return pending.size > 0;
+    },
+
     // The outbox scan includes earlier turns. For each turn,
     // recover their immutable scope from one receipt, even after purge.
     async pendingMcpTurns(after: Pick<ToolKey, "run_id" | "turn_id">): Promise<ToolKey[]> {

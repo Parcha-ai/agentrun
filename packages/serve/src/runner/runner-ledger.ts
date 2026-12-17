@@ -61,6 +61,8 @@ export interface RunnerLedger {
   over(child: PaidBooking | undefined, rated?: ReadonlyMap<string, number>): PaidBooking;
   /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
+  /** Price a previously unquoted meter at the rate stamped on its open booking. */
+  measuredToolMicros?(id: string, providerMicros: number): number | undefined;
   releaseUnusedTool?(id: string): Promise<void>;
 }
 
@@ -375,6 +377,12 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           }
         },
       };
+    },
+    measuredToolMicros(id, providerMicros) {
+      const step = row?.open[id];
+      if (step?.admittedUsd === undefined) return undefined;
+      const rated = Math.round(providerMicros * (step.rate ?? 1));
+      return Number.isSafeInteger(rated) && rated > 0 ? rated : undefined;
     },
     async releaseUnusedTool(id) {
       const current = row ?? await load();
