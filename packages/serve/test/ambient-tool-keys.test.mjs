@@ -8,12 +8,10 @@ import { fileURLToPath } from "node:url";
 
 const PRELOAD = fileURLToPath(new URL("./fixtures/sqlite-guard-register.mjs", import.meta.url));
 const SECRETS = new URL("../dist/secrets.js", import.meta.url).href;
-const AMBIENT = {
-  PARALLEL_API_KEY: "ambient-parallel-0123456789abcdef",
-  FIRECRAWL_API_KEY: "ambient-firecrawl-0123456789abcdef",
-  BROWSERBASE_API_KEY: "ambient-browserbase-0123456789abcdef",
-};
-const NAMES = Object.keys(AMBIENT);
+const fake = (name) => `not-a-secret-${name}-0123456789abcdef`;
+const NAMES = ["PARALLEL_API_KEY", "FIRECRAWL_API_KEY", "BROWSERBASE_API_KEY"];
+const AMBIENT = Object.fromEntries(NAMES.map((name) => [name, fake(`ambient-${name}`)]));
+const ON_PURPOSE = fake("set-on-purpose");
 
 /** What a test process started under the preload, with the three keys in its environment, reads for each: as secret()
  *  holds it and as process.env has it, after `body` runs. */
@@ -35,6 +33,6 @@ test("a tool key the machine's environment holds reaches no test server: the pre
 });
 
 test("a test that sets a tool key itself still gets it, from secret() as a server reads it", () => {
-  const read = readUnderPreload(`process.env.PARALLEL_API_KEY = "set-on-purpose-0123456789abcdef";`);
-  assert.deepEqual(read.held, ["set-on-purpose-0123456789abcdef", null, null]);
+  const read = readUnderPreload(`process.env.PARALLEL_API_KEY = ${JSON.stringify(ON_PURPOSE)};`);
+  assert.deepEqual(read.held, [ON_PURPOSE, null, null]);
 });
