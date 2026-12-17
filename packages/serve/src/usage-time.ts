@@ -116,6 +116,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
     // Keep the meter's rate until the next attachment sets a new one. Neither
     // a restart nor a changed price setting can reprice an earlier stretch.
     for (let i = 0; i < Math.max(1, holds.length); i++) {
+      // Only agentless intervals can use the observer's configured prices.
+      const agentless = !holds.length && !history.attempts.length;
       const prices = holds[i]?.prices;
       const from = i === 0 ? row.startedAt : holds[i]!.from;
       const to = holds[i + 1]?.from ?? end;
@@ -125,8 +127,8 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
         const { ms } = window;
         const at = origin(history, window.at);
         for (const { resource, gpuType, perSecond } of resourcesOf(row)) {
-          const rate = prices ? prices.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null
-            : computeRate(row.provider, resource, gpuType, history.env);
+          const rate = agentless ? computeRate(row.provider, resource, gpuType, history.env)
+            : prices?.find(p => p.resource === resource && p.gpuType === gpuType)?.rate ?? null;
           const quantity = perSecond === null ? null : resource === "disk"
             ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
             : round(decimal(perSecond) * BigInt(ms), 1000n);

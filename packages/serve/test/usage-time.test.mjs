@@ -8,9 +8,14 @@ const env = {
   AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384",
   AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36",
 };
+const prices = [
+  { resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.0001 },
+  { resource: "memory", gpuType: null, perSecond: 1.5, rate: 0.00002 },
+  { resource: "gpu", gpuType: "fast", perSecond: 1, rate: 0.002384 },
+];
 const history = {
   activeEpoch: 1,
-  holds: [{ provider: "sample", providerId: "test", from: 0, to: 5000, epoch: 1 }],
+  holds: [{ provider: "sample", providerId: "test", from: 0, to: 5000, epoch: 1, prices }],
   through: 5000, env, turns: [{ turnId: "a", afterEpoch: 0 }],
   attempts: [{ epoch: 1, attempt: 1, claimedAt: 0, journalFrom: 1, from: "queued" }],
 };
@@ -34,6 +39,19 @@ test("the first sample prices open CPU, memory and GPU through five seconds, bef
   assert.equal(sample.lines[0].sourceLineId, next.lines[0].sourceLineId);
   const closed = computeTime({ ...history, through: 22000 }, [{ ...open, endedAt: 7500 }]);
   assert.deepEqual(resources(closed.lines)[0], ["vcpu", "vcpu_second", "15", 1500, "5", 0]);
+});
+
+test("an attachment without saved prices stays incomplete across a settings change", () => {
+  const closed = { ...open, endedAt: 5000 };
+  for (const rate of ["0.0003", "0"]) {
+    const reading = { ...history, env: { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate } };
+    const missing = computeTime({ ...reading, holds: [{ ...history.holds[0], prices: undefined }] }, [closed]);
+    assert.equal(missing.complete, false);
+    assert.deepEqual(resources(missing.lines)[0], ["vcpu", "vcpu_second", "10", null, "0", 0]);
+    const recorded = computeTime(reading, [closed]);
+    assert.equal(recorded.complete, true);
+    assert.equal(recorded.lines[0].providerMicros, 1000);
+  }
 });
 
 test("claims and logical turns have independent identities across restart", () => {
