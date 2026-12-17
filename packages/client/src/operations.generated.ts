@@ -1260,6 +1260,7 @@ export type RunCreateInline = {
     permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
 };
 
 export type ExternalRef = {
@@ -1395,6 +1396,7 @@ export type RunCreate = {
     permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
   mcp_grants?: Array<{
     server: string;
     tools?: Array<string>;
@@ -2694,6 +2696,19 @@ export type GetAgentPackageResponse = {
       reason: string;
     }>;
   };
+};
+
+/** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+export type ListAgentPanesResponse = {
+  panes: Array<{
+    name: string;
+    run_id: string;
+    cli: string | null;
+    state: string;
+    stopping: boolean;
+    folder: string;
+  }>;
+  max_panes: number | null;
 };
 
 /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
@@ -9568,6 +9583,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAgentPanes: {"method":"GET","path":"/agents/{agent_id}/panes","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/restore","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9851,6 +9867,8 @@ export function resources(call: Call) {
       moveSourceAgent: (agentId: string, body: MoveSourceAgentBody, options?: RequestOptions): Promise<MoveSourceAgentResponse> => call("moveSourceAgent", [agentId], body, undefined, options),
       /** The agent's current revision as a template package (GET /agents/{agent_id}/package). */
       package: (agentId: string, options?: RequestOptions): Promise<GetAgentPackageResponse> => call("getAgentPackage", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+      panes: (agentId: string, options?: RequestOptions): Promise<ListAgentPanesResponse> => call("listAgentPanes", [agentId], undefined, undefined, options),
       /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
       resolveSourceSync: (agentId: string, body: ResolveSourceSyncBody, options?: RequestOptions): Promise<ResolveSourceSyncResponse> => call("resolveSourceSync", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
@@ -10205,12 +10223,14 @@ export function resources(call: Call) {
       list: (params?: ListAllRunsParams, options?: RequestOptions): Promise<ListAllRunsResponse> => call("listAllRuns", [], undefined, params, options),
       /** Send the run a message (POST /runs/{run_id}/messages). */
       message: (runId: string, body: SendMessageBody, params?: SendMessageParams, options?: RequestOptions): Promise<SendMessageResponse> => call("sendMessage", [runId], body, params, options),
-      /** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). Omit the body for ordinary workflow control. */
-      pause: (runId: string, ...args: [params?: PauseRunParams | RequestOptions, options?: RequestOptions] | [body: PauseRunBody, params?: PauseRunParams, options?: RequestOptions]): Promise<PauseRunResponse> => {
+      /** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). To send a body, pass body, params and options, using undefined for unused positions. */
+      pause: (runId: string, ...args: [params?: PauseRunParams | RequestOptions, options?: RequestOptions] | [body: PauseRunBody, params: PauseRunParams | undefined, options: RequestOptions | undefined]): Promise<PauseRunResponse> => {
         const [first, second, third] = args;
-        if (args.length === 3 || (second && Object.keys(second).some(k => ["Idempotency-Key"].includes(k))) ||
-            (first && Object.keys(first).some(k => ["expected_turn_id","stop_id"].includes(k)))) {
-          return call("pauseRun", [runId], first, second, third);
+        if (args.length === 3) return call("pauseRun", [runId], first, second, third);
+        const defined = (name: string) => Object.prototype.propertyIsEnumerable.call(first ?? {}, name) &&
+          (first as Record<string, unknown>)[name] !== undefined;
+        if (["expected_turn_id","stop_id"].some(defined) && !["Idempotency-Key","signal","timeoutMs"].some(defined)) {
+          throw new TypeError("pass the body as the first of three arguments");
         }
         return call("pauseRun", [runId], undefined, ...paramsOrOptions(first as PauseRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
       },
@@ -10218,12 +10238,14 @@ export function resources(call: Call) {
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
-      /** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). Omit the body for ordinary workflow control. */
-      resume: (runId: string, ...args: [params?: ResumeRunParams | RequestOptions, options?: RequestOptions] | [body: ResumeRunBody, params?: ResumeRunParams, options?: RequestOptions]): Promise<ResumeRunResponse> => {
+      /** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). To send a body, pass body, params and options, using undefined for unused positions. */
+      resume: (runId: string, ...args: [params?: ResumeRunParams | RequestOptions, options?: RequestOptions] | [body: ResumeRunBody, params: ResumeRunParams | undefined, options: RequestOptions | undefined]): Promise<ResumeRunResponse> => {
         const [first, second, third] = args;
-        if (args.length === 3 || (second && Object.keys(second).some(k => ["Idempotency-Key"].includes(k))) ||
-            (first && Object.keys(first).some(k => ["expected_turn_id","pause_id"].includes(k)))) {
-          return call("resumeRun", [runId], first, second, third);
+        if (args.length === 3) return call("resumeRun", [runId], first, second, third);
+        const defined = (name: string) => Object.prototype.propertyIsEnumerable.call(first ?? {}, name) &&
+          (first as Record<string, unknown>)[name] !== undefined;
+        if (["expected_turn_id","pause_id"].some(defined) && !["Idempotency-Key","signal","timeoutMs"].some(defined)) {
+          throw new TypeError("pass the body as the first of three arguments");
         }
         return call("resumeRun", [runId], undefined, ...paramsOrOptions(first as ResumeRunParams | RequestOptions | undefined, second as RequestOptions | undefined, ["Idempotency-Key"]));
       },
