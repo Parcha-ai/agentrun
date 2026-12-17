@@ -83,12 +83,18 @@ export type ReadTurnLimits = (tx: Tx, runId: string) => Promise<{
   stopped: boolean;
 }>;
 
-type Saved = { candidate: Candidate; decision?: ToolDecision; state: State; generation: number };
-type Row = { candidate: string; decision: string | null; state: State; generation: number };
-const decode = (row: Row): Saved => ({
-  candidate: JSON.parse(row.candidate), state: row.state, generation: row.generation,
-  ...(row.decision ? { decision: JSON.parse(row.decision) } : {}),
-});
+type Saved = { sourceExpiry: string; retired: boolean; candidate: Candidate; decision?: ToolDecision; state: State; generation: number };
+type Row = { candidate: string; decision: string | null; state: State | "retired" | "denied"; generation: number };
+function decode(row: Row): Saved {
+  if (row.state === "denied") throw Object.assign(new Error("tool host denied assessment"), { status: 403, retryable: false, hook: "assessTool" });
+  // Source validity belongs to the local decision. Keep it off the wire on replay.
+  const { sourceExpiry = new Date(0).toISOString(), ...candidate } = JSON.parse(row.candidate);
+  return {
+    candidate, sourceExpiry, generation: row.generation,
+    retired: row.state === "retired", state: row.state === "retired" ? "unsent" : row.state,
+    ...(row.decision ? { decision: JSON.parse(row.decision) } : {}),
+  };
+}
 const key = ({ run_id, turn_id }: ToolKey) => [run_id, turn_id];
 const group = (r: ToolRequest) => "items" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
 export const itemsOf = (r: ToolRequest): ToolItem[] => "items" in r ? r.items : [r];
@@ -129,7 +135,7 @@ async function current(tx: Tx, candidate: Candidate): Promise<Saved> {
   return saved;
 }
 
-async function setState(tx: Tx, c: Candidate, state: State) {
+async function setState(tx: Tx, c: Candidate, state: Row["state"]) {
   await tx.run("UPDATE tool_decisions SET state = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
     state, ...key(c), c.decision_id);
 }
@@ -168,7 +174,7 @@ async function append(tx: Tx, observation: Observation): Promise<Receipt> {
 }
 
 // Only a still-unconsumed decision can be retired locally. Mark every item in one commit.
-async function retire(tx: Tx, c: Candidate, reason: string) {
+async function retire(tx: Tx, c: Candidate, reason: string, state: "unsent" | "retired" = "unsent") {
   const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
   const proofs = [];
   for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
@@ -178,7 +184,7 @@ async function retire(tx: Tx, c: Candidate, reason: string) {
       record_id: randomUUID(), outcome: "unsent", reason, billable: false,
     }));
   }
-  await setState(tx, c, "unsent");
+  await setState(tx, c, state);
   return proofs;
 }
 
@@ -231,7 +237,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (reconcile && !launch) {
         // A tombstone can still receive corrections. Never recreate a launch or a dispatch right.
         const row = await tx.get<Row>("SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? LIMIT 1", ...key(r));
-        requireThat(row && same(decode(row).candidate.host_scope, r.host_scope), "scope");
+        requireThat(row && same(JSON.parse(row.candidate).host_scope, r.host_scope), "scope");
       } else {
         requireThat(body?.host_scope && same(body.host_scope, r.host_scope), "scope");
         requireThat(body.features?.tool_admission_v1 === true, "tool admission disabled");
@@ -264,13 +270,23 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         }
         const saved = await latest(tx, r);
         await fence(tx, r.run_id, r.claim_epoch);
+        // The ledger may have missed cleanup for any earlier generation.
+        // Read the complete group under the same lock as the replacement.
+        const unusedAllows: string[] = [];
         if (saved) {
+          const rows = await tx.all<{ decision_id: string; decision: string }>(
+            `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+              AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
+          for (const row of rows) {
+            if (JSON.parse(row.decision).decision === "allow") unusedAllows.push(row.decision_id);
+          }
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
-            return { ...saved, replayed: true };
+            requireThat(!saved.retired, "decision retired");
+            return { ...saved, replayed: true, unusedAllows };
           }
-          requireThat(saved.state === "unsent" && (saved.decision?.decision === "allow" || saved.decision?.retryable),
+          requireThat(saved.state === "unsent" && (saved.retired || saved.decision),
             "unsent proof required");
           for (const [i, item] of items.entries()) {
             const prior = itemsOf(saved.candidate)[i]!;
@@ -296,15 +312,36 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           ...(cut.guardRemainingMicros === undefined ? {} : { guard_remaining_micros: cut.guardRemainingMicros }),
         };
         const generation = (saved?.generation ?? 0) + 1;
+        const sourceExpiry = cut.validUntil;
         await tx.run(`INSERT INTO tool_decisions (run_id, turn_id, group_id, generation, decision_id, candidate, state)
-          VALUES (?, ?, ?, ?, ?, ?, 'unsent')`, ...key(r), group(r), generation, candidate.decision_id, JSON.stringify(candidate));
-        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, cut };
+          VALUES (?, ?, ?, ?, ?, ?, 'unsent')`, ...key(r), group(r), generation, candidate.decision_id, JSON.stringify({ ...candidate, sourceExpiry }));
+        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, sourceExpiry, unusedAllows };
       });
+    },
+
+    unanswered(r: ToolRequest) {
+      return locked(r, async (tx) => {
+        const saved = await latest(tx, r);
+        requireThat(saved && same(terms(saved.candidate), terms(r)));
+        return !saved.retired && !saved.decision ? saved.candidate : undefined;
+      }, true);
+    },
+
+    // Lost host reply. The durable candidate has no dispatch right. Retire it
+    // under the same lock as decide so even a late registration cannot send.
+    cancelAssessment(r: Candidate) {
+      return locked(r, async (tx) => {
+        const saved = await current(tx, r);
+        if (saved.retired) return;
+        requireThat(!saved.decision, "assessment already answered");
+        await retire(tx, saved.candidate, "cancelled", "retired");
+      }, true);
     },
 
     decide(c: Candidate, decision: ToolDecision) {
       return locked(c, async (tx) => {
         const saved = await current(tx, c);
+        requireThat(!saved.retired, "decision retired");
         if (saved.decision) {
           requireThat(same(saved.decision, decision));
           return;
@@ -318,21 +355,32 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     },
 
     // No host I/O under the lock. The final sender supplies a synchronous revision fence.
-    claim(c: Candidate, read: ReadTurnLimits, roomRevision: () => number) {
+    claim(c: Candidate, read: ReadTurnLimits, roomRevision: () => number, replay?: { epoch: number }) {
       return locked(c, async (tx) => {
         const { state, decision } = await current(tx, c);
         if (state !== "ready" || decision?.decision !== "allow") return { won: false, state } as const;
         const cut = await read(tx, c.run_id);
-        await fence(tx, c.run_id, c.claim_epoch);
+        await fence(tx, c.run_id, replay?.epoch ?? c.claim_epoch);
         const at = now();
         const reason = cut.stopped !== false || cut.turnId !== c.turn_id ? "inactive_turn"
           : cut.complete !== true || cut.usageSequence !== c.usage_sequence || cut.capRemainingMicros !== c.cap_remaining_micros
             || cut.guardRemainingMicros !== c.guard_remaining_micros || roomRevision() !== decision.room_revision ? "revision_changed"
           : ![cut.validUntil, decision.valid_until, ...itemsOf(c).map((i) => i.valid_until)].every((s) => at < Date.parse(s)) ? "expired"
-          : undefined;
+          : replay ? "recovered" : undefined;
         if (reason) return { won: false, state: "unsent", reason, proofs: await retire(tx, c, reason) } as const;
         await setState(tx, c, "dispatching");
         return { won: true, state: "dispatching" } as const;
+      });
+    },
+
+    // A failed owner can surrender only its exact unconsumed generation, even
+    // after losing its lease. Winning dispatch makes this a no-op forever.
+    surrender(c: Candidate, denied = false) {
+      return locked(c, async tx => {
+        const saved = await latest(tx, c);
+        if (!saved || !same(saved.candidate, c)) return;
+        if (denied && !saved.decision && !saved.retired) await setState(tx, c, "denied");
+        else if (saved.state === "ready" && !denied) await retire(tx, c, "owner_failed");
       });
     },
 

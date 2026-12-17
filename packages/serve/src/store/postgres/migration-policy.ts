@@ -1,3 +1,4 @@
+import { concurrentIndex, INDEX_HEADER } from "./concurrent-index.js";
 import { createHash } from "node:crypto";
 import { alterTable, breakingIn, clauses, identifier, relation, statements, type Statement } from "./migration-lint.js";
 
@@ -5,12 +6,12 @@ const remedy = {
   RUNNER_BREAKING: "Make the change additive or mark it with -- runners: breaking.",
   RUNNERS_MARKER: "Remove -- runners: breaking. From 0045 on, every migration must work with the previous release (CONTRIBUTING.md).",
   CONSTRAINT_VALIDATION: "Add a named CHECK or FOREIGN KEY NOT VALID on the unqualified table, register the table and constraint in VALIDATED_AT_OPEN for validation after commit, and confirm in review that the previous release's writes satisfy it.",
-  EXISTING_UNIQUE: "Defer existing-table UNIQUE until a concurrent index execution mode can verify the index before attachment.",
+  EXISTING_UNIQUE: "Defer existing-table UNIQUE additions and attachments. Only non-unique concurrent builds are supported.",
   TEXT_COLLATION: 'Declare each scalar TEXT column with COLLATE "C".',
   UNBOUNDED_UPDATE: "Use a resumable backfill at server open like backfillNativeCommandOwners, or a marked single batch of at most 1000 primary keys.",
   UNSAFE_DEFAULT: "Add a nullable column or use a constant default. A volatile default, identity or stored expression can rewrite the table.",
-  BLOCKING_INDEX: "Use a concurrent index build outside the migration transaction. Defer the index until that mode is available.",
-  CONCURRENT_INDEX: "CONCURRENTLY requires a separate execution mode outside the migration transaction.",
+  BLOCKING_INDEX: "Use a separate migration with -- index: concurrent and CREATE INDEX CONCURRENTLY.",
+  CONCURRENT_INDEX: "Use -- index: concurrent on the first line and one CREATE INDEX CONCURRENTLY IF NOT EXISTS name ON table_name (column, ...) on plain columns.",
 };
 const additive = "Make the change additive. The previous release keeps running on this schema, so split the change across releases (CONTRIBUTING.md).";
 type Rule = keyof typeof remedy;
@@ -266,6 +267,8 @@ export function findings(file: string, sql: string, version: number, marked: boo
   const compatible = policyMode === "compatible";
   const retired = compatible && version > 0 ? contracts(sql) : new Set<string>();
   const refusals = compatible && marked ? [`${file} leading comment [RUNNERS_MARKER] ${remedy.RUNNERS_MARKER}`] : [];
+  if (compatible && concurrentIndex({ sql, version })) return refusals;
+  if (sql.startsWith(INDEX_HEADER)) refusals.push(`${file} leading comment [CONCURRENT_INDEX] ${remedy.CONCURRENT_INDEX}`);
   for (const [i, statement] of statements(sql).entries()) {
     const rules = policy(statement, checks, compatible ? retired : undefined);
     if ((compatible || (policyMode === "require-marker" && !marked)) && breakingIn(statement).length &&

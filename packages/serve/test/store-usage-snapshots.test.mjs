@@ -55,6 +55,57 @@ test("launch and snapshots keep scope across restart, stale publishers and compe
   assert.deepEqual(await other.cut(runId, 1), before);
 });
 
+test("a negotiated run with no cut cannot fall back to an ordinary launch", async t => {
+  const { file, usage } = await started(t);
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  await tx.run("DELETE FROM usage_cuts WHERE run_id = ?", runId);
+  await assert.rejects(usage.head(runId), { name: "UsageCutUnavailable" });
+});
+
+test("a control cannot advance an incomplete cut", async t => {
+  const { advanceUsageControl } = await import("../dist/store/usage-snapshots.js");
+  const { file, usage, turnId } = await started(t);
+  await usage.recordTimeSample(time(turnId, 1));
+  const tx = await raw(file);
+  t.after(() => tx.close());
+  await assert.rejects(advanceUsageControl(tx, runId, turnId), { name: "UsageCutUnavailable" });
+  assert.equal((await usage.head(runId)).sequence, 1);
+});
+
+for (const reason of ["uncertified end", "reused turn", "early observation", "outstanding hold", "open computer"]) {
+  test("a complete cut cannot start a follow-up with " + reason, async t => {
+    const { consumeUsageEndCut } = await import("../dist/store/usage-snapshots.js");
+    const { store, file, usage, turnId, clock } = await started(t);
+    const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+    const journal = epoch => usage.recordSource({ ...time(turnId, 1, epoch), source: "journal", lines: [], unmatched: [] });
+    if (reason === "uncertified end") await journal(claim.epoch);
+    if (reason === "early observation") clock.now++;
+    await store.runs.update(claim, { state: "ended", costUsd: 0 });
+    const { epoch, endedAt } = await store.runs.get(runId);
+    if (reason !== "uncertified end") await journal(epoch);
+    const compute = time(turnId, 2, epoch);
+    if (reason === "open computer") compute.lines[0].openComputers = 1;
+    await usage.recordTimeSample(compute);
+    await usage.recordTimeSample({ ...time(turnId, 3, epoch), source: "browser_time", lines: [] });
+    const unmatched = reason === "outstanding hold" ? [{ turnId, callId: "one", meter: "tools", provider: "example",
+      charged_by: "example", reservedProviderMicros: 5 }] : [];
+    await usage.recordSource({ ...time(turnId, 4, epoch), source: "tools", lines: [], unmatched });
+    await usage.recordSource({ ...time(turnId, 5, epoch), source: "gateway", lines: [], unmatched: [] });
+    assert.equal((await usage.cut(runId, 5)).complete, true);
+    const tx = await raw(file);
+    t.after(() => tx.close());
+    await tx.exec("BEGIN");
+    try {
+      await assert.rejects(consumeUsageEndCut(tx, { runId, turnId, completedTurn: epoch + "." + endedAt,
+        nextTurnId: reason === "reused turn" ? turnId : "second" }), { name: "UsageCutUnavailable" });
+    } finally {
+      await tx.exec("ROLLBACK");
+    }
+    assert.equal((await usage.head(runId)).sequence, 5);
+  });
+}
+
 test("a control pins spend and expiry, and only a complete end cut can advance the turn", async (t) => {
   const { store, file, usage, turnId } = await started(t);
   const { consumeUsageEndCut, advanceUsageControl } = await import("../dist/store/usage-snapshots.js");

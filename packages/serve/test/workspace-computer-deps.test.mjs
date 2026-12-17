@@ -18,6 +18,7 @@ import { DAYTONA_DEFAULT_SNAPSHOT, DEFAULT_DOCKER_IMAGE, PROVIDERS, providerFor 
 import { LocalBrowserProvider } from "@parcha/agentrun-computer/local-chrome";
 import { dockerHost } from "./docker-host-fake.mjs";
 import { fauxComputers } from "../dist/faux-computers.js";
+import { providerOptions } from "../dist/computer-keys.js";
 import { DEFAULT_BOX_ALLOW } from "../dist/box-settings.js";
 import { startServe } from "../dist/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -213,6 +214,22 @@ test("under faux, a provider that is not --faux's is still the package's: the re
   assert.ok(ids.includes("faux-desktop") && ids.includes("e2b") && ids.includes("docker"), ids.join(", "));
   assert.deepEqual(["faux-desktop", "e2b"].map((id) => computerDeps.launches(id)), [true, false]);
   assert.ok(computerDeps.keyTable.keys["faux-sandbox"] && computerDeps.keyTable.keys.e2b);
+});
+
+test("faux creates neither require nor pass provider settings until regional accounts are enabled", () => {
+  const keys = { ARCHIL_API_KEY: PLANTED.account };
+  const settings = { archilRegion: "aws-us-east-1" };
+  const options = (env, given) => {
+    const { computerDeps } = computerDepsFrom({ env, store: {}, sealKey: undefined, faux: fauxComputers() });
+    return providerOptions("archil", keys, given, computerDeps.keyTable);
+  };
+  const plain = { ok: true, options: { apiKey: PLANTED.account } };
+  assert.deepEqual(options(ENV, {}), plain);
+  assert.deepEqual(options(ENV, settings), plain);
+  for (const env of [{ ...ENV, AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" }, { ...ENV, ARCHIL_API_KEY_AWS_US_EAST_1: PLANTED.account }]) {
+    assert.equal(options(env, {}).error?.code, "missing_setting");
+    assert.deepEqual(options(env, settings), { ok: true, options: { apiKey: PLANTED.account, region: settings.archilRegion } });
+  }
 });
 
 /** The tag a stand-in's prepareImage() answers. */
