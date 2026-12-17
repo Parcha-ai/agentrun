@@ -3833,7 +3833,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   const { startCreatedRun, startInlineRun } = runCreateRoutes({
-    byServerToken,
+    byServerToken, byHost,
     store, agents, harnesses, log, bodyOf: runStartBody, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,

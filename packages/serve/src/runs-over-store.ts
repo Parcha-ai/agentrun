@@ -29,6 +29,7 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
+import { bashPolicyOf } from "./bash-read-only.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -745,6 +746,8 @@ export interface StartOptions {
   /** The operator's limits on the run's browser sends, as the start's AgentRun-Browser-Sends header named them
    *  (browser-sends.ts), kept with its launch (RunLaunch.browserSends). */
   readonly browserSends?: BrowserSendLimits;
+  /** From the authenticated host's AgentRun-OnePassword header. Never read from an agent or request body. */
+  readonly tokenInBox?: true;
   /** Set by a route's own start (in-process.ts AGENTLESS), never a create body. A media program makes an ordinary
    *  paid launch. A held computer (hold: true) has no run folder, refuses agent starts and messages (NO_AGENT),
    *  and keeps its optional lifetime cap in hold.cap. */
@@ -908,20 +911,25 @@ export type StartedRun = RunRow & { existing?: true };
  *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
 const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
 
-/** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
-async function paneCliOf(store: Store, runId: string): Promise<unknown> {
-  return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+/** Both the early join and a concurrent create must agree on the live pane's access. Joining never changes it. */
+async function joinPaneCli(store: Store, runId: string, tokenInBox: true | undefined): Promise<unknown> {
+  const launch = (await store.runs.launch(runId).catch(() => undefined))?.body;
+  if (!isObject(launch)) return undefined;
+  if ((launch.onepassword !== undefined) !== Boolean(tokenInBox)) {
+    throw new ApiError("agent_not_runnable", "The live pane has different 1Password access. Stop it before starting a pane with different access.");
+  }
+  return launch.pane;
 }
 
 /** Live pane `runId` answered to a start of a `cli` pane (`existing`), when it is a session of that CLI and has not ended;
  *  else undefined, for the start to go on as one. */
-async function liveOfCli(store: Store, runId: string, cli: string): Promise<StartedRun | undefined> {
+async function liveOfCli(store: Store, runId: string, cli: string, tokenInBox: true | undefined): Promise<StartedRun | undefined> {
   const live = await store.runs.get(runId);
-  if (!live || FINAL_STATES.includes(live.state) || (await paneCliOf(store, runId)) !== cli) return undefined;
+  if (!live || FINAL_STATES.includes(live.state) || (await joinPaneCli(store, runId, tokenInBox)) !== cli) return undefined;
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends, tokenInBox }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -951,11 +959,14 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const asked = joinable ? (body.pane as string) : undefined;
   const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
   if (livePane !== undefined && asked !== undefined) {
-    const joined = await liveOfCli(store, livePane, asked);
+    const joined = await liveOfCli(store, livePane, asked, tokenInBox);
     if (joined) return joined;
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
-  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
+  if (tokenInBox && (!prepared.pane || bashPolicyOf(revision.body.toolSettings) !== undefined)) {
+    throw invalid([{ field: "AgentRun-OnePassword", reason: "not_allowed", message: "The 1Password connection requires a pane without a shell policy." }]);
+  }
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(tokenInBox ? { tokenInBox } : {}) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -990,7 +1001,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
       if (live) {
-        const cli = await paneCliOf(store, error.runId);
+        const cli = await joinPaneCli(store, error.runId, launch.tokenInBox);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
         // was started, so one started without them would run the tools this start denies. Held by its own start's denies

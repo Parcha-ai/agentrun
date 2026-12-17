@@ -93,6 +93,8 @@ export interface RunLaunch {
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
   readonly github?: "operator";
+  /** A host opt-in for the commands of this pane only. The connection itself stays with the runner. */
+  readonly tokenInBox?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  Absent: the cap alone, as ever. */
@@ -338,6 +340,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
+    ...(launch.pane && launch.tokenInBox ? { onepassword: { token_in_box: true } } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -430,6 +433,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  if (stored.onepassword !== undefined && (!pane || !isObject(stored.onepassword) ||
+      stored.onepassword.token_in_box !== true || Object.keys(stored.onepassword).length !== 1)) return undefined;
   return {
     input: stored.input,
     ...(hostScope ? { hostScope } : {}),
@@ -450,6 +455,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
+    ...(stored.onepassword !== undefined ? { tokenInBox: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),

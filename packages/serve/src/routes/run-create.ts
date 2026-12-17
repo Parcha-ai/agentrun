@@ -32,6 +32,9 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 
+// A host-only launch option. No credential travels in this header or the run's launch.
+const PANE_ONEPASSWORD = "agentrun-onepassword";
+
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {
   const cut = cutHanded(body, values);
@@ -56,6 +59,7 @@ interface RunCreateDeps<Handed> {
   readonly log?: (line: string) => void;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byServerToken(req: IncomingMessage): boolean;
+  byHost(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
@@ -74,7 +78,7 @@ interface RunCreateDeps<Handed> {
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  byServerToken,
+  byServerToken, byHost,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor,
@@ -116,8 +120,19 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
 
-  async function runBody(req: IncomingMessage): Promise<Json> {
+  async function runBody(req: IncomingMessage, savedAgent = false): Promise<{ body: Json; tokenInBox: boolean }> {
     const body = await bodyOf(req);
+    const mode = req.headers[PANE_ONEPASSWORD];
+    if (mode !== undefined) {
+      if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set AgentRun-OnePassword.");
+      if (mode !== "token_in_box" || !savedAgent || !isObject(body) || body.pane === undefined) {
+        throw invalid([{ field: "AgentRun-OnePassword", reason: "not_allowed", message: "Send AgentRun-OnePassword once with value token_in_box when starting a saved agent's pane." }]);
+      }
+    }
+    // Reserve this name before looking up a replay. A body must never impersonate the host's fingerprint below.
+    if (isObject(body) && body.onepassword !== undefined) {
+      throw invalid([{ field: "onepassword", reason: "not_allowed", message: "Only the host can grant a pane its 1Password connection, through the AgentRun-OnePassword header." }]);
+    }
     if (isObject(body) && body.operator_system !== undefined) {
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
       if (typeof body.operator_system !== "string" || !body.operator_system.length) {
@@ -125,12 +140,12 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       }
       await refuseOperatorSystemWhileEarlierRunner(store.runners);
     }
-    return body;
+    return { body, tokenInBox: mode === "token_in_box" };
   }
 
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await runBody(req);
+    const { body: raw, tokenInBox } = await runBody(req, true);
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -167,7 +182,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
-    return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
+    // A retry must ask for the same access, including when the first start has already been committed.
+    const fingerprint = tokenInBox ? { ...body, onepassword: { token_in_box: true } } : body;
+    return idempotent(req, `/agents/${agentId}/runs`, fingerprint, async (origin) => {
       // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
       const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
       if (first) {
@@ -180,7 +197,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(tokenInBox ? { tokenInBox: true } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -195,7 +212,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
+    const { body, handed } = handedLaunchSecrets((await runBody(req)).body, handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
