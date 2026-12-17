@@ -218,6 +218,10 @@ const TABLE = {
   listMarketplaceTemplates: { method: "GET", path: "/v2/marketplace/templates", served: true },
   // The computers this server offers, never the operator's paired ones (computers.test.mjs); the runs a workspace's
   // computers are up for, its own alone (computers-running.test.mjs).
+  createEmbeddedPairing: { apart: "embedded-pairing.test.mjs" },
+  deleteEmbeddedDevice: { apart: "embedded-pairing.test.mjs" },
+  getEmbeddedDevice: { apart: "embedded-grant.test.mjs" },
+  listEmbeddedReservations: { apart: "embedded-pairing.test.mjs" },
   listComputers: { method: "GET", path: "/v2/computers", served: true },
   listRunningComputers: { method: "GET", path: "/v2/computers/running", served: true },
   // The workspace's own disk: here, in Mode 1, its read answers off to any workspace; one disk per workspace, and its
@@ -1832,6 +1836,10 @@ test("an agent in a workspace never names a paired computer: a scoped create or 
   await pairPhone(server, "cmp-pixel");
   const definition = (name, computer) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) } });
   const phone = { kind: "phone", provider: "cmp-pixel" };
+  const board = { kind: "embedded", provider: "cmp-abcdefghijklmnop" };
+  const embedded = await inW1(server, "POST", "/v2/agents", { body: definition("W1 board", board) });
+  assert.equal(embedded.status, 422, embedded.text);
+  assert.ok(embedded.body.error.fields[0].message.startsWith(scopedPairedWords(board.provider)), embedded.text);
   const refused = await inW1(server, "POST", "/v2/agents", { body: definition("W1 phone", phone) });
   assert.equal(refused.status, 422, refused.text);
   assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);

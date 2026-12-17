@@ -24,6 +24,8 @@ import { audienceOf, BROWSER_ONLY } from "./audience.js";
 import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, TRIGGER_SOURCES } from "./timeline/index.js";
 import { EMAIL_SCOPES, PASSWORD_MAX, SCOPED_TOOLS, SEND_CAP } from "./email/names.js";
 import { PAYLOAD_KEPT_BYTES, type TriggerAdapter } from "./trigger-adapter.js";
+import { TEMPERATURE_EVENT } from "./trigger-device.js";
+import { BOARD_EVENT } from "./trigger-board.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
@@ -1537,6 +1539,27 @@ const PAIRED_COMPUTER = closed({
   created_at: { type: "string", format: "date-time", description: "When it was paired." },
   seen_at: { type: ["string", "null"], format: "date-time", description: "When it last attached; null before its first." },
 });
+const EMBEDDED_PROVIDER = { type: "string", pattern: "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$" };
+const EMBEDDED_BACKEND = "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller.";
+const sensorHello = (os: Json, arch: Json) => closed({
+  protocol: { const: "0.3" }, version: { const: "0.3.0" }, os, arch, kind: { const: "embedded" },
+  groups: { type: "array", minItems: 1, maxItems: 1, items: { const: "events" } },
+  device: closed({ maker: { const: "Lab" }, model: { const: "Thermometer" } }),
+  features: closed({ "events.temperature_f": { const: true } }),
+});
+const EMBEDDED_HELLO = { oneOf: [
+  sensorHello({ const: "esp-idf" }, { const: "xtensa" }),
+  sensorHello({ enum: ["linux", "macos", "windows"] }, { enum: ["x64", "arm64", "arm", "ia32"] }),
+  {
+    type: "object", required: ["protocol", "version", "os", "kind", "arch", "groups", "device", "features"],
+    properties: {
+      protocol: { const: "0.3" }, version: { type: "string", minLength: 1 }, os: { const: "esp-idf" },
+      kind: { const: "embedded" }, arch: { const: "xtensa" }, groups: { type: "array", minItems: 1, maxItems: 1, items: { const: "wasm" } },
+      device: { type: "object", required: ["maker", "model"], properties: { maker: { const: "M5Stack" }, model: { const: "StackChan K151" } } },
+      features: { type: "object", required: ["wasm.named", "wasm.mic_event"], properties: { "wasm.named": { const: true }, "wasm.mic_event": { const: true } } },
+    },
+  },
+] };
 /** POST /computers/pairings' answer. */
 const PAIRING = closed({
   id: { type: "string", description: "Names this pairing, not its code: the computer the code makes carries it as `pairing` in GET /computers' `paired`, so the page that made the code can tell its own code was used, and by which computer." },
@@ -3563,6 +3586,86 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
+  "/embedded-device": {
+    get: {
+      operationId: "getEmbeddedDevice", tags: ["local"], summary: "Read the workspace's assigned embedded device",
+      parameters: [{ name: "provider", in: "query", schema: EMBEDDED_PROVIDER, description: "Required when the workspace has multiple reservations." }],
+      description: EMBEDDED_BACKEND + " Returns 404 unless the workspace has an exact grant for a valid, current embedded pairing. For its own retired reservation, the backend sees details.reason reservation_retired and details.provider on that 404. Only a driver handshake confirmed by this server counts as online.",
+      responses: { "200": json(closed({
+        provider: EMBEDDED_PROVIDER,
+        online: { type: "boolean" },
+      }), "The assigned device and its connection status."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/reservations": {
+    get: {
+      operationId: "listEmbeddedReservations", tags: ["local"], summary: "List the workspace's embedded reservations in grant order",
+      description: EMBEDDED_BACKEND + " Send no query or body. Returns 404 without a reservation in AGENTRUN_EMBEDDED_GRANTS for this workspace. An unpaired id has no pairing. Only an eligible pairing can be online (confirmed handshake here) or offline. Retired means this exact reservation was revoked. Any other existing pairing is unavailable, including after a grant change.",
+      responses: { "200": json(closed({
+        devices: { type: "array", minItems: 1, maxItems: 16, items: closed({
+          provider: EMBEDDED_PROVIDER,
+          profile: { type: "string", enum: ["board.v1", "thermometer.v1"] },
+          status: { type: "string", enum: ["unpaired", "online", "offline", "retired", "unavailable"] },
+        }) },
+      }), "Only this workspace's reservations. Cache-Control is no-store."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/pairings": {
+    post: {
+      operationId: "createEmbeddedPairing", tags: ["local"], summary: "Issue a code for a reserved board",
+      description: EMBEDDED_BACKEND + " The expected provider must match the reservation. Replaces the previous code. A used or revoked reservation returns 409.",
+      requestBody: { required: true, content: { "application/json": { schema: closed({ provider: EMBEDDED_PROVIDER }) } } },
+      responses: { "201": json(closed({
+        code: { type: "string", pattern: PAIRING_CODE_PATTERN.source }, expires_at: { type: "string", format: "date-time" },
+      }), "A single-use pairing code and its expiry."), ...errors(400, 401, 403, 404, 409, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/pair": {
+    post: {
+      operationId: "pairEmbeddedDevice", tags: ["local"], summary: "Exchange a reservation code for a board token",
+      description: "API-only server with a reserved provider. The board sends only its code, name and hello. The code is its sole credential. Unknown, stale and used codes return 404.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({
+        code: { type: "string" }, name: { type: "string", minLength: 1, maxLength: PAIRED_NAME_MAX }, hello: EMBEDDED_HELLO,
+      }) } } },
+      responses: { "201": json(closed({ computer: EMBEDDED_PROVIDER, token: { type: "string" } }), "The assigned provider and its private board token."),
+        ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/events": {
+    post: {
+      operationId: "receiveEmbeddedEvent", tags: ["local"], summary: "Report one event from a reserved device",
+      description: "API-only with a launch hook. Use the device's bearer and a fresh event of its reserved profile. Readings use Unix milliseconds, at most 120 seconds old and 5 seconds ahead. A retry uses the same id. A single legacy grant returns accepted. Profile reservations return only matching firing keys.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: { oneOf: [BOARD_EVENT, TEMPERATURE_EVENT] } } } },
+      responses: { "202": json({ oneOf: [
+        closed({ accepted: { const: true } }),
+        closed({ firings: { type: "array", items: closed({ key: { type: "string", pattern: "^fir_[0-9a-f]{32}$" } }) } }),
+      ] }, "Report accepted."), ...errors(400, 401, 404, 413, 415, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/attach": {
+    get: {
+      operationId: "attachEmbeddedDevice", tags: ["local"], summary: "Connect the assigned board over WebSocket",
+      description: "The granted board upgrades with its own bearer token and the native attach subprotocol. It sends no workspace or caller header.",
+      responses: { "101": { description: "Switching to the board WebSocket." }, ...errors(400, 401, 403, 404, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/embedded-device/{provider}": {
+    delete: {
+      operationId: "deleteEmbeddedDevice", tags: ["local"], summary: "Revoke the workspace's assigned board",
+      description: EMBEDDED_BACKEND + " The provider must match the current pairing. Closes its socket and permanently retires the provider id.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: EMBEDDED_PROVIDER }],
+      responses: { "204": { description: "Revoked." }, ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
   "/computers": {
     get: {
       operationId: "listComputers", tags: ["local"], summary: "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved",
@@ -3809,6 +3912,17 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       security: [],
       requestBody: { required: true, content: { "application/json": { schema: PAIR_REQUEST } } },
       responses: { "201": json(PAIRED_TOKEN, "The computer's id and its token."), ...errors(404, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/computers/events": {
+    post: {
+      operationId: "receiveBoardEvent", tags: ["local"], summary: "Report a double clap from a paired board",
+      description: "Send Authorization: Bearer with the board's pairing token. Only an embedded StackChan K151 with wasm.mic_event can report. Send only the four event fields (512 bytes maximum), never samples. Each enabled operator trigger for this board receives the measurements as untrusted input. Retry with the same event id to coalesce delivery.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: BOARD_EVENT } } },
+      responses: { "202": json(closed({ firings: { type: "array", items: closed({ key: { type: "string" } }) } }), "Matching firing keys, empty when none matched."),
+        ...errors(400, 401, 413, 415, 429, 500) },
       ...ATTACH_MARK,
     },
   },
