@@ -183,6 +183,22 @@ test("the server starts release on receipt, with no funded resume until closure"
   assert.equal((await store.usageSnapshots.head(id)).sequence, 22);
 });
 
+test("resume requires the computer observation to cover provider closure even without a pending marker", async t => {
+  const now = Date.now();
+  const { store, pause, resume } = await setup(t, undefined, new Date(now - 1000).toISOString());
+  await store.computerIntervals.opened({ runId: id, provider: "sample", providerId: "unit", startedAt: now - 2000,
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: "fast", gpuCount: 1, diskGb: null });
+  const stop = await pause();
+  const { releasePending } = await import("../dist/balance-release.js");
+  await releasePending(store, async ({ resource }) => ({ resource, billingStoppedAt: now }));
+  assert.equal(await store.usageSnapshots.pendingTime(id, "compute_time"), undefined);
+  const result = await resume(stop.body.pause_id);
+  assert.equal(result.status, 503);
+  assert.equal(result.headers.get("retry-after"), "1");
+  assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
+  assert.equal((await store.commands(id, 0)).some(c => c.kind === "balance_resume"), false);
+});
+
 test("a resume for a different pause cannot clear the active stop in run reads", async t => {
   const { api, store, pause } = await setup(t);
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });

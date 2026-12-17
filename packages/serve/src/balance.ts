@@ -78,6 +78,10 @@ export async function fundedResume(store: Store, host: BalanceHost, runId: strin
 export function balanceError(error: unknown): never {
   if (error instanceof ReleasePending) throw new ApiError("release_pending", "Wait for provider release and retry this resume.");
   if (error instanceof TurnConflict) throw staleTurn();
-  if (error instanceof UsageCutUnavailable) throw usageUnavailable();
+  if (error instanceof UsageCutUnavailable) {
+    const retry = usageUnavailable();
+    retry.headers["retry-after"] = "1";
+    throw retry;
+  }
   throw error;
 }

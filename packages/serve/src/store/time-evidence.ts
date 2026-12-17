@@ -58,6 +58,10 @@ export async function requireTimeSample(tx: Writer, dialect: Dialect, runId: str
     pending(runId, source), JSON.stringify({ runId, token: randomUUID() }), at, runId);
 }
 
+export function hasPendingTime(tx: Pick<SqliteExecutor, "get">, runId: string) {
+  return tx.get("SELECT 1 FROM settings WHERE key IN (?, ?)", pending(runId, "compute_time"), pending(runId, "browser_time"));
+}
+
 export function acknowledgeTime(tx: Writer, runId: string, source: TimeSource, token: string) {
   return tx.run("DELETE FROM settings WHERE key = ? AND value = ?", pending(runId, source), token);
 }
