@@ -725,7 +725,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               keys: () => (paidConversation === undefined ? [PANE_SESSION] : [PANE_SESSION, TOOL_SESSION]),
               read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
-            const cap = runCap({ ...turnAdmission(launch, host.store, claim), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const admission = turnAdmission(launch, host.store, claim);
+            const cap = runCap({ ...admission, sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
@@ -793,8 +794,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
             }
             const hooks: ModelProxyHooks = {
-              // A pane with no cap holds nothing, so its proxy measures none of its requests.
-              measures: () => capUsd !== undefined,
+              measures: () => admission.turnBudget !== undefined || capUsd !== undefined,
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;
