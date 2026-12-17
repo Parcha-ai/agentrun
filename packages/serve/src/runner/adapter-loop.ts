@@ -119,7 +119,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions"> & {
   keyOf?(limits: RunLimits): number;
 };
 import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
-import { bookedIn, type PaidBooking, type PaidCallRefused, stopRunWith } from "../paid-calls.js";
+import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
 import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
@@ -1711,7 +1711,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         const traceOn = (observation.ready ?? (await observation.pending)).now;
         observation.open(traceOn, claim.runId, claimedAt, spec);
-        mcp.bind(spec.mcp);
+        const claimMcp = spec.mcp;
+        mcp.bind(claimMcp);
         specNow = spec;
         modelPass.spec = spec;
         opening.publishSpec();
@@ -1730,6 +1731,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A mark of the run's commits through its own Harness, under its fence.
         const opened_ = harness;
         spec.harnessReady?.((change, ctx) => opened_.commit(change, ctx));
+        if (claimMcp?.recoverCuts) {
+          const steps = pendingToolSteps(paidBefore);
+          if (steps.length) {
+            await paidOf(); // Cut the previous requests before amending their turns.
+            await claimMcp.recoverCuts(steps);
+          }
+        }
         // A tool host's beforeResume: the Harness is open and nothing in it has resumed (pi schedules a task only once a
         // submit, a wait or the session's open asks for progress, all below).
         for (const settle of spec.lifecycle?.beforeResume ?? []) await settle(harness);

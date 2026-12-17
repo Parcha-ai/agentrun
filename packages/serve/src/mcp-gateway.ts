@@ -33,6 +33,8 @@ import { checkedArguments } from "./tool-quotas.js";
 import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
+import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js";
+import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
 import { estimatedEntryCost, type EstimatedLimits, heldJobCost, logUnpricedOverHold, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
@@ -333,6 +335,10 @@ const said = (text: string, isError = false): McpCallResult => ({ content: [{ ty
 const unreadableFile = (server: string, tool: string): string => `${mcpToolName(server, tool)} can't be called: its file setting in the agent's tool settings does not read, so no call is let through until the owner sets it again or removes it (Settings → Tools). Nothing was sent.`;
 
 export interface McpGatewayOptions {
+  /** Absent on legacy runs. A pinned run lacking the adapter stays closed. */
+  readonly mcpTools?: McpTools | null | (() => Promise<McpTools | null>);
+  /** Did the in-process gate use a person's approval for this call? */
+  readonly approved?: (callId: string) => Promise<boolean>;
   /** The trusted claim and checks for results this gateway returns to the run. */
   resultGuard?: ResultGuardDeps & Pick<ResultGuardAsk, "agentId" | "runId" | "labels">;
   pin: McpPin;
@@ -443,7 +449,7 @@ export type McpGateway = {
   servers: readonly { name: string; tools: readonly McpTool[] }[];
   /** `sending`: runs right before the call leaves, after it is priced and held (forward's `sending`); a text it answers
    *  keeps the call from leaving, refused in those words. A call refused before that point never runs it. */
-  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string; sending?: () => Promise<string | undefined> }): Promise<McpCallResult>;
+  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string; sending?: (quote?: McpApproval) => Promise<string | undefined>; releaseApproval?: () => Promise<void> }): Promise<McpCallResult>;
   /** The credential values the calls in flight hold for their scrub, every call's together (none when idle). */
   heldValues(): string[];
   /** Settles each step still open (a job its submit left running that no answer since said had ended) at its jobs'
@@ -685,7 +691,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -730,9 +736,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       // The pinned definition, so the SDK mirrors its x-mcp-header parameters into Mcp-Param-* headers on a 2026-07-28
       // server, as its own listing would have it do.
-      const received = await answeredBy.run(answered, async () => operation
+      const invoke = (meta?: Record<string, unknown>) => answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
-        : (await upstream.callTool({ name: sentName, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
+        : (await upstream.callTool({ name: sentName, arguments: args, ...(meta ? { _meta: meta } : {}) }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
+      const received = admission
+        ? await dispatchMcp(admission.bridge, server, tool.name, sentName, args, admission.call, signal, admission.approve,
+          meta => { admission.left(); return invoke(meta); })
+        : await invoke();
       let result = project ? project.reply(received) : received;
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
@@ -965,7 +975,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   };
 
   /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
-  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
+  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: (quote?: McpApproval) => Promise<string | undefined>, bridge?: McpTools, releaseApproval?: () => Promise<void>): Promise<McpCallResult> => {
     const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
@@ -981,11 +991,16 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
     const meter = serverMeter?.bills(tool) ? serverMeter : undefined;
     let leaving = meter?.prepare?.(tool, args, options.run) ?? args;
+    const protectedCall = bridge !== undefined;
+    // Only this attempt's successful spend can be returned. Once the sender
+    // takes over, even a lost reply leaves its approval consumed.
+    let unusedApproval: (() => Promise<void>) | undefined;
     const call = async (unpricedJobs?: number, project?: FalProjection) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
-      const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, leaving) : leaving, signal, async () => {
+      const input = keys ? keys.out(tool, leaving) : leaving;
+      const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, protectedCall ? structuredClone(input) : input, signal, async () => {
         // Its host's room first, so a call the budget refuses spends no approval; it is never booked.
         const admitted = await admittedTo(dialOf(server, url), signal);
         if (admitted.refused !== undefined) return admitted.refused;
@@ -997,20 +1012,40 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           const again = await unsendableNow(server, tool, signal);
           if (again) {
             release?.();
+            release = undefined;
             return again;
           }
         }
         outcome.waitedMs = admitted.waitedMs;
+        if (protectedCall) return;
         // Refused here (its approval not given, or not saved): unsent, and the count it took given back.
         const refused = await sending?.();
         went = refused === undefined;
         if (!went) release?.();
         else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
         return refused;
-      }, outcome, keys?.back, args, project);
+      }, outcome, keys?.back, args, project, bridge
+        ? { bridge, call: callId, left: () => { unusedApproval = undefined; went = true; }, approve: async quote => {
+            // The card shows one pinned price for the whole RPC. An approval
+            // without a numeric price cannot authorize a known positive cost.
+            if (sending || await options.approved?.(callId)) {
+              const shown = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
+              const approvedMicros = Math.round((shown ?? 0) * 1_000_000);
+              if (quote.rated_total_micros === null || !Number.isSafeInteger(approvedMicros) ||
+                  quote.rated_total_micros > approvedMicros) return "Price outside approval.";
+            }
+            if (sending) {
+              const refusal = await sending(quote);
+              if (refusal !== undefined) return refusal;
+              unusedApproval = releaseApproval;
+            }
+            // Assessment and approval can both wait. Reopen custody before
+            // the locked claim, while an unused approval can still be returned.
+            return unsendableNow(server, tool, signal);
+          } } : undefined);
       // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
       // given back.
-      if (outcome.unsent) {
+      if (outcome.unsent || (protectedCall && !went)) {
         went = false;
         release?.();
       }
@@ -1025,6 +1060,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const commit = options.commit?.();
     const excluded = meter?.refused?.(tool, leaving);
     if (excluded) return said(`${name} was not sent: ${excluded}. Nothing was sent.`, true);
+    if (protectedCall) {
+      if (resourceToolOperation(listed) || sendableJson(leaving) === undefined) return said("Unsupported protected MCP operation.", true);
+      try { return await call(); }
+      finally { await unusedApproval?.(); }
+    }
     const price = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
     if (price === undefined && !meter) {
       const result = await call();
@@ -1107,10 +1147,16 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return stepped.result;
   };
 
+  // A claim can span turns. Release must not depend on another tool call
+  // or on the factory still being able to resolve the previous turn.
+  const turns = new Map<string, Pick<McpTools, "key" | "journal" | "host" | "log">>();
   const gateway: McpGateway = {
     servers: [...pins].map(([name, pinned]) => ({ name, tools: pinned.tools })),
     heldValues: () => [...new Set([...inFlight.values()].flatMap((calls) => [...calls].flatMap((values) => [...values])))],
     async settleOpen() {
+      for (const { journal, key, host, log } of turns.values()) {
+        await flushToolOutcomes(journal, host, key, AbortSignal.timeout(4000), log, "mcp");
+      }
       const steps = new Set([...open.values()].map((held) => held.step));
       for (const step of steps) {
         // A job no answer said ended at its hold; one an answer charged (its settle refused then) at that charge.
@@ -1120,11 +1166,20 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         if (!(await settleStep(step))) await settleStep(step);
       }
     },
-    async call(server, tool, args, { signal, callId, sending }) {
+    async call(server, tool, args, { signal, callId, sending, releaseApproval }) {
       // Only what no sign-in can change is refused here: the rest (a credential that did not open, a server since removed)
       // is read by sent() after beforeCall, which opens the row again, so a call after the owner signs in again goes.
       if (!pins.get(server)?.tools.some((t) => t.name === tool)) return said(`${tool} is not a tool of the MCP server ${server} in this run.`, true);
-      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending);
+      const bridge = typeof options.mcpTools === "function"
+        ? await options.mcpTools().catch(() => null) ?? null : options.mcpTools;
+      if (bridge !== undefined && (!callId || bridge?.version !== 1 || bridge.key.run_id !== options.run)) {
+        return said("This runner cannot admit the MCP call.", true);
+      }
+      if (bridge) {
+        const { key, host, journal, log } = bridge;
+        turns.set(key.turn_id, { key, host, journal, log });
+      }
+      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending, bridge, releaseApproval);
     },
   };
   return gateway;
