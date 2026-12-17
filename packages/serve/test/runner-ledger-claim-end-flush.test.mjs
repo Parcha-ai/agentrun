@@ -221,13 +221,31 @@ const SELF_ENDING = (state) => `
   });
 `;
 
+/** The bound of the end commit's flush in the row below: one no other timer of the claim is armed with, so the flush's
+ *  own bound (runner-ledger.ts flush) says the end commit is waiting on it. */
+const END_FLUSH_MS = 4_321;
+
 // The same end through a real process of the run's own, as a runner starts it: the end commit it makes waits for the
-// runner's ledger on the channel the claim wires, so the settle its computer's start made is written under the claim.
+// runner's ledger on the channel the claim wires, so the settle its computer's start made is written under the claim. The
+// settle's write is held until that wait has begun (its bound armed), never by a timer: a commit that did not wait lands
+// first, and the write it let go after is refused.
 test("a run's process that ends its run with a settle in flight has the settle written under its claim before the end commit", { timeout: 60_000 }, async (t) => {
   const { store, dir: data } = await storeOn(t);
   await agentWithRevision(store);
   await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 40 }) });
-  const { gated, gate } = gatedStore(store);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
+  // A flush armed with END_FLUSH_MS lets the held write go, and says whether the run had ended by then.
+  const realSetTimeout = globalThis.setTimeout;
+  const endedAtFlush = [];
+  const timers = mock.method(globalThis, "setTimeout", (fn, ms, ...rest) => {
+    if (ms === END_FLUSH_MS) {
+      endedAtFlush.push(store.runs.get(RUN).then((run) => run.state));
+      gate.open();
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  });
+  t.after(() => timers.mock.restore());
   const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
   // The claim's computer: its start settles step A with no figure, its receipt awaiting its report, and answers once the
   // settle's write is asked (and held), so the process's end commit comes while that write is in flight.
@@ -242,10 +260,11 @@ test("a run's process that ends its run with a settle in flight has the settle w
   const deps = { store: gated, data, sealKey: randomBytes(32), env: {}, computerForClaim };
   const argv = [process.execPath, "--input-type=module", "-e", SELF_ENDING("ended")];
   const loop = host.childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv })({
-    signal: t.signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
+    signal: t.signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text), releaseMarginMs: END_FLUSH_MS,
   });
   assert.deepEqual(await loop.start(first), { state: "ended" });
   assert.equal((await store.runs.get(RUN)).state, "ended", "the end landed");
+  assert.deepEqual(await Promise.all(endedAtFlush), ["running"], "one flush waited for the write, before the end landed");
   const row = await store.settings.get(runnerLedgerKey(RUN));
   assert.equal(row?.epoch, first.epoch, "written under the claim that settled it");
   assert.deepEqual({ awaiting: row?.awaiting?.[A]?.usd, settled: row?.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
@@ -309,19 +328,28 @@ test("a flush with nothing pending arms no timer", async (t) => {
 });
 
 // Flush waits for every change and write asked so far: a settle not awaited yet, its change still in the ledger's turn and
-// its write not asked, is written when the flush returns.
-test("a flush waits for a settle asked before it whose change is still in its turn", async (t) => {
+// its write not asked, is waited for until its write is done. The write is held: the flush is still waiting after a turn
+// of the event loop (as a store's answer comes), and returns once the write is let go.
+test("a flush waits for a settle asked before it whose change is still in its turn, and for its write", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
   await queued(store, RUN);
+  const { gated, gate } = gatedStore(store, { guard: false });
+  t.after(() => gate.open());
   const claim = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
-  const ledger = runnerLedger(store, claim, 40);
+  const ledger = runnerLedger(gated, claim, 40);
   const paid = ledger.over(undefined);
   await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
   assert.equal(await ledger.flush(5_000), true);
   const settling = paid.settle(A, null, { awaitingCharge: { key: A } });
-  assert.equal(await ledger.flush(5_000), true);
-  const row = await store.settings.get(runnerLedgerKey(RUN));
+  let flushed;
+  const flushing = ledger.flush(LEASE_MS).then((value) => (flushed = value));
+  await gate.reached;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(flushed, undefined, "the flush still waits while the settle's write is held");
+  gate.open();
+  assert.equal(await flushing, true);
   await settling;
+  const row = await store.settings.get(runnerLedgerKey(RUN));
   assert.equal(row?.awaiting?.[A]?.usd, HOLD_MICROS, "the settle asked before the flush is written when the flush returns");
 });
 
