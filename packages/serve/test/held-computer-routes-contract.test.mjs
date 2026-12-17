@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { join } from "node:path";
 import { format } from "node:util";
 
 const moduleOf = (source) => "data:text/javascript," + encodeURIComponent(source);
@@ -33,7 +34,7 @@ const hooks = registerHooks({
     return { shortCircuit: true, url };
   },
 });
-const { serve, scratch, withEnv } = await import("./support.mjs");
+const { serve, scratch, withEnv, answered } = await import("./support.mjs");
 const { claimSeam, tableNow } = await import("./computers-held-fixture.mjs");
 const { Webhooks } = await import("../dist/webhooks.js");
 hooks.deregister();
@@ -270,4 +271,76 @@ test("workspace calls and release reach only the claimed faux desktop", async (t
   const added = (await rows()).slice(before.length);
   assert.deepEqual(added.slice(0, 2), ["computer_call", "computer_release"]);
   assert.deepEqual(added.slice(2), added.length === 2 ? [] : ["cancel"]);
+});
+
+const { raw } = await import("./store-target.mjs");
+const path = "/computers/held";
+const key = { "idempotency-key": "capacity-retry" };
+const plain = { kind: "desktop", hold_minutes: 5 };
+const request = { ...plain, host_scope: { source: "example", kind: "held_computer", id: "opaque", version: "01" },
+  features: { live_usage_v1: true } };
+const enable = (t, on = true) => withEnv(t, { AGENTRUN_LIVE_USAGE_V1: on ? "1" : "0" }, ["AGENTRUN_LIVE_USAGE_V1"]);
+
+// Once the first provider refuses capacity the next read can start the second.
+// Exercise that transition and a keyed retry against an older persisted launch.
+async function afterCapacity(t, body, damage) {
+  const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
+  const { api, store, data } = await serve(t, { computerForClaim: seam.computerForClaim, mcpRouteTable: tableNow() });
+  const { body: { id } } = await answered(api("POST", path, { ...body, wait: false }, key), 202);
+  while ((await store.runs.get(id)).endedAt === null) await new Promise(resolve => setTimeout(resolve, 50));
+  // Model a retained run view. Without it the run reader needs the launch
+  // itself to establish that this is an agentless walk and refuses it first.
+  const view = await answered(api("GET", "/runs/" + id), 200);
+  assert.equal(view.body.computer.held.agent, false);
+  const { inProcess } = await import("../dist/in-process.js");
+  fixture.inProcess = (...args) => {
+    const call = inProcess(...args);
+    return req => req.method === "GET" && req.path === "/runs/" + id
+      ? Promise.resolve({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(view.body)), tooBig: false })
+      : call(req);
+  };
+  t.after(() => { delete fixture.inProcess; });
+  const db = await raw(join(data, "store.sqlite"));
+  try {
+    const launch = (await store.runs.launch(id)).body;
+    if (damage === "missing") {
+      assert.equal((await db.run("DELETE FROM run_launch WHERE run_id = ?", id)).changes, 1);
+    } else {
+      if (damage === "scope") {
+        assert.ok(launch.held_usage_digest);
+        delete launch.host_scope;
+      } else {
+        delete launch.place;
+      }
+      assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), id)).changes, 1);
+    }
+  } finally {
+    await db.close();
+  }
+  return { id, api, seam };
+}
+
+for (const on of [false, true]) {
+  for (const damage of ["missing", "older"]) {
+    test(`legacy held fallback and keyed replay with ${damage} launch data, live usage ${on ? "on" : "off"}`, { timeout: 120_000 }, async t => {
+      enable(t, on);
+      const { id, api, seam } = await afterCapacity(t, plain, damage);
+      await answered(api("GET", path + "/" + id), 202);
+      const replay = await answered(api("POST", path, plain, key), 201);
+      assert.equal(replay.headers.get("idempotent-replayed"), "true");
+      assert.equal(replay.body.provider, "faux-desktop");
+      assert.equal(replay.body.tried[0].run_id, id);
+      assert.deepEqual(seam.opened, { "faux-desktop": 1 });
+      await answered(api("GET", "/runs/" + replay.body.id + "/usage/live"), 404);
+      await answered(api("DELETE", path + "/" + replay.body.id), 200);
+    });
+  }
+}
+
+test("a negotiated launch missing its scope cannot replay or fall back without its binding", { timeout: 120_000 }, async t => {
+  enable(t);
+  const { id, api, seam } = await afterCapacity(t, request, "scope");
+  await answered(api("GET", path + "/" + id), 500);
+  await answered(api("POST", path, { ...request, wait: false }, key), 500);
+  assert.deepEqual(seam.opened, {});
 });

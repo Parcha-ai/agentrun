@@ -4957,10 +4957,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
     heldUsageFor: async (runId) => {
-      const launch = readLaunchBody((await store.runs.launch(runId)).body);
-      if (!launch) throw new Error("Cannot read the held computer launch.");
-      if (!launch.heldUsageDigest) return undefined;
-      if (!launch.hostScope || !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+      const row = await store.runs.launch(runId).catch((error: unknown) => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      // Older walks need no current launch shape. A saved digest, however,
+      // must never lose its binding when a retry advances to another provider.
+      if (!isObject(row?.body) || !Object.hasOwn(row.body, "held_usage_digest")) return undefined;
+      const launch = readLaunchBody(row.body);
+      if (!launch?.heldUsageDigest || launch.hostScope?.kind !== "held_computer" ||
+          !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
         throw new Error("Incomplete held computer usage binding.");
       }
       return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
