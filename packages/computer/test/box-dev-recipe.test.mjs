@@ -123,7 +123,8 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.match(start, /\tundo\(\) \{\n\t\t\[ "\$pg_start" = 0 \] \|\| stop_pg \|\| true\n\t\t\[ "\$valkey_start" = 0 \] \|\| stop_valkey \|\| true\n\t\}/, "a failed start stops each server it started");
   const trap = start.indexOf(`\n\ttrap '[ "$started" = 1 ] || undo' EXIT\n`);
   assert.ok(trap > 0 && trap < start.indexOf("forget_pg"), "any exit after a server may have started undoes it, set -e's included");
-  assert.match(start, /\tstarted=1\n\tenvs\n$/, "and a start that got to the end keeps what it started");
+  assert.match(start, /\tlines=\$\(envs\)\n\tprintf '%s\\n' "\$lines" \|\| exit 1\n\tstarted=1\n$/, "and only a start whose lines were written keeps what it started");
+  assert.ok(SERVICES.indexOf('case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac') > 0 && SERVICES.indexOf('case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac') < SERVICES.indexOf("AGENTRUN_DEV_SERVICES_DIR has a space"), "a relative folder is made absolute before the servers are given paths in it");
   assert.match(start, /\n\tfi\n\tready redis "\$redis_port" 10 && valkey_pid >\/dev\/null \|\|\n/, "a valkey this call reused is waited on as one it started, outside the branch that starts one");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -275,7 +276,7 @@ test("op is a shim, never the 1Password CLI: its first call downloads the pinned
   assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
 });
 
-test("stop stops valkey even when postgres does not end, exits 1, and names the one that did not", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+test("stop stops valkey even when postgres does not end, exits 1, and names the one that did not; AGENTRUN_DEV_STOP_SECONDS reads as decimal", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "box-dev-stop-both-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const dir = join(home, ".agentrun-dev-services");
@@ -289,13 +290,13 @@ test("stop stops valkey even when postgres does not end, exits 1, and names the 
   // A postmaster that cannot end: stopped, so the INT waits until AGENTRUN_DEV_STOP_SECONDS runs out.
   process.kill(ownPostgres, "SIGSTOP");
   const stop = await new Promise((done) => {
-    const child = spawn("sh", [fileURLToPath(dev("agentrun-dev-services")), "stop"], { env: { PATH: process.env.PATH, HOME: home, AGENTRUN_DEV_STOP_SECONDS: "1" } });
+    const child = spawn("sh", [fileURLToPath(dev("agentrun-dev-services")), "stop"], { env: { PATH: process.env.PATH, HOME: home, AGENTRUN_DEV_STOP_SECONDS: "08" } });
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += chunk));
     child.on("close", (status) => done({ status, stderr }));
   });
   assert.equal(stop.status, 1, stop.stderr);
-  assert.match(stop.stderr, new RegExp(`postgres \\(${ownPostgres}\\) did not end within 1 s of INT`));
+  assert.match(stop.stderr, new RegExp(`postgres \\(${ownPostgres}\\) did not end within 8 s of INT`));
   assert.ok(await gone(ownValkey), "valkey is stopped all the same");
   assert.ok(alive(ownPostgres), "the stopped postmaster is still there, for the caller to see");
 });

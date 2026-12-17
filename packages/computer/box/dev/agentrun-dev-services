@@ -35,6 +35,10 @@ stop_seconds=${AGENTRUN_DEV_STOP_SECONDS:-60}
 say() { echo "agentrun-dev-services: $*" >&2; }
 case "$pg_port:$redis_port" in *[!0-9:]* | :* | *:) say "AGENTRUN_DEV_PG_PORT and AGENTRUN_DEV_REDIS_PORT are port numbers"; exit 2 ;; esac
 case "$stop_seconds" in "" | *[!0-9]*) say "AGENTRUN_DEV_STOP_SECONDS is a number of seconds"; exit 2 ;; esac
+# Decimal, as written: shell arithmetic reads a leading 0 as octal.
+stop_seconds=$(echo "$stop_seconds" | sed 's/^0*\([0-9]\)/\1/')
+# Absolute: each server changes into its own data folder, so a relative socket or pid file path would point elsewhere.
+case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac
 case "$dir" in *"'"* | *" "*) say "AGENTRUN_DEV_SERVICES_DIR has a space or a quote: name a plain folder"; exit 2 ;; esac
 
 # Whether anything answers on the port, within 2 s: a listener that never answers is not waited on.
@@ -145,8 +149,10 @@ start() {
 	ready redis "$redis_port" 10 && valkey_pid >/dev/null ||
 		{ say "valkey does not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2 || true; exit 1; }
 	ready pg "$pg_port" 30 || { say "postgres does not answer on 127.0.0.1:$pg_port within 30 s"; exit 1; }
+	# The lines are written before the start counts as done, so a start whose output fails is rolled back too.
+	lines=$(envs)
+	printf '%s\n' "$lines" || exit 1
 	started=1
-	envs
 }
 
 # Whether a pid runs: a zombie, one that ended and waits for its parent to read it, does not.

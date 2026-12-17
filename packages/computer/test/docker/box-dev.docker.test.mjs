@@ -130,8 +130,15 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			# A valkey.log that is a folder: valkey cannot start, and reading its log fails too.
 			rm -f "$s/valkey.log" && mkdir "$s/valkey.log"
 			if agentrun-dev-services start >/dev/null 2>&1; then echo started; else echo refused; fi
-			echo "postmasters=$(pgrep -c -f '^/usr/lib/postgresql/17/bin/postgres -D' || true)"`);
-		assert.deepEqual(out.trim().split("\n"), [".s.PGSQL.5440", ".s.PGSQL.5440.lock", "refused", "postmasters=0"]);
+			echo "postmasters=$(pgrep -c -f '^/usr/lib/postgresql/17/bin/postgres -D' || true)"
+			rm -rf "$s/valkey.log"
+			# A start whose lines cannot be written is rolled back too.
+			if agentrun-dev-services start >/dev/full 2>/dev/null; then echo started; else echo refused; fi
+			echo "postmasters=$(pgrep -c -f '^/usr/lib/postgresql/17/bin/postgres -D' || true)"
+			# A relative folder is this folder's, made absolute, for servers that change into their data folders.
+			cd /tmp && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services start >/dev/null && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services status
+			AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services stop`);
+		assert.deepEqual(out.trim().split("\n"), [".s.PGSQL.5440", ".s.PGSQL.5440.lock", "refused", "postmasters=0", "refused", "postmasters=0", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379"]);
 	});
 
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
