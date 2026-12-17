@@ -20,6 +20,7 @@ import { falResults } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
+import { claimMetering } from "../dist/runner/mcp-run.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
@@ -76,7 +77,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs } = {}) {
+async function setup(t, { resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, heldAt, absorbs, turnBudget, capped } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -117,7 +118,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     }
     await inner.append(records);
   } };
-  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined, ...(absorbs ? { absorbs } : {}) }).tools(writer);
+  const tools = await cap.runCap({ sessions: store, capUsd: () => capUsd ?? undefined, now: () => T0, modelOf: () => undefined, ...(absorbs ? { absorbs } : {}), ...(turnBudget ? { turnBudget } : {}) }).tools(writer);
   const admits = [];
   // Each settle the gateway asks, by its step's id: a second for one step is never asked (the ledger refuses it anyway).
   const settles = [];
@@ -147,7 +148,7 @@ async function setup(t, { resultGuard, redact = keepText, store = memorySessionS
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
-    capped: capUsd !== null,
+    capped: capped ?? capUsd !== null,
     now,
     ...(verifiedUnits ? { falVerifiedUnits: verifiedUnits } : {}),
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
@@ -2868,6 +2869,46 @@ test("MCP, unpriced: a receipt written before receipts kept the job's hold is bo
   assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [undefined]);
   assert.deepEqual(await chargesOf(next), [9999.99], "no hold on its receipt: its units at its rate, unbounded");
   assert.deepEqual(lines, []);
+});
+
+// A run's metering as its spec builder gives the claim's MCP (claimMetering), by its launch.
+const cappedFor = (launch) => claimMetering({ env: {} }, undefined, launch).capped;
+// A turn guard of $5 (turn_budget_v1, no cap figure of the run's own), nothing spent before.
+const GUARD5 = async () => ({ guardUsd: 5, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
+
+test("MCP, unpriced, a turn guard of $5 and no cap figure: each job is held up to $3 in the guard's room and books its units within that hold, so three $2.50 jobs never pass $5", async (t) => {
+  const lines = overHoldLines(t);
+  let n = 0;
+  const run = await setup(t, { runId: "jobs", capUsd: null, capped: cappedFor({ features: { turn_budget_v1: true } }), turnBudget: GUARD5, pricing: heldPricing,
+    run: () => submittedReply(`job-${(n += 1)}`, unknownJob.endpoint_id), ends: ({ request_ids }) => waitedReply(...request_ids.map((id) => heldEntry(id, 250))) });
+  for (const id of ["job-1", "job-2"]) {
+    const result = await run.call("submit_job", unknownJob);
+    assert.equal(result.isError, undefined, textOf(result));
+    await run.call("wait_for_jobs", { request_ids: [id] });
+  }
+  assert.deepEqual(run.admits.map((a) => [a.holdUsd, a.least?.usd]), [[3, 0.01], [3, 0.01]], "each asked $3, at least $0.01, as on a run with a cap figure");
+  assert.deepEqual(await run.turns(), [2.5, 2.5], "each booked at its 250 units, within its hold (the second held the $2.50 the guard had left)");
+  const third = await run.call("submit_job", unknownJob);
+  assert.equal(third.isError, true, "the third is refused: the guard has no room");
+  assert.equal(run.received("submit_job"), 2, "the third never reached fal");
+  near(run.spent(), 5, "never past the $5 guard");
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, unpriced, what claimMetering gives each launch: a guard or a cap figure is capped, neither is not; a run with no guard is unchanged, holding nothing and booking at fal's word", async (t) => {
+  assert.equal(cappedFor({ features: { turn_budget_v1: true } }), true, "a turn guard");
+  assert.equal(cappedFor({ features: { turn_budget_v1: true }, maxCostUsd: 8 }), true, "a guard and a cap figure");
+  assert.equal(cappedFor({ maxCostUsd: 8 }), true, "a cap figure");
+  assert.equal(cappedFor({}), false, "neither");
+  const open = await setup(t, { runId: "jobs", capUsd: null, capped: cappedFor({}), pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 999999)) });
+  await open.call("submit_job", unknownJob);
+  await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual(open.admits.map((a) => a.holdUsd), [0], "no guard: nothing held");
+  assert.deepEqual(await open.turns(), [9999.99], "no guard: booked at fal's word");
+  const capped = await setup(t, { runId: "jobs", capUsd: 8, capped: cappedFor({ maxCostUsd: 8 }), pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", 250)) });
+  await capped.call("submit_job", unknownJob);
+  await capped.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual([capped.admits.map((a) => a.holdUsd), await capped.turns()], [[3], [2.5]], "a cap figure: held $3, booked its units, as before");
 });
 
 test("MCP, unpriced, on a capped run whose host absorbs fal: no hold bounds its report, 999999 units book at fal's word, as on a run with no cap", async (t) => {

@@ -592,7 +592,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, chargedBy, releaseWaits, intervals = false, metered = false, every } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -627,7 +627,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
   const origin = `http://127.0.0.1:${gw.address().port}`;
-  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6, ...(chargedBy ? { chargedBy } : {}) };
 
   const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
@@ -2079,6 +2079,49 @@ for (const absorbed of [true, false]) test(`a Codex pane's call of an agent's MC
     assert.equal(sent, 0, "nothing reached the server");
     assert.notEqual(answer, "5", "refused");
   }
+});
+
+// A pane's model request is written with who charges for it (its route's provider), as every loop's is: on a $5 cap, its
+// $3 answer from a provider the server absorbs is kept out of the run's spend, so a $3 paid search after it is admitted.
+// From a provider the server does not absorb, the same search is refused for room.
+for (const absorbed of [true, false]) test(`a Codex pane on a $5 cap whose model answer costs $3, its provider ${absorbed ? "absorbed by the server: written on its request, kept out of the cap, so a $3 paid search after it is admitted" : "not absorbed: a $3 paid search after it is refused for room"}`, { timeout: 120_000 }, async (t) => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, absorbed ? { AGENTRUN_ABSORBED_PROVIDERS: "openai" } : {}, absorbed ? [] : ["AGENTRUN_ABSORBED_PROVIDERS"]);
+  const outcomes = [];
+  const stub = {
+    web_search: async () => {
+      try {
+        outcomes.push(await paidRequest({ name: "Test search", by: "parallel", usd: 3, basis: "a test's price" }, async () => ({ billed: true })));
+      } catch (error) {
+        outcomes.push({ refused: error.message });
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  // 3,000,000 input tokens at $1 a million: $3.
+  const answer = (res) => {
+    const events = [
+      { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 3_000_000, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: 5 }, chargedBy: "openai", answer, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const journal = await entries();
+  assert.equal(outcomes.length, 1, said());
+  if (absorbed) assert.ok(!("refused" in outcomes[0]), `the search is admitted: ${JSON.stringify(outcomes[0])}`);
+  else assert.ok("refused" in outcomes[0], `the search is refused for room: ${JSON.stringify(outcomes[0])}`);
+  const model = journal.find((e) => e.kind === RUNNER_RECORDS.request && e.data?.paid !== true && e.data?.turn === 1);
+  // Named where something tells providers apart (here, the server absorbing it), as the rule names it on every loop.
+  assert.equal(model?.data.charged_by, absorbed ? "openai" : undefined, `who charges for its model request: ${JSON.stringify(model?.data)}`);
+  const turn = journal.find((e) => e.kind === RUNNER_RECORDS.turn && e.data?.turn === 1 && e.data?.paid !== true);
+  assert.ok(typeof turn?.data.usd === "number" && Math.abs(turn.data.usd - 3) < 1e-9, `its answer booked at $3: ${JSON.stringify(turn?.data)}`);
 });
 
 /** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */

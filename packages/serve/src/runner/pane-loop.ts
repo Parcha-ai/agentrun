@@ -842,13 +842,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
+                  // Who charges for it (the rule's word: its model's provider), written on its request as every loop's is, so a
+                  // provider the server absorbs is told apart from the run's spend at every later admission.
+                  const chargedBy = answer && "chargedBy" in answer && typeof answer.chargedBy === "string" ? answer.chargedBy : undefined;
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}), ...(chargedBy !== undefined ? { charged_by: chargedBy } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
