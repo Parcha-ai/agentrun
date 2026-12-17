@@ -1,5 +1,6 @@
 // A run's own egress (RunCreate `egress`, runegress/1): `"open"` gives the run's computer the public internet in place of
-// this server's list (AGENTRUN_BOX_ALLOW, box-settings.ts), where its provider makes an open network. Only a server token
+// this server's list (AGENTRUN_BOX_ALLOW, box-settings.ts), where its provider makes an open network; under `none` the
+// computer keeps no network. Only a server token
 // sets it (routes/run-create.ts): the host decides who gets it, and this server enforces only who may ask. Open is still
 // the egress proxy's open: private ranges, CGNAT, link-local and cloud metadata, the machine's own addresses and mail's
 // ports stay refused (the computer package's egress proxies, computerd's and Docker's). Kept on the run's launch

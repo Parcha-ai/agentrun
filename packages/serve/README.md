@@ -2278,7 +2278,8 @@ whatever the list says. Under
 `AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
 
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
-its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list. Only a server token sends it: the host decides which runs get it (a paid plan, say), and any other
+its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
+`AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it (a paid plan, say), and any other
 credential is refused 403 (`details.reason: "server_token_only"`). The proxy still refuses private, CGNAT, link-local and
 metadata addresses and the machine's own, and refuses mail's ports 25, 465 and 587 under any network. An open
 computer's proxy allows 100,000 connections over its life, where a list's allows 20,000. A trigger's run is open only when the

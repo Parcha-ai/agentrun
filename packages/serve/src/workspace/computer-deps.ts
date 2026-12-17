@@ -262,13 +262,14 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
  *  default list, which is a sandbox's package-install list and no browsing policy. A desktop, whose browser is one, is
  *  "open" under the default list too, where its provider makes "open" (Docker's, Agent37's, E2B's, Modal's, Daytona's). */
 function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun, current: () => readonly string[] | "none", currentSet: () => boolean): ComputerSpec["network"] {
-  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open where its provider makes
-  // an open network, whatever this server's list says; a provider that makes none keeps the list as below, which
-  // reaches less, never more. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
-  if (run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
+  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open in place of a list, where
+  // its provider makes an open network; a provider that makes none keeps the list, which reaches less, never more. Under
+  // "none" the operator's no network stands, as the start's check (computerReadiness) and the host's addresses (read for
+  // a list alone) do. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
+  if (boxAllow !== "none" && run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
   return claimNetwork(kind, run.networks, boxAllow, set);
 }
 
