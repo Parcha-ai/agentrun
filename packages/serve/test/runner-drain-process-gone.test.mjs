@@ -14,6 +14,11 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { stopEnd } = await import("../dist/runner/loop-contract.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 
 const RUN = "run-1";
 
@@ -31,8 +36,10 @@ const until = async (done, what, ms = 30_000) => {
  *  answering its loop's start: a turn in flight, until something kills it. */
 const WAITS = `const fs = require("node:fs"); const net = require("node:net"); new net.Socket({ fd: 3, readable: true, writable: false }).resume(); new net.Socket({ fd: 4, readable: true, writable: true }).resume(); fs.writeFileSync(process.argv.at(-1), String(process.pid));`;
 
-/** A runner on a store of its own with one run queued, its runs each in a process running WAITS. */
-async function runnerWithRun(t, extra = {}, childExtra = {}) {
+/** A runner on a store of its own with one run queued, its runs each in a process running WAITS. `unheard`: the runner
+ *  hears no command written (a store in another process) and its command poll's tick never comes, so a row sent is
+ *  handed on by no delivery: only a read of the close's own finds it. */
+async function runnerWithRun(t, extra = {}, childExtra = {}, { unheard = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "drain-gone-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -51,7 +58,9 @@ async function runnerWithRun(t, extra = {}, childExtra = {}) {
   await server.flush?.();
   const deps = { env: { PATH: process.env.PATH, TMPDIR: dir }, data: dir, journal: (claim) => store.journal(claim), store, log: () => {} };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, subreaper: false, ...childExtra, argv: [process.execPath, "-e", WAITS, pidFile] });
-  runner = startRunner({ store, name: "runner-a", live: false, ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent: (event) => events.push(event), ...extra });
+  const watched = (listen) => store.watchCommands((event) => (event.what === "written" ? undefined : listen(event)));
+  const claiming = unheard ? new Proxy(store, { get: (target, key) => (key === "watchCommands" ? watched : typeof target[key] === "function" ? target[key].bind(target) : target[key]) }) : store;
+  runner = startRunner({ store: claiming, name: "runner-a", live: false, ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent: (event) => events.push(event), ...extra, ...(unheard ? { commandPollMs: 600_000 } : {}) });
   const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")), "the run's process started");
   return { server, runner, pid, events, dir };
 }
@@ -140,6 +149,36 @@ test("a run's process that dies past the turn's death budget while its runner cl
   assert.deepEqual(attempts.map((one) => one.cut), ["drain"]);
   assert.deepEqual(await deathsIn(dir), [null], "counted as no death of the run's");
 });
+
+// A person's stop or cancel sent before the close that no delivery has handed on, when the run's process dies of the
+// machine's stop under the turn's death budget (its loop's end `died`, `byStop`): the close's read finds it
+// (runner.ts closesUnder) and the run ends stopped on it at that close. Its row is taken, one end is written, the death
+// is counted on no attempt and the attempt is cut no retry: never handed back for the next claim to start again.
+for (const [kind, order] of [["stop", "close, then the signal"], ["stop", "the signal, then the close"], ["cancel", "close, then the signal"]]) {
+  test(`a ${kind} no delivery handed on, when a run's process dies of the machine's stop (${order}) under the death budget, ends the run at that close: never handed back`, { timeout: 60_000 }, async (t) => {
+    const { server, runner, pid, events, dir } = await runnerWithRun(t, { drainMs: 20_000 }, {}, { unheard: true });
+    const sent = await sendCommand(server, RUN, { kind });
+    if (order.startsWith("close")) {
+      const closing = runner.close();
+      process.kill(pid, "SIGTERM");
+      await closing;
+    } else {
+      process.kill(pid, "SIGTERM");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await runner.close();
+    }
+    const row = await server.runs.get(RUN);
+    const ended = stopEnd(kind === "cancel");
+    assert.deepEqual([row.state, row.outcome, row.summary, row.runner], [ended.state, ended.outcome, ended.summary, null], `the ${kind} ends the run at the close: ${JSON.stringify(row)}`);
+    const taken = (await server.commands(RUN, 0)).find((one) => one.id === sent.id);
+    assert.ok(taken.takenAt !== null && taken.refused === null, `its row is taken by the end: ${JSON.stringify(taken)}`);
+    const ends = (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).filter((entry) => entry.kind === KINDS.end);
+    assert.equal(ends.length, 1, "its end is written once");
+    assert.deepEqual(handedBack(events), [], "never handed back");
+    assert.deepEqual((await server.runAttempts.forRun(RUN)).map((one) => one.cut ?? null), [null], "its attempt is cut no retry");
+    assert.deepEqual(await deathsIn(dir), [null], "the machine's stop counted as no death of the run's");
+  });
+}
 
 test("a run's process gone whose loop throws only after the drain's bound has stopped it for the shutdown (its cleanup outlasting the drain) is handed back too", { timeout: 60_000 }, async (t) => {
   const { RunProcessGone } = await import("../dist/runner/loop-contract.js");
