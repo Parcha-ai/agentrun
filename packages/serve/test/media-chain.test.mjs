@@ -1114,7 +1114,7 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
 });
 
 for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422", "ack", "408", "425", "429",
-    "cancel-rejected", "mixed-422", "mixed-ack", "mid-retry", "mid-rejected"]) {
+    "cancel-rejected", "mixed-422", "mixed-ack", "mixed-refresh", "mid-cancel", "mid-retry", "mid-rejected"]) {
   test("final media receipts survive an outage without another collection: " + scenario, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const sent = [], delivered = [], logs = [];
@@ -1126,10 +1126,10 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
       if (failure && e.outcome !== "accepted") {
         if (failure === "abort") f.abort();
         if (failure === "ack") return Response.json({ call_id: e.call_id, sequence: e.sequence + 1 });
-        if (failure === "mixed") {
+        if (failure === "mixed" || (scenario === "mixed-refresh" && sent.length === 2)) {
           if (e.call_id === sent[1].call_id) {
             rejections++;
-            return scenario === "mixed-422" ? new Response(null, { status: 422 })
+            return scenario !== "mixed-ack" ? new Response(null, { status: 422 })
               : Response.json({ call_id: e.call_id, sequence: e.sequence + 1 });
           }
           return new Response(null, { status: 503 });
@@ -1187,13 +1187,19 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
     if (mid) {
       failure = 429;
       for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
-        const park = await f.start();
+        const park = await f.start(scenario === "mid-cancel" && ms === 10000);
         assert.equal(park.wakeAt, f.clock.now + ms);
         assert.equal(sent.length, 1);
         await f.release(park);
       }
       failure = scenario === "mid-rejected" ? 422 : 0;
       const next = await f.start();
+      if (scenario === "mid-cancel") {
+        assert.equal(next.state, "stopped");
+        assert.deepEqual(delivered.map(e => e.outcome), ["unsent"]);
+        assert.equal(sent.length, 1);
+        return;
+      }
       assert.equal(next.state, failure ? "failed" : "parked");
       assert.deepEqual(delivered.map(e => e.outcome), failure ? [] : ["unsent", "accepted"]);
       assert.equal(sent.length, failure ? 1 : 2);
@@ -1223,9 +1229,13 @@ for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422"
       mixed ? ["meter", "credit", "meter", "credit"] : ["meter", "credit"]);
     const reads = f.calls.slice();
     const saved = await history();
-    assert.equal(saved.filter(e => e.data.type === "answer").length, mixed ? 2 : 1);
+    assert.equal(saved.filter(e => e.data.type === "answer").length, mixed && scenario !== "mixed-refresh" ? 2 : 1);
     assert.equal(saved.at(-1).data.type, "delivery");
     assert.equal(saved.at(-1).data.turn_id, "first");
+    if (scenario === "503") {
+      assert.equal(lookups, 2, "meter and credit appeared on the final refresh");
+      assert.ok(reads.some(line => line.endsWith("/provider-01")), "the result was already read");
+    }
     if (scenario === "abort") failure = "abort";
     if (mixed) failure = "mixed";
     if (["408", "425", "429"].includes(scenario)) failure = Number(scenario);
