@@ -166,6 +166,36 @@ for (const stop of ["abort", "deadline"]) {
 		assert.equal(lookups, 1);
 		assert.equal(reads, 1);
 	});
+
+	test("Daytona discards a stalled organization lookup after its last caller's " + stop, async (t) => {
+		clock(t);
+		const signals = [];
+		const retry = Promise.withResolvers();
+		const provider = daytona({ apiKey, fetch: async (url, { signal }) => {
+			if (url.endsWith("/api-keys/current")) {
+				signals.push(signal);
+				return signals.length === 1 ? new Promise(() => {}) : retry.promise;
+			}
+			assert.ok(url.endsWith("/organizations/own/gpu-capacity"));
+			return Response.json({ observedAt: stamp, capacity: [capacity("H100", box(1, 1))] });
+		} });
+		const first = new AbortController();
+		const a = provider.available({ signal: first.signal, deadline: Date.now() + 50 });
+		if (stop === "abort") first.abort();
+		else t.mock.timers.tick(50);
+		// Retry before the abandoned lookup's rejection has had a chance to clear the new one.
+		const b = provider.available(ctx);
+		const results = Promise.allSettled([a, b]);
+		assert.equal(signals.length, 2);
+		assert.equal(signals[0].aborted, true);
+		assert.equal(signals[1].aborted, false);
+		retry.resolve(Response.json({ organizationId: "own" }));
+		const [cancelled, fresh] = await results;
+		assert.equal(cancelled.reason.name, stop === "abort" ? "AbortError" : "TimeoutError");
+		assert.deepEqual(fresh.value.map((row) => row.gpu), [{ type: "H100", count: 1 }]);
+		assert.deepEqual(await provider.available(ctx), fresh.value);
+		assert.equal(signals.length, 2);
+	});
 }
 
 test("Daytona times out a stalled organization lookup on its own budget and retries it", async (t) => {

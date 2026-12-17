@@ -1049,14 +1049,37 @@ export class DaytonaProvider extends HostedProvider {
 			if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(failure);
 			return id;
 		};
-		let owner: Promise<string> | undefined;
+		let owner: string | { id: Promise<string>; controller: AbortController; waiters: number } | undefined;
+		const ownerFor = async (signal: AbortSignal): Promise<string> => {
+			if (typeof owner === "string") return owner;
+			if (!owner) {
+				const controller = new AbortController();
+				const id = readAvailability({ signal: controller.signal, deadline: Date.now() + requestMs }, organization);
+				owner = { id, controller, waiters: 0 };
+			}
+			const lookup = owner;
+			lookup.waiters++;
+			const leave = () => {
+				if (--lookup.waiters === 0 && owner === lookup) {
+					// A retry can arrive before the abandoned request rejects.
+					owner = undefined;
+					lookup.controller.abort();
+				}
+			};
+			if (signal.aborted) leave();
+			else signal.addEventListener("abort", leave, { once: true });
+			let id: string | undefined;
+			try {
+				id = await lookup.id;
+				return id;
+			} finally {
+				signal.removeEventListener("abort", leave);
+				// Keep a settled id, forget a failure, and never overwrite a newer lookup.
+				if (owner === lookup) owner = id;
+			}
+		};
 		this.available = (ctx) => readAvailability(ctx, async (signal) => {
-			// Each caller can stop waiting without cancelling the other callers' lookup.
-			owner ??= readAvailability({ deadline: Date.now() + requestMs }, organization).catch((error) => {
-				owner = undefined;
-				throw error;
-			});
-			const id = await owner;
+			const id = await ownerFor(signal);
 			const data = await get(`/organizations/${id}/gpu-capacity`, signal, "GPU capacity check failed");
 			return gpuCapacity(data, snapshot, arch, via);
 		});
