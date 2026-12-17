@@ -67,7 +67,7 @@ export const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
  *  nothing it asked runs. An opted-in pane asks for its connection even for an ordinary command, with no prelude.
  *  Undefined: neither applies. `secrets`: the pane's keys; none, every
  *  use is refused. Each CLI's way to run a command applies it (pane-bridge.ts /exec; codex-secrets.ts for Codex). */
-export async function secretExec(command: string, secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ readonly prelude: string; readonly env?: Record<string, string> } | { readonly refused: string } | undefined> {
+export async function secretExec(command: string, secrets: PaneSecrets | undefined, signal?: AbortSignal, deadline?: number): Promise<{ readonly prelude: string; readonly env?: Record<string, string> } | { readonly refused: string } | undefined> {
   const ask = secretAsk(command);
   if (!ask && !secrets?.tokenInBox) return undefined;
   // One line: 1Password's own words may hold a line break.
@@ -77,7 +77,7 @@ export async function secretExec(command: string, secrets: PaneSecrets | undefin
   // The names first, so the grant is the last thing the command waits on: a grant answered is a command run.
   const prelude = ask ? secretPrelude(await secrets.names()) : "";
   if (!ask?.keys.length && !secrets.tokenInBox) return { prelude };
-  const got = await secrets.grant(ask?.keys ?? [], signal);
+  const got = await secrets.grant(ask?.keys ?? [], signal, deadline);
   if ("refused" in got) return refuse(got.refused);
   return { prelude, env: got.env };
 }

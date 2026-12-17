@@ -350,6 +350,63 @@ test("a Codex command failure cannot reflect the connection into a view or a ref
   assert.ok(!JSON.stringify(refused).includes(fx.token));
 });
 
+test("the Codex front gives the sandbox only the time left after looking up named keys", async (t) => {
+  const { secrets } = await paneKeys(t, GRANTS, { readMs: () => 50 });
+  const run = secretRun(async ({ timeoutMs }) => {
+    assert.ok(timeoutMs > 0 && timeoutMs <= 9_950, "the lookup spent part of the command's 10 seconds");
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  }, secrets);
+  const result = await run({ argv: ["bash", "-lc", "agentrun-secret exec --keys GH_TOKEN -- true"], cwd: "/tmp", timeoutMs: 10_000 });
+  assert.equal(result.exitCode, 0);
+});
+
+test("a Codex front lookup past its deadline is audited as refused even before the timer fires", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const audit = [];
+  const secrets = paneSecrets({
+    agentId: "triage", tokenInBox: new AbortController().signal, settings: {},
+    lease: () => ({ paneToken: async () => {
+      now += 1_100;
+      return { value: randomUUID() };
+    } }),
+    carry() {}, audit: (lines) => audit.push(...lines),
+  });
+  const run = secretRun(async () => assert.fail("never dispatched"), secrets);
+  const result = await run({ argv: ["pwd"], cwd: "/tmp", timeoutMs: 1_000 });
+  assert.equal(result.timedOut, true);
+  assert.deepEqual(audit.map((line) => [line.outcome, line.reason]), [["refused", LATE]]);
+});
+
+for (const stop of ["interrupt", "pane end"]) {
+  test(`a Codex front ${stop} stops waiting even if a grant later rejects`, { timeout: 5_000 }, async (t) => {
+    const end = new AbortController(), interrupt = new AbortController();
+    const held = Promise.withResolvers();
+    const grant = t.mock.fn(() => {
+      // The signal can fire inside the lookup, before the caller gets its pending promise.
+      if (stop === "interrupt") interrupt.abort();
+      return held.promise;
+    });
+    const run = secretRun(async () => assert.fail("never dispatched"), {
+      tokenInBox: end.signal, grant, shown: () => [],
+    });
+    const command = { argv: ["pwd"], cwd: "/tmp", timeoutMs: 10_000, ...(stop === "interrupt" ? { signal: interrupt.signal } : {}) };
+    const pending = run(command);
+    if (stop === "interrupt") {
+      await assert.rejects(pending, { name: "AbortError" });
+      await assert.rejects(run(command), { name: "AbortError" });
+    } else {
+      end.abort();
+      assert.equal((await pending).exitCode, 2);
+      assert.equal((await run(command)).exitCode, 2);
+    }
+    assert.equal(grant.mock.calls[0].arguments[1].aborted, true);
+    held.reject(new Error("late lookup failure"));
+    await new Promise(setImmediate);
+    assert.equal(grant.mock.callCount(), 1, "an already stopped command never asks");
+  });
+}
+
 test("a Codex front command keeps its env, receives the token alongside named keys and returns both streams masked", async (t) => {
   const end = new AbortController();
   const { secrets, fx } = await paneKeys(t, GRANTS, { tokenInBox: end.signal });

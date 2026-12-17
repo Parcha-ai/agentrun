@@ -14,9 +14,9 @@ export interface PaneSecrets {
   /** The names granted to the pane's agent, sorted: what `agentrun-secret ls` prints. */
   names(): Promise<string[]>;
   /** `names`' values for one command, in its environment; or, when any is not granted or has no value, why (every one
-   *  named) and the fix, in one line, and nothing is run. `signal`: aborted once the command was refused without them
-   *  (the Codex relay's deadline). An answer after that gives no value, and is on the timeline as refused (LATE). */
-  grant(names: readonly string[], signal?: AbortSignal): Promise<{ env: Record<string, string> } | { refused: string }>;
+   *  named) and the fix, in one line, and nothing is run. An answer after cancellation or the command's deadline
+   *  (on the performance.now() clock) gives no value and is on the timeline as refused (LATE). */
+  grant(names: readonly string[], signal?: AbortSignal, deadline?: number): Promise<{ env: Record<string, string> } | { refused: string }>;
   /** Every value a command of the pane was given so far, and every value prime read: what the pane's views cut
    *  (screen-mask.ts). */
   shown(): readonly string[];
@@ -105,7 +105,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
     },
-    async grant(names, signal) {
+    async grant(names, signal, deadline) {
       if (tokenInBox?.aborted) return { refused: "the pane has ended" };
       if (tokenInBox && names.includes(TOKEN_ENV)) return { refused: `${TOKEN_ENV} is reserved for this pane's 1Password connection` };
       const granted = names.length ? grantedTo(await readGrants(deps.settings), deps.agentId) : new Map<string, string>();
@@ -122,7 +122,9 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       const lease = deps.lease();
       const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease, carry: deps.carry, to: PANE_TO });
       const audit = [...got.audit];
-      if (tokenInBox && !Object.keys(got.refused).length && !signal?.aborted) {
+      // A lookup can finish after its deadline before the timer's callback gets a turn.
+      const stopped = () => signal?.aborted || (deadline !== undefined && performance.now() >= deadline);
+      if (tokenInBox && !Object.keys(got.refused).length && !stopped()) {
         const token = await connection(lease);
         const slot = { name: TOKEN_ENV, to: PANE_TO, source: "1password" as const };
         if ("value" in token) {
@@ -135,7 +137,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       }
       if (tokenInBox?.aborted) return { refused: "the pane has ended" };
       // A deadline or a missing connection refuses the whole command, including any names resolved before it.
-      const late = signal?.aborted === true;
+      const late = stopped();
       const reason = late ? LATE : tokenInBox && got.refused[TOKEN_ENV];
       const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
       const changed = lines.filter((line) => {

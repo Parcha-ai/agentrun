@@ -9,7 +9,8 @@
 //
 // Codex's own file operations through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) are not cut: a
 // patch writes back what it read, and a cut there would write `*`s over the key.
-import type { FrontRun } from "../runner/codex-front.js";
+import type { FrontCommand, FrontRun } from "../runner/codex-front.js";
+import { until } from "../until.js";
 import type { PaneSecrets } from "./pane-secrets.js";
 import { byteMask, commandMask, lineMask, streamMask } from "./screen-mask.js";
 import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
@@ -46,12 +47,12 @@ function shellScript(argv: readonly string[]): { at: number; bash: boolean } | u
 
 /** A pane's automatic connection and any keys requested with `agentrun-secret`. A plain command keeps its argv.
  *  Undefined when neither applies. */
-async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
+async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal, deadline?: number): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
   const ask = secretAsk(argv.join(" "));
   if (!ask && !secrets?.tokenInBox) return undefined;
   const script = ask && shellScript(argv);
   if (ask && !script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
-  const asked = await secretExec(script ? argv[script.at]! : "", secrets, signal);
+  const asked = await secretExec(script ? argv[script.at]! : "", secrets, signal, deadline);
   if (!asked || "refused" in asked) return asked;
   // Plain commands (even a program with no shell) need only the env. Keep the exact argv that Codex sent.
   if (!script) return { argv: [...argv], ...(asked.env ? { env: asked.env } : {}) };
@@ -165,6 +166,41 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
   };
 }
 
+/** Only the lookup races the command's clock. Once dispatched the box owns the remaining timeout and
+ *  an interrupted call can have an unknown outcome. Undefined means time ran out before dispatch. */
+async function frontCommand(command: FrontCommand, secrets: PaneSecrets | undefined): Promise<FrontCommand | { refused: string } | undefined> {
+  if (!secrets?.tokenInBox && !command.argv.some((word) => word.includes(SECRET_PROGRAM))) return command;
+  const { signal, timeoutMs = GRANT_MS } = command;
+  if (timeoutMs <= 0) return undefined;
+  const deadline = performance.now() + timeoutMs;
+  const timeout = new AbortController();
+  const stops = [timeout.signal];
+  if (signal) stops.push(signal);
+  if (secrets?.tokenInBox) stops.push(secrets.tokenInBox);
+  const active = AbortSignal.any(stops);
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  try {
+    // A shared lease read may finish later. Stop waiting now and tell the grant to refuse a late answer.
+    active.throwIfAborted();
+    const got = await until(secretArgv(command.argv, secrets, active, deadline), active);
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) return undefined;
+    if (!got) return command;
+    if ("refused" in got) return got;
+    return {
+      ...command, argv: got.argv,
+      ...(remaining < command.timeoutMs ? { timeoutMs: remaining } : {}),
+      ...(got.env ? { env: { ...command.env, ...got.env } } : {}),
+    };
+  } catch (error) {
+    if (timeout.signal.aborted || performance.now() >= deadline) return undefined;
+    if (secrets?.tokenInBox?.aborted) return { refused: `${SECRET_PROGRAM}: the pane has ended` };
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
  *  relay does it, and every value granted to the agent cut from both of its streams. A refused command is not run. */
 export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): FrontRun {
@@ -172,10 +208,12 @@ export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): Fron
   const shown = (text: string) => byteMask(values)(Buffer.from(text, "utf8")).toString("utf8");
   return async (command) => {
     try {
-      const got = await secretArgv(command.argv, secrets, command.signal);
-      if (got && "refused" in got) return { exitCode: 2, stdout: shown(`${got.refused}\n`), stderr: "", timedOut: false };
+      const got = await frontCommand(command, secrets);
+      command.signal?.throwIfAborted();
+      if (!got) return { exitCode: null, stdout: "", stderr: "", timedOut: true };
+      if ("refused" in got) return { exitCode: 2, stdout: shown(`${got.refused}\n`), stderr: "", timedOut: false };
       secrets?.tokenInBox?.throwIfAborted();
-      const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
+      const ran = await run(got);
       if (!values().length) return ran;
       // The front sends each stream to command/exec and joins stdout then stderr for a !command.
       const mask = commandMask(values);

@@ -4072,6 +4072,10 @@ records the grant by name. Ending the pane stops new grants. A command started a
 cannot inherit an earlier command's connection lookup. Running commands keep their environment, and commands can
 write the token into workspace files. To invalidate a token already in the box, rotate it at 1Password.
 
+For Codex `command/exec` and `!command`, the timeout includes the lookup. If time runs out during lookup,
+the command never starts in the box and `command/exec` reports exit code 124. Interrupting a `!command`
+during lookup ends the turn immediately, even if the connection answers later.
+
 Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
 Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
 directly to its consumer. Never print a secret or persist the service account token. The runner masks the token and
