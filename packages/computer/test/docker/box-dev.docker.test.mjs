@@ -124,8 +124,17 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 	it("rolls a failed start back whatever failed, and leaves other ports' sockets in its run folder", () => {
 		const out = asTool(image, `
 			s=$HOME/.agentrun-dev-services
-			mkdir -p "$s/run" && : > "$s/run/.s.PGSQL.5440" && : > "$s/run/.s.PGSQL.5440.lock"
+			# Another instance's live socket and lock on 5440 in this run folder.
+			mkdir -p "$s/run"
+			sleep 300 & other=$!
+			printf '%s\n/tmp/other/pg\n1765000000\n5440\n%s\n' "$other" "$s/run" > "$s/run/.s.PGSQL.5440.lock"
+			: > "$s/run/.s.PGSQL.5440"
 			agentrun-dev-services start >/dev/null && agentrun-dev-services stop
+			# A stale postmaster.pid (its pid a sleep's) that records port 5440: the live pair stays all the same.
+			sleep 300 & stale=$!
+			printf '%s\n%s\n1765000000\n5440\n' "$stale" "$s/pg" > "$s/pg/postmaster.pid"
+			agentrun-dev-services start >/dev/null 2>&1 && agentrun-dev-services stop 2>/dev/null
+			kill "$other" "$stale"
 			ls -A "$s/run" | grep PGSQL | sort
 			# A valkey.log that is a folder: valkey cannot start, and reading its log fails too.
 			rm -f "$s/valkey.log" && mkdir "$s/valkey.log"

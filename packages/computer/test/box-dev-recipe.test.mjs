@@ -201,8 +201,11 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
   // G: postmaster.pid names a pid a sleep now holds.
   const sleeper = await decoy(t, bin, "sleep", elsewhere);
   postmaster(sleeper, 5432);
-  // The stale cluster's socket and lock (port 5432), beside another instance's on 5440, which stay.
-  for (const name of [".s.PGSQL.5432", ".s.PGSQL.5432.lock", ".s.PGSQL.5440", ".s.PGSQL.5440.lock"]) writeFileSync(join(dir, "run", name), "");
+  // The stale cluster's socket and lock (port 5432: its pid runs nothing, its data folder is this one's), beside
+  // another instance's on 5440, which stay.
+  writeFileSync(join(dir, "run/.s.PGSQL.5432"), "");
+  writeFileSync(join(dir, "run/.s.PGSQL.5432.lock"), `999999999\n${join(dir, "pg")}\n1765000000\n5432\n${join(dir, "run")}\n`);
+  for (const name of [".s.PGSQL.5440", ".s.PGSQL.5440.lock"]) writeFileSync(join(dir, "run", name), "");
   let status = run(["status"]);
   assert.equal(status.status, 1);
   assert.deepEqual(status.stdout.split("\n"), ["postgres: down", "valkey: down", ""], "neither is reported up");
@@ -214,12 +217,20 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
   assert.ok(!existsSync(join(dir, "pg/postmaster.pid")) && !existsSync(join(dir, "run/valkey.pid")), "the stale files are removed");
   assert.deepEqual([".s.PGSQL.5432", ".s.PGSQL.5432.lock", ".s.PGSQL.5440", ".s.PGSQL.5440.lock"].map((name) => existsSync(join(dir, "run", name))), [false, false, true, true], "with the stale cluster's socket and lock alone");
 
-  // G: postmaster.pid names a pid another postgres now holds, one working in another cluster's folder.
+  // G: postmaster.pid names a pid another postgres now holds, one working in another cluster's folder, and records
+  // port 5440, whose socket and lock that live postgres holds: the lock is not this folder's, so both stay.
   const otherPostgres = await decoy(t, bin, "postgres", elsewhere);
-  postmaster(otherPostgres, 5432);
+  postmaster(otherPostgres, 5440);
+  writeFileSync(join(dir, "run/.s.PGSQL.5440.lock"), `${otherPostgres}\n${join(elsewhere, "pg")}\n1765000000\n5440\n${join(dir, "run")}\n`);
   assert.match(run(["status"]).stdout, /^postgres: down$/m);
   assert.equal(run(["stop"]).status, 0);
   assert.ok(alive(otherPostgres), "G: the other postgres lives");
+  assert.ok(existsSync(join(dir, "run/.s.PGSQL.5440")) && existsSync(join(dir, "run/.s.PGSQL.5440.lock")), "and keeps its socket and lock, whatever port the stale pid file recorded");
+  // Its lock still names that live postgres when the pid file is ours and stale with the same port: nothing goes.
+  postmaster(sleeper, 5440);
+  writeFileSync(join(dir, "run/.s.PGSQL.5440.lock"), `${otherPostgres}\n${join(dir, "pg")}\n1765000000\n5440\n${join(dir, "run")}\n`);
+  assert.equal(run(["stop"]).status, 0);
+  assert.ok(existsSync(join(dir, "run/.s.PGSQL.5440.lock")), "a live holder keeps its lock even when it names this folder");
 
   // This folder's own: each works in its data folder. Reported up on the ports they run on, and those ports are what
   // env prints, whatever the configured ones; stop ends both.

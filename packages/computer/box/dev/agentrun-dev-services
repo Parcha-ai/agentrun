@@ -61,9 +61,20 @@ valkey_pid() { owned "$dir/run/valkey.pid" valkey-server "$(real valkey)"; }
 # script gave Valkey.
 pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }
 valkey_ours_port() { cat "$dir/run/valkey.port" 2>/dev/null; }
-# A pid file whose pid is not this folder's server is stale: removed, with the socket and its lock file for the port
-# that cluster had, so neither a start nor a stop acts on it. Other ports' sockets in run/ are left alone.
-forget_pg_port() { rm -f "$dir/run/.s.PGSQL.$1" "$dir/run/.s.PGSQL.$1.lock"; }
+# A pid file whose pid is not this folder's server is stale: removed, so neither a start nor a stop acts on it. A port's
+# socket goes with it only when its lock file is this folder's cluster's and dead: its data folder line is this
+# folder's pg/ and its pid runs no process. A lock another instance holds, live or naming another data folder, stays,
+# whatever port the stale pid file recorded.
+forget_pg_port() {
+	lockfile="$dir/run/.s.PGSQL.$1.lock"
+	[ -e "$lockfile" ] || return 0
+	holder=$(sed -n 1p "$lockfile" 2>/dev/null)
+	data=$(sed -n 2p "$lockfile" 2>/dev/null)
+	[ -n "$data" ] || return 0
+	[ "$data" = "$dir/pg" ] || [ "$data" = "$(real pg)" ] || return 0
+	case "$holder" in "" | *[!0-9]*) ;; *) ! running "$holder" || return 0 ;; esac
+	rm -f "$dir/run/.s.PGSQL.$1" "$lockfile"
+}
 forget_pg() {
 	[ -e "$dir/pg/postmaster.pid" ] || return 0
 	say "removing a stale postmaster.pid: its pid is not this folder's postgres"
