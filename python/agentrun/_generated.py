@@ -1092,6 +1092,7 @@ __all__ = [
     "OpenHeldComputerPortResponse",
     "OpenHeldComputerPortResponseAuth",
     "PauseRunBody",
+    "PauseRunBodyObject2",
     "PauseRunResponse",
     "PauseRunResponseObject1",
     "PauseRunResponseObject2",
@@ -1222,6 +1223,7 @@ __all__ = [
     "RestoreSuggestionResponseIntegrationCallSite",
     "RestoreSuggestionResponseScan",
     "ResumeRunBody",
+    "ResumeRunBodyObject2",
     "ResumeRunResponse",
     "ResumeRunResponseObject1",
     "ResumeRunResponseObject2",
@@ -10511,7 +10513,10 @@ class MessageResult(TypedDict):
     poll_after_ms: int
 
 
-class PauseRunBody(TypedDict):
+PauseRunBody: TypeAlias = "dict[str, Any] | PauseRunBodyObject2"
+
+
+class PauseRunBodyObject2(TypedDict):
     expected_turn_id: str
     stop_id: str
 
@@ -10577,7 +10582,10 @@ class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     usd: float
 
 
-class ResumeRunBody(TypedDict):
+ResumeRunBody: TypeAlias = "dict[str, Any] | ResumeRunBodyObject2"
+
+
+class ResumeRunBodyObject2(TypedDict):
     expected_turn_id: str
     pause_id: str
 
@@ -10594,8 +10602,8 @@ class ResumeRunResponseObject1(TypedDict):
 class ResumeRunResponseObject2(TypedDict):
     run_id: str
     resumed: bool
-    status: Literal["queued", "input_required"]
-    state: Literal["working", "waiting"]
+    status: Literal["queued", "input_required", "completed"]
+    state: Literal["working", "waiting", "idle"]
     host_scope: ResumeRunResponseObject2HostScope
     turn_budget: ResumeRunResponseObject2TurnBudget
 

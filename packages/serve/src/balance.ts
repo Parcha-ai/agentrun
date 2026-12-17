@@ -53,7 +53,7 @@ export async function pauseForBalance(store: Store, host: Pick<BalanceHost, "ver
 }
 
 export function requiredId(value: unknown, field: string): string {
-  if (typeof value === "string" && value.trim() && value.length <= 512) return value;
+  if (typeof value === "string" && value.trim() && !/[\uD800-\uDFFF]/u.test(value) && [...value].length <= 512) return value;
   throw invalid([{ field, reason: "invalid", message: "Send a non-empty identifier." }]);
 }
 
@@ -68,6 +68,8 @@ export async function fundedResume(store: Store, host: BalanceHost, runId: strin
     const waiting = prior === "parked";
     // Funding can resume the turn, but cannot make an expired observation fresh.
     const current = Date.now() < Date.parse(cut.validUntil) ? cut : { ...cut, complete: false };
+    if (prior === "ended") return { status: 200, body: { run_id: runId, ...turnBudget(current, run.maxCostUsd, run.limits),
+      resumed: false, status: "completed", state: "idle" } };
     return { status: 200, body: { run_id: runId, ...turnBudget(current, run.maxCostUsd, run.limits),
       resumed: !waiting, status: waiting ? "input_required" : "queued", state: waiting ? "waiting" : "working" } };
   } });

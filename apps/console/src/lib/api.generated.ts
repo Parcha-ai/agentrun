@@ -7451,7 +7451,7 @@ export interface operations {
     };
   };
   pauseRun: {
-    body: {
+    body: Record<string, never> | {
       expected_turn_id: string;
       stop_id: string;
     };
@@ -8272,7 +8272,7 @@ export interface operations {
     };
   };
   resumeRun: {
-    body: {
+    body: Record<string, never> | {
       expected_turn_id: string;
       pause_id: string;
     };
@@ -8283,8 +8283,8 @@ export interface operations {
     } | {
       run_id: string;
       resumed: boolean;
-      status: "queued" | "input_required";
-      state: "working" | "waiting";
+      status: "queued" | "input_required" | "completed";
+      state: "working" | "waiting" | "idle";
       host_scope: {
         source: string;
         kind: string;

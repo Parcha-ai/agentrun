@@ -1244,15 +1244,19 @@ const SLACK_ATTEMPT = closed({
   redelivery: { type: "boolean", description: "Sent again by POST .../redeliver." },
 });
 const balanceId = { type: "string", minLength: 1, maxLength: 512, pattern: "\\S" };
-const balanceBody = (field: "stop_id" | "pause_id") => ({
-  required: false,
-  description: "Only a server credential may request a verified balance control for this turn. Omit the body for ordinary workflow control.",
-  content: { "application/json": { schema: closed({ expected_turn_id: balanceId, [field]: balanceId }) } },
-});
+const balanceBody = (field: "stop_id" | "pause_id") => {
+  const control = closed({ expected_turn_id: balanceId, [field]: balanceId });
+  const schema = { oneOf: [closed({}), control] };
+  return {
+    required: false,
+    description: "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
+    content: { "application/json": { schema } },
+  };
+};
 const balancePaused = closed({ run_id: { type: "string" }, pause_id: balanceId, paused: { type: "boolean", enum: [true] } });
 const balanceResumed = closed({
   run_id: { type: "string" }, resumed: { type: "boolean" },
-  status: { type: "string", enum: ["queued", "input_required"] }, state: { type: "string", enum: ["working", "waiting"] },
+  status: { type: "string", enum: ["queued", "input_required", "completed"] }, state: { type: "string", enum: ["working", "waiting", "idle"] },
   host_scope: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" }, version: { type: "string" } }),
   turn_budget: closed({ turn_id: balanceId, baseline_sequence: { type: "integer" }, usage_sequence: { type: "integer" },
     turn_spent_micros: { type: "integer" }, guard_remaining_micros: { type: "integer" }, cap_remaining_micros: { type: ["integer", "null"] } }),

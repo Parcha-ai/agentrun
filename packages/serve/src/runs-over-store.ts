@@ -1,5 +1,6 @@
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
+import { BalancePauseActive } from "./store/balance-stop.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -369,6 +370,7 @@ export async function message(
       });
       return { mode, messageId, ...(result.acknowledgement ? { acknowledgement: result.acknowledgement } : {}) };
     } catch (error) {
+      if (error instanceof BalancePauseActive) throw new ApiError("unavailable", "Clear the balance pause on this turn before retrying the follow-up.");
       if (error instanceof UsageCutUnavailable) throw usageUnavailable();
       if (error instanceof TurnConflict || (completed.expectedTurnId && error instanceof RunFinal)) throw staleTurn();
       if (error instanceof RunFinal) throw modeNotExpected(mode);

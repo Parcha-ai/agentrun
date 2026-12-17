@@ -9667,30 +9667,40 @@
         ],
         "requestBody": {
           "required": false,
-          "description": "Only a server credential may request a verified balance control for this turn. Omit the body for ordinary workflow control.",
+          "description": "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "expected_turn_id",
-                  "stop_id"
-                ],
-                "properties": {
-                  "expected_turn_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "pattern": "\\S"
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {}
                   },
-                  "stop_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "pattern": "\\S"
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "expected_turn_id",
+                      "stop_id"
+                    ],
+                    "properties": {
+                      "expected_turn_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      },
+                      "stop_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      }
+                    }
                   }
-                }
+                ]
               }
             }
           }
@@ -9813,30 +9823,40 @@
         ],
         "requestBody": {
           "required": false,
-          "description": "Only a server credential may request a verified balance control for this turn. Omit the body for ordinary workflow control.",
+          "description": "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "expected_turn_id",
-                  "pause_id"
-                ],
-                "properties": {
-                  "expected_turn_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "pattern": "\\S"
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {}
                   },
-                  "pause_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "pattern": "\\S"
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "expected_turn_id",
+                      "pause_id"
+                    ],
+                    "properties": {
+                      "expected_turn_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      },
+                      "pause_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "\\S"
+                      }
+                    }
                   }
-                }
+                ]
               }
             }
           }
@@ -9890,14 +9910,16 @@
                           "type": "string",
                           "enum": [
                             "queued",
-                            "input_required"
+                            "input_required",
+                            "completed"
                           ]
                         },
                         "state": {
                           "type": "string",
                           "enum": [
                             "working",
-                            "waiting"
+                            "waiting",
+                            "idle"
                           ]
                         },
                         "host_scope": {

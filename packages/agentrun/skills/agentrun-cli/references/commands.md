@@ -1482,8 +1482,8 @@ Pause a workflow or request a verified balance stop.
 Route: `POST /runs/{run_id}/pause`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
-- `--expected-turn-id STRING` (string, required)
-- `--stop-id STRING` (string, required)
+- `--expected-turn-id STRING` (string)
+- `--stop-id STRING` (string)
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 
@@ -1515,8 +1515,8 @@ Resume a workflow or lift a verified balance stop.
 Route: `POST /runs/{run_id}/resume`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
-- `--expected-turn-id STRING` (string, required)
-- `--pause-id STRING` (string, required)
+- `--expected-turn-id STRING` (string)
+- `--pause-id STRING` (string)
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 

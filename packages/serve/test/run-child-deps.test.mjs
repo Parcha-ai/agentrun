@@ -83,6 +83,8 @@ test("the runner takes web result identity from its claim even when a child supp
   assert.deepEqual(checkedResultOf(other, run, "run-a"), {
     ...page, kind: "connector_result", agent_id: run.agentId, run_id: "run-a", labels: run.labels, result_chars: 6,
   });
+  const search = checkedResultOf({ ...other, tool: "web_search", arguments: {} }, run, "run-a");
+  assert.deepEqual([search.tool, search.arguments, search.run_id], ["web_search", {}, "run-a"]);
   assert.throws(() => checkedResultOf({ ...other, tool: "other" }, run, "run-a"), /web result/);
   assert.throws(() => checkedResultOf({ ...other, result_text: "a".repeat(16_001) }, run, "run-a"), /web result/);
 });

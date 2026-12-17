@@ -96,3 +96,13 @@ test("the map's summaries give a command the CLI's own help line, the contract's
   assert.deepEqual(problemsOf(ops, summaries), []);
   assert.match(problemsOf(ops, { ...map, summaries: { goneThing: 'x' } }).join('\n'), /names goneThing, which the document has no operation for/);
 });
+
+test('a closed empty alternative keeps the control flags optional', () => {
+  const control = object({ expected_turn_id: { type: 'string' }, stop_id: { type: 'string' } });
+  for (const oneOf of [[object({}), control], [control, object({})]]) {
+    const result = command({ oneOf });
+    assert.deepEqual(result.bodyFlags.map(({ name, required }) => [name, required]), [
+      ['expected_turn_id', false], ['stop_id', false],
+    ]);
+  }
+});

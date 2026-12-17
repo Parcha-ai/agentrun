@@ -1,5 +1,7 @@
 import type { Tx } from "./sqlite/connection.js";
 
+export class BalancePauseActive extends Error {}
+
 function control(body: string): { pause_id: string; turn_id: string } {
   const value = JSON.parse(body);
   if (typeof value?.pause_id !== "string" || !value.pause_id ||

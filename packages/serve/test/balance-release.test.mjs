@@ -100,7 +100,7 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   assert.ok(await server.claim(runId, "cancel", { leaseMs: 30000 }));
 });
 
-for (const evidence of ["end", "start", "no_session"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
+for (const evidence of ["end", "start", "no_session", 1, 2, 3, "delayed marker"]) test("browser time ends at provider confirmation after journal deletion: " + evidence, async t => {
   const { withEnv } = await import("./support.mjs");
   const { releasePending } = await import("../dist/balance-release.js");
   const { sampleTime } = await import("../dist/usage-sampler.js");
@@ -116,23 +116,28 @@ for (const evidence of ["end", "start", "no_session"]) test("browser time ends a
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
     { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
-      data: { provider: "sample", opened_at: start, tag: "browser" } } }], BACKGROUND_CONTEXT);
+      data: { provider: "sample", opened_at: evidence === "delayed marker" ? start + 1000 : start, tag: "browser" } } }], BACKGROUND_CONTEXT);
   wall += 1000;
   const stop = await pauseForBalance(server, host, request, clock);
   assert.equal(stop.resources.find(r => r.kind === "browser")?.id, "browser");
-  wall += 1000;
-  await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
-    kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString(),
-      ...(evidence === "start" && { started_at: new Date(start + 1000).toISOString() }),
-      ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
-  wall += 3000;
+  const requests = typeof evidence === "number" ? evidence : evidence === "delayed marker" ? 3 : 1;
+  for (let i = 0; i < requests; i++) {
+    wall += 1000;
+    await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1,
+      kind: "agentrun.browser_session_ended", data: { tag: "browser", ended_at: new Date(wall).toISOString(),
+        ...(evidence === "start" && { started_at: new Date(start + 1000).toISOString() }),
+        ...(evidence === "delayed marker" && i === 0 && { started_at: new Date(start).toISOString() }),
+        ...(evidence === "no_session" && { provider_record_status: "no_session" }) } } }], BACKGROUND_CONTEXT);
+  }
+  const repeated = typeof evidence === "number" || evidence === "delayed marker";
+  wall = start + (repeated ? 8000 : 5000);
   await releasePending(server, async ({ resource }) => ({ resource, billingStoppedAt: wall }), clock);
   wall += 1000;
   await sampleTime(server, runId, now, env);
   const { cut, missing } = await server.usageSnapshots.latest(runId, wall);
   assert.ok(!missing.includes("browser_time"));
   assert.deepEqual(cut.lines.filter(l => l.meter === "browser_time").map(l => [l.quantity, l.providerMicros]),
-    evidence === "end" ? [["5", 500]] : evidence === "start" ? [["4", 400]] : []);
+    repeated ? [["8", 800]] : evidence === "end" ? [["5", 500]] : evidence === "start" ? [["4", 400]] : []);
 });
 
 test("parallel release uses the last confirmation and nearest rank over complete sets", async () => {
@@ -238,4 +243,55 @@ test("provider confirmation replaces duplicate browser deletion requests with on
     commands: async () => [{ kind: "balance_pause", body: { resources: [{ kind: "browser", id: "one", closedAt: 8000 }] } }],
   }, runId);
   assert.deepEqual(entries, [{ kind, data: { tag: "one", ended_at: new Date(8000).toISOString() } }]);
+});
+
+test("a computer deleted before the runner parks still needs provider confirmation", async () => {
+  const { server, now } = await stores();
+  await createRun(server, false);
+  const claim = await server.claim(runId, "runner", { leaseMs: 30000 });
+  const stop = await pauseForBalance(server, host, request);
+  assert.deepEqual(stop.resources, []);
+  const startedAt = now();
+  await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt,
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: null, gpuCount: null, diskGb: null });
+  await server.computerIntervals.ended("sample", "late", now());
+  await server.release(claim, { state: "parked" });
+  const resource = { kind: "sandbox", id: "late", provider: "sample", startedAt };
+  assert.deepEqual((await server.balance.pending()).flatMap(r => r.pause.resources), [resource]);
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+  await server.command(runId, { kind: "cancel" });
+  const cancelling = await server.claim(runId, "cancel", { leaseMs: 30000 });
+  await server.runs.update(cancelling, { state: "stopped", outcome: "cancelled" });
+  const purge = () => server.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+  await assert.rejects(purge(), /pending provider releases/);
+  const { releasePending } = await import("../dist/balance-release.js");
+  const billingStoppedAt = now();
+  await releasePending(server, async () => ({ resource, billingStoppedAt }));
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, billingStoppedAt);
+  await purge();
+});
+
+for (const parked of [true, false]) test("expired claim recovery preserves " +
+  (parked ? "an independent wait" : "the running state after funding"), async () => {
+  const { fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const { evidence } = await import("./turn-evidence.mjs");
+  let now = Date.now();
+  const { server, runners: [other] } = await stores({ time: () => now });
+  await createRun(server, false);
+  await evidence(server, runId, 5);
+  const claim = await server.claim(runId, "failed", { leaseMs: 30000 });
+  const pause = await pauseForBalance(server, host, request);
+  if (parked) await server.runs.update(claim, { state: "parked" });
+  now += 31000;
+  await other.balance.recover(runId);
+  await other.balance.recover(runId);
+  const next = () => other.claim(runId, "next", { leaseMs: 30000 });
+  assert.equal(await next(), null);
+  const result = await fundedResume(other, { verifyFundedResume: async () => ({ ok: true, revision: 2 }) },
+    runId, request.turnId, pause.pause_id,
+    { scope: turnScope(runId), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => other.runs.get(runId));
+  assert.equal(result.body.resumed, !parked);
+  assert.equal((await next()) !== null, !parked);
+  assert.equal(await next(), null);
 });

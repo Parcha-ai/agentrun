@@ -4662,13 +4662,13 @@ export const COMMANDS = [
       {
         "name": "expected_turn_id",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": ""
       },
       {
         "name": "stop_id",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": ""
       }
     ],
@@ -4791,13 +4791,13 @@ export const COMMANDS = [
       {
         "name": "expected_turn_id",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": ""
       },
       {
         "name": "pause_id",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": ""
       }
     ],

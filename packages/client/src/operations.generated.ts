@@ -6888,7 +6888,7 @@ export interface SendMessageParams {
 export type SendMessageResponse = MessageResult;
 
 /** Pause a workflow or request a verified balance stop (POST /runs/{run_id}/pause). */
-export type PauseRunBody = {
+export type PauseRunBody = Record<string, never> | {
   expected_turn_id: string;
   stop_id: string;
 };
@@ -6945,7 +6945,7 @@ export interface ReadRunFileParams {
 }
 
 /** Resume a workflow or lift a verified balance stop (POST /runs/{run_id}/resume). */
-export type ResumeRunBody = {
+export type ResumeRunBody = Record<string, never> | {
   expected_turn_id: string;
   pause_id: string;
 };
@@ -6959,8 +6959,8 @@ export type ResumeRunResponse = {
 } | {
   run_id: string;
   resumed: boolean;
-  status: "queued" | "input_required";
-  state: "working" | "waiting";
+  status: "queued" | "input_required" | "completed";
+  state: "working" | "waiting" | "idle";
   host_scope: {
     source: string;
     kind: string;
