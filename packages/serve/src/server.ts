@@ -1,3 +1,4 @@
+import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
@@ -1127,10 +1128,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  `raises`: a run's start takes `raises: "never"` (raises/1, paid-calls.ts Ledger.raises), so a caller sends it only
      *  to a server that takes it. `cap_pricing`: a run's start takes `cap_pricing: "expected"` (cappricing/1, the kernel
      *  cap's capPricing), likewise. `ceiling`: a run's start and a raise take `ceiling_usd` (ceiling/1), how far its host
-     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `rates`: a run's start
+     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `pane_ceiling`:
+     *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, rates: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -3902,7 +3904,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
-    issues.push(...ceilingIssues(body, capOfBody(body)));
+    issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
@@ -3936,6 +3938,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
+    heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
@@ -4435,7 +4438,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createMediaRun": {
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        const answer = await startMedia(req, call, runStartBody);
+        const answer = await startMedia(req, call, runStartBody, readyRunFeatures.turn_budget_v1);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {
@@ -4463,10 +4466,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
+          const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
+          if (extra.length) throw invalid(extra);
+          if (!byHost(req)) throw new ApiError("forbidden", "A protected raise requires the host.");
+          if (!body.expected_turn_id) throw invalid([{ field: "expected_turn_id", reason: "missing", message: "Name the current turn." }]);
+          const result = await keyedMessage(store, req, id, body, Boolean(options.apiOnly),
+            key => raiseTurn(store, id, body, key!, needRun, knownProviders, runStatusState), "raise");
+          return send(res, result.status, result.body, result.headers);
+        }
         const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
-        // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
-        // raised cap alone.
+        // Check the new ceiling against the requested cap. A pane's existing ceiling also bounds both (raiseCap).
         const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
@@ -4962,6 +4973,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
+    heldUsageFor: async (runId) => {
+      const row = await store.runs.launch(runId).catch((error: unknown) => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      // Older walks need no current launch shape. A saved digest, however,
+      // must never lose its binding when a retry advances to another provider.
+      if (!isObject(row?.body) || !Object.hasOwn(row.body, "held_usage_digest")) return undefined;
+      const launch = readLaunchBody(row.body);
+      if (!launch?.heldUsageDigest || launch.hostScope?.kind !== "held_computer" ||
+          !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+        throw new Error("Incomplete held computer usage binding.");
+      }
+      return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
         (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));

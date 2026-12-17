@@ -498,7 +498,7 @@ export function createWeb(config: WebConfig): Web {
             mode: policy.mode, form: form && ["html", "markdown", "text", "title", "url", "snapshot"].includes(form) ? form : "other",
             windows: String(verdict.coverage?.windows ?? 0), judged_chars: String(verdict.coverage?.judged ?? 0),
             delivered_chars: String(text.length), would_truncate: String(checked.length < text.length), cached: String(cached),
-            error: verdict.coverage?.error ?? "aborted", latency_ms: String(Math.round(performance.now() - started)),
+            guard_error: verdict.coverage?.error ?? "aborted", latency_ms: String(Math.round(performance.now() - started)),
           });
         }
         if (verdict.refusal) return verdict.refusal;

@@ -19,7 +19,7 @@
 // tool books without the ledger passed down to it.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
-import { itemsOf, type Candidate, type ToolDecision } from "./store/tool-admission.js";
+import { itemsOf, type Candidate, type ToolAdmissions, type ToolDecision } from "./store/tool-admission.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AmendCharge, AwaitingCharge, Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
@@ -98,7 +98,7 @@ export type PaidBooking = {
    *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
-  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
+  admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
@@ -238,7 +238,7 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  the agent's own refused for room pauses nothing, answers in unraisedRefusal's words, and is told to `refused` (the
  *  caller's, else the call's ledger's, Ledger.refused); an owed one pauses as ever. A
  *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T, charge: number | null) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T, charge: number | null) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
@@ -284,6 +284,68 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   return landed ? outcome : { ...outcome, unsettled: true as const };
 }
 
+export const toolReceiptKey = (step: string) => "tool-booking:" + step;
+
+/** One paid session, with its charge reports folded. The pending key survives
+ * a lost claim even before bookCut adds the turn with an unknown charge. */
+export function pendingToolSteps(records: readonly { kind: string; data?: unknown }[]) {
+  const pending = new Map<number, string>();
+  for (const { kind, data } of records) {
+    const d = data as { turn?: number; usd?: number | null; awaitingCharge?: { key?: string } } | null;
+    if (typeof d?.turn !== "number") continue;
+    const key = d.awaitingCharge?.key;
+    if ((kind === "runner.pending" || (kind === "runner.turn" && d.usd === null)) &&
+        typeof key === "string" && key.startsWith(toolReceiptKey(""))) {
+      pending.set(d.turn, key.slice(toolReceiptKey("").length));
+    }
+    if (kind === "runner.turn" && d.usd !== null) pending.delete(d.turn);
+  }
+  return [...pending.values()];
+}
+
+/** Restore the runner first, then the original paid session. Never ask the
+ * model to repeat a tool call to collect its committed meter. */
+export async function recoverMcpCuts(tools: Pick<import("./mcp-admission.js").McpTools, "key" | "journal" | "runner" | "paid">,
+  steps: readonly string[]) {
+  await tools.runner.spentUsd();
+  const meters = await tools.journal.mcpMeters(tools.key.run_id, steps);
+  const seen = new Set<string>();
+  for (const id of steps) {
+    const meter = meters.get(id);
+    if (!meter || meter.uncertain || seen.has(meter.candidate.decision_id)) continue;
+    seen.add(meter.candidate.decision_id);
+    await recoverToolBooking(tools, meter.candidate, tools.key.claim_epoch, false);
+  }
+}
+
+/** Correct an earlier claim's cut on the original child turn. A receipt
+ * is bound to a decision and ordinal, never just to a reusable call id. */
+export async function recoverToolBooking(options: { journal: ToolAdmissions; paid: PaidBooking; runner: RunnerLedger },
+  c: Candidate, epoch: number, unsent: boolean) {
+  if (c.claim_epoch >= epoch) return;
+  const { journal, paid, runner } = options;
+  if (unsent) {
+    for (const id of await journal.acknowledgedUnused(c, epoch)) {
+      for (const i of itemsOf(c).keys()) {
+        const step = id + ":" + i;
+        await runner.releaseUnusedTool?.(step);
+        await paid.amend?.(toolReceiptKey(step), () => 0);
+      }
+    }
+    return;
+  }
+  if (!paid.amend) return;
+  for (const [i, item] of itemsOf(c).entries()) {
+    const receipt = (await journal.history({ ...c, call_id: item.call_id })).find(e =>
+      e.decision_id === c.decision_id && e.quote_id === item.quote_id && e.input_digest === item.input_digest &&
+      ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
+        (item.route === "gateway" && e.outcome === "accepted")));
+    if (!receipt) continue;
+    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
+    await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
+  }
+}
+
 /** Project one kernel decision into the runner's rated ledger and the run's provider
  * ledger. Both are local records. Only the admission journal can authorize dispatch. */
 export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision) {
@@ -307,7 +369,8 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
       const answer = await paid.admit({
         id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
         holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
-        ...(item.provider_micros === null ? { pendingEstimate: true } : {}),
+        // A price bounds admission. Only a receipt can turn a cut into a charge.
+        pendingEstimate: true, pendingReceiptKey: toolReceiptKey(id),
       }) as { fitUsd?: number } | undefined;
       open.set(item.call_id, id);
       if (answer?.fitUsd !== undefined && answer.fitUsd < holdUsd) throw new Error("incomplete tool booking");
@@ -318,6 +381,10 @@ export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking,
   }
   return {
     release,
+    measuredMicros(call: string, actualMicros: number) {
+      const id = open.get(call);
+      return id === undefined ? undefined : runner.measuredToolMicros?.(id, actualMicros);
+    },
     async settle(call: string, actualMicros: number, correctedRatedMicros?: number) {
       const id = open.get(call);
       if (!id || !Number.isSafeInteger(actualMicros) || actualMicros < 0) throw new Error("invalid tool settlement");

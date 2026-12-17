@@ -6,35 +6,9 @@
 // on the workspace beside it, and the stopping pane stays listed until it ends.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-
-process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
-const { agent, scratch, serve, withEnv } = await import("./support.mjs");
-const { schemaProblems } = await import("./schema-support.mjs");
-const { mkdir, writeFile } = await import("node:fs/promises");
-const { join } = await import("node:path");
-
-const FAKE_DOCKER = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
-/** A fake docker first on PATH and Docker's box listed (agent-workspace.test.mjs's): a pane's agent has a sandbox computer,
- *  and with no runner here none is ever started. */
-async function fakeDocker(t) {
-  const dir = await scratch(t);
-  const bin = join(dir, "bin");
-  const state = join(dir, "state");
-  await mkdir(bin);
-  await mkdir(state);
-  await writeFile(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
-  withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
-}
-const boxed = (id) => agent(id, { computer: { kind: "sandbox", provider: "docker" } });
-
-async function paneServer(t) {
-  await fakeDocker(t);
-  const server = await serve(t, { runner: false });
-  assert.equal((await server.api("POST", "/agents", boxed("coder"))).status, 201);
-  const pane = () => server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex" });
-  const live = async () => (await server.store.runs.list({ agentId: "coder" })).filter((row) => !["ended", "stopped", "failed"].includes(row.state)).map((row) => row.id);
-  return { server, pane, live };
-}
+import { paneServer } from "./pane-server.mjs";
+import { withEnv } from "./support.mjs";
+import { schemaProblems } from "./schema-support.mjs";
 
 test("a pane start right after a stop of the agent's pane that holds nothing (queued: never claimed) makes a fresh pane, not a join of the one ending", { timeout: 120_000 }, async (t) => {
   const { server, pane } = await paneServer(t);

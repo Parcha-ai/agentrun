@@ -4,9 +4,9 @@ import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
 import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
-import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
+import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
-import { lookupMedia, submitMedia, type MediaTools } from "../media-tools.js";
+import { lookupMedia, submitMedia, MediaWait, type MediaTools } from "../media-tools.js";
 import { MediaProblem } from "./media-failure.js";
 
 // `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
@@ -18,6 +18,18 @@ export type MediaReceipt = Intent & { request_id: string; usd: number | null; ap
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
+
+/** A local admission refusal, before any submit. Only this typed outcome
+ * allows a protected run to park and try the intent after a raise. */
+export class MediaBudget extends MediaProblem {
+  constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number) {
+    super({ kind: "budget", hold, available });
+  }
+}
+
+export class MediaUsageWait extends MediaWait {
+  constructor(readonly unsent: string) { super("retry", "Waiting for current usage."); }
+}
 
 export interface MediaJob {
   runId: string;
@@ -91,6 +103,10 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
     (row.data as { call?: unknown } | null)?.call === "media-" + state.step);
   const turn = (request?.data as { turn?: unknown } | undefined)?.turn;
   if (typeof turn !== "number" || answered.has(turn)) return;
+  // A keyed intent may already be in flight. Let the cap keep it pending
+  // until submit recovery sees acceptance or an acknowledged retirement.
+  if (job.tools && !("request_id" in state) && records.some(row =>
+    row.kind === "runner.pending" && (row.data as { turn?: unknown } | null)?.turn === turn)) return;
   // A paid runner.request may outlive an unused approval. Close its local
   // turn at zero and let submitMedia retire the old generation before staging.
   const receipt = "request_id" in state ? receiptOf(state, state) : job.tools ? undefined : await reconcile(job, state);
@@ -183,18 +199,21 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   // Hold the existing settlement until the gateway can supply a lost receipt. The admission
   // and booking ID are the original ones, including when the reported amount exceeds the hold.
   let settlement: Parameters<PaidBooking["settle"]> | undefined;
-  let budget: MediaProblem | undefined;
+  let budget: MediaProblem | MediaUsageWait | undefined;
   const paid: PaidBooking = {
     async admit(request) {
       try {
         return await job.paid.admit(request);
       } catch (error) {
+        // The runner channel preserves the error name, not its prototype.
+        if (error instanceof Error && error.name === "UsageCutUnavailable") budget = new MediaUsageWait(step);
         // Capture only the ledger's numbers before paidStep turns the refusal into tool text.
-        const figures = roomOf(error)?.figures;
+        const refusal = roomOf(error);
+        const figures = refusal?.figures;
         if (figures?.step && job.capUsd !== undefined) {
           const left = job.capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
           const available = Math.max(0, figures.allowance ? Math.min(left, roomLeftUsd(figures.allowance)) : left);
-          budget = new MediaProblem({ kind: "budget", hold: figures.step.holdUsd, available });
+          budget = new MediaBudget(step, refusal!, figures.step.holdUsd, available);
         }
         throw error;
       }
