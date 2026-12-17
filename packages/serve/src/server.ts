@@ -63,6 +63,7 @@ import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
 import { agentEdits, defaultToolsAt } from "./agent-edits.js";
 import { type AgentEntry, type AgentLearningView, agentRevision, agentView, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SaveStamp, setAgentArchived } from "./agents-store.js";
+import { jevOperatorLimit } from "./runner/jev-allowance.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -1221,6 +1222,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
+  jevOperatorLimit(process.env);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);

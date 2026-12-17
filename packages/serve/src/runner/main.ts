@@ -195,6 +195,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 
 // The run environment (runEnv, RUNNER_ONLY) lives in run-env.ts, so a run's own process reads it without loading this
 // module: re-exported here for the runner and its callers.
+import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
 export { runEnv };
 
@@ -343,6 +344,7 @@ const runnerWarn = (message: string) => void process.stderr.write(`agentrun-serv
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
+  jevOperatorLimit(env);
   const { store, kind, schema, schemaName, postgres } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
   // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
   // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).

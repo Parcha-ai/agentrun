@@ -4,6 +4,7 @@ import { JEV_MODEL, jevWebDecider, type WebDecider } from "@parcha/agentrun-web"
 import { FAUX_ENV } from "./model.js";
 import { savedGatewayIn } from "./model-gateway.js";
 import { gatewayBase } from "./provider.js";
+import { jevCeilingError, jevOperatorLimit } from "./runner/jev-allowance.js";
 import { savedIn } from "./secrets.js";
 
 /** The path of TypeSafe's API on a model gateway (LiteLLM's pass-through): `<gateway>/typesafe/v1/systemone`. */
@@ -91,6 +92,8 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
     if (env[FAUX_ENV] && !send) throw new Error("No faux Jev transport configured.");
     return (send ?? fetch)(url, init);
   };
+  // Zero also turns off operator calls made in process, outside an isolated run's reservation.
+  const disabled = jevOperatorLimit(env) === 0;
   const shape = transport(fetcher);
   const provider: DecisionProvider = {
     ...shape, capabilities: { ...shape.capabilities, models: [JEV_MODEL] },
@@ -98,6 +101,7 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
       if (request.model !== undefined && request.model !== JEV_MODEL) {
         throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });
       }
+      if (disabled) throw Object.assign(new DecisionProviderError("payment_required", jevCeilingError().message, { unsent: true }), { retryable: false });
       return gatewayDecision(fetcher, "The Jev operator account has no budget left at the model gateway.",
         send => transport(send).decide({ ...request, model: JEV_MODEL }, ctx));
     },
@@ -105,7 +109,10 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
   return {
     route, base, ...(route === "operator_gateway" ? { provider } : {}),
-    guard: (url, status, text, { signal, deadlineMs }) => decider.guard(url, status, text, { signal, deadlineMs }),
+    async guard(url, status, text, { signal, deadlineMs }) {
+      if (disabled) throw jevCeilingError();
+      return decider.guard(url, status, text, { signal, deadlineMs });
+    },
   };
 }
 

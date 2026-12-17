@@ -5,16 +5,28 @@ import type { Claim } from "./loop-contract.js";
 import type { Store } from "../store/store.js";
 
 const micros = (usd: number) => Math.ceil(usd * 1e6);
-const limitOf = (value = "") => {
-  const n = micros(Number(value));
-  return /^(?:\d+\.?\d*|\.\d+)$/.test(value) && Number.isSafeInteger(n) && n > 0 ? n : 500_000;
-};
+
+export function jevOperatorLimit(env: NodeJS.ProcessEnv): number {
+  const value = env.AGENTRUN_JEV_OPERATOR_RUN_USD;
+  if (value === undefined) return 500_000;
+  if (/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
+    // Read the decimal digits directly so an exact microdollar never rounds up from floating-point noise.
+    const [whole, fraction = ""] = value.split(".");
+    const limit = Number(whole + fraction.slice(0, 6).padEnd(6, "0")) + (/[1-9]/.test(fraction.slice(6)) ? 1 : 0);
+    if (Number.isSafeInteger(limit)) return limit;
+  }
+  throw new Error("AGENTRUN_JEV_OPERATOR_RUN_USD must be a non-negative decimal USD amount representable in safe integer microdollars.");
+}
+
+export function jevCeilingError() {
+  return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable: false, unsent: true });
+}
 
 type Row = { write: string; epoch: number; spent: number; reported?: true };
 
 export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void) {
   const key = `runner-jev.${claim.runId}`;
-  const limit = limitOf(env.AGENTRUN_JEV_OPERATOR_RUN_USD);
+  const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
   const change = (delta: number, reserve: boolean) => {
     const turn = queue.then(async () => {
@@ -33,7 +45,7 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       if (!written) throw new Error("The operator Jev booking lost its claim");
       if (refused) {
         if (!prior?.reported) log(`event=operator_jev_ceiling run_id=${claim.runId} spent_usd=${spent / 1e6}`);
-        throw Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable: false, unsent: true });
+        throw jevCeilingError();
       }
     });
     queue = turn.catch(() => {});
