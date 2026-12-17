@@ -264,6 +264,65 @@ test("a running journal reports the booked model amount once and leaves local fl
   assert.equal(measured.complete, false);
 });
 
+test("only a settled runner booking contributes overlap in the pinned journal, never on the wire", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const paid = (turn, ledgerId) => entry(conversation, "runner.request", {
+    turn, ledgerId, model: "paid:job", heldUsd: 400, paid: true, charged_by: "example",
+  });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry(1, "agentrun.session.key", { key: "paid-tools", conversation }),
+    await paid(1, "booked-step"),
+    await entry(conversation, "runner.turn", { turn: 1, usd: 400, bookedUsd: 400, rule: "answered" }),
+    await paid(2, "returned-step"),
+    await entry(conversation, "runner.turn", { turn: 2, usd: 0, bookedUsd: 0, givenBack: true }),
+  ], BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.lines[0].providerMicros, 400_000_000);
+  assert.equal(await usage.recordSource(sample), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const base = { runId, turnId, claimEpoch: claim.epoch, source, revision: 2 + i,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    const saved = i < 2 ? await usage.recordSource({ ...base, unmatched: [] }) : await usage.recordTimeSample(base);
+    assert.equal(saved, "stored");
+  }
+  assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
+    { "booked-step": { turnId, micros: 400_000_000 } });
+  const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const settled = 400_000_000;
+  await store.settings.putIfAbsent(runnerLedgerKey(runId), {
+    epoch: claim.epoch, settled, turn: { id: turnId, settled }, open: {},
+    charges: { "booked-step": { turnId, micros: settled } },
+  }, undefined, claim);
+  const ledger = runnerLedger(store, claim, 1000, undefined, undefined, () => store.runs.turnBudget(claim));
+  let nextId;
+  const booking = ledger.over({ admit: async request => { nextId = request.ledgerId; }, settle: async () => {} });
+  await booking.admit({ id: "next", name: "job", basis: "quote", holdUsd: 600 });
+  await booking.settle("next", 100);
+  assert.equal(await ledger.spentUsd(), 500);
+  const compact = await usageJournalSample(store, runId, T0);
+  assert.equal(compact.ledgerCharges, undefined);
+  assert.equal(await usage.recordSource(compact), "stored");
+  await assert.rejects(booking.admit({ id: "over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await commitWrites(journal, [
+    await paid(3, nextId),
+    await entry(conversation, "runner.turn", { turn: 3, usd: 100, bookedUsd: 100, rule: "answered" }),
+  ], BACKGROUND_CONTEXT);
+  const extended = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(extended.ledgerCharges.map(charge => charge.id), [nextId]);
+  assert.equal(await usage.recordSource(extended), "stored");
+  await assert.rejects(booking.admit({ id: "still-over", name: "job", basis: "quote", holdUsd: 501 }), { name: "CapRefusal" });
+  await booking.admit({ id: "fits", name: "job", basis: "quote", holdUsd: 500 });
+  assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /ledgerProof|ledgerCharges|booked-step/);
+});
+
 test("purge reads usage after acquiring the run lock", sqliteOnly("inject a racing write via the SQLite lock seam"), async t => {
   const { SQLITE } = await import("../dist/store/dialect.js");
   const { recordUsageSample } = await import("../dist/store/usage-snapshots.js");

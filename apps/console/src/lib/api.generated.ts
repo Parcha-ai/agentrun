@@ -1263,6 +1263,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
+      limit?: "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;
@@ -1856,6 +1857,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
+      limit?: "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;

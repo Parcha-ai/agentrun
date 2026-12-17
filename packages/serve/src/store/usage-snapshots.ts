@@ -93,6 +93,10 @@ export interface UsageExposure {
   readonly reservedProviderMicros: number | null;
 }
 
+/** Private evidence attached only to the journal replacement that booked it. */
+export type LedgerProof = { count: number; hash: string; after?: string };
+export type LedgerCharge = { entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
+
 export interface PinnedUsageCut extends UsageHead {
   readonly validUntil: string;
   readonly hostScope: HostScope;
@@ -100,6 +104,8 @@ export interface PinnedUsageCut extends UsageHead {
   readonly complete: boolean;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerProof?: LedgerProof;
+  readonly ledgerCharges?: readonly LedgerCharge[];
 }
 
 export interface UsageTurnBoundary {
@@ -121,6 +127,8 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly validUntil?: string;
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
+  readonly ledgerProof?: LedgerProof;
+  readonly ledgerCharges?: readonly LedgerCharge[];
 };
 export type CoverageOwner = "tools" | "gateway";
 type Correction = Pick<UsageCutLine, "turnId" | "sourceLineId"> & {
@@ -151,6 +159,8 @@ type Evidence = {
   complete: boolean;
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
+  ledgerProof?: LedgerProof;
+  ledgerCharges?: readonly LedgerCharge[];
 };
 type Saved = {
   live?: boolean;
@@ -226,6 +236,8 @@ function pinned(value: Saved): PinnedUsageCut {
       return corrected === undefined ? line : { ...line, providerMicros: corrected };
     }),
     unmatched: parts.flatMap(p => p.unmatched),
+    ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
+    ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
 }
 
@@ -248,9 +260,13 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
   if (lines.some(l => !l.sourceLineId || !amount(l.providerMicros)) ||
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
+  const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
+  const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
+    ...(ledgerProof && { ledgerProof }),
+    ...(ledgerCharges?.length && { ledgerCharges }),
     lines: keep ? keep.lines : lines, unmatched: keep ? keep.unmatched : unmatched,
   };
 }
