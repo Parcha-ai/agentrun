@@ -109,6 +109,11 @@ function machineOf(found: FlyMachine): Machine | undefined {
 	};
 }
 
+/** A partial spec uses the create defaults, capped at the memory its shared CPUs take. */
+function guestSize(cpus = DEFAULT_CPUS, memoryMb = Math.min(DEFAULT_MEMORY_MB, MEMORY_PER_CPU_MB.most * cpus)) {
+	return { cpus, memoryMb };
+}
+
 /** What Fly says a machine was given (its guest's cpus and memory_mb), where its answer says it; none else. */
 function guestResources(guest: FlyGuest | null | undefined): { resources?: { cpus?: number; memoryMb?: number } } {
 	const figure = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined);
@@ -204,9 +209,7 @@ class FlyHost implements MachineHost {
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
 		if (req.boot === undefined) throw new HostError("invalid", "a Fly machine dials the server, and the request has no boot env for it");
-		// With no memory asked for, the default, or the most the CPUs take when that is less (one shared CPU: 2048 MiB).
-		const cpus = req.cpus ?? DEFAULT_CPUS;
-		const memoryMb = req.memoryMb ?? Math.min(DEFAULT_MEMORY_MB, MEMORY_PER_CPU_MB.most * cpus);
+		const { cpus, memoryMb } = guestSize(req.cpus, req.memoryMb);
 		const made = (await this.#call(
 			"POST",
 			"",
@@ -292,15 +295,19 @@ export class FlyProvider extends HostedProvider {
 		if (typeof apiToken !== "string" || apiToken === "") throw new Error("options.apiToken, a Fly API token, is required: the provider reads no environment, so the caller passes it");
 		if (typeof app !== "string" || !APP.test(app)) throw new Error(`options.app is the name of the Fly app its machines live in (lowercase letters, digits and hyphens), not ${JSON.stringify(app)}`);
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
-		super(new FlyHost({ apiToken, app, fetch: fetcher }), { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
+		const host = new FlyHost({ apiToken, app, fetch: fetcher });
+		super(host, { ...rest, timeouts: { ...FLY_TIMEOUTS, ...timeouts } });
 		// https://community.fly.io/t/regional-capacity-in-machines-api-and-flyctl/24843
 		this.available = (ctx) => readAvailability(ctx, async (signal) => {
 			const { cpus, memoryGb, size } = ctx;
-			const defaultSize = cpus === undefined && memoryGb === undefined && size === undefined;
-			const shape = FLY.sizes.sandbox.types.find((s) => (!size || s.name === size) &&
-				s.cpus >= (cpus ?? (defaultSize ? DEFAULT_CPUS : 0)) && s.memoryGb >= (memoryGb ?? 0));
+			const direct = guestSize(cpus, memoryGb === undefined ? undefined : Math.ceil(memoryGb * 1024));
+			// A named size supplies both dimensions. A minimum the host cannot take as-is
+			// (for example three CPUs) rounds up to the first fitting catalog guest.
+			const shape = FLY.sizes.sandbox.types.find((s) => (size === undefined || s.name === size) &&
+				s.cpus >= (size === undefined ? direct.cpus : cpus ?? 0) && s.memoryGb >= (memoryGb ?? 0));
 			if (!shape) throw new Error("No matching machine size");
-			const type = `shared-cpu-${shape.cpus}x`;
+			const guest = size === undefined && !host.check(direct).length ? direct : guestSize(shape.cpus, shape.memoryGb * 1024);
+			const type = `shared-cpu-${guest.cpus}x`;
 			const response = await fetcher(`${API_URL}/v1/platform/regions?size=${type}`, {
 				method: "GET", headers: { Authorization: `Bearer ${apiToken}` }, redirect: "error", signal,
 			});
@@ -308,7 +315,7 @@ export class FlyProvider extends HostedProvider {
 			const { Regions }: { Regions: { code: string; capacity: number }[] } = await response.json();
 			if (!Regions.every((r) => typeof r.code === "string" && r.code && Number.isFinite(r.capacity))) throw new Error("Invalid regional capacity");
 			return [{
-				type, cpus: shape.cpus, memory_gb: shape.memoryGb, arch: "amd64",
+				type, cpus: guest.cpus, memory_gb: guest.memoryMb / 1024, arch: "amd64",
 				regions_with_capacity: Regions.filter((r) => r.capacity > 0).map((r) => r.code),
 			}];
 		});

@@ -66,13 +66,14 @@ async function read(provider: CapacityProvider, id: string, needs: Needs, end: n
 export function capacityResolver(provider: CapacityProvider | undefined, needs: Needs, callerDeadline = Infinity) {
   const end = Math.min(Date.now() + 3000, callerDeadline);
   const pending = new Map<string, Promise<Availability>>();
-  return (entry: ProviderEntry): Promise<Availability> => {
-    const had = pending.get(entry.id);
+  return (entry: ProviderEntry, ask = needs): Promise<Availability> => {
+    const key = entry.availability === "machine" ? JSON.stringify([entry.id, ask.size, ask.cpus, ask.memoryGb]) : entry.id;
+    const had = pending.get(key);
     if (had) return had;
     const reading = provider && (entry.availability === "gpu" || entry.availability === "machine")
-      ? read(provider, entry.id, needs, end)
+      ? read(provider, entry.id, ask, end)
       : Promise.resolve(declared(entry));
-    pending.set(entry.id, reading);
+    pending.set(key, reading);
     return reading;
   };
 }

@@ -836,7 +836,10 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     const evidence = new Map<string, Availability>();
     if (resolve) await Promise.all(providers.map(async (entry) => {
       if (ready(entry.id) || (live === "ordered" && !canAttempt(entry, kind, variants))) return;
-      evidence.set(entry.id, await resolve(entry));
+      // A routed minimum may select a different named machine than a direct create's defaults.
+      const machine = entry.availability === "machine" && asksSize(needs) ? attemptOf(entry, kind as ComputerSettingKind, needs) : undefined;
+      const fit = machine && "setting" in machine ? machine.got : undefined;
+      evidence.set(entry.id, await resolve(entry, fit?.via === "type" ? fit : needs));
     }));
     const observation = (id: string) => evidence.has(id) ? { availability: evidence.get(id)! } : {};
     // Read readiness once. A start with alternatives ranks providers inside each GPU preference.

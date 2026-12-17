@@ -75,6 +75,20 @@ test("a failed read is unknown, a confirmed zero names alternatives and a declar
   assert.equal(f.runs[0].definition.computer.provider, "modal");
 });
 
+test("live machine discovery checks the exact dimensions the held router selected for a partial ask", async () => {
+  for (const ask of [{ memory_gb: "1" }, { cpus: "4" }]) {
+    const checked = [];
+    const f = setup({ fly: async ({ cpus, memoryGb }) => {
+      checked.push([cpus, memoryGb]);
+      return [{ type: "shared", regions_with_capacity: ["ams"] }];
+    } });
+    const { picks } = await f.list({ live: "true", ...ask });
+    assert.equal(picks[0].provider, "fly");
+    const { size } = picks[0];
+    assert.deepEqual(checked, [[size.cpus, size.memory_gb]]);
+  }
+});
+
 test("parallel reads share a deadline, cancel a hung read at 2500 ms and preserve other picks", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   let signal;
