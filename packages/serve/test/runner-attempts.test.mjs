@@ -458,21 +458,25 @@ test("a turn the guard ends keeps what its lost claims spent: the failed row sto
   assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.09), false], "the runs list reads what it spent, never unknown");
 });
 
-for (const on of [true, false]) test(`a turn the guard ends with a lost fal job on the model gateway: its end ${on ? "marks it and the row stores $0 for it (the switch on)" : "marks nothing and the row's cost stays unknown (the switch off)"}`, async (t) => {
+// The guard's own end reads the switch from the environment the runner was given (startRunner's env, its runs'), never the
+// process's: `given` sets it there and the process the other way; with none given, the process's switch is on and the
+// end closes with it off.
+for (const given of ["on", "off", "none"]) test(`a turn the guard ends with a lost fal job on the model gateway, the runner given ${given === "none" ? "no environment" : `the switch ${given}`}: its end ${given === "on" ? "marks it and the row stores $0 for it" : "marks nothing and the row's cost stays unknown"}`, async (t) => {
   const saved = process.env[KEY_METERED_CLOSE_ENV];
   t.after(() => (saved === undefined ? delete process.env[KEY_METERED_CLOSE_ENV] : (process.env[KEY_METERED_CLOSE_ENV] = saved)));
-  if (on) process.env[KEY_METERED_CLOSE_ENV] = "on";
-  else delete process.env[KEY_METERED_CLOSE_ENV];
-  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, STEADY_LEASE, (store) => store, 0, { usd: [0.01], falLost: true });
+  if (given === "on") delete process.env[KEY_METERED_CLOSE_ENV];
+  else process.env[KEY_METERED_CLOSE_ENV] = "on";
+  const env = given === "none" ? {} : { env: given === "on" ? { [KEY_METERED_CLOSE_ENV]: "on" } : {} };
+  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], env, STEADY_LEASE, (store) => store, 0, { usd: [0.01], falLost: true });
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   const entries = await journalEntries(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   const end = entries.filter((e) => e.kind === "agentrun.end").at(-1);
-  if (on) {
+  if (given === "on") {
     assert.deepEqual(end?.data?.keyMetered, { rule: KEY_METERED_RULE, turns: [`${entries.find((e) => e.data?.tool === "fal").conversationId}:1`] }, JSON.stringify(end));
     assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.03), false], "its three model requests, and $0 for the job");
   } else {
-    assert.equal(end?.data?.keyMetered, undefined);
+    assert.equal(end?.data?.keyMetered, undefined, JSON.stringify(end));
     assert.equal(row.costUsd, null, "unknown, as before");
   }
 });

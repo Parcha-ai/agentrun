@@ -416,6 +416,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     runner = startRunner({
       store,
       createLoop,
+      // The environment its runs are given, whose key-metered switch its closes read (runner.ts RunnerOptions.env).
+      env: typeof parts === "function" ? env : parts.env,
       name,
       presence,
       // Each end counts where in the run's files what its caller handed it sits, as the server reads them.

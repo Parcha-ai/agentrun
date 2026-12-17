@@ -241,8 +241,9 @@ export { lostTooOftenWords } from "./lost-too-often.js";
 export interface RunnerOptions {
   store: RunnerStore;
   createLoop: LoopFactory;
-  /** The environment its runs are given (runner-beside's `env`), whose key-metered switch its closes read
-   *  (metrics.ts keyMeteredClosing); this process's own unless told. */
+  /** The environment its runs are given (runner-beside's `env`, the runner process's runs' environment), whose key-metered
+   *  switch its closes read (metrics.ts keyMeteredClosing); none unless told, so a runner given no environment closes
+   *  with the switch off. */
   env?: NodeJS.ProcessEnv;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
    *  ticker, until close() has let every loop end. On by default where the store has a live view; its options (the tick),
@@ -575,7 +576,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const {
     store,
     createLoop,
-    env: runEnvGiven = process.env,
+    env: runEnvGiven = {},
     name = runnerName(),
     loops = RUNNER_LOOPS,
     leaseMs = RUNNER_LEASE_MS,

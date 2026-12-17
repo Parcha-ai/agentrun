@@ -83,7 +83,8 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
   let collecting = false;
   let asked = 0;
   // The environment the runner gives its runs (runner-beside's `env`), whose switch its closes read: the test's switch
-  // (setSwitch), or with `runEnv` its own setting, the host process's set the other way.
+  // (setSwitch), or with `runEnv` its own setting, the host process's set the other way; `runEnv` "none": the runner is
+  // given no environment at all, the host process's switch on.
   const env = {};
   if (runEnv === undefined) Object.defineProperty(env, KEY_METERED_CLOSE_ENV, { enumerable: true, get: () => process.env[KEY_METERED_CLOSE_ENV] });
   else if (runEnv === "on") env[KEY_METERED_CLOSE_ENV] = "on";
@@ -124,7 +125,7 @@ async function falRun(t, { submits, turns = [submits], price, route = "gateway",
     return stall ? stalledEnd(ending, stall) : ending;
   };
   runner = startRunner({
-    store, env, name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
+    store, ...(runEnv === "none" ? {} : { env }), name: "runner-a", ...TIMING, ...(stall ? { endRepairDelaysMs: [10] } : {}),
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => withFal(await adapterRunSpecFromLaunch(given, run, deps, claim), run)) }),
   });
   const rest = async () => {
@@ -299,6 +300,13 @@ for (const runEnv of ["on", "off"]) test(`a runner given its own environment, th
     assert.equal(run.mark, undefined);
     agreed(run, null, "unmarked by the runner's switch");
   }
+});
+
+test("a runner given no environment closes with the switch off, though the host process's switch is on: it never reads the process's own", async (t) => {
+  const run = await falRun(t, { submits: ["lost-503"], price: 0.35, runEnv: "none" });
+  assert.equal(process.env[KEY_METERED_CLOSE_ENV], "on", "the host process says on");
+  assert.equal(run.mark, undefined);
+  agreed(run, null, "unmarked: no environment, so the switch is off");
 });
 
 test("switch off (the default): the same lost answer closes unmarked and its run's cost stays unknown, as before", async (t) => {
