@@ -465,3 +465,34 @@ test("a keyed zero amendment cannot credit another booking against an older pref
   await assert.rejects(tools.admit(step("over", 0.375001)), CapRefused);
   await tools.admit(step("fits", 0.375));
 });
+
+test("an open browser and an unknown model cost block finality independently of the journal prefix", async t => {
+  const { evidence, publishModelCost } = await import("./turn-evidence.mjs");
+  const { store, usage, turnId } = await started(t);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  await evidence(store, runId, 5, iso(T0));
+  const browser = async openBrowsers => {
+    const { sequence } = await usage.head(runId);
+    const { epoch } = await store.runs.get(runId);
+    assert.equal(await usage.recordTimeSample({ ...time(turnId, sequence + 1, epoch), source: "browser_time",
+      lines: [], openBrowsers }), "stored");
+  };
+  const cost = amount => publishModelCost(store, runId, amount, iso(T0));
+  const blocked = () => assert.rejects(usage.checkPurge([runId]), { name: "UsageNotFinal" });
+  await browser(1);
+  const priced = await cost(100);
+  assert.deepEqual(priced.journalThrough, { model: { through: 1, rated: 100 } });
+  await blocked();
+  const unknown = await cost(null);
+  assert.equal(unknown.openBrowsers, 1);
+  assert.equal(unknown.falCostUnknown, true);
+  assert.deepEqual(unknown.journalThrough, priced.journalThrough);
+  await blocked();
+  await browser(0);
+  await blocked();
+  const final = await cost(120);
+  assert.equal(final.falCostUnknown, undefined);
+  assert.equal(final.journalThrough.model.rated, 120);
+  await usage.checkPurge([runId]);
+});
