@@ -127,6 +127,55 @@ test("a newer stop or cancellation racing verification wins", async t => {
   assert.equal((await store.usageSnapshots.head(id)).sequence, 21);
 });
 
+for (const mode of ["drain with balance pause", "pause between requests", "drain without features"]) {
+  test("attempt billing after " + mode, async t => {
+    const { usageJournalSample, runUsageOverStore } = await import("../dist/run-usage.js");
+    const { store, pause, resume } = await setup(t);
+    const protectedRun = mode !== "drain without features";
+    const interrupted = mode !== "pause between requests";
+    const runId = protectedRun ? id : "unprotected";
+    if (!protectedRun) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {} });
+    const first = await store.claim(runId, "one", { leaseMs: 60000 });
+    const original = store.journal(first);
+    const conversation = await original.mintId();
+    const entry = async (journal, kind, data, conversationId = conversation) =>
+      ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+    const request = async (journal, turn, cut) => [
+      await entry(journal, "runner.request", { turn, model: "m", heldUsd: 1 }),
+      await entry(journal, "runner.turn", { turn, usd: 1, bookedUsd: 1, ...(cut && { cut: true }) }),
+    ];
+    await commitWrites(original, [
+      { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+      await entry(original, "agentrun.session.key", { key: "harness", conversation }, 1),
+      ...await request(original, 1, interrupted),
+    ], BACKGROUND_CONTEXT);
+    const stop = protectedRun && await pause();
+    await store.release(first, { state: "running", ...(interrupted && { cut: "drain" }) });
+    if (stop) {
+      assert.equal((await store.runs.get(runId)).state, "parked");
+      assert.equal(await store.claim(runId, "two", { leaseMs: 60000 }), null);
+      assert.equal((await resume(stop.body.pause_id)).status, 200);
+      assert.equal((await store.usageSnapshots.head(runId)).turnId, "first");
+    }
+    const next = await store.claim(runId, "two", { leaseMs: 60000 });
+    const journal = store.journal(next);
+    await commitWrites(journal, await request(journal, 2, false), BACKGROUND_CONTEXT);
+    await store.runs.update(next, { state: "ended", costUsd: 2 });
+    const usage = await runUsageOverStore(store, runId);
+    assert.equal(usage.lines.filter(l => l.billable).reduce((sum, l) => sum + l.usd, 0), interrupted ? 1 : 2);
+    assert.equal(usage.infra_usd, interrupted ? 1 : 0);
+    if (protectedRun) {
+      const sample = await usageJournalSample(store, runId);
+      assert.equal(sample.lines.every(l => l.turnId === "first"), true);
+      assert.equal(sample.lines.filter(l => l.billable).reduce((sum, l) => sum + l.providerMicros, 0),
+        interrupted ? 1000000 : 2000000);
+    }
+    const attempts = await store.runAttempts.forRun(runId);
+    assert.deepEqual(attempts.map(a => [a.turn, a.attempt, a.cut]), interrupted
+      ? [[1, 1, "drain"], [1, 2, null]] : [[1, 1, null], [2, 1, null]]);
+  });
+}
+
 test("funding clears only the balance park, leaving independent budget and session intact", async t => {
   const { api, store, pause, resume } = await setup(t);
   const claim = await store.claim(id, "runner", { leaseMs: 30000 });
