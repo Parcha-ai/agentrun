@@ -33,9 +33,8 @@ for (const carrier of ["web", "mcp"]) {
           ...records.map((e, i) => ({ ...e, id: String(i + 2), conversationId: 9 }))];
         return usageLinesOf(entries, undefined, undefined, undefined, [], entries, { ended: true }).lines;
       };
-      if (outcome === "unsent") {
-        for (const proof of await journal.retire(c, epoch, "unused")) await journal.ack(proof);
-      } else {
+      const proofs = outcome === "unsent" ? await journal.retire(c, epoch, "unused") : [];
+      if (outcome !== "unsent") {
         const receipt = await journal.record({ ...c, record_id: "result", outcome,
           ...(outcome === "metered" ? { actual_provider_micros: 75000 } : {}) });
         await journal.ack(receipt);
@@ -44,6 +43,11 @@ for (const carrier of ["web", "mcp"]) {
       const options = { journal, runner, paid, signal: new AbortController().signal, read, now: () => clock.now,
         host: { assessTool: async () => { throw new Error("no replacement quote"); } } };
       const replay = () => admitTool(options, { ...input, claim_epoch: epoch }, () => assert.fail("sent twice"));
+      if (proofs.length) {
+        await replay();
+        assert.equal(paid.spentUsd(), 0.192);
+        for (const proof of proofs) await journal.ack(proof);
+      }
       await replay();
       if (outcome === "uncertain") {
         assert.equal((await child()).spentUsd(), 0.192);
