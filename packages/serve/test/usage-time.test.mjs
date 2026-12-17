@@ -1327,3 +1327,45 @@ test("missing disk size on a standalone computer matters only with a configured 
     assert.deepEqual(result.lines.map(line => line.providerMicros), [1000, 150]);
   }
 });
+
+for (const failures of [[3], [4], [3, 5]]) test("an empty run retries failed final time writes " + failures.join(", "), async t => {
+  const { until } = await import("./runner-support.mjs");
+  const { watchReleasedTime } = await import("../dist/usage-sampler.js");
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { server, store, clock, runId } = await queuedMeter();
+  await server.command(runId, { kind: "cancel" });
+  const save = store.usageSnapshots.recordTimeSample;
+  let writes = 0;
+  store.usageSnapshots.recordTimeSample = async (...args) => {
+    const n = ++writes;
+    if (failures.includes(n)) throw new Error("time write failed");
+    const result = await save(...args);
+    if (n === 2) clock.advance(10); // Both opening observations precede the end.
+    return result;
+  };
+  const runner = startRunner({ store, createLoop: assert.fail, clock, now: clock.now, ...STEADY_LEASE, name: "finish" });
+  t.after(() => runner.close());
+  await until(async () => writes >= failures[0], "final observation");
+  await runner.close();
+  const { epoch: claimEpoch } = await server.runs.get(runId);
+  const usage = server.usageSnapshots;
+  for (const source of ["tools", "gateway", "journal"]) {
+    const { turnId, sequence } = await usage.head(runId);
+    await usage.recordSource({ runId, turnId, source, claimEpoch, revision: sequence + 1, complete: true,
+      observedThrough: new Date(clock.now()).toISOString(), unmatched: [], lines: [] });
+  }
+  let tick;
+  const stop = watchReleasedTime(store, { now: clock.now, setTimeout(fn) { tick = fn; }, clearTimeout() {} }, env,
+    error => assert.equal(error.message, "time write failed"));
+  t.after(stop);
+  for (const _ of failures) {
+    assert.equal((await liveUsageOverStore(server, runId, clock.now())).final, false);
+    assert.deepEqual(await server.runs.timeSources(), [{ runId, epoch: claimEpoch }]);
+    await tick();
+  }
+  assert.deepEqual(await server.runs.timeSources(), []);
+  assert.equal((await liveUsageOverStore(server, runId, clock.now())).final, true);
+  const { cut } = await usage.latest(runId, clock.now());
+  assert.deepEqual(cut.lines, []);
+  await server.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+});

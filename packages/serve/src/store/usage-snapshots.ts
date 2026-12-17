@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { acknowledgeTime, startBrowserIndex, timeEvidence } from "./time-evidence.js";
+import { acknowledgeTime, requireTimeSample, startBrowserIndex, timeEvidence } from "./time-evidence.js";
 import { usageWritten } from "./usage-wake.js";
 import { canonical } from "./agent-body.js";
 import { hostScopeOf, type HostScope } from "../host-scope.js";
@@ -366,6 +366,16 @@ async function recordSample(tx: Tx, sample: Sample, proof?: Proof): Promise<Resu
   // A fixed end can be sealed once all sources cover it, even if their reports
   // arrived more than a live freshness window apart.
   const endRead = value.live === true && source === "journal" && end !== undefined;
+  // The first journal observation of this end commits the retry even if
+  // the finishing sampler failed and the run has no resources to scan.
+  if (endRead && !sameEnd && run.ended_at !== null && value.heldThrough === undefined) {
+    for (const key of ["compute_time", "browser_time"] as const) {
+      const part = value.evidence[key];
+      if (!part || Date.parse(part.observedThrough) < run.ended_at) {
+        await requireTimeSample(tx, tx.dialect, runId, key, run.ended_at);
+      }
+    }
+  }
   const recut = (endRead || (value.heldThrough !== undefined && end !== undefined)) && sources.every(key => {
     if (nonparticipant(value, key)) return true;
     const part = value.evidence[key];
