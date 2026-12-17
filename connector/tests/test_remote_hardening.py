@@ -590,6 +590,7 @@ class CopilotIsolationTest(TestCase):
             ("repo_claude_settings", lambda h, p: ((p / ".claude").mkdir(parents=True), (p / ".claude" / "settings.json").write_text(hook_doc)), None),
             ("parent_git_root_hook", lambda h, p: ((p / ".git").mkdir(), (p / ".github" / "hooks").mkdir(parents=True), (p / ".github" / "hooks" / "root.json").write_text(hook_doc)), "nested/sub"),
             ("malformed_settings", lambda h, p: (h / "settings.json").write_text("{broken json"), None),
+            ("deeply_nested_settings", lambda h, p: (h / "settings.json").write_text('{"a":' * 10000 + "1" + "}" * 10000), None),
             ("malformed_workspace_mcp", lambda h, p: (p / ".mcp.json").write_text("{broken"), None),
             ("non_regular_hook_dir_json", lambda h, p: ((h / "hooks" / "dir.json").mkdir(parents=True)), None),
             ("broken_symlink_hook", lambda h, p: ((h / "hooks").mkdir(), os.symlink(str(h / "missing.json"), str(h / "hooks" / "bad.json"))), None),

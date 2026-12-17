@@ -331,7 +331,7 @@ def _read_jsonc_file(path, *, label):
         raise ValueError(f"{label} could not be read") from None
     try:
         parsed = json.loads(_strip_jsonc(raw))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError(f"{label} could not be parsed") from None
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} is not a JSON object")
@@ -492,7 +492,7 @@ def copilot_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
     )
     try:
         data = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("copilot mcp list did not print JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("mcpServers"), dict):
         raise ValueError("copilot mcp list did not print an mcpServers object")
@@ -522,7 +522,7 @@ def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
     )
     try:
         rows = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("codex mcp list did not print JSON") from None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError("codex mcp list printed something other than a list of servers")
