@@ -1,0 +1,269 @@
+import { createHash } from "node:crypto";
+import { request } from "node:http";
+import WebSocket from "ws";
+import { isMain } from "../../scripts/is-main.mjs";
+
+const hello = {
+  protocol: "0.3", version: "0.3.0", os: "esp-idf", kind: "embedded", arch: "xtensa",
+  groups: ["wasm"], device: { maker: "M5Stack", model: "StackChan K151" },
+  features: { "wasm.named": true, "wasm.mic_event": true, "wasm.simulated": true },
+};
+
+const maxBytes = 16 * 1024;
+
+// Only these reviewed binaries reach the native engine. Each has one guest function,
+// no memory, tables, start, loops or recursion, and at most eight import calls.
+// Never derive this set from a request or a mutable WAT file.
+const reviewed = new Set([
+  "53ba612893133bca164995ed564775f05131261103379e708f7986a5933e59fd", // dance.wat
+  "7f024ee98e9fb0ab15bd665fd5c518a71da9d6aebe38a8652beb3085f5fe9985", // mail.wat
+  "32e9891ae7d3cedff10d21cea1ae3a989d4fb5424b89b9c2f93328535cf30af7", // return 42
+  "9859932b6fb2da982f47e26550f726ab87a7e2241c01d5de464e2bc2b7315f63", // mic_peak()
+  "eb31bf243c114b933e6d713b66c323de0294373ae903fde146eccdf01a7b214d", // pan then unreachable
+  "d6c4d8667c5eae69e8feb9950c475da8a8b2fc510f9d807e949239701d7fe298", // pan then invalid LED
+]);
+
+// In the reviewed clap.wat, only the signed LEB128 operand at byte 74 may vary.
+// Pin every other byte, including the opcode and both lengths, for each valid width.
+function reviewedClap(bytes) {
+  const wide = bytes.length === 130;
+  if (!wide && bytes.length !== 129) return false;
+  const [lo, mid, hi] = bytes.subarray(74, 77);
+  if (lo < 128 || (wide ? mid < 128 || hi > 2 : mid >= 64)) return false;
+  const peak = (lo & 127) + ((mid & 127) << 7) + (wide ? hi << 14 : 0);
+  if (peak < 500 || peak > 32768 || wide !== (peak >= 8192)) return false;
+  const digest = createHash("sha256").update(bytes.subarray(0, 74)).update(bytes.subarray(wide ? 77 : 76)).digest("hex");
+  return digest === (wide ? "a969c598272f927e38ec5017b1eeaa419f13d7e8526468d638edc8d3a949feec"
+    : "c2945792f039d9c5a9f22454f788eb8f17e5a42222c8183e55a486b1a49c6a8a");
+}
+
+const limits = [["display", 0, 9999], ["led", 0, 255], ["pan", -45, 45], ["clip", 0, 2]];
+
+function execute(bytes, moduleSha256, peak) {
+  const reject = (reason) => ({ outcome: "rejected", reason, effects: [] });
+  if (!reviewed.has(moduleSha256) && !reviewedClap(bytes)) return reject("Only reviewed virtual Board programs can run.");
+  const effects = [];
+  function emit(index, value) {
+    const [kind, min, max] = limits[index] ?? [];
+    if (!kind || value < min || value > max || effects.length >= 8 ||
+        (kind === "clip" && effects.some((item) => item.kind === "clip"))) {
+      throw new RangeError("Board effect rejected");
+    }
+    effects.push({ kind, value });
+  }
+  try {
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { board: { emit, mic_peak: () => peak } });
+    const result = instance.exports.run();
+    return { outcome: "completed", result, effects };
+  } catch (error) {
+    return reject(error instanceof RangeError ? error.message : "Wasm guest trapped");
+  }
+}
+
+function run(params, sequence, peakFor) {
+  const started = performance.now();
+  const { module, tool = "wasm.run", event } = params ?? {};
+  if (typeof tool !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/.test(tool)) return;
+  if (event !== undefined && (typeof event !== "string" || !/^[a-f0-9]{32}$/.test(event))) return;
+  if (typeof module !== "string" || !module || module.length > 4 * Math.ceil(maxBytes / 3)) return;
+  const bytes = Buffer.from(module, "base64");
+  if (bytes.length > maxBytes || bytes.toString("base64") !== module) return;
+  const moduleSha256 = createHash("sha256").update(bytes).digest("hex");
+  const before = performance.now();
+  const outcome = execute(bytes, moduleSha256, peakFor(event));
+  const end = performance.now();
+  return {
+    ...outcome, moduleSha256, tool, sequence, moduleBytes: bytes.length,
+    elapsedMs: Math.floor(end - started), runtimeUs: Math.floor((end - before) * 1000),
+    effectsApplied: false,
+  };
+}
+
+function endpointOf(server) {
+  const url = new URL(server);
+  if (url.hostname === "localhost") url.hostname = "127.0.0.1";
+  if (url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
+      url.username || url.password || url.search || url.hash || !/^\/(v2(\/embedded-device)?\/?)?$/.test(url.pathname)) {
+    throw new Error("Use the loopback HTTP origin of a local AgentRun server.");
+  }
+  return url.origin + (url.pathname.startsWith("/v2/embedded-device") ? "/v2/embedded-device" : "/v2/computers");
+}
+
+// Pairing and clap delivery are single-use. Never follow a redirect or retry a POST.
+function post(endpoint, path, data, token) {
+  return new Promise((resolve, reject) => {
+    const headers = { "content-type": "application/json" };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const req = request(endpoint + path, {
+      agent: false, method: "POST", signal: AbortSignal.timeout(5000), headers,
+    }, async (response) => {
+      try {
+        let text = "";
+        response.setEncoding("utf8");
+        for await (const chunk of response) {
+          text += chunk;
+          if (text.length > (token ? 65536 : 4096)) {
+            if (!token) throw new Error("Oversized pairing reply");
+            return resolve({ status: response.statusCode, body: null });
+          }
+        }
+        let body;
+        try { body = JSON.parse(text); } catch { body = text || null; }
+        // An error page may echo request headers. Keep the pairing credential inside the driver.
+        if (token && JSON.stringify(body).includes(token)) body = null;
+        resolve({ status: response.statusCode, body });
+      } catch (error) {
+        response.destroy();
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(data));
+  });
+}
+
+async function pair(endpoint, code) {
+  const { status, body } = await post(endpoint, "/pair", { name: "Virtual Board", code, hello });
+  if (status !== 201) throw new Error(`Board pairing failed (HTTP ${status})`);
+  const { computer, token } = body ?? {};
+  if (typeof computer !== "string" || !/^cmp-[a-z2-9]{16}$/.test(computer) ||
+      typeof token !== "string" || !/^art_[A-Za-z0-9_-]{43}$/.test(token)) {
+    throw new Error("Invalid pairing reply");
+  }
+  return { computer, token };
+}
+
+/** Trade an operator's local pairing code and answer the server's hello. No reconnect or token storage. */
+export async function startVirtualBoard({ server, code }) {
+  const enrolled = await enrollVirtualBoard({ server, code });
+  return enrolled.connect();
+}
+
+/** Keep one pairing in memory across a local server restart. The credential stays bound to the original origin. */
+export async function enrollVirtualBoard({ server, code }) {
+  const endpoint = endpointOf(server);
+  if (typeof code !== "string" || !code.trim()) throw new Error("A pairing code is required");
+  const { computer, token } = await pair(endpoint, code);
+  return { computer, connect: () => connect(endpoint, computer, token) };
+}
+
+async function connect(endpoint, computer, token) {
+  const ws = new WebSocket(endpoint + "/attach", "agentrun.computer.0.3", {
+    agent: false, headers: { authorization: `Bearer ${token}` },
+    maxPayload: 4 * Math.ceil(maxBytes / 3) + 511, perMessageDeflate: false, handshakeTimeout: 5000,
+  });
+  let armedUntil = 0;
+  let snapshot;
+  function arm() {
+    if (ws.readyState !== WebSocket.OPEN) throw new Error("Board disconnected");
+    snapshot = undefined;
+    armedUntil = performance.now() + 12_000;
+  }
+  async function doubleClap(input) {
+    const now = performance.now();
+    if (ws.readyState !== WebSocket.OPEN) throw new Error("Board disconnected");
+    if (now >= armedUntil) throw new Error("Arm Board before each double clap");
+    const { id, gap_ms, peak } = input ?? {};
+    if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id) ||
+        !Number.isInteger(gap_ms) || gap_ms < 140 || gap_ms > 750 ||
+        !Number.isInteger(peak) || peak < 500 || peak > 32768 || Object.keys(input).length !== 3) {
+      throw new Error("Invalid double clap");
+    }
+    armedUntil = 0;
+    // Only this gesture can receive its peak. A new arm detaches the old reading even mid-POST.
+    const reading = { id, peak: 0, expires: now + 90_000 };
+    snapshot = reading;
+    reading.delivery = post(endpoint, "/events", { id, type: "board.double_clap", gap_ms, peak }, token).then(reply => {
+      if (reply.status === 202) reading.peak = peak;
+      return reply;
+    });
+    return reading.delivery;
+  }
+  function peakFor(event) {
+    if (!snapshot || performance.now() >= snapshot.expires) return 0;
+    return event === undefined || event === snapshot.id ? snapshot.peak : 0;
+  }
+
+  let sequence = 0;
+  let online = false;
+  const ready = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const timeout = setTimeout(() => ws.terminate(), 5000);
+  let lastSeen = performance.now();
+  function heard() { lastSeen = performance.now(); }
+  const heartbeat = setInterval(() => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (performance.now() - lastSeen >= 60_000) ws.close(4408);
+    else ws.ping();
+  }, 20_000);
+  ws.on("ping", heard);
+  ws.on("pong", heard);
+  ws.on("error", ready.reject);
+  ws.once("close", (code) => {
+    clearInterval(heartbeat);
+    clearTimeout(timeout);
+    ready.reject(new Error(`Board disconnected before hello (${code})`));
+    closed.resolve(code);
+  });
+  ws.on("message", async (data, binary) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (binary) return ws.close(1003);
+    heard();
+    let message;
+    try { message = JSON.parse(data.toString()); } catch { return; }
+    const { jsonrpc, id, method, params } = message ?? {};
+    if (jsonrpc !== "2.0" || id === undefined || typeof method !== "string") return;
+    let result;
+    let code = -32601;
+    if (method === "hello") result = hello;
+    else if (method === "ping") result = {};
+    else if (method === "wasm.run" && online) {
+      // The job can reach the socket before its event POST returns. Never borrow a later arm's reading.
+      const reading = snapshot;
+      if (reading && params?.event === reading.id) await reading.delivery.catch(() => {});
+      if (ws.readyState !== WebSocket.OPEN) return;
+      result = run(params, sequence + 1, event => reading === snapshot ? peakFor(event) : 0);
+      if (result) sequence++;
+      else code = -32602;
+    }
+    const reply = result ? { result } : { error: { code, message: "Board could not accept that request." } };
+    ws.send(JSON.stringify({ jsonrpc, id, ...reply }));
+    if (method === "hello" && !online) {
+      online = true;
+      clearTimeout(timeout);
+      ready.resolve();
+    }
+  });
+  await ready.promise;
+  return {
+    computer, arm, doubleClap, closed: closed.promise,
+    close() {
+      ws.close(1001);
+      return closed.promise;
+    },
+  };
+}
+
+async function main(server = "http://127.0.0.1:7340") {
+  const { createInterface } = await import("node:readline/promises");
+  const input = createInterface({ input: process.stdin, terminal: false });
+  if (process.stdin.isTTY) process.stderr.write("Pairing code: ");
+  let code;
+  for await (const line of input) {
+    code = line.trim();
+    break;
+  }
+  const board = await startVirtualBoard({ server, code });
+  console.log(JSON.stringify({ kind: "embedded", provider: board.computer }));
+  process.once("SIGINT", board.close);
+  process.once("SIGTERM", board.close);
+  const status = await board.closed;
+  if (status !== 1000 && status !== 1001) throw new Error(`Virtual Board disconnected (${status})`);
+}
+
+if (isMain(import.meta)) {
+  main(process.argv[2]).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

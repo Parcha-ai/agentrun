@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import initWabt from "wabt";
+import { WebSocketServer } from "ws";
+import { startVirtualBoard } from "./virtual.mjs";
+
+// Compile the source afresh so a change to the dance or compiler must still pass the device's byte check.
+const wabt = await initWabt();
+function compile(source) {
+  const parsed = wabt.parseWat("guest.wat", source);
+  try {
+    parsed.validate();
+    return Buffer.from(parsed.toBinary({}).buffer).toString("base64");
+  } finally {
+    parsed.destroy();
+  }
+}
+
+const dance = compile(readFileSync(new URL("./dance.wat", import.meta.url), "utf8"));
+const probe = compile('(module (func (export "run") (result i32) i32.const 42))');
+const mic = compile(`(module (import "board" "mic_peak" (func $peak (result i32)))
+  (func (export "run") (result i32) call $peak))`);
+const afterPan = (body) => compile(`(module (import "board" "emit" (func $emit (param i32 i32)))
+  (func (export "run") (result i32) i32.const 2 i32.const 20 call $emit ${body}))`);
+const trap = afterPan("unreachable");
+const invalid = afterPan("i32.const 1 i32.const 256 call $emit i32.const 1");
+const loop = afterPan("loop br 0 end i32.const 0");
+const code = "K7PD-W3QX";
+
+async function listen(t, handler) {
+  const http = createServer(handler);
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => http.close());
+  return { http, server: `http://127.0.0.1:${http.address().port}` };
+}
+
+// Stand in for the two serve endpoints. Only the operator can create the code.
+async function endpoints(t, onEvent) {
+  const token = "art_" + randomBytes(32).toString("base64url");
+  const computer = "cmp-abcdefgh23456789";
+  const { http, server } = await listen(t, async (req, res) => {
+    assert.equal(req.method, "POST");
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url === "/v2/computers/events" && onEvent) {
+      assert.equal(req.headers.authorization, `Bearer ${token}`);
+      assert.equal(req.headers["content-type"], "application/json");
+      return onEvent(body, res, token);
+    }
+    assert.equal(req.url, "/v2/computers/pair");
+    assert.equal(req.headers.authorization, undefined);
+    const pair = JSON.parse(body);
+    assert.equal(pair.code, code);
+    assert.match(pair.name, /virtual board/i);
+    assert.deepEqual(pair.hello, hello);
+    res.writeHead(201).end(JSON.stringify({ token, computer }));
+  });
+  const hello = {
+    protocol: "0.3", version: "0.3.0", os: "esp-idf", kind: "embedded", arch: "xtensa",
+    groups: ["wasm"], device: { maker: "M5Stack", model: "StackChan K151" },
+    features: { "wasm.named": true, "wasm.mic_event": true, "wasm.simulated": true },
+  };
+  const ws = new WebSocketServer({ server: http });
+  t.after(() => {
+    for (const socket of ws.clients) socket.terminate();
+    ws.close();
+  });
+  return { server, ws, computer, token, hello };
+}
+
+async function paired(t, onEvent) {
+  const { server, ws, computer, token, hello } = await endpoints(t, onEvent);
+  const connection = once(ws, "connection");
+  const device = startVirtualBoard({ server, code });
+  const [socket, req] = await Promise.race([connection, device.then(() => assert.fail("ready before hello"))]);
+  assert.equal(socket.protocol, "agentrun.computer.0.3");
+  assert.equal(req.url, "/v2/computers/attach");
+  assert.equal(req.headers.authorization, `Bearer ${token}`);
+  let serial = 0;
+  async function call(method, params) {
+    const id = ++serial;
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    const [data, binary] = await once(socket, "message");
+    assert.equal(binary, false);
+    const reply = JSON.parse(data);
+    assert.equal(reply.jsonrpc, "2.0");
+    assert.equal(reply.id, id);
+    return reply;
+  }
+  assert.deepEqual((await call("hello")).result, hello);
+  const board = await device;
+  t.after(board.close);
+  assert.equal(board.computer, computer);
+  return { call, close: board.close, socket, board };
+}
+
+test("a named dance reports the uploaded bytes and requested effects without claiming hardware", async (t) => {
+  const { call, close, socket } = await paired(t);
+  assert.deepEqual((await call("ping")).result, {});
+  const { result } = await call("wasm.run", { module: dance, tool: "dance-1" });
+  const bytes = Buffer.from(dance, "base64");
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.result, 1);
+  assert.equal(result.tool, "dance-1");
+  assert.equal(result.sequence, 1);
+  assert.equal(result.moduleSha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.equal(result.moduleBytes, bytes.length);
+  for (const time of [result.elapsedMs, result.runtimeUs]) assert.ok(Number.isSafeInteger(time) && time >= 0);
+  assert.deepEqual(result.effects, [
+    { kind: "led", value: 255 },
+    ...[-45, 45, -45, 45, 0].map((value) => ({ kind: "pan", value })),
+    { kind: "clip", value: 2 },
+  ]);
+  assert.equal(result.effectsApplied, false);
+  assert.equal(result.screenRendered, undefined);
+  const ended = once(socket, "close");
+  await close();
+  assert.equal((await ended)[0], 1001);
+});
+
+test("a trap, invalid effect or unreviewed guest leaves no effects and the same connection usable", { timeout: 5000 }, async (t) => {
+  const { call } = await paired(t);
+  for (const [module, reason] of [[trap, /trap/i], [invalid, /effect/i], [loop, /reviewed/i]]) {
+    const { result } = await call("wasm.run", { module });
+    assert.equal(result.outcome, "rejected");
+    assert.match(result.reason, reason);
+    assert.deepEqual(result.effects, []);
+    assert.equal(result.effectsApplied, false);
+    assert.equal(result.result, undefined);
+  }
+  const { result } = await call("wasm.run", { module: probe });
+  assert.equal(result.sequence, 4);
+  assert.equal(result.tool, "wasm.run");
+  assert.equal(result.result, 42);
+  assert.deepEqual(result.effects, []);
+  assert.equal((await call("wasm.run", { module: mic, event: "a".repeat(32) })).result.result, 0);
+});
+
+test("bad requests return protocol errors without consuming a call number", async (t) => {
+  const { call } = await paired(t);
+  assert.equal((await call("shell.run")).error.code, -32601);
+  for (const params of [null, { module: "" }, { module: probe + "!" }, { module: probe, tool: "-bad" },
+    { module: probe, event: "x" }, { module: Buffer.alloc(16385).toString("base64") }]) {
+    assert.equal((await call("wasm.run", params)).error.code, -32602);
+  }
+  assert.equal((await call("wasm.run", { module: probe })).result.sequence, 1);
+});
+
+test("only pair on loopback and never forward the code through a redirect", async (t) => {
+  for (const server of ["http://example.invalid", "http://127.0.0.1@example.invalid", "https://127.0.0.1", "http://0.0.0.0"]) {
+    await assert.rejects(startVirtualBoard({ server, code }), /loopback/);
+  }
+  let tries = 0;
+  const { server } = await listen(t, (_req, res) => {
+    tries++;
+    res.writeHead(307, { location: "/another" }).end();
+  });
+  await assert.rejects(startVirtualBoard({ server, code }), /307/);
+  assert.equal(tries, 1);
+});
+
+test("the CLI reads a one-time code from stdin and prints only the virtual computer selection", { timeout: 5000 }, async (t) => {
+  const { server, ws, computer, token } = await endpoints(t);
+  ws.on("connection", (socket) => {
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: "cli", method: "hello" }));
+    socket.once("message", () => socket.close(1000));
+  });
+  const child = spawn(process.execPath, [new URL("./virtual.mjs", import.meta.url).pathname, server]);
+  t.after(() => child.kill());
+  let output = "", errors = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { errors += chunk; });
+  child.stdin.end(code + "\n");
+  assert.equal((await once(child, "close"))[0], 0, errors);
+  assert.deepEqual(JSON.parse(output), { kind: "embedded", provider: computer });
+  assert.ok(!errors.includes(token) && !errors.includes(code));
+});
+
+test("a refused hello rejects startup with the socket close code", async (t) => {
+  const { server, ws } = await endpoints(t);
+  ws.on("connection", (socket) => socket.close(4426));
+  await assert.rejects(startVirtualBoard({ server: server + "/v2", code }), /before hello .*4426/);
+});
+
+test("the simulated mail cue requests the dance with clip 1 and no playback", async (t) => {
+  const { call } = await paired(t);
+  const module = compile(readFileSync(new URL("./mail.wat", import.meta.url), "utf8"));
+  const { result } = await call("wasm.run", { module, tool: "mail" });
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.result, 1);
+  assert.equal(result.effectsApplied, false);
+  assert.deepEqual(result.effects, [
+    { kind: "led", value: 255 },
+    ...[-45, 45, -45, 45, 0].map((value) => ({ kind: "pan", value })),
+    { kind: "clip", value: 1 },
+  ]);
+});
+
+const clap = { id: "0123456789abcdef0123456789abcdef", gap_ms: 350, peak: 2200 };
+const accepted = { firings: [{ key: "example" }] };
+
+async function readPeak(call, event) {
+  const module = compile(readFileSync(new URL("./mic.wat", import.meta.url), "utf8"));
+  const { result } = await call("wasm.run", { module, tool: "peak", event });
+  assert.equal(result.outcome, "completed");
+  assert.deepEqual(result.effects, []);
+  return result.result;
+}
+
+test("one arm sends one firmware event and the reviewed guest reads only a fresh matching peak", async (t) => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const events = [];
+  const { board, call } = await paired(t, (body, res) => {
+    events.push(body);
+    res.writeHead(202).end(JSON.stringify(accepted));
+  });
+  await assert.rejects(board.doubleClap(clap), /arm/i);
+  board.arm();
+  now += 12_000;
+  await assert.rejects(board.doubleClap(clap), /arm/i);
+  assert.deepEqual(events, []);
+  board.arm();
+  now += 11_999;
+  const sent = board.doubleClap(clap);
+  await assert.rejects(board.doubleClap(clap), /arm/i);
+  assert.deepEqual(await sent, { status: 202, body: accepted });
+  assert.deepEqual(events, ['{"id":"0123456789abcdef0123456789abcdef","type":"board.double_clap","gap_ms":350,"peak":2200}']);
+  assert.equal(await readPeak(call, "a".repeat(32)), 0);
+  assert.equal(await readPeak(call), clap.peak);
+  now += 89_999;
+  assert.equal(await readPeak(call, clap.id), clap.peak);
+  now++;
+  assert.equal(await readPeak(call, clap.id), 0);
+  assert.equal(await readPeak(call), 0);
+});
+
+test("a refusal or redirect consumes the gesture, exposes no peak and never resends", async (t) => {
+  const seen = [];
+  const { call, board } = await paired(t, (body, res) => {
+    seen.push(JSON.parse(body).id);
+    if (seen.length === 1) res.writeHead(401).end('{"error":"denied"}');
+    else res.writeHead(307, { location: "/another" }).end();
+  });
+  board.arm();
+  assert.deepEqual(await board.doubleClap(clap), { status: 401, body: { error: "denied" } });
+  assert.equal(await readPeak(call, clap.id), 0);
+  await assert.rejects(board.doubleClap(clap), /arm/i);
+  board.arm();
+  assert.deepEqual(await board.doubleClap(clap), { status: 307, body: null });
+  assert.equal(await readPeak(call), 0);
+  assert.deepEqual(seen, [clap.id, clap.id]);
+});
+
+test("a run arriving during the event POST waits for acceptance before reading the clap", async (t) => {
+  const delayed = Promise.withResolvers();
+  const { board, call, socket } = await paired(t, (_, res) => delayed.resolve(res));
+  board.arm();
+  const sent = board.doubleClap(clap);
+  const response = await delayed.promise;
+  const pending = readPeak(call, clap.id);
+  // A pong proves the preceding request reached the driver while the HTTP reply was withheld.
+  socket.ping();
+  await once(socket, "pong");
+  response.writeHead(202).end(JSON.stringify(accepted));
+  await sent;
+  assert.equal(await pending, clap.peak);
+});
+
+test("rearming clears the previous reading and a late response cannot restore it", async (t) => {
+  const delayed = Promise.withResolvers();
+  const { board, call, socket } = await paired(t, (body, res) => {
+    if (JSON.parse(body).id === clap.id) delayed.resolve(res);
+    else res.writeHead(202).end(JSON.stringify(accepted));
+  });
+  board.arm();
+  const first = board.doubleClap(clap);
+  const old = await delayed.promise;
+  const pending = readPeak(call, clap.id);
+  socket.ping();
+  await once(socket, "pong");
+  board.arm();
+  const second = { id: "b".repeat(32), gap_ms: 140, peak: 32768 };
+  await board.doubleClap(second);
+  old.writeHead(202).end(JSON.stringify(accepted));
+  await first;
+  assert.equal(await pending, 0);
+  assert.equal(await readPeak(call, clap.id), 0);
+  assert.equal(await readPeak(call, second.id), second.peak);
+  board.arm();
+  assert.equal(await readPeak(call, second.id), 0);
+});
+
+test("invalid clap fields, extra samples and disconnected devices cannot send", async (t) => {
+  let sends = 0;
+  const { board } = await paired(t, (_body, res) => {
+    sends++;
+    res.writeHead(202).end(JSON.stringify(accepted));
+  });
+  for (const bad of [{ id: "A".repeat(32) }, { gap_ms: 139 }, { gap_ms: 751 }, { gap_ms: 350.5 },
+    { peak: 499 }, { peak: 32769 }, { peak: "2200" }, { samples: [] }]) {
+    board.arm();
+    await assert.rejects(board.doubleClap({ ...clap, ...bad }), /invalid/i);
+  }
+  assert.equal(sends, 0);
+  board.arm();
+  await board.doubleClap({ ...clap, gap_ms: 750, peak: 500 });
+  board.arm();
+  await board.close();
+  await assert.rejects(board.doubleClap(clap), /disconnected/i);
+  assert.equal(sends, 1);
+});
+
+test("the reviewed clap preset accepts the full peak range and no changes to the effects", async (t) => {
+  const { board, call } = await paired(t, (_body, res) => res.writeHead(202).end(JSON.stringify(accepted)));
+  const source = readFileSync(new URL("./clap.wat", import.meta.url), "utf8");
+  for (const peak of [500, 8191, 8192, 32768]) {
+    const event = peak.toString(16).padStart(32, "0");
+    board.arm();
+    await board.doubleClap({ ...clap, id: event, peak });
+    const module = compile(source.replace("i32.const 2000", "i32.const " + peak));
+    const { result } = await call("wasm.run", { module, event, tool: "clap" });
+    assert.equal(result.result, 1);
+    assert.equal(result.effects.length, 7);
+    assert.equal(result.effectsApplied, false);
+  }
+  for (const [from, to] of [[2000, 499], [2000, 32769], [255, 254]]) {
+    const text = source.replace("i32.const " + from, "i32.const " + to);
+    const { result } = await call("wasm.run", { module: compile(text), tool: "clap" });
+    assert.equal(result.outcome, "rejected");
+    assert.deepEqual(result.effects, []);
+  }
+});
+
+test("the clap guest dances only for the fixed test peak of 2000", async (t) => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const { board, call } = await paired(t, (_body, res) => res.writeHead(202).end(JSON.stringify(accepted)));
+  const module = compile(readFileSync(new URL("./clap.wat", import.meta.url), "utf8"));
+  async function check(event, expected) {
+    const { result } = await call("wasm.run", { module, event, tool: "clap" });
+    assert.equal(result.outcome, "completed");
+    assert.equal(result.result, expected);
+    assert.equal(result.effectsApplied, false);
+    assert.deepEqual(result.effects, expected ? [
+      { kind: "led", value: 255 },
+      ...[-45, 45, -45, 45, 0].map((value) => ({ kind: "pan", value })),
+      { kind: "clip", value: 2 },
+    ] : []);
+  }
+  await check(clap.id, 0);
+  for (const peak of [1999, 2001, 2000]) {
+    const id = peak.toString(16).padStart(32, "0");
+    board.arm();
+    await board.doubleClap({ id, gap_ms: 350, peak });
+    await check(clap.id, 0);
+    await check(id, peak === 2000 ? 1 : 0);
+    now += 90_000;
+    await check(id, 0);
+  }
+});
+
+test("a refusal preserves the status without exposing the device credential or an oversized body", async (t) => {
+  let count = 0;
+  const { board } = await paired(t, (_body, res, token) => {
+    const detail = ++count === 1 ? `Bearer ${token}` : "x".repeat(65537);
+    res.writeHead(403).end(JSON.stringify({ detail }));
+  });
+  for (let i = 0; i < 2; i++) {
+    board.arm();
+    const { status, body } = await board.doubleClap(clap);
+    assert.equal(status, 403);
+    assert.ok(body === null);
+  }
+});
