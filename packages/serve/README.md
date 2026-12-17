@@ -6145,12 +6145,16 @@ key for it and hands the operator no compute provider key.
    minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
    branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
    repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
-   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. A
-   checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a command that holds a
-   credential, which a Codex pane's commands don't. A repository a run clones, with an operator token or otherwise, and
-   its mirror are readable by every pane on that workspace's disk, so put a private repository only in a workspace whose
-   members may read it. A workspace's pane run without `github: "operator"`, or one whose hook gives no token, clones
-   only a public repository, and its pushes and pull requests are refused in words that say why.
+   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
+   once sent), but its token is revoked when the claim lets the run go, so the fetch loses GitHub's access at its next
+   request and updates no ref. On Archil the token also rides in the exec's line, which holds at most 1024 bytes: an
+   operator token past about 750 characters doesn't fit, and its clone and mirror keep are refused, never staged on the
+   disk. A checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a command that
+   holds a credential, which a Codex pane's commands don't. A repository a run clones, with an operator token or
+   otherwise, and its mirror are readable by every pane on that workspace's disk, so put a private repository only in a
+   workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook gives no
+   token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
