@@ -634,6 +634,16 @@ for (const when of ["permission", "send", "success"]) {
   });
 }
 
+test("a temporary outage cannot hide another call's permanent receipt failure", async () => {
+  const journal = { pending: async () => ["a", "b"].map(call_id => ({ call_id, sequence: 1 })) };
+  const host = { async toolOutcome(e) {
+    if (e.call_id === "a") throw new Error("offline");
+    return { ...e, sequence: 2 };
+  } };
+  await assert.rejects(deliverToolOutcomes(journal, host, call, new AbortController().signal),
+    { message: "tool outcome acknowledgment mismatch", retryable: false });
+});
+
 test("a delivery failure blocks only later sequences for that call", async () => {
   const events = ["a", "a", "b"].map((call_id, i) => ({ call_id, sequence: i === 1 ? 2 : 1 }));
   const attempts = [], acked = [];
