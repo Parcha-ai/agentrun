@@ -14,7 +14,7 @@
 // next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -94,7 +94,9 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import type { PaneAccount } from "./pane-jail.js";
+import type { PaneHost } from "./pane-drivers.js";
+import { checkProtectedRoutes, isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -427,6 +429,52 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
   return reaped.code === 0 && back;
 }
 
+/** A Codex app-server has one process tree per claim. The runner keeps the journal and the
+ *  workspace, and gives only the freshly restored session and its working folder to the CLI. */
+export type CodexSlot = {
+  readonly root: string;
+  prepare(): Promise<PaneAccount>;
+  release(): Promise<void>;
+};
+
+export async function takeCodexSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slots: Slots, log: (line: string) => void): Promise<CodexSlot | undefined> {
+  const slot = await slots.take();
+  if (slot === undefined) return undefined;
+  if (!(await reapSlot(isolation, slot, [], log))) {
+    slots.retire(slot);
+    return undefined;
+  }
+  // A direct child of /tmp (one of SWEPT): even a runner crash leaves the next holder's
+  // initial reap able to remove this home, before a pane or an ordinary job reuses the uid.
+  let root: string;
+  try {
+    root = await mkdtemp("/tmp/agentrun-pane-");
+  } catch (error) {
+    await slots.give(slot);
+    throw error;
+  }
+  const hold = new SlotHold(slot, isolation.helper, log);
+  let given = false;
+  let releasing: Promise<void> | undefined;
+  const release = async () => {
+    await hold.settle();
+    if (!given) await rm(root, { recursive: true, force: true }).catch(() => undefined);
+    if (await reapSlot(isolation, slot, [], log)) await slots.give(slot);
+    else slots.retire(slot);
+  };
+  return {
+    root,
+    async prepare() {
+      if (releasing || given) throw new Error("the pane's slot is no longer awaiting its home");
+      const owned = await execText(isolation.helper, ["own", String(slot), root], 120_000);
+      if (owned.code !== 0) throw new Error(`the pane's home could not be given to its slot: ${owned.stderr.trim()}`);
+      given = true;
+      return { slot, uid: slotId(slot), helper: isolation.helper, kill: () => hold.kill() };
+    },
+    release: () => (releasing ??= release()),
+  };
+}
+
 /** Before the run's process starts: its scratch folder swept whole and its claim's folder laid, as a claim's start in the
  *  runner's own process does (cli-run-spec.ts sweepAtStart), by the runner, under the scratch's hold: the process never
  *  takes it (a slot's user may not open it) and sweeps nothing itself. Thrown, in words. */
@@ -562,7 +610,7 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
 /** Only the web tool, location and window come from the child. The claim owns the identity. */
 export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
   const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
-  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+  if (!tool || !["web_search", "web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
       typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
   const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
   const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
@@ -977,7 +1025,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1364,6 +1412,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     serverKeyless: async () => modelRefused || serverKeyless(keys),
     // The zone alone, from the claim's own launch's trigger: the process never reads a trigger's row.
     runZone: () => runZone(store, launch.inputOrigin),
+    turnBudget: () => store.runs.turnBudget(claim),
     // The keys saved for the claim's own harness alone (harness-keys.ts), whatever the process names: none unless that
     // harness is a plan-billed recipe on this runner's table, and never another harness's. Opened for the recipe file
     // the process loaded (`digest`), never the one this runner's table read at its start: a file swapped for another
@@ -1819,7 +1868,11 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
   // Each run's deaths on this runner: a run whose process died is handed back to resume, its budget counted here.
   const deaths = new RunDeaths(options.deathResumes);
-  const here = resolveRunnerLoop(options.deps);
+  const { isolation } = options;
+  const host: PaneHost = isolation.kind === "uid" && slots
+    ? { ...options.deps, takeCodexSlot: () => takeCodexSlot(isolation, slots, options.log) }
+    : options.deps;
+  const here = resolveRunnerLoop(host);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
   // The image's installs checked against their seals now, off the claim path, so a first claim's look (held.ts
   // harnessLook) reads only what changed since.
@@ -2169,6 +2222,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
         // plane browser all read them.
         const revisionRow = runRevision(stored, launch);
+        if (launch.features?.tool_admission_v1) await checkProtectedRoutes(deps, launch, revisionRow as unknown as Revision);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.

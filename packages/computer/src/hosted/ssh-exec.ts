@@ -178,7 +178,7 @@ export interface SshExecOptions {
 	deniedUntil?: (id: string) => number;
 	/**
 	 * Every login must carry hostKey of HOST_KEY_PIN's form: one without is refused (vendor) before its tunnel opens, so
-	 * its credential never leaves. For a host whose login is itself a credential (InstaBox's token as the username).
+	 * its credential never leaves. Certificate logins always require a pin, even when this option is absent.
 	 */
 	pinned?: boolean;
 	/** Run the PID wrapper and its cleanup with the same non-interactive sudo login. */
@@ -283,7 +283,7 @@ export class SshExec {
 	 */
 	async #handshake(id: string, timeoutMs: number, stop: AbortSignal): Promise<Ssh2Client> {
 		const { username, privateKey, password, hostKey, certificate } = this.#loginOf(id);
-		if (this.#pinned && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
+		if ((this.#pinned || certificate !== undefined) && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
 			throw new HostError("vendor", `the SSH login to ${id} names no host key (SHA256:...) to pin its sshd by, and this host pins every login: no connection was made`);
 		}
 		const { duplex, opened, host } = this.#tunnelOf(id);

@@ -43,6 +43,21 @@ const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_FAUX_DESKTOP: "0.01", AGEN
 const USD_PER_S = 0.024;
 const COLLECTING = /Collecting fal output/;
 after(closeOpenSessions);
+/** The job's length rules are this file's: none, so nothing is read from fal's OpenAPI for them. */
+const NO_RULES = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "is not read in this test" }), worstFor: async () => ({ why: "is not read in this test" }) };
+// Nothing here reaches fal: a request to fal's own host (its OpenAPI, read for length rules) is refused and noted, and
+// the last test fails on any.
+const falReads = [];
+const fetchAsGiven = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+  if (url.hostname === "fal.ai" || url.hostname.endsWith(".fal.ai")) {
+    falReads.push(`${url.hostname}${url.pathname}`);
+    return Promise.reject(new Error("this test reads nothing from fal.ai"));
+  }
+  return fetchAsGiven(input, init);
+};
+after(() => { globalThis.fetch = fetchAsGiven; });
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -144,7 +159,7 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
   const ready = (wake) => (readyAfterMs === undefined ? wake >= readyAt : now() >= job.sentAt + readyAfterMs);
   const falDeps = (claim, wake) => ({
     runId: claim.runId, base: "https://gateway.invalid", key: () => "fixture", models: [model], prices, work: localWorkspace(workDir), workspace: "original",
-    deadlineMs: 200,
+    deadlineMs: 200, lengths: NO_RULES,
     fetch: async (url, init = {}) => {
       const { method = "GET", signal } = init;
       signal?.throwIfAborted();
@@ -300,6 +315,16 @@ test("a re-park just before the delivery's end keeps the desktop no later than t
   assert.ok(deletedAt(run.vendor, "d1") <= endOf(run) + 5_000, `let go ${deletedAt(run.vendor, "d1") - run.parks[0].at} ms after the first park`);
 });
 
+test("a re-park kept only seconds, to the delivery's end, then woken after them: a new desktop, said with no length", { timeout: 120_000 }, async (t) => {
+  const run = await falRun(t, { readyAt: Infinity, lateMs: (park) => (park === 0 ? 587_000 : 30_000), frozen: true });
+  assert.equal(run.end.state, "ended", JSON.stringify(run.end));
+  const keptMs = run.parks[1].kept.until - run.parks[1].at;
+  assert.ok(keptMs > 0 && keptMs < 20_000, `the re-park's keep is seconds: ${keptMs} ms`);
+  assert.deepEqual(creates(run.vendor), ["d1", "d2"], "the wake after the keep makes its own desktop");
+  assert.match(run.timeline, /The time to keep the desktop has expired\. It's a new desktop/);
+  assert.doesNotMatch(run.timeline, /10 minutes passed/, "a keep of seconds: no 10 minutes");
+});
+
 test("a re-park just before the delivery's end whose last wake never comes: its keep ends at the end", { timeout: 120_000 }, async (t) => {
   const run = await falRun(t, { readyAt: Infinity, lateMs: (park) => (park === 0 ? 587_000 : 0), parksUntil: 2 });
   await run.runner.close();
@@ -362,4 +387,8 @@ test("a park for a person's approval keeps its desktop as before, its gap booked
   const [interval] = await run.server.computerIntervals.forRun(RUN);
   const { unheldS } = timeOf(interval);
   assert.ok(unheldS >= 58, `the minute it waited is unheld: ${unheldS} s`);
+});
+
+test("nothing above read fal's OpenAPI, or anything else on fal.ai", () => {
+  assert.deepEqual(falReads, []);
 });

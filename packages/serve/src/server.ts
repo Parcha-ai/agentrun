@@ -1,3 +1,4 @@
+import { raiseTurn } from "./turn-raise.js";
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
@@ -1070,6 +1071,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       operator_system: true as boolean,
+      run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
@@ -1126,10 +1128,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  `raises`: a run's start takes `raises: "never"` (raises/1, paid-calls.ts Ledger.raises), so a caller sends it only
      *  to a server that takes it. `cap_pricing`: a run's start takes `cap_pricing: "expected"` (cappricing/1, the kernel
      *  cap's capPricing), likewise. `ceiling`: a run's start and a raise take `ceiling_usd` (ceiling/1), how far its host
-     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `rates`: a run's start
+     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `pane_ceiling`:
+     *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, rates: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1284,10 +1287,6 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // that is no number of ms stops the start, naming its variable.
   const listerTimes = listerTimesOf(process.env);
   if (typeof listerTimes === "string") throw new Error(listerTimes);
-  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
-  // checkWorkflowPackage): a broken one stops the start.
-  const templates = readPackages(options.templates);
-  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
   // when startHolding opens the store; a data directory an earlier version wrote is refused there too
   // (StoreFromEarlierVersion), in words, to start fresh. No oldHomes/oldLayout checks, no migration.
@@ -1296,7 +1295,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1323,8 +1322,8 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
-  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+  const { maxRuns, minFreeBytes, learning, boxAllow, ollamaHost, notOwn, lookup } = checked;
   const runSwitches = runFeatureSwitches(process.env);
   // No store and runner path is ready yet. Switches alone never announce support.
   const readyRunFeatures = runFeatures(runSwitches, {});
@@ -1385,6 +1384,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The harness ids a definition may name here: the table's, the built-in ones and those the modules add, and one the
   // table hides until its owner installs it (tableIds: Goose), whose save warns with the command that installs it.
   const harnesses = tableIds(base);
+  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
+  // checkWorkflowPackage): a broken one stops the start, before anything opens.
+  const templates = readPackages(options.templates, { harnesses });
+  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // The one store (module A), opened here as this data root's single owner, before the settings layers that read it: its
   // owner lock holds the store to this server (the data root's own lock follows), and it refuses a data directory an
   // earlier version wrote, in words, to start fresh (no oldHomes/oldLayout checks, no migration). Every agent, run, setting and sign-in is a row; the
@@ -1432,7 +1435,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const registry = new TemplateRegistry(templates);
   // The marketplace's list (marketplace.ts), read when the console or a caller asks for it, never at the start.
   const marketplace = new Marketplace(options.marketplace !== undefined ? options.marketplace : marketplaceUrlOf(process.env, Boolean(options.faux)));
-  await loadImported({ registry, store }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
+  await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
   stopObservationRetention = await maintainObservations(new Observations(store), {
     onError: () => { process.stderr.write("agentrun-serve: observation retention failed; retrying on the next sweep\n"); },
   });
@@ -2468,7 +2471,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     localSync.cancel();
     await localSync.current;
   });
-  const { mcpListingOf, pinFirst } = mcpRevisionPins({
+  const { mcpListingOf, pinFirst, pinPaneMcp } = mcpRevisionPins({
     store, stopping, metaOf, pinListingOf, mcpTools,
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
@@ -2521,6 +2524,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
     pinFirst,
+    pinPaneMcp,
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),
@@ -2901,7 +2905,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A template import reads GitHub's own hosts alone (a test's faux GitHub in their place), with an installation token of
   // the App when GitHub is connected (tokenForListing: metadata read, the least there is), else anonymously, and says why.
   const importDeps: TemplateImportDeps = {
-    registry, store, apiOnly: options.apiOnly === true,
+    registry, store, harnesses, apiOnly: options.apiOnly === true,
     reach: async (signal) => {
       const api = options.templateImportApi ?? GITHUB_API;
       const hosts = options.templateImportApi ? [new URL(options.templateImportApi).host] : GITHUB_HOSTS;
@@ -2921,7 +2925,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Kept, then applied (template-import.ts applyImported): a thrown error means no agent was made. The package has no
     // trigger, so the apply makes the agent as its last write.
     makeAgent: async (id, origin, files) => {
-      const made = await applyImported({ registry, store, apply: (pkg) => applyTemplate(pkg, { parameters: {} }) }, id, origin, files);
+      const made = await applyImported({ registry, store, harnesses, apply: (pkg) => applyTemplate(pkg, { parameters: {} }) }, id, origin, files);
       return { agentId: made.applied.agent_id, warnings: made.applied.warnings };
     },
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
@@ -3223,6 +3227,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
   /** What DELETE /agents/{id} does outside the store's rows, on this server (agent-delete.ts AgentDeleteHost). */
   const agentDeleteHost: AgentDeleteHost = {
+    apiOnly: options.apiOnly === true,
+    ...(log && { log }),
     store,
     deleteLearning: learningDelete,
     refuse: async (agentId) => void (await triggers.agentArchived(agentId)),
@@ -3897,7 +3903,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
-    issues.push(...ceilingIssues(body, capOfBody(body)));
+    issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
@@ -3925,12 +3931,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, list: agents.list, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf,
-    triggers, registry, metaPackaged,
+    triggers, registry, harnesses, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
+    heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
@@ -3999,7 +4006,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
-    store, needRun, runStatusState, idempotent, keyedMessage, send,
+    store, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
@@ -4172,7 +4179,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4428,7 +4435,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "createMediaRun": {
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        const answer = await startMedia(req, call, runStartBody);
+        const answer = await startMedia(req, call, runStartBody, readyRunFeatures.turn_budget_v1);
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {
@@ -4456,10 +4463,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
+          const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
+          if (extra.length) throw invalid(extra);
+          if (!byHost(req)) throw new ApiError("forbidden", "A protected raise requires the host.");
+          if (!body.expected_turn_id) throw invalid([{ field: "expected_turn_id", reason: "missing", message: "Name the current turn." }]);
+          const result = await keyedMessage(store, req, id, body, Boolean(options.apiOnly),
+            key => raiseTurn(store, id, body, key!, needRun, knownProviders, runStatusState), "raise");
+          return send(res, result.status, result.body, result.headers);
+        }
         const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
-        // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
-        // raised cap alone.
+        // Check the new ceiling against the requested cap. A pane's existing ceiling also bounds both (raiseCap).
         const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
@@ -4955,6 +4970,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     boxAllow, explicitNetwork,
+    heldUsageFor: async (runId) => {
+      const row = await store.runs.launch(runId).catch((error: unknown) => {
+        if (!(error instanceof StoreLaunchMissing)) throw error;
+        return undefined;
+      });
+      // Older walks need no current launch shape. A saved digest, however,
+      // must never lose its binding when a retry advances to another provider.
+      if (!isObject(row?.body) || !Object.hasOwn(row.body, "held_usage_digest")) return undefined;
+      const launch = readLaunchBody(row.body);
+      if (!launch?.heldUsageDigest || launch.hostScope?.kind !== "held_computer" ||
+          !launch.features?.live_usage_v1 || launch.hold?.agent !== false) {
+        throw new Error("Incomplete held computer usage binding.");
+      }
+      return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
         (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));

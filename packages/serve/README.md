@@ -1058,6 +1058,17 @@ When all are off, a start that supplies `host_scope` returns 422. A delegated ca
 Clients should send a reference only when each feature they need is `true`. An absent feature is off.
 This version stores the reference and leaves all three features absent even with the settings enabled.
 
+### Reading an ended run with an unmeasured fal call
+
+For a host using `turn_budget_v1`, an ended run remains readable if fal ran on the model key and its cost
+is still unknown. The host's `GET /v2/runs/{run_id}` returns `turn_budget_unavailable` with
+`reason: "fal_cost_unknown"`, `turn_id` and `usage_sequence`. It omits `turn_budget`. The missing amount
+does not grant any room to spend.
+
+A follow-up returns HTTP 409 (`not_continuable`, `details.reason` of `fal_cost_unknown`). Start a new run
+if work must continue. If a receipt later confirms the cost, read the run again. The usual budget and
+follow-up checks apply once usage is complete.
+
 ## Start-time switches
 
 Some of what the server reaches is set only by its operator, in its environment when it starts. No route and no console
@@ -1401,10 +1412,17 @@ bridge and its MCP server on the server's loopback (each behind a key of its own
 the environment its driver names and none of the server's, and can signal its own processes alone. Its commands run in
 the run's sandbox, never in the jail.
 
-That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
+On runners with `run_isolation: "uid"`, a Codex pane reserves one of the runner's existing accounts. The version
+check and app-server run under that account. All attached clients share the same app-server. The runner restores
+the session in a fresh temporary folder and journals its threads. Parking or stopping the pane releases the account
+after the final journal update and cleanup. Waking a pane restores the conversation under the next available account.
+A runner configured with `AGENTRUN_RUN_USER=same` keeps its existing behavior.
+
+The signal rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
 Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
-does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
+does, the CLI runs in the jail. Where the kernel lacks the required features, a Codex pane with a reserved account
+keeps that account. On a host with neither a dedicated account nor a usable jail, the CLI runs as the server's own
+user. The server's log then says
 `pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
 the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
 it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
@@ -3302,12 +3320,21 @@ comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browse
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
 shares the verdict for the same URL and checked prefix within a tool.
 
-**Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
+**Web result moderation.** With a launch hook configured, the runner sends a signed `connector_result`
 question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
 the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
-The question omits the URL query and fragment. All windows of one read go to the host together under
+For pages the location omits the URL query and fragment. For `web_search`, the question has no location.
+It covers the selected titles, URLs, snippets and any provider answer after ranking and size limits.
+The caller's objective and search queries are excluded as separate fields. A refusal covers the entire
+set. `AGENTRUN_WEB_JEV_OFF` controls ranking independently.
+
+All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
-decision per checked read, including the mode, verdict and reason class, without the page text or location.
+decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
+An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
+one warning per setting per process.
 
 Set `AGENTRUN_WEB_RESULT_GUARD` on the server and any separate runners. The default `shadow` delivers
 the read while the host answers and logs a late refusal as `would_withhold`. In `gate`, a host refusal
@@ -3328,7 +3355,7 @@ runs. Check its effects before repeating any action.
 With either gate active, an allowed browser read longer than the checked prefix files and shows only
 that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
 body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
-and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
+and delivered before inline clipping, whether gate would truncate, cache status, the check's failure code as `guard_error` (`none` when the check ran) and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
 The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
@@ -3341,7 +3368,7 @@ A gateway-only server logs each unavailable decision.
 With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
 the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
 `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
-The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
+The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
 for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
@@ -4239,6 +4266,38 @@ calls are answered, unsent, that it was handed none until the credential comes. 
 a per_run server's tools with no credential: save it again with `headers` for a server that lists only to a caller it
 knows. The tools are those it listed at its save, so a server whose tool list varies by caller shows each run the saved
 list.
+
+### Grant saved MCP servers to one pane
+
+A host can give a person's pane access to connected apps without editing the agent. Check
+`GET /v2/capabilities` for `features.run_mcp_grants: true` and enable panes with
+`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1` on the server and runner. Start a pane
+with a server token on `POST /v2/agents/{agent_id}/runs`. For example, this body grants two tools on
+`issues` and every grantable tool on `docs`.
+
+```json
+{
+  "input": { "content": "" },
+  "pane": "codex",
+  "mcp_grants": [
+    { "server": "issues", "tools": ["list_issues", "get_issue"] },
+    { "server": "docs" }
+  ]
+}
+```
+
+Each name must resolve to a saved server in the agent's workspace or a shared server. If the definition
+already grants any tool on a server, its selection wins for that entire server. Otherwise repeated entries
+combine, and each tool appears once. The pane keeps the selected tools from the saved listing at start,
+including after a wake. Calls pass through the same tool settings and quotas as the agent's own grants.
+
+Send per-run credentials separately in `mcp_auth`. A pane omits a server that requires a per-run credential
+when none was supplied. The runner holds the credentials and serves the tools through the pane's MCP proxy.
+
+A console session or a key created in the console gets `403 forbidden`. A non-pane start, an inline run,
+an unknown server or an invalid grant gets `422 input_invalid`. A fresh start gets `409 agent_not_runnable`
+if it would join a live pane and either start added servers. Retry with the original `Idempotency-Key` to
+recover that run, or end the live pane before starting a new one.
 
 ### Signing in with OAuth
 
@@ -5211,7 +5270,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `POST /agents/{id}/current` | `{revision}`: one of the agent's revisions becomes current again. |
 | `POST /agents/{id}/archive`, `POST /agents/{id}/unarchive` | [Archiving](#archiving): hides the agent and its runs from the lists, or shows them again. Answers the agent, with `archived_at`. |
 | `DELETE /agents/{id}` | This server's own route (`x-agentrun-serve: "agentdelete/1"`): [deletes an agent another system owns](#deleting-an-agent-another-system-owns) (one an inline run made) whole, and [purges](#purging-a-run-or-an-agent-made-here) an archived agent made here. `204`; an agent made here not archived is `409 agent_not_archived`. |
-| `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
+| `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run or one awaiting final usage is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run holds its save lease, or while a run it was handed is still going. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
 | `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. |
@@ -6653,6 +6712,12 @@ stays in every total.
   and a learning run its kept learning names. A replay or a shadow run a check or an audit starts while the `DELETE`
   runs holds it: `409 run_not_final` naming that run, the run not purged, and the next `DELETE` purges both. Once the
   run is purged, no replay or shadow run of it is started.
+- If a run negotiated `live_usage_v1`, its usage must also be final. A run purge checks every run made from it,
+  and an archived agent purge checks all affected runs before cleanup. A `409 run_not_final` with
+  `details.reason` set to `usage_not_final` lists `details.runs` and `details.missing_sources`. Late charges can
+  still arrive. Retry the DELETE when `GET /v2/runs/{id}/usage/live` reports `final: true`.
+  On an API-only server, erasing an externally owned run can still proceed immediately. A host that needs
+  the final bill should wait for it before erasing the run or deleting the external agent.
 - A live run (queued, working, waiting on a person or an approval, or held by a runner), or a live run made from it,
   is `409 run_not_final` (`details.runs`), nothing purged: cancel it first. A run that ended and takes a follow-up
   (idle), or that a person stopped, is not live. Such a run reads idle a moment before its runner writes it ended: a

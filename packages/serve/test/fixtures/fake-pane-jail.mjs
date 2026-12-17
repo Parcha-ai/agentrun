@@ -29,6 +29,7 @@ for (; at < rest.length && rest[at] !== "--"; at += 2) {
   const [flag, value] = [rest[at], rest[at + 1]];
   if (value === undefined) refuse(`${flag} needs a value`);
   if (flag === "--parent") given.parent = Number(value);
+  else if (flag === "--pane-uid") given.uid = Number(value);
   else if (flag === "--read") given.read.push(value);
   else if (flag === "--write") given.write.push(value);
   else if (flag === "--connect") given.connect.push(Number(value));
@@ -50,7 +51,8 @@ for (const port of given.connect) if (!(port >= 1024 && port <= 65535)) refuse(`
 for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environment value on its command line: ${arg.split("=")[0]}`);
 // Its tier, as the real one says it once its gate holds (runner/pane-jail.ts paneIsolation reads it), or that it holds
 // the network alone (pane-jail.ts paneNetwork reads that).
-process.stderr.write(given.networkOnly ? "agentrun-jail: pane: network only: a stand-in's\n" : "agentrun-jail: gate: tier B: a stand-in's\n");
+const tier = given.uid ? `tier A: a uid of its own (${given.uid})` : "tier B: a stand-in's";
+process.stderr.write(given.networkOnly ? "agentrun-jail: pane: network only: a stand-in's\n" : `agentrun-jail: gate: ${tier}\n`);
 const env = Object.fromEntries(given.keepEnv.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 writeFileSync(join(process.cwd(), "jail-args.json"), JSON.stringify({ ...given, program, args, envNames: Object.keys(process.env) }));
 const child = spawn(program, args, { env, stdio: "inherit" });

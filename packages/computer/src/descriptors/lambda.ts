@@ -37,6 +37,7 @@ export const LAMBDA = defineProvider({
 	metered: true,
 	sized: true,
 	gpuShapes: LAMBDA_SHAPES,
+	gpuAliases: [{ type: "H100", variants: ["H100-SXM", "H100-PCIe"] }],
 	billing: "per hour, from launch",
 	startMs: 900_000,
 	mounts: [],

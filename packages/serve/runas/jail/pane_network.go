@@ -180,33 +180,45 @@ func networkLandlock(abi int, ports []uint16) (string, error) {
 // another process took after a child ended is never signaled. A grandchild becomes the jail's child once its parent is
 // killed: reapPane calls this until no child is left.
 func killDescendants() error {
-	self := os.Getpid()
-	for _, pid := range childrenOf(self) {
-		fd, err := openPidfd(pid)
-		if err != nil {
-			continue // ended
-		}
-		if parent, ok := parentOf(pid); ok && parent == self {
-			syscall.RawSyscall6(sysno("pidfd_send_signal"), uintptr(fd), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
-		}
+	// Only the main thread runs under the pane's file rules. Inspect /proc on another
+	// thread so a terminal needs no extra read grant. Signal only on the confined thread.
+	children := make(chan int)
+	go childHandles(children)
+	for fd := range children {
+		syscall.RawSyscall6(sysno("pidfd_send_signal"), uintptr(fd), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
 		syscall.Close(fd)
 	}
 	return nil
 }
 
-// childrenOf is the children of process `pid` now, from each of its threads' children lists (a process's children are
-// its threads'; an orphan it reaps is the child of one of them).
-func childrenOf(pid int) []int {
-	dir := "/proc/" + strconv.Itoa(pid) + "/task"
-	tasks, err := os.ReadDir(dir)
+func childHandles(children chan<- int) {
+	defer close(children)
+	self := os.Getpid()
+	for _, pid := range childrenOfSelf("/proc/self/task") {
+		fd, err := openPidfd(pid)
+		if err != nil {
+			continue // ended
+		}
+		if parent, ok := parentOf(pid); ok && parent == self {
+			children <- fd
+		} else {
+			syscall.Close(fd)
+		}
+	}
+}
+
+// Each thread has its own children list, including any orphans it adopted.
+// Kernels without CONFIG_PROC_CHILDREN omit these lists.
+func childrenOfSelf(tasksDir string) []int {
+	tasks, err := os.ReadDir(tasksDir)
 	if err != nil {
-		return nil
+		return childrenByParent()
 	}
 	var pids []int
 	for _, task := range tasks {
-		list, err := os.ReadFile(dir + "/" + task.Name() + "/children")
+		list, err := os.ReadFile(tasksDir + "/" + task.Name() + "/children")
 		if err != nil {
-			continue
+			return childrenByParent()
 		}
 		for _, field := range strings.Fields(string(list)) {
 			if n, err := strconv.Atoi(field); err == nil {
@@ -215,6 +227,26 @@ func childrenOf(pid int) []int {
 		}
 	}
 	return pids
+}
+
+// childHandles checks parentage again after opening each pidfd.
+func childrenByParent() []int {
+	self := os.Getpid()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var children []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if parent, ok := parentOf(pid); ok && parent == self {
+			children = append(children, pid)
+		}
+	}
+	return children
 }
 
 // parentOf is process `pid`'s parent, from /proc/<pid>/stat (read after the command's last ")"), or false once it is

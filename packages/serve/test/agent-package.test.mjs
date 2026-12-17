@@ -15,6 +15,10 @@ import { agentPackage } from "../dist/agent-package.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const TEMPLATES = new URL("../templates/", import.meta.url).pathname;
 /** Each bundled template's parameters for its apply here: what an owner would give, so every pin fills. */
@@ -457,4 +461,8 @@ test("an agent with no model, exported and applied on a server that holds a mode
   const applied = await b.api("POST", `/templates/${exported.body.name}/apply`, {});
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   assert.equal((await agentOn(b.api, applied.body.agent_id)).definition.model, undefined, "applied there, it still names no model");
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

@@ -69,6 +69,7 @@ ERROR_MESSAGES = {
     "device_authorization_denied": "Device sign-in was denied. Run the command again and approve the displayed code to continue.",
     "device_authorization_expired": "The device sign-in code expired. Run the command again to obtain a new code.",
     "device_authorization_cancelled": "Device sign-in was cancelled. Run the command again when you are ready to approve a new code.",
+    "device_origin_untrusted": "Device sign-in sends its key only to the hosted AgentRun API. For a self-hosted destination you trust, add --device-auth-self-hosted; the approved key is sent to --origin.",
     "device_authorization_unavailable": "Device sign-in is unavailable for this destination. Ask its administrator to configure Descope device authorization, or use --credential-file.",
 }
 
@@ -119,7 +120,7 @@ def capture_enrollment_environment(args):
 def enrollment_credential(args, api_origin):
     capture_enrollment_environment(args)
     if args.device_auth:
-        return device_authenticate(api_origin)
+        return device_authenticate(api_origin, self_hosted=args.device_auth_self_hosted)
     if args.credential_file:
         return read_credential(args.credential_file, api_origin)
     if args.credential_env:
@@ -460,6 +461,8 @@ def main(argv=None):
     credentials.add_argument("--credential-env", help="Environment variable name containing an enrollment API key")
     credentials.add_argument("--credential-file", help="Private origin-bound API key file for connect/disconnect")
     credentials.add_argument("--device-auth", action="store_true", help="Sign in on another device for connect/disconnect")
+    parser.add_argument("--device-auth-self-hosted", action="store_true",
+                        help="Allow --device-auth for a self-hosted --origin; the approved key is sent to that origin")
     parser.add_argument("--telemetry", action="store_true", help="Configure native OTLP collection for explicit future harness subscriptions")
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
