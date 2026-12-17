@@ -33,7 +33,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 
 // A host-only launch option. No credential travels in this header or the run's launch.
-const PANE_ONEPASSWORD = "agentrun-onepassword";
+const PANE_ACCESS_HEADER = "agentrun-onepassword";
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {
@@ -122,7 +122,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
 
   async function runBody(req: IncomingMessage, savedAgent = false): Promise<{ body: Json; tokenInBox: boolean }> {
     const body = await bodyOf(req);
-    const mode = req.headers[PANE_ONEPASSWORD];
+    const mode = req.headers[PANE_ACCESS_HEADER];
     if (mode !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set AgentRun-OnePassword.");
       if (mode !== "token_in_box" || !savedAgent || !isObject(body) || body.pane === undefined) {

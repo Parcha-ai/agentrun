@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { readLaunchBody, launchBody } from "../dist/run-launch.js";
 import { agent, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
-const optIn = { "AgentRun-OnePassword": "token_in_box" };
+const paneMode = "token_in_box";
+const optIn = { "AgentRun-OnePassword": paneMode };
 const pane = { input: { content: "" }, pane: "codex" };
 const path = "/agents/coder/runs";
 const fakeKey = "fixture-provider-credential-for-panes";
