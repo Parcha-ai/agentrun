@@ -33,6 +33,12 @@ test("the installed entry point renders connect help without a connector executa
   const help = execFileSync(process.execPath, [join(out, "bin/agentrun.mjs"), "connect", "--help"],
     { encoding: "utf8", env: { PATH: out } });
   assert.match(help, /agentrun connect .*--origin/);
+  const topHelp = execFileSync(process.execPath, [join(out, "bin/agentrun.mjs"), "help"],
+    { encoding: "utf8", env: { PATH: out } });
+  assert.doesNotMatch(topHelp, /agentrun connect .*Codex and Claude Code/);
+  for (const agent of ["Claude Code", "Codex", "pi", "OpenCode", "Goose", "Cursor", "Antigravity", "Copilot"]) {
+    assert.match(topHelp, new RegExp(`agentrun connect.*${agent}`));
+  }
   for (const part of ["connector/agentrun_connector/__main__.py", "connector/agentrun_connector/secret_shapes.json", "connector/requirements.txt", "lib/connect-bootstrap.py"]) {
     assert.ok((await readFile(join(out, part))).length);
   }

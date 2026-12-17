@@ -34,7 +34,7 @@ export function migrationLimits(env: NodeJS.ProcessEnv = process.env): Migration
   };
 }
 
-const within = (limit: number, configured?: string): number => Number(configured) > 0 ? Math.min(limit, Number(configured)) : limit;
+const within = (limit: number, configured: number): number => configured > 0 ? Math.min(limit, configured) : limit;
 const raise = (key: Limit): string => `raise ${settings[key][0]}`;
 export const sqlstate = (error: unknown): string | undefined => (error as { code?: string } | null)?.code;
 
@@ -50,6 +50,28 @@ export function exhausted(error: MigrationLimitError, limits: MigrationLimits): 
   return new MigrationLimitError(`${error.message}. Gave up after ${attempts} (${raise("attempts")}, backoff ${limits.backoff} ms from ${settings.backoff[0]})`, false, { cause: error });
 }
 
+/** An uncertain cleanup disqualifies the connection and any retry, even when the first failure was transient. */
+export function cleanupFailure(message: string, original: unknown, cleanup: unknown): SetupTransactionUncertain {
+  if (original === undefined) return new SetupTransactionUncertain(message, { cause: cleanup });
+  return new SetupTransactionUncertain(`${original instanceof Error ? original.message : String(original)}. ${message}`, {
+    cause: new AggregateError([original, cleanup], message),
+  });
+}
+
+/** Ordinary statements and index repair use the tighter session bounds unless lock waits are overridden. */
+export async function migrationTimeouts(client: pg.ClientBase, limits: MigrationLimits, kind: StatementLimit) {
+  const { rows } = await client.query<{ name: string; setting: string }>(
+    "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout', 'transaction_timeout')",
+  );
+  const current = (name: string) => Number(rows.find((row) => row.name === name)?.setting ?? 0);
+  const lock = current("lock_timeout"), statement = current("statement_timeout");
+  return {
+    lock, statement, transaction: rows.find(row => row.name === "transaction_timeout")?.setting,
+    lockMs: limits.overrideLock ? limits.lock : within(limits.lock, lock),
+    statementMs: within(limits[kind], statement),
+  };
+}
+
 /** Bounds one setup transaction. Only an acknowledged rollback makes a recognized pre-commit error retryable. */
 export async function migrationTransaction<T>(
   client: pg.ClientBase, limits: MigrationLimits, statementLimit: StatementLimit,
@@ -60,13 +82,7 @@ export async function migrationTransaction<T>(
   let statementMs = limits[statementLimit];
   let committing = false;
   try {
-    const { rows } = await client.query<{ name: string; setting: string }>(
-      "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')",
-    );
-    const current = (name: string): string | undefined => rows.find((row) => row.name === name)?.setting;
-    // An explicit lock override can raise the work pool's ordinary lock limit for this transaction alone.
-    if (!limits.overrideLock) lockMs = within(lockMs, current("lock_timeout"));
-    statementMs = within(statementMs, current("statement_timeout"));
+    ({ lockMs, statementMs } = await migrationTimeouts(client, limits, statementLimit));
     await client.query("SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)",
       [String(lockMs), String(statementMs)]);
     const result = await work();
@@ -78,7 +94,7 @@ export async function migrationTransaction<T>(
       const rolledBack = await answered(client.query("ROLLBACK"), ROLLBACK_ANSWER_MS, "its rollback");
       if (rolledBack.command !== "ROLLBACK") throw new Error("ROLLBACK was not acknowledged");
     } catch (rollback) {
-      throw new SetupTransactionUncertain(`${where()}: rollback not confirmed within ${ROLLBACK_ANSWER_MS} ms. Reopen to read the migration ledger.`, { cause: rollback });
+      throw cleanupFailure(`${where()}: rollback not confirmed within ${ROLLBACK_ANSWER_MS} ms. Reopen to read the migration ledger.`, error, rollback);
     }
     if (committing) throw new SetupTransactionUncertain(`${where()}: commit failed. Reopen to read the migration ledger.`, { cause: error });
     switch (sqlstate(error)) {
