@@ -21,7 +21,7 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
   decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
@@ -48,7 +48,7 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
   const missing = { verdict: "unjudged" } as const;
   if (signal.aborted) return missing;
   try {
-    const answer = await until(check(questionOf(ask, text)), signal);
+    const answer = await until(check(questionOf(ask, text), signal), signal);
     return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
   } catch {
     return missing;
@@ -106,7 +106,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
   }
-  record(ask, deps, result, started);
+  record(ask, deps, result, started, answer?.skipped);
   return result;
 }
 

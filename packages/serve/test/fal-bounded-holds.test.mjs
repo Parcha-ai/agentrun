@@ -1,8 +1,8 @@
-// A fal job billed in a unit no input counts exactly is held at a bounded maximum read from its input and booked at
-// the cost fal reports for it, up to that maximum, or at the maximum when fal reports none. Seedance 2.0 and 2.5 (per
-// 1,000 tokens of output video) are held at their bound (a duration of "auto" at the longest they take: see
-// fal-auto-duration.test.mjs) and, reporting no usage, booked at it; Nano Banana 3 reports
-// usage.cost in its output and is booked at it. get_pricing is faked; no live fal call.
+// Seedance 2.0 and 2.5 (per 1,000 tokens of output video) are held at their bound: the widest frame at their resolution,
+// for the duration named or the longest they take ("auto": see fal-auto-duration.test.mjs). The tokens fal bills follow
+// the frame it renders, which no input states, so even a named duration's hold is an estimate: charged at it, lowered once
+// to the cost fal states ($0 included). Nano Banana 3 reports usage.cost in its output and is booked at it. get_pricing
+// is faked; no live fal call.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -89,7 +89,7 @@ const held = [
 ];
 
 for (const [endpoint, input, unitPrice, usd] of held) {
-  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, and booked at it: fal reports no usage`, async () => {
+  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, an estimate: charged at it, lowered to a stated cost`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, { ...TOKENS, unitPrice });
     assert.ok("usd" in quote, JSON.stringify(quote));
@@ -98,7 +98,13 @@ for (const [endpoint, input, unitPrice, usd] of held) {
     assert.equal(metered.unpriceable, undefined, metered.unpriceable);
     assert.equal(metered.holdUsd, usd);
     const done = text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1 } });
-    assert.equal(metered.chargeOf(done), usd, "booked at its hold");
+    assert.match(quote.words, /^estimated:/);
+    assert.equal(metered.estimatedLengths, 1);
+    assert.equal(metered.chargeOf(done), usd, "no cost stated: charged its estimate");
+    const stated = (cost) => text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1, usage: { cost } } });
+    assert.equal(metered.chargeOf(stated(0)), 0, "a stated $0 lowers it");
+    assert.equal(metered.chargeOf(stated(0.01)), 0.01, "a stated cost lowers it");
+    assert.equal(metered.chargeOf(stated(usd + 1)), usd, "a stated cost over it: never raised");
   });
 }
 
