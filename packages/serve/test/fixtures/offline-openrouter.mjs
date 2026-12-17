@@ -2,9 +2,9 @@
 // /api/v1/models?output_modalities=decisions: a server started without --faux reads it for capabilities). Installed
 // once at the file's top, before its servers start, it answers that read (that method, path and query) here as OpenRouter being unavailable (503), so
 // the catalog stays unread, as under --faux. Any other request to openrouter.ai is refused and noted in `refused`, for
-// the file's last test to read; the catalog reads answered here are counted in `catalogReads`.
-import { after } from "node:test";
-
+// the file's last test to read; the catalog reads answered here are counted in `catalogReads`. It is never restored: each
+// test file runs in its own process, so interception lasts until that process exits, and a provider created late (after
+// the last test, during teardown) still reads through it and never reaches OpenRouter.
 const onOpenRouter = (url) => url.hostname === "openrouter.ai" || url.hostname.endsWith(".openrouter.ai");
 
 export function offlineOpenRouter() {
@@ -22,6 +22,5 @@ export function offlineOpenRouter() {
     seen.refused.push(`${method} ${url.hostname}${url.pathname}${url.search}`);
     return Promise.reject(new Error("this test reaches nothing on openrouter.ai"));
   };
-  after(() => { globalThis.fetch = fetchAsGiven; });
   return seen;
 }
