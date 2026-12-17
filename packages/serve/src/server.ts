@@ -1071,6 +1071,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       operator_system: true as boolean,
+      run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
@@ -2470,7 +2471,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     localSync.cancel();
     await localSync.current;
   });
-  const { mcpListingOf, pinFirst } = mcpRevisionPins({
+  const { mcpListingOf, pinFirst, pinPaneMcp } = mcpRevisionPins({
     store, stopping, metaOf, pinListingOf, mcpTools,
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
@@ -2523,6 +2524,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
     pinFirst,
+    pinPaneMcp,
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),

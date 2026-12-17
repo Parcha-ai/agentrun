@@ -1390,6 +1390,10 @@ export type RunCreate = {
     permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  mcp_grants?: Array<{
+    server: string;
+    tools?: Array<string>;
+  }>;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1807,6 +1811,7 @@ export type Features = {
   tool_quota_check?: boolean;
   github_operator?: boolean;
   operator_system?: boolean;
+  run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
   caller_run_id?: boolean;

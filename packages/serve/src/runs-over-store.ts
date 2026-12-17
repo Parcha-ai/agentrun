@@ -20,6 +20,7 @@ import { launchNative } from "./native/connection.js";
 // and never recompute it; the coarse facts a row already holds (its state, its launch cap) they read from the store.
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Revision } from "./agent-rows.js";
+import type { McpPin } from "./mcp-gateway.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
@@ -675,6 +676,8 @@ export interface StartDeps {
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
   pinFirst?(revision: Revision, agent: string): Promise<Revision>;
+  /** Resolve a pane start's extra servers in its agent's workspace, without changing the revision. */
+  pinPaneMcp(revision: Revision, agent: string, grants: unknown): Promise<McpPin | undefined>;
   /** The uploaded files named by file_ids, ready to copy; throws when one is not ready (server.ts uploads.readyFiles). The
    *  copy into the run's work/ is the runner's at its claim; this only checks they are ready before the run starts. */
   readyFiles(ids: readonly unknown[]): Promise<unknown>;
@@ -932,16 +935,22 @@ export type StartedRun = RunRow & { existing?: true };
  *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
 const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
 
-/** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
-async function paneCliOf(store: Store, runId: string): Promise<unknown> {
-  return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+/** A new start must not pick up another person's connected apps or silently drop its own.
+ *  Even matching tool names can have different credentials. A retry by Idempotency-Key already
+ *  answered its original run before reaching either live-pane join path. */
+async function joinablePaneCli(store: Store, runId: string, requested?: McpPin): Promise<unknown> {
+  const held = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; pane_mcp_pin?: unknown } | undefined;
+  if (requested || held?.pane_mcp_pin !== undefined) {
+    throw new ApiError("agent_not_runnable", "A new start cannot join the live pane when either start adds MCP grants. End the live pane first, or retry the original start with its Idempotency-Key.");
+  }
+  return held?.pane;
 }
 
 /** Live pane `runId` answered to a start of a `cli` pane (`existing`), when it is a session of that CLI and has not ended;
  *  else undefined, for the start to go on as one. */
 async function liveOfCli(store: Store, runId: string, cli: string): Promise<StartedRun | undefined> {
   const live = await store.runs.get(runId);
-  if (!live || FINAL_STATES.includes(live.state) || (await paneCliOf(store, runId)) !== cli) return undefined;
+  if (!live || FINAL_STATES.includes(live.state) || (await joinablePaneCli(store, runId)) !== cli) return undefined;
   return { ...live, existing: true };
 }
 
@@ -1014,7 +1023,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
       if (live) {
-        const cli = await paneCliOf(store, error.runId);
+        const cli = await joinablePaneCli(store, error.runId, launch.paneMcpPin);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
         // was started, so one started without them would run the tools this start denies. Held by its own start's denies
@@ -1330,7 +1339,6 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's own denies (run-tool-settings.ts), checked with the body's fields: kept in its launch, and read from here on
   // as if its definition denied each (default-tools.ts runRevision), never written into the definition.
   const runSettings = runToolSettingsOf(body.tool_settings);
-  const asRun = (one: Revision): Revision => runRevision(one, runSettings ? { toolSettings: runSettings } : undefined);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();
@@ -1357,6 +1365,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pane = paneOf(body, setting.kind);
   if (pane !== undefined && typeof pane !== "string") throw invalid([pane]);
   if (pane !== undefined && revision.kind === "workflow") throw invalid([{ field: "pane", reason: "not_an_option", message: "pane is for an agent's run: a workflow run is no CLI session." }]);
+  const paneMcpPin = pane && body.mcp_grants !== undefined ? await deps.pinPaneMcp(revision, entry.agent.id, body.mcp_grants) : undefined;
+  const runToolsGiven = { ...(runSettings ? { toolSettings: runSettings } : {}), ...(paneMcpPin ? { paneMcpPin } : {}) };
+  const asRun = (one: Revision): Revision => runRevision(one, runToolsGiven);
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
   // its server could not be listed, is refused with the rest (runnable). A held run kept from running by its model alone
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
@@ -1490,7 +1501,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
     ...(typeof body.operator_system === "string" ? { operatorSystem: body.operator_system } : {}),
-    ...(runSettings ? { toolSettings: runSettings } : {}),
+    ...runToolsGiven,
     ...(pane ? { pane } : {}),
   };
   return { launch, revision };
