@@ -18,6 +18,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 from agentrun_connector.state import State
@@ -1133,6 +1134,52 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(terminal.process.wait(timeout=5), 0)
         self.assertFalse(any(path.endswith("/connectors") and method == "POST" for method, path, *_ in peer.requests))
         self.assertFalse(any(path.endswith("/auth/device") for _, path, *_ in peer.requests))
+
+    def test_fresh_interactive_hosted_enrollment_uses_device_sign_in_and_falls_back_only_when_unavailable(self):
+        # Hosted discovery signs in automatically; an unavailable provider may fall back, but a denial ends the attempt.
+        from agentrun_connector import cli, device_auth
+
+        console = "https://console.example.test"
+
+        def args(origin):
+            return SimpleNamespace(device_auth=False, device_auth_self_hosted=False, credential_file=None,
+                                   credential_env=None, command="connect", origin=origin,
+                                   workspace_id="personal:test", yes=False, telemetry=False)
+
+        peer = self.device_peer()
+        peer.device_metadata = {**peer.respond("GET", "/api/v2/control/auth/device", None)[1],
+                                "verification_uri": console + "/device"}
+        peer.device_response = {**peer.respond("POST", "/oauth/device", {})[1],
+                                "verification_uri": console + "/device"}
+        with patch.dict(device_auth.HOSTED, {peer.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass") as prompt, \
+                patch("builtins.print"):
+            self.assertEqual(cli.enrollment_credential(args(peer.origin), peer.origin), "SECRET-access-token")
+        prompt.assert_not_called()
+
+        unavailable = self.device_peer()
+        unavailable.auth_responses["/api/v2/control/auth/device"] = (404, {})
+        with patch.dict(device_auth.HOSTED, {unavailable.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass", return_value="fixture-legacy-credential") as prompt:
+            self.assertEqual(cli.enrollment_credential(args(unavailable.origin), unavailable.origin),
+                             "fixture-legacy-credential")
+        prompt.assert_called_once_with("API key for " + unavailable.origin + ": ")
+
+        denied = self.device_peer()
+        denied.device_metadata = {**denied.respond("GET", "/api/v2/control/auth/device", None)[1],
+                                  "verification_uri": console + "/device"}
+        denied.device_response = {**denied.respond("POST", "/oauth/device", {})[1],
+                                  "verification_uri": console + "/device"}
+        denied.token_responses = [(400, {"error": "access_denied"})]
+        with patch.dict(device_auth.HOSTED, {denied.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass") as prompt, \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "^device_authorization_denied$"):
+                cli.enrollment_credential(args(denied.origin), denied.origin)
+        prompt.assert_not_called()
 
     def test_device_auth_enrolls_headlessly_and_retains_only_the_connector_credential(self):
         # New auth boundary: a device grant must enroll without a pasted API key or persisted provider token.
