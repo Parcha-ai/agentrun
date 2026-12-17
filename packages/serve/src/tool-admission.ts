@@ -119,6 +119,7 @@ type Send<T> = (candidate: Candidate, booking: Awaited<ReturnType<typeof bookToo
 // Only a live original can still consume an allow. This hint prevents a
 // concurrent duplicate from retiring it. The database alone grants dispatch.
 const owners = new Set<string>();
+export const ownsDispatch = (id: string) => owners.has(id);
 
 export async function admitTool<T>(options: Admission, input: ToolRequest, send: Send<T>, replace?: string) {
   const { journal, host, signal, now } = options;

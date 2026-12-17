@@ -1,6 +1,6 @@
 // Every provider is asked the same questions in the same words, so two providers' answers differ only in who gave them.
 import { createHash } from "node:crypto";
-import type { Fee } from "../fees.js";
+import type { Fee, Pay } from "../fees.js";
 import type { Hit } from "../search.js";
 import { codeOf, costOf, costTogether } from "./failure.js";
 import { PASSAGES_MAX } from "./passages.js";
@@ -22,7 +22,7 @@ export type Verdicts = { verdicts: Verdict[]; model: string | null; tokens: Toke
 /** How a decider's request is paid: `send` once the run's cap admits `fee`, as web's Pay sends a provider's request.
  *  `costOf`: what the answer says it cost (its provider's cost_usd and its basis), which the cap settles it at and its
  *  receipt line says, never above its hold. */
-export type DecisionPay = <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost) => Promise<T>;
+export type DecisionPay = <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost, request?: Parameters<Pay>[2]) => Promise<T>;
 /** `pay` absent: the request is sent unmetered. */
 export type DecideContext = { signal: AbortSignal; deadlineMs: number; pay?: DecisionPay };
 
@@ -264,7 +264,7 @@ export function deciderFrom(provider: DecisionAsker, options: DeciderOptions): W
       if (ctx.signal.aborted) throw unsent();
       return provider.decide(request, { decisionId: `web-${request.kind}-${sha256(text).slice(0, 24)}`, signal: ctx.signal, deadlineMs: ctx.deadlineMs });
     };
-    const outcome = await (ctx.pay ? ctx.pay(fee, go, (answered) => ({ usd: answered.cost_usd, basis: answered.cost_basis })) : go());
+    const outcome = await (ctx.pay ? ctx.pay(fee, go, (answered) => ({ usd: answered.cost_usd, basis: answered.cost_basis }), { path: request.kind, body: request, signal: ctx.signal }) : go());
     const cost: Cost = { usd: outcome.cost_usd, basis: outcome.cost_basis };
     const tokens: Tokens | null = outcome.usage
       ? { in: outcome.usage.input_tokens, out: outcome.usage.output_tokens, basis: "reported" }

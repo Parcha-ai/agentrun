@@ -42,7 +42,7 @@ type Mismatch = { intended: string; observed: string; usd: number; report?: stri
 /** A receipt awaiting its report: its step's figure (`usd`, micro-USD: the hold of an unknown one, else the known charge
  *  it may only lower, `ceilingUsd` in USD), a priced one's evidence (ChargeEvidence), the limits its report is priced
  *  within (ReceiptLimits, in its provider's dollars and units) and, once committed, the report's amount (`reported`). */
-type Pending = { ledgerId?: string; turnId?: string; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
+type Pending = { ledgerId?: string; turnId?: string; admittedUsd?: number; step: string; usd: number; rate?: number; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number; reported?: number } & ReceiptLimits;
 type Open = { readonly computeEnd?: number; readonly ledgerId?: string; readonly usd: number; readonly admittedUsd?: number; readonly hold?: true; readonly rate?: number; readonly receipt?: { key: string; unitUsd?: number; ceilingUsd?: number; listedUsd?: number; listedUnit?: string; quotedUnits?: number } & ReceiptLimits };
 /** A receipt's evidence (ChargeEvidence: its quote's listed rate, unit and units) as fields to keep beside it, exactly as
  *  written; none when it carries no whole set. */
@@ -274,10 +274,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     const awaiting = { ...was?.awaiting };
     const charges = { ...was?.charges };
     // A keyed dispatch may still prove nonexecution. Keep it counted and
-    // addressable across a reclaim until that exact generation is retired.
+    // addressable until that generation is retired, unless a provider receipt
+    // already identifies the send. A successor can amend that receipt.
     const open: Record<string, Open> = {};
     for (const [id, step] of Object.entries(was?.open ?? {})) {
-      if (step.admittedUsd !== undefined) { open[id] = step; continue; }
+      if (step.admittedUsd !== undefined && !step.receipt) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
       if (step.computeEnd !== undefined) {
@@ -439,7 +440,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       }),
       ...(at.turn && { turn: { ...at.turn, settled: at.turn.settled + charge,
         ...(step.computeEnd !== undefined && { compute: metered(at.turn.compute, step.computeEnd, charge) }) } }),
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...(step.ledgerId && { ledgerId: step.ledgerId }), ...(at.turn && { turnId: at.turn.id }), usd: charge, step: digest(id), ...(step.admittedUsd !== undefined ? { admittedUsd: step.admittedUsd } : {}), ...(step.rate === undefined ? {} : { rate: step.rate }), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }), ...limitsOf(receipt), ...(ceiling === undefined ? {} : { ceilingUsd: ceiling }), ...evidenceFields(receipt) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -498,7 +499,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
               // A known charge is only lowered: a report at or above it changes nothing.
               if (held.ceilingUsd !== undefined && !(amount < held.ceilingUsd)) return;
               const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
-              const delta = micro(amount * (held.rate ?? 1)) - held.usd;
+              const delta = held.admittedUsd !== undefined ? 0 : micro(amount * (held.rate ?? 1)) - held.usd;
               const next = { ...at, awaiting, settled: at.settled + delta,
                 ...(held.ledgerId && held.turnId && {
                   charges: { ...at.charges, [held.ledgerId]: { turnId: held.turnId, micros: held.usd + delta } },
@@ -530,11 +531,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
                 ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
-            const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
+            // An admitted tool still needs the exact acknowledgement to close its journal.
+            const retry = mismatch && held.admittedUsd !== undefined;
+            const next = { ...row, ...(retry ? {} : { awaiting }), ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
             await persist(next);
             row = next;
             if (mismatch) log(`level=error event=charge_mismatch step=${held.step} receipt=${mismatch.intended} child_receipt=${mismatch.observed} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
-            return usd;
+            return retry ? undefined : usd;
           } finally {
             if (waiting) {
               waiting = false;

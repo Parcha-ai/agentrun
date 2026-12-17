@@ -348,6 +348,13 @@ export function monidClient(options: MonidOptions) {
     return { error: `the run ${why}; ${refusal}, and it may still run and bill what it uses`, runId };
   };
   return {
+    async lookup(runId: string, signal?: AbortSignal) {
+      const result = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, requestMs);
+      if (result.status === 200 && result.body.runId === runId && TERMINAL.includes(String(result.body.status))) {
+        return outcome(200, result.body, key);
+      }
+      return undefined;
+    },
     /** One page of monid's listing (GET /v1/endpoints): `items`, and `cursor` for the next page when there is one. */
     endpoints: async (cursor: string | undefined, signal?: AbortSignal) => answer(await read("GET", `/v1/endpoints?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, undefined, signal)),
     inspect: async (args: { provider: string; endpoint: string }, signal?: AbortSignal) => answer(await read("POST", "/v1/inspect", args, signal)),
@@ -355,17 +362,19 @@ export function monidClient(options: MonidOptions) {
      *  uncharged (400 MAX_COST_EXCEEDED), naming the estimate (estimateOf); so maxCost 0 reads the estimate of a run
      *  that is not free, and runs one monid estimates at $0. It is sent in whole micro-dollars (monid takes at most 6
      *  decimals), rounded down, so it never allows more than given. */
-    async run(args: { provider: string; endpoint: string; input?: Json; maxCost?: number }, signal?: AbortSignal): Promise<MonidAnswer> {
+    async run(args: { provider: string; endpoint: string; input?: Json; maxCost?: number }, signal?: AbortSignal, accepted?: (runId: string) => Promise<void>): Promise<MonidAnswer> {
       const deadline = Date.now() + waitMs;
       const maxCost = args.maxCost === undefined ? {} : { maxCost: Math.floor(args.maxCost * 1e6 + 1e-6) / 1e6 };
       const first = await call("POST", "/v1/run", { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost }, signal, waitMs);
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
         const answered = outcome(first.status, first.body, key, first.retryAfter);
-        const estimate = first.status === 400 ? namedEstimate(first.body) : undefined;
+        const estimate = first.status === 400 && !first.body.runId && !first.body.status && !costOf(first.body)
+          ? namedEstimate(first.body) : undefined;
         return estimate === undefined ? answered : Object.assign(answered, { [ESTIMATE]: estimate });
       }
       const runId = first.body.runId;
+      await accepted?.(runId);
       // Since when monid's reads of the run have failed (no answer, a 429 or a 5xx), and the last one's status.
       let unreadSince: number | undefined;
       let unread = 0;

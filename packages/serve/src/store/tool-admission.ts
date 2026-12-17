@@ -470,6 +470,14 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
+    accepted(r: ToolKey) {
+      return locked(r, async tx => {
+        const rows = await tx.all<Row>(`SELECT * FROM tool_decisions
+          WHERE run_id = ? AND state = 'accepted'`, r.run_id);
+        return rows.map(row => decode(row).candidate);
+      }, true);
+    },
+
     unanswered(r: ToolRequest) {
       return locked(r, async (tx) => {
         const saved = await latest(tx, r);
