@@ -318,3 +318,81 @@ for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(
     assert.equal(usd, null, "cost.usd: the source still held, its charge unknown");
   }
 });
+
+// A runner ledger with a turn budget mints a ledgerId per step and keeps each step's charge (`charges[ledgerId]`) and the
+// turn's `settled`. A refused redirect writes neither; the source's own report commits its amount once; an estimated
+// job's report committed across a redirect (the exception) goes through the same commit, once.
+const onto = (ledger, paid, dest, child) => ledger.over({ ...paid, amend: (_, price) => paid.amend(dest, async (unit, matched, ceiling) => { await price(unit, matched, ceiling); return child; }) });
+const budget = (turnId = "turn-1") => async () => ({ turnId, baselineSequence: 0, guardUsd: 40, spentUsd: 0, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 });
+async function turned(t) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const make = (c = claim) => runnerLedger(store, c, 40, () => {}, undefined, budget());
+  return { store, claim, open, make, row: () => store.settings.get(runnerLedgerKey(runId)) };
+}
+const turnFacts = (row) => ({ turn: row.turn ? { id: row.turn.id, settled: row.turn.settled } : null, charges: Object.values(row.charges ?? {}).map((c) => c.micros).sort((a, b) => a - b), settled: row.settled });
+
+test("with a turn budget, a refused redirect writes no turn charge, and the source's own report commits its amount once", async (t) => {
+  const r = await turned(t);
+  const paid = await r.open();
+  const ledger = r.make();
+  const both = ledger.over(paid);
+  await both.admit({ id: A, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "fal", reported: true });
+  await both.settle(A, null, { awaitingCharge: { key: A } });
+  await both.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await both.settle(C, null, { awaitingCharge: { key: C } });
+  // A settle's write lands after it returns: wait for it before the first read of the row.
+  await ledger.spentUsd();
+  const before = turnFacts(await r.row());
+  const ledgerIdA = (await r.row()).awaiting[A]?.ledgerId;
+  assert.ok(ledgerIdA, "a turn budget mints a ledgerId for the step");
+  assert.equal(await onto(ledger, paid, C, 1.5).amend(A, () => 1.5), undefined);
+  assert.equal(await onto(ledger, paid, C, 1.5).amend(A, () => 1.5), undefined);
+  assert.deepEqual(turnFacts(await r.row()), before, "a refused redirect changes no turn charge, no turn settle, no run settle");
+  assert.equal(await both.amend(A, () => 0.4), 1.5);
+  const committed = turnFacts(await r.row());
+  assert.equal(committed.turn.settled - before.turn.settled, 1_500_000 - 2_000_000, "the turn moves by the commit's delta, once");
+  assert.equal(committed.settled - before.settled, 1_500_000 - 2_000_000);
+  assert.equal((await r.row()).charges[ledgerIdA].micros, 1_500_000, "the step's charge holds the source at 1.5, once");
+  await both.amend(A, () => 0.4);
+  assert.deepEqual(turnFacts(await r.row()), committed, "a repeat adds nothing");
+  near(paid.spentUsd(), 3.5, "the cap");
+  near(await ledger.spentUsd(), 3.5, "the runner");
+});
+
+for (const reclaim of [false, true]) test(`with a turn budget, an estimated job's report committed across a redirect counts once in the turn${reclaim ? ", after a reclaim" : ""}`, async (t) => {
+  const r = await turned(t);
+  const l1 = r.make();
+  const first = l1.over(await r.open());
+  await first.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await first.settle(C, null, { awaitingCharge: { key: C } });
+  await first.admit({ id: A, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
+  await first.rememberCharge(A, { key: A, ceilingUsd: 2.6, limitUsd: 2.6, unitLimit: 260 });
+  let claim = r.claim;
+  if (reclaim) {
+    await l1.spentUsd();
+    await r.store.release(claim, { cut: "drain" });
+    claim = await r.store.claim(runId, "successor", { leaseMs: 60_000 });
+  }
+  const paid = await r.open();
+  const ledger = r.make(claim);
+  await ledger.spentUsd();
+  const rowBefore = await r.row();
+  const before = turnFacts(rowBefore);
+  const ledgerIdA = (rowBefore.awaiting?.[A] ?? rowBefore.open?.[A])?.ledgerId;
+  assert.ok(before.turn, "the turn budget opened a turn");
+  await onto(ledger, paid, C, 0.9).amend(A, () => 0.4);
+  const committed = turnFacts(await r.row());
+  const runDelta = committed.settled - before.settled;
+  assert.notEqual(runDelta, 0, "the report committed");
+  assert.equal(committed.turn.settled - before.turn.settled, runDelta, "the turn moves by the run's delta, once, not twice");
+  const rowNow = await r.row();
+  if (ledgerIdA && rowNow.charges?.[ledgerIdA]) assert.equal(rowNow.charges[ledgerIdA].micros, 400_000, "the step's charge holds the report, once");
+  await onto(ledger, paid, C, 0.9).amend(A, () => 0.4);
+  await ledger.over(paid).amend(A, () => 0.4);
+  assert.deepEqual(turnFacts(await r.row()), committed, "a repeat redirect and the own report add nothing");
+  near(await ledger.spentUsd(), 2 + 0.4, "the runner's ledger");
+});
