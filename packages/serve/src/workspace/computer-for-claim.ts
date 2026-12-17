@@ -1000,6 +1000,14 @@ export function launchUnreached(error: ComputerError): boolean {
   return (error.code === "timeout" || error.code === "unreachable" || error.code === "vendor") && providerErrorClass(error) === "down";
 }
 
+/** Whether a create's failure `error` is its vendor's answer that the machine is gone or was refused: code gone, not_found
+ *  or stale, or refused with the status the vendor answered with. Never a refusal of the spec itself (ComputerError.spec)
+ *  or of this server's setup (serverLacks), which no new machine answers otherwise. */
+export function launchMachineGone(error: ComputerError): boolean {
+  if (error.spec === true || error.serverLacks !== undefined) return false;
+  return error.code === "gone" || error.code === "not_found" || error.code === "stale" || (error.code === "refused" && typeof error.status === "number");
+}
+
 /** Waits `ms`, or less once `signal` aborts. */
 const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
   new Promise((resolve) => {
@@ -1041,6 +1049,8 @@ async function providerLaunch(
   // new one in place of a lost one is made from).
   let creating = spec;
   let healed = false;
+  // A create its vendor answered with a machine gone or refused (launchMachineGone) is tried once more on a new machine.
+  let machineRetried = false;
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
   // computer.vendor.<step>, under the provider's registry id.
@@ -1133,6 +1143,13 @@ async function providerLaunch(
           creating = { ...creating, image: fresh };
           continue;
         }
+      }
+      // A machine its vendor said is gone or refused: one more try, a request of its own, once what the failed one left is
+      // cleared within the budget. A refusal of the spec itself is never tried again (launchMachineGone).
+      if (!machineRetried && launchMachineGone(error) && !aborted() && budgetLeft() - Math.max(1, retry.leastMs) >= 0 && (await cleared((wait) => budgetLeft() - wait - Math.max(1, retry.leastMs))) === "nothing" && !aborted()) {
+        machineRetried = true;
+        log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1}, was answered that its machine is gone or refused (${error.code}); trying once more on a new one: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+        continue;
       }
       throw createRefusal(error, claim.runId, entry, log);
     }

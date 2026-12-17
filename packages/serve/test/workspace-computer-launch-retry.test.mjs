@@ -14,7 +14,8 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
-import { LAUNCH_RETRY, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
+import { LAUNCH_RETRY, launchMachineGone, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
+import { errorOfRow } from "../dist/run-failure.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -318,4 +319,58 @@ test("a leftover's delete that answers past the budget is not waited on: the sta
   assert.ok(took < 1_500, `the start ended inside its budget, not after the 5 s delete: ${took} ms`);
   assert.deepEqual(record.requests, [REQUEST], "no create while the leftover may be up");
   assert.deepEqual(record.released, [["late", "delete"]], "the delete was asked once, and left to finish");
+});
+
+const LABELS_OVER = "mount: a Fakebox computer keeps its labels packed, and its labels pack into 2 labels of 517 bytes in all, past the 10 labels and 512 bytes it keeps: give a shorter image, mount folder, network list or labels";
+
+test("a machine its vendor answered gone or refused is tried once more; a refusal of the spec itself, or of this server's setup, never is", () => {
+  for (const error of [
+    { code: "gone", message: "the machine is gone" },
+    { code: "not_found", message: "POST /sandboxes answered 404", status: 404 },
+    { code: "stale", message: "the machine's state moved on" },
+    { code: "refused", message: "POST /sandboxes answered 409: sandbox refused", status: 409 },
+  ]) {
+    assert.equal(launchMachineGone(error), true, JSON.stringify(error));
+  }
+  for (const error of [
+    { code: "refused", message: LABELS_OVER, spec: true },
+    { code: "refused", message: "the server has no public https address", serverLacks: "public_url" },
+    { code: "refused", message: "refused with no answer of the vendor's" },
+    { code: "denied", message: "POST /sandboxes answered 401 unauthorized", status: 401 },
+    { code: "limit", message: "POST /sandboxes answered 429 concurrency_limit", status: 429 },
+    TIMEOUT,
+  ]) {
+    assert.equal(launchMachineGone(error), false, JSON.stringify(error));
+  }
+});
+
+test("a create its vendor answered with the machine gone is tried exactly once more, on a new request, and the run starts on it", async () => {
+  const { answer, made, record, lines } = await claim({ creates: [{ code: "not_found", message: "POST /sandboxes answered 404: sandbox not found", status: 404 }] });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+  assert.equal(lines.filter((line) => line.includes("trying once more on a new one")).length, 1);
+  await answer.release();
+});
+
+test("a second gone machine ends the start: one more try, never two", async () => {
+  const gone = { code: "gone", message: "the machine is gone" };
+  const { made, record } = await claim({ creates: [gone, gone, gone] });
+  await assert.rejects(made, /computer_unavailable: Docker could not start a sandbox computer: /);
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+});
+
+test("a create refused for its spec is never tried again, says what to change and invites no retry, and its run's error carries details.spec", async () => {
+  const { made, record, lines } = await claim({ creates: [{ code: "refused", message: LABELS_OVER, spec: true }] });
+  let thrown;
+  await assert.rejects(made, (error) => ((thrown = error), true));
+  assert.deepEqual(record.requests, [REQUEST], "one create: the same spec is refused the same way");
+  assert.equal(record.connects, 0);
+  assert.equal(thrown.code, "computer_unavailable");
+  assert.equal(thrown.message, `computer_unavailable: Docker could not start a sandbox computer: the run's computer settings were refused before Docker was called (${LABELS_OVER}). Change the agent's computer settings: starting the run again gets the same answer.`);
+  assert.doesNotMatch(thrown.message, /try again|a new one starts/i);
+  assert.deepEqual(lines.filter((line) => line.includes("refused its computer's spec")), [`run run-1: docker refused its computer's spec before any call to its vendor: ${LABELS_OVER}`]);
+  assert.deepEqual(errorOfRow(thrown.message), { code: "computer_unavailable", message: thrown.message.slice("computer_unavailable: ".length), retryable: false, details: { reason: "start_refused", spec: true } });
+  // A provider's own refusal keeps its reason, without the mark.
+  const other = errorOfRow("computer_unavailable: Docker could not start a sandbox computer: Docker refused its key. Check the Docker key in Settings.");
+  assert.deepEqual(other.details, { reason: "start_refused" });
 });

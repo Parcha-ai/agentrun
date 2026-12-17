@@ -80,7 +80,7 @@ import {
 	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
-import { type ComputerError, failAs, failFor, ok, type Result } from "../result.js";
+import { type ComputerError, failAs, failFor, ok, type Result, specRefused } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
 import { waitUntil } from "../wait.js";
@@ -949,7 +949,8 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
-			refuse: (code, message) => this.#fail(code, message),
+			// A refusal of check's is of the spec itself (ComputerError.spec): no try on a new machine answers otherwise.
+			refuse: (code, message) => (code === "refused" ? specRefused(this.#fail(code, message)) : this.#fail(code, message)),
 			...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
@@ -1367,7 +1368,7 @@ export class HostedProvider implements ComputerProvider {
 			labels = required;
 			stored = this.#stored(labels, name);
 		}
-		if ("problem" in stored) return this.#fail("refused", `labels: ${stored.problem}`);
+		if ("problem" in stored) return specRefused(this.#fail("refused", `labels: ${stored.problem}`));
 		const archil = spec.mount?.kind === "archil";
 		const user = this.#userOf(spec);
 		// A desktop whose host runs a window manager has computerd start it (init --window-manager).
