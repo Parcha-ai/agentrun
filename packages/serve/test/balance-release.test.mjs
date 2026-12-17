@@ -240,3 +240,54 @@ test("provider confirmation replaces duplicate browser deletion requests with on
   }, runId);
   assert.deepEqual(entries, [{ kind, data: { tag: "one", ended_at: new Date(8000).toISOString() } }]);
 });
+
+test("a computer deleted before the runner parks still needs provider confirmation", async () => {
+  const { server, now } = await stores();
+  await createRun(server, false);
+  const claim = await server.claim(runId, "runner", { leaseMs: 30000 });
+  const stop = await pauseForBalance(server, host, request);
+  assert.deepEqual(stop.resources, []);
+  const startedAt = now();
+  await server.computerIntervals.opened({ runId, provider: "sample", providerId: "late", startedAt,
+    kind: "sandbox", cpus: 2, memoryMb: 1536, gpuType: null, gpuCount: null, diskGb: null });
+  await server.computerIntervals.ended("sample", "late", now());
+  await server.release(claim, { state: "parked" });
+  const resource = { kind: "sandbox", id: "late", provider: "sample", startedAt };
+  assert.deepEqual((await server.balance.pending()).flatMap(r => r.pause.resources), [resource]);
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, null);
+  await server.command(runId, { kind: "cancel" });
+  const cancelling = await server.claim(runId, "cancel", { leaseMs: 30000 });
+  await server.runs.update(cancelling, { state: "stopped", outcome: "cancelled" });
+  const purge = () => server.runs.purge(runId, { meters: null, spend: { usd: 0 } });
+  await assert.rejects(purge(), /pending provider releases/);
+  const { releasePending } = await import("../dist/balance-release.js");
+  const billingStoppedAt = now();
+  await releasePending(server, async () => ({ resource, billingStoppedAt }));
+  assert.equal((await server.computerIntervals.forRun(runId))[0].endedAt, billingStoppedAt);
+  await purge();
+});
+
+for (const parked of [true, false]) test("expired claim recovery preserves " +
+  (parked ? "an independent wait" : "the running state after funding"), async () => {
+  const { fundedResume } = await import("../dist/balance.js");
+  const { turnScope } = await import("../dist/store/mutation-receipt.js");
+  const { evidence } = await import("./turn-evidence.mjs");
+  let now = Date.now();
+  const { server, runners: [other] } = await stores({ time: () => now });
+  await createRun(server, false);
+  await evidence(server, runId, 5);
+  const claim = await server.claim(runId, "failed", { leaseMs: 30000 });
+  const pause = await pauseForBalance(server, host, request);
+  if (parked) await server.runs.update(claim, { state: "parked" });
+  now += 31000;
+  await other.balance.recover(runId);
+  await other.balance.recover(runId);
+  const next = () => other.claim(runId, "next", { leaseMs: 30000 });
+  assert.equal(await next(), null);
+  const result = await fundedResume(other, { verifyFundedResume: async () => ({ ok: true, revision: 2 }) },
+    runId, request.turnId, pause.pause_id,
+    { scope: turnScope(runId), key: "fund", fingerprint: "fund", lifetimeMs: null }, () => other.runs.get(runId));
+  assert.equal(result.body.resumed, !parked);
+  assert.equal((await next()) !== null, !parked);
+  assert.equal(await next(), null);
+});

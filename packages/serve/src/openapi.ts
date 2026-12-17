@@ -1244,11 +1244,15 @@ const SLACK_ATTEMPT = closed({
   redelivery: { type: "boolean", description: "Sent again by POST .../redeliver." },
 });
 const balanceId = { type: "string", minLength: 1, maxLength: 512, pattern: "\\S" };
-const balanceBody = (field: "stop_id" | "pause_id") => ({
-  required: false,
-  description: "Only a server credential may request a verified balance control for this turn. Omit the body for ordinary workflow control.",
-  content: { "application/json": { schema: closed({ expected_turn_id: balanceId, [field]: balanceId }) } },
-});
+const balanceBody = (field: "stop_id" | "pause_id") => {
+  const control = closed({ expected_turn_id: balanceId, [field]: balanceId });
+  const schema = { oneOf: [closed({}), control] };
+  return {
+    required: false,
+    description: "Only a server credential may request a verified balance control for this turn. Omit the body or send {} for ordinary workflow control.",
+    content: { "application/json": { schema } },
+  };
+};
 const balancePaused = closed({ run_id: { type: "string" }, pause_id: balanceId, paused: { type: "boolean", enum: [true] } });
 const balanceResumed = closed({
   run_id: { type: "string" }, resumed: { type: "boolean" },

@@ -7451,7 +7451,7 @@ export interface operations {
     };
   };
   pauseRun: {
-    body: {
+    body: Record<string, never> | {
       expected_turn_id: string;
       stop_id: string;
     };
@@ -8272,7 +8272,7 @@ export interface operations {
     };
   };
   resumeRun: {
-    body: {
+    body: Record<string, never> | {
       expected_turn_id: string;
       pause_id: string;
     };

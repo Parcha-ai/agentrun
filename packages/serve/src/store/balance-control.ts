@@ -166,12 +166,14 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         await lock(tx, runId);
         const at = storeNow(tx.dialect, now);
         if (!await tx.get(`SELECT id FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${unfinished(tx.dialect)}`, runId)) return false;
+        // The runner can commit its own wait between the stop and expiry.
+        const prior = await tx.get<{ state: string }>("SELECT state FROM runs WHERE id = ?", runId);
         const expired = await tx.get(`UPDATE runs SET epoch = epoch + 1, runner = NULL, claimed_until = NULL,
           state = 'parked', left_running_at = ${at.sql} WHERE id = ? AND claimed_until < ${at.sql}
           AND state IN ('running','parked') RETURNING id`, ...at.params, runId, ...at.params);
         if (!expired) return false;
         await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
-        return parkBalance(tx, runId, now(), false);
+        return parkBalance(tx, runId, now(), prior?.state === "parked");
       }, { full: true });
       if (reaped) await sample(runId);
     },
@@ -217,7 +219,8 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         const last = await latest(tx, runId);
         if (last?.pause.stop_id === stopId && last.pause.turn_id === turnId) return last.pause;
         const previous = await tx.get<Row>(`SELECT body FROM commands WHERE run_id = ? AND refused IS NULL
-          AND kind IN ('balance_pause','balance_resume') ORDER BY id DESC LIMIT 1`, runId);
+          AND kind IN ('balance_pause','balance_resume')
+          AND ${tx.dialect.jsonText(readableJson(tx.dialect, "body"), ["turn_id"])} = ? ORDER BY id DESC LIMIT 1`, runId, turnId);
         if (previous && revision <= parse(previous).revision) throw new TurnConflict();
         const active = last !== undefined && await hasActiveBalanceStop(tx, runId);
         const pause_id = randomUUID();

@@ -254,9 +254,17 @@ test("the balance controls describe their optional bodies and successful replies
     assert.ok(operation.requestBody);
     assert.notEqual(operation.requestBody.required, true);
     const schema = operation.requestBody.content["application/json"].schema;
-    assert.deepEqual(schema.required, ["expected_turn_id", field]);
-    for (const name of schema.required) assert.equal(schema.properties[name].maxLength, 512);
-    assert.equal(schema.additionalProperties, false);
+    const { default: Ajv } = await import("ajv/dist/2020.js");
+    const validate = new Ajv().compile(schema);
+    assert.equal(validate({}), true);
+    assert.equal(validate({ ...turn, [field]: "ok" }), true);
+    for (const invalid of [turn, { [field]: "missing turn" }, { extra: "unexpected" }, { ...turn, [field]: "ok", extra: true }]) {
+      assert.equal(validate(invalid), false);
+    }
+    const control = schema.oneOf.find(option => option.required.includes(field));
+    assert.deepEqual(control.required, ["expected_turn_id", field]);
+    for (const name of control.required) assert.equal(control.properties[name].maxLength, 512);
+    for (const option of schema.oneOf) assert.equal(option.additionalProperties, false);
     assert.ok(operation.responses[200]);
     if (verb === "pause") assert.ok(operation.responses[202]);
     else assert.ok(operation.responses[200].content["application/json"].schema.oneOf.some(s => s.properties?.resumed));
@@ -375,4 +383,32 @@ test("a certified follow-up waits for funding without restarting the completed t
   assert.deepEqual((await follow()).body, accepted.body);
   assert.ok(await take());
   assert.equal(await take(), null);
+});
+
+for (const next of [9, 10]) test("a new turn can start balance revisions at " + next, async t => {
+  const { api, store, host, pause, resume } = await setup(t);
+  const prior = await pause();
+  assert.equal((await resume(prior.body.pause_id)).status, 200);
+  const claim = await store.claim(id, "runner", { leaseMs: 30000 });
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const { epoch, endedAt } = await store.runs.get(id);
+  assert.equal(await store.usageSnapshots.recordSource({ runId: id, turnId: "first", claimEpoch: epoch,
+    source: "journal", revision: 23, observedThrough: "2100-01-01T00:00:00.000Z", complete: true,
+    lines: [], unmatched: [] }), "stored");
+  const result = await api("POST", path + "/messages", { ...turn, expect_mode: "follow_up",
+    follow_up_after: epoch + "." + endedAt, content: "Again." }, { "idempotency-key": "follow" });
+  assert.equal(result.status, 202, JSON.stringify(result.body));
+  const expected_turn_id = result.body.turn_budget.turn_id;
+  host.verifyBalanceStop = async () => ({ ok: true, revision: next });
+  assert.equal((await pause("stale-turn")).status, 409);
+  const stop = stop_id => api("POST", path + "/pause", { expected_turn_id, stop_id });
+  const current = await stop("current");
+  assert.equal(current.status, 202, JSON.stringify(current.body));
+  for (const revision of [next, next - 1]) {
+    host.verifyBalanceStop = host.verifyFundedResume = async () => ({ ok: true, revision });
+    assert.equal((await stop("different")).status, 409);
+    assert.equal((await api("POST", path + "/resume", { expected_turn_id, pause_id: current.body.pause_id },
+      { "idempotency-key": "check" })).status, 409);
+  }
+  assert.equal(await store.claim(id, "next", { leaseMs: 30000 }), null);
 });

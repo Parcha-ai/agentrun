@@ -164,7 +164,7 @@ export function clientText(ops, map, commandOf) {
     // the options, told apart by naming none of its parameters (paramsOrOptions, emitted once below).
     const late = op.optionsSecond;
     const names = params.map(p => p.name);
-    const bodyFields = Object.keys(op.body?.type?.properties ?? {});
+    const bodyFields = op.body?.properties.map(field => field.name) ?? [];
     if (late && op.body && (op.body.required || !bodyFields.length || bodyFields.some(field => [...names, ...OPTION_KEYS].includes(field)))) {
       throw new Error(`${id} needs an optional object body distinct from its parameters and options`);
     }
