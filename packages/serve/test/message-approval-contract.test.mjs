@@ -455,7 +455,7 @@ test("a replacement server resolves the original answer without a process-local 
 });
 
 test("an answer without expect_mode waits until no earlier runner can reopen the run", async (t) => {
-  const { store, seed, post, token, rows } = await fixture(t);
+  const { server, store, seed, post, token, rows } = await fixture(t);
   await seed();
   await park(store, true);
   const headers = { ...token, "idempotency-key": "answer-floor" };
@@ -466,6 +466,13 @@ test("an answer without expect_mode waits until no earlier runner can reopen the
   assert.match(blocked.json.error.message, /expect_mode/);
   assert.deepEqual(await rows(), []);
   await store.runners.remove("old", "first");
+  // A different incarnation under the server's own runner name is still a
+  // separate process, even when its version matches the source checkout.
+  const name = server.beside.runner;
+  await store.runners.put({ runner: name, incarnation: "replacement", refused: null, slots: 1, version: "0.1.0-beta.83" });
+  assert.equal((await post(messages, body, headers)).status, 503);
+  assert.deepEqual(await rows(), []);
+  await store.runners.remove(name, "replacement");
   const accepted = await post(messages, body, headers);
   sent(accepted, accepted.json.message_id, "answer");
   assert.equal((await rows())[0].body.reopens, false);

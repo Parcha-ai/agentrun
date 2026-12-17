@@ -7,6 +7,7 @@ import { handedSecretValues } from "../handed-values.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import type { createIdempotency } from "../idempotency.js";
 import { SAID_MAX } from "../learning.js";
+import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
 import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
@@ -23,6 +24,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface RunCommandDeps<Handed> {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
+  readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage">;
@@ -49,7 +51,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 }
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
+  store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
   triggers, targets, runWrite, cutHeld, beforeSubmit, purgeInTurn,
 }: RunCommandDeps<Handed>) {
@@ -207,7 +209,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const content = await cutHeld(run.id, given, handedSecretValues(secrets));
         const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
         return message(store, now, content, {
-          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark } : {}),
+          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });

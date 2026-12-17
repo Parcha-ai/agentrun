@@ -594,7 +594,10 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
       release();
     }
   };
-  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, runnerOptions);
+  // Match the CLI's runner beside this server. A replacement after a crash has its own identity.
+  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, {
+    ...runnerOptions, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation, ...runnerOptions.runnerTiming },
+  });
   // Runners a test crashed (crashRunner), closed with the rest at the stop.
   const crashed = [];
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The
@@ -1242,21 +1245,4 @@ export function launchOf(data, runId) {
   } finally {
     db.close();
   }
-}
-
-/** The checkout's package version predates expect_mode. Model a deployment at
- *  the floor for tests that send conditional answers to the in-process runner. */
-export async function serveWithAnswerRunner(t, options) {
-  const server = await serve(t, options);
-  const { EXPECT_MODE_FLOOR } = await import("../dist/runner/presence.js");
-  const runners = server.store.runners;
-  for (let n = 0; n < 500; n++) {
-    const [row] = await runners.list();
-    if (row) {
-      await runners.put({ ...row, version: EXPECT_MODE_FLOOR });
-      return server;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.fail("the answer runner did not register");
 }
