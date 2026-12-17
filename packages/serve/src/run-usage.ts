@@ -946,16 +946,17 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
   attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
   if (!decisions) return;
-  const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; tools?: RunUsageLine }>();
+  const groups = new Map<string, { tag: AttemptTag; missing: number; balance: number; unpriced: number; tools?: RunUsageLine }>();
   const byEpoch = new Map(attempts.map(row => [row.epoch, row.attempt]));
   for (const [epoch, cost] of Object.entries(decisions)) {
     const attempt = byEpoch.get(Number(epoch)) ?? null;
     const turnId = boundaries?.findLast(boundary => boundary.afterEpoch < Number(epoch))?.turnId;
     const tag = { attempt, ...(turnId && { turnId }), billable: cost.billable };
     const key = attemptKey(tag);
-    const group = groups.get(key) ?? { tag, missing: 0, balance: 0 };
+    const group = groups.get(key) ?? { tag, missing: 0, balance: 0, unpriced: 0 };
     group.missing += cost.calls;
-    group.balance += cost.usd;
+    group.balance += cost.usd ?? cost.so_far_usd ?? 0;
+    group.unpriced += cost.unpriced ?? 0;
     groups.set(key, group);
   }
   for (const line of booked.lines) {
@@ -965,19 +966,21 @@ function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decis
     if (line.meter === "tools") group.tools = line;
     else if (line.meter !== "tokens" || line.provider !== "jev") continue;
     group.missing -= line.requests ?? line.quantity ?? 0;
-    group.balance -= usageParts(line)?.known ?? 0;
+    const bookedCost = usageParts(line);
+    group.balance -= bookedCost?.known ?? 0;
+    group.unpriced -= bookedCost?.unpriced ?? 0;
   }
-  for (const { tag, missing, balance, tools } of groups.values()) {
-    const extra = Math.round(balance * 1e12) / 1e12;
-    if (extra <= 0) continue;
-    const part = usageParts({ usd: extra });
+  for (const { tag, missing, balance, unpriced, tools } of groups.values()) {
+    const extra = Math.max(0, Math.round(balance * 1e12) / 1e12);
+    if (!extra && unpriced <= 0) continue;
+    const part = { known: extra, unpriced: Math.max(0, unpriced), bounded: 0, atMost: 0 };
     booked.total = costWordsOf([usageParts(booked.total), part]);
     if (tools) {
       tools.quantity = (tools.quantity ?? 0) + Math.max(0, missing);
       Object.assign(tools, costWordsOf([usageParts(tools), part]));
     } else {
       booked.lines.push({ ...tag, meter: "tools", model: null, provider: "typesafe", charged_by: "typesafe",
-        quantity: Math.max(0, missing), unit: "call", basis: "reported", usd: extra });
+        quantity: Math.max(0, missing), unit: "call", basis: extra ? "reported" : "unpriced", ...costWordsOf([part]) });
     }
   }
 }

@@ -11,3 +11,7 @@ An empty or malformed value prevents startup.
 The ceiling covers operator checks on both routes and operator decisions and ranking even when absorbed. The customer cap
 continues to apply to unabsorbed decisions and ranking. Guards cost the customer nothing. In a four-page fixture
 with 10,000 input tokens per check, guards used USD 0.00168 of the operator ceiling.
+
+If an operator decision loses its response or returns no price or token counts, its reservation still counts
+against the operator ceiling. Run usage shows the unknown cost and any known subtotal. A billable decision
+with unknown cost leaves the journal sample incomplete.
