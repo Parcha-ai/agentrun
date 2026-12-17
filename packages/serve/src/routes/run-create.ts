@@ -11,7 +11,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN } from "../run-egress.js";
+import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressOf } from "../run-egress.js";
 import { idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -170,6 +170,10 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (run.replayed && body.host_scope !== undefined &&
           !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
         throw new ApiError("idempotency_mismatch", "This firing already has a run with a different host scope.");
+      }
+      // Its egress is its first start's: a second start that asks another is told so, never answered the run as if it held it.
+      if (run.replayed && runEgressOf(body.egress) !== (await launchOf(store, run.run_id))?.egress) {
+        throw new ApiError("idempotency_mismatch", "This firing already has a run with a different egress.");
       }
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }

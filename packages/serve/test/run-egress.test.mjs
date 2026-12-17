@@ -9,6 +9,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readLaunchBody } from "../dist/run-launch.js";
+import { prepareLaunch } from "../dist/runs-over-store.js";
 import { agent, call, client, cookieOf, scratch, serve, whenFree, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
@@ -84,7 +85,9 @@ test("a console key or session, a workspace member's credential, is refused egre
 test("a trigger's run has open egress only when the launch hook's host sends it on the firing's start; the trigger's own target cannot carry it", { timeout: 60_000 }, async (t) => {
   let api;
   let opened = true;
+  const firings = [];
   const hook = await hookServer(t, async (res, firing) => {
+    firings.push(firing);
     const run = await api("POST", `/agents/${firing.agent_id}/runs`, { input: firing.input, max_cost_usd: 0.5, ...(opened ? { egress: "open" } : {}), trigger_firing: { trigger_id: firing.trigger_id, firing_id: firing.firing_id } });
     res.writeHead(run.status, { "content-type": "application/json" }).end(JSON.stringify({ run_id: run.body.run_id }));
   });
@@ -107,6 +110,35 @@ test("a trigger's run has open egress only when the launch hook's host sends it 
   }
   assert.equal((await launchOf(server.store, runs[0])).egress, "open", "the host's start opened it");
   assert.equal((await launchOf(server.store, runs[1])).egress, undefined, "a firing the host started plainly keeps the list");
+  // The host's second start of a firing answers its run only with the egress its first start gave it.
+  const again = (firing, extra) => api("POST", `/agents/${firing.agent_id}/runs`, { input: firing.input, max_cost_usd: 0.5, ...extra, trigger_firing: { trigger_id: firing.trigger_id, firing_id: firing.firing_id } });
+  for (const [firing, other, same, run] of [[firings[0], {}, { egress: "open" }, runs[0]], [firings[1], { egress: "open" }, {}, runs[1]]]) {
+    const mismatched = await again(firing, other);
+    assert.equal(mismatched.body.error?.code, "idempotency_mismatch", JSON.stringify(mismatched.body));
+    assert.match(mismatched.body.error.message, /different egress/);
+    const replayed = await again(firing, same);
+    assert.equal(replayed.status, 202, JSON.stringify(replayed.body));
+    assert.equal(replayed.body.run_id, run);
+  }
+});
+
+test("a native job takes no egress (422 not_allowed): its source's own session runs it, with no computer of this server's", async () => {
+  const native = { runtime: "codex", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  const revision = { id: "rev-native", kind: "agentic", body: { instructions: "Answer.", native, tools: [] } };
+  const entry = { agent: { id: "native", name: "native" }, revision, version: 1 };
+  // Past the field checks, the start stops at the first dep these fakes leave out: any refusal but egress's will do.
+  const deps = { runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error, readyFiles: async () => {} };
+  const refusalOf = async (body) => {
+    try {
+      await prepareLaunch(deps, entry, { input: { content: "hi" }, ...body });
+      return undefined;
+    } catch (error) {
+      return error;
+    }
+  };
+  const refused = await refusalOf({ egress: "open" });
+  assert.deepEqual(refused?.extra?.fields?.map((one) => [one.field, one.reason]), [["egress", "not_allowed"]], refused?.message);
+  assert.doesNotMatch((await refusalOf({}))?.message ?? "", /takes no egress/);
 });
 
 test("a pane start that asks open joins no live pane held to the list, 409 and nothing made; the same egress joins, and a start that asks nothing joins the pane as it is", { timeout: 120_000 }, async (t) => {
