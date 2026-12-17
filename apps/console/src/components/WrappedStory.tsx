@@ -20,7 +20,7 @@ const panel = "border bg-card p-4";
 const label = "caps text-label text-muted-foreground";
 const steps = [copy.startTitle, copy.yearTitle, copy.toolkitTitle, copy.styleTitle, copy.shareTitle] as const;
 
-const day = (value: string, timezone = "UTC") => new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: timezone }).format(new Date(`${value}T12:00:00Z`));
+const day = (value: string, _timezone = "UTC") => new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(`${value}T00:00:00Z`));
 const instantDay = (value: string, timezone: string) => new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeZone: timezone }).format(new Date(value));
 const month = (value: string, timezone: string) => new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: timezone }).format(new Date(`${value}-15T12:00:00Z`));
 const statusWords: Record<WrappedSourceStatus, string> = {
@@ -184,7 +184,11 @@ function Share({ data, renderer }: { data: Wrapped; renderer: WrappedCardRendere
   useEffect(() => {
     let current = true;
     setCard(null);
-    if (payload) void renderer(payload, layout).then((rendered) => { if (current) setCard(rendered); });
+    setMessage(null);
+    if (payload) void renderer(payload, layout).then(
+      (rendered) => { if (current) setCard(rendered); },
+      () => { if (current) setMessage(copy.cardRenderFailed); },
+    );
     return () => { current = false; };
   }, [layout, payload, renderer]);
   if (!payload) return <Style data={data} />;

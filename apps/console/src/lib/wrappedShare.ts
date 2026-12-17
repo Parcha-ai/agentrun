@@ -28,11 +28,6 @@ export function wrappedVariant(storage: Pick<Storage, "getItem" | "setItem"> | u
 
 export const wrappedCampaignLink = (variant: WrappedShareVariant) => `${UNWRAPPED_CAMPAIGN_URL}?variant=${variant}`;
 
-const fallbackPng = () => {
-  const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="), (value) => value.charCodeAt(0));
-  return new Blob([bytes], { type: "image/png" });
-};
-
 const token = (className: string, property: "color" | "backgroundColor", fallback: string) => {
   const sample = document.createElement("span");
   sample.className = className;
@@ -63,7 +58,7 @@ export const renderPlaceholderWrappedCard: WrappedCardRenderer = async (payload,
   canvas.height = layout === "portrait" ? 1350 : 1080;
   let context: CanvasRenderingContext2D | null = null;
   try { context = canvas.getContext("2d"); } catch { context = null; }
-  if (!context) return { src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", blob: fallbackPng() };
+  if (!context) throw new Error("Canvas rendering is unavailable");
 
   const foreground = token("text-foreground", "color", "CanvasText");
   const background = token("bg-background", "backgroundColor", "Canvas");
@@ -83,7 +78,7 @@ export const renderPlaceholderWrappedCard: WrappedCardRenderer = async (payload,
     context!.fillText(line, 90, 210 + index * 94, canvas.width - 180);
   });
   const src = canvas.toDataURL("image/png");
-  const blob = await new Promise<Blob>((resolve) => canvas.toBlob((value) => resolve(value ?? fallbackPng()), "image/png"));
+  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("PNG encoding failed")), "image/png"));
   return { src, blob };
 };
 

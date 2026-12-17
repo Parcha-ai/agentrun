@@ -10,7 +10,7 @@ import { compact, dollars } from "@/lib/format";
 import { type Problem, problem } from "@/lib/problem";
 import { cn } from "@/lib/utils";
 import type { Wrapped } from "@/lib/v2";
-import { UNWRAPPED_COPY as copy } from "@/lib/wrappedCopy";
+import { CACHE_CAUSE_WORDS, UNWRAPPED_COPY as copy } from "@/lib/wrappedCopy";
 import type { WrappedCardRenderer } from "@/lib/wrappedShare";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -71,6 +71,35 @@ const tokensOf = (r: { requests: number; tokens: number; tokens_unknown_requests
 const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
 const monthOf = (day: string) => Number(day.slice(5, 7)) - 1;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+type CacheCause = keyof typeof CACHE_CAUSE_WORDS;
+
+/** Figures kept in the store after source session files are gone. These stay private and have no export control. */
+function StoredDetails({ data }: { data: Wrapped }) {
+  const causes = Object.keys(CACHE_CAUSE_WORDS) as CacheCause[];
+  const breaks = data.cache ? causes.reduce((total, cause) => total + data.cache!.breaks[cause], 0) : 0;
+  const breakCost = data.cache ? causes.reduce((total, cause) => total + data.cache!.extra_cost_usd[cause], 0) : 0;
+  return <>
+    {data.cache && <section className={card} aria-labelledby="w-cache-details">
+      <h2 id="w-cache-details" className={heading}>{copy.cacheDetailsTitle}</h2>
+      <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.cacheRuns}</dt><dd className="font-mono text-body">{data.cache.runs.toLocaleString("en-US")}</dd></div>
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.cacheHitRate}</dt><dd className="font-mono text-body">{data.cache.hit_rate === null ? copy.notRecorded : `${Math.round(data.cache.hit_rate * 100)}%`}</dd></div>
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.cacheBreaks}</dt><dd className="font-mono text-body">{breaks.toLocaleString("en-US")}</dd></div>
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.cacheBreakCost}</dt><dd className="font-mono text-body">{breaks > 0 && data.cache.unpriced_breaks >= breaks ? copy.notRecorded : dollars(breakCost)}{data.cache.unpriced_breaks > 0 && data.cache.unpriced_breaks < breaks ? ` ${copy.cacheUnpriced(data.cache.unpriced_breaks)}` : ""}</dd></div>
+      </dl>
+      <h3 className="mt-4 font-sans text-small text-muted-foreground">{copy.cacheBreakCauses}</h3>
+      {breaks > 0 ? <ul className="mt-2 grid gap-1 font-mono text-body sm:grid-cols-2">{causes.filter((cause) => data.cache!.breaks[cause] > 0).map((cause) => <li key={cause}>{CACHE_CAUSE_WORDS[cause]} {data.cache!.breaks[cause].toLocaleString("en-US")}</li>)}</ul> : <p className="mt-2 font-sans text-body text-muted-foreground">{copy.cacheNoBreaks}</p>}
+    </section>}
+    {data.secrets && <section className={card} aria-labelledby="w-secret-details">
+      <h2 id="w-secret-details" className={heading}>{copy.secretDetailsTitle}</h2>
+      <dl className="mt-3 grid gap-3 sm:grid-cols-3">
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.secretsRemoved}</dt><dd className="font-mono text-body">{data.secrets.removed.toLocaleString("en-US")}</dd></div>
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.secretRunsHolding}</dt><dd className="font-mono text-body">{data.secrets.runs_holding.toLocaleString("en-US")}</dd></div>
+        <div><dt className="font-sans text-small text-muted-foreground">{copy.secretRunsChecked}</dt><dd className="font-mono text-body">{data.secrets.runs.toLocaleString("en-US")}</dd></div>
+      </dl>
+    </section>}
+  </>;
+}
 
 /** Wrapped: a year of the work under this machine's session files, as the server counted it (GET /v2/wrapped). Numbers
  *  and names only; each section is plain, and a year with nothing in it says so. */
@@ -160,6 +189,7 @@ export function WrappedPage({ v2, year, go, cards }: { v2: Client; year?: number
               <p className="font-sans text-small text-muted-foreground">{copy.detailsIntro}</p>
               {unread}
               <p className="font-sans text-body text-muted-foreground" role="status">No {data.unread_files > 0 ? "readable " : ""}coding agent sessions under this machine's home in {shown}.</p>
+              <StoredDetails data={data} />
               {importedSection}
             </div>
           )
@@ -229,6 +259,7 @@ export function WrappedPage({ v2, year, go, cards }: { v2: Client; year?: number
                   </div>
                 </div>
               </section>
+              <StoredDetails data={data} />
               {importedSection}
             </div>
           )}

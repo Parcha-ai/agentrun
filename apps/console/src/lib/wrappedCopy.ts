@@ -92,6 +92,28 @@ export const UNWRAPPED_COPY = {
   cardActiveDays: (value: number) => `${value} active days`,
   cardSessions: (value: number) => `${value} recorded sessions`,
   cardHarness: (name: string, value: number) => `${name} ${value}`,
+  cardRenderFailed: "The card preview could not be created in this browser. Export stays unavailable.",
+  cacheDetailsTitle: "Stored cache details",
+  cacheRuns: "Runs analyzed",
+  cacheHitRate: "Hit rate",
+  cacheBreakCost: "Extra cost from breaks",
+  cacheBreaks: "Cache breaks",
+  cacheBreakCauses: "Breaks by cause",
+  cacheNoBreaks: "No cache breaks were recorded.",
+  cacheUnpriced: (count: number) => `${count} ${count === 1 ? "break has" : "breaks have"} no known price`,
+  secretDetailsTitle: "Stored secret-removal details",
+  secretsRemoved: "Keys and tokens removed",
+  secretRunsHolding: "Sessions with a key or token",
+  secretRunsChecked: "Sessions checked",
+} as const;
+
+export const CACHE_CAUSE_WORDS = {
+  model: "Model change",
+  idle: "Idle gap",
+  compaction: "Compaction",
+  edited: "Edited history",
+  sidechain: "Sidechain",
+  unknown: "Not recorded",
 } as const;
 
 export const wrappedStyleWords = (shift: WrappedShiftId, role: WrappedRoleId) => ({

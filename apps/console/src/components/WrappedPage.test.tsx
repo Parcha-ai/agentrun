@@ -150,6 +150,13 @@ describe("WrappedPage", () => {
     expect(button("Skip to share card")).toBeUndefined();
   });
 
+  it("keeps date-only coverage on the recorded calendar day in a positive time zone", async () => {
+    const summary = deriveWrappedSummary({ ...counts, timezone: "Pacific/Auckland" });
+    await mount(async () => year(summary as Wrapped["summary"]));
+    expect(document.body.textContent).toContain("Mar 2, 2025 to Jun 3, 2025");
+    expect(document.body.textContent).not.toContain("Mar 3, 2025 to Jun 4, 2025");
+  });
+
   it("labels an unknown harness as not recorded without turning it into a zero", async () => {
     await mount();
     await act(async () => { button("Your toolkit").click(); });
@@ -216,6 +223,16 @@ describe("WrappedPage", () => {
     expect(sent.text).not.toContain("2025");
   });
 
+  it("keeps export unavailable when the share card cannot be encoded", async () => {
+    const failed: WrappedCardRenderer = async () => { throw new Error("PNG encoding failed"); };
+    await mount(async () => year(), { cards: failed });
+    await act(async () => { button("Skip to share card").click(); });
+    await act(async () => {});
+    expect(document.body.textContent).toContain("The card preview could not be created");
+    expect(button("Download PNG").disabled).toBe(true);
+    expect(document.querySelector('img[alt="Preview of your AgentRun Unwrapped share card"]')).toBeNull();
+  });
+
   it("keeps cost and tokens in private Details and exposes no export there", async () => {
     await mount();
     await chooseView("Details");
@@ -225,6 +242,33 @@ describe("WrappedPage", () => {
     expect(text).toContain("cannot be exported");
     expect(text).not.toContain("Download PNG");
     expect(document.querySelector("[data-cards]")).toBeNull();
+  });
+
+  it("keeps stored cache and secret figures in Details after source sessions are gone", async () => {
+    const empty = deriveWrappedSummary({ ...counts, qualifying_sessions: 0, requests: 0, tokens: null, days: [], months: [], harnesses: [], sources: [] });
+    const stored = {
+      ...year(empty as Wrapped["summary"]),
+      sessions: 0,
+      turns: 0,
+      requests: 0,
+      cache: {
+        runs: 4,
+        hit_rate: 0.75,
+        breaks: { model: 2, idle: 1, compaction: 0, edited: 0, sidechain: 0, unknown: 0 },
+        extra_cost_usd: { model: 1.5, idle: 0.5, compaction: 0, edited: 0, sidechain: 0, unknown: 0 },
+        unpriced_breaks: 1,
+      },
+      secrets: { runs: 4, runs_holding: 2, removed: 3 },
+    } satisfies Wrapped;
+    await mount(async () => stored);
+    await chooseView("Details");
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("Stored cache details");
+    expect(text).toContain("Model change 2");
+    expect(text).toContain("$2.00 1 break has no known price");
+    expect(text).toContain("Stored secret-removal details");
+    expect(text).toContain("Keys and tokens removed3");
+    expect(text).not.toContain("Download PNG");
   });
 
   it("keeps retrying a 503 without replacing the loading state with an error", async () => {
