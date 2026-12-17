@@ -515,3 +515,31 @@ test("a keyed gateway cut keeps its hold until lookup proves acceptance", async 
   assert.deepEqual(corrections, [[key, 0]]);
   assert.equal(f.sends.length, 1);
 });
+
+for (const outcome of ["uncertain", "unsent"]) {
+  test("a reclaimed gateway cut counts the hold until proven unsent: " + outcome, async t => {
+    const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+    const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+    const { recoverToolBooking } = await import("../dist/paid-calls.js");
+    const f = await fixture(t), sessions = memorySessionStore();
+    const open = async () => runCap({ sessions, capUsd: () => 1, modelOf: () => undefined })
+      .tools(await sessions.open(TOOL_SESSION));
+    f.job.paid = await open();
+    f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("timeout"); };
+    await assert.rejects(f.run(), /timeout/);
+    const [c] = f.sends;
+    await f.reopen();
+    const paid = await open();
+    f.job.paid = paid;
+    assert.equal(paid.spentUsd(), 0.192);
+    if (outcome === "uncertain") {
+      await recoverToolBooking({ ...f.tools, paid }, c, f.tools.key.claim_epoch, false);
+    } else {
+      f.adapter.lookup = async () => [proof(c)];
+      await assert.rejects(f.run(), /restaged/);
+      assert.deepEqual(f.delivered.map(e => e.outcome), ["uncertain", "unsent"]);
+    }
+    assert.equal((await open()).spentUsd(), outcome === "uncertain" ? 0.192 : 0);
+    assert.equal(f.sends.length, 1);
+  });
+}
