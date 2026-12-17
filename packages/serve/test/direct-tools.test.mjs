@@ -62,7 +62,7 @@ async function fixture(t, live = false) {
   const run = (limit = 2, name = operation) => bookedIn({ call: "slot", paid }, () =>
     tool(name, { body: { limit, name: "sample" } }, { callId: "slot" }));
   calls.length = 0;
-  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim, clock };
+  return { direct, assessed, events, booked, paid, run, pin, store, stops, restart, reclaim, clock, file };
 }
 
 test("an executing probe consumes the slot, including concurrent copies and replay", async t => {
@@ -828,11 +828,12 @@ for (const route of ["web", "monid", "lookup"]) test("direct settlement survives
   assert.equal(live.final, false);
 });
 
-for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twice", "failed write", "held"]) {
+for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twice", "failed write", "held", "wrong quote", "late response", "remembered"]) {
+  if (mode === "remembered" && carrier !== "monid") continue;
   test("direct receipt saved before local settlement: " + carrier + " " + mode, async t => {
     const { pendingToolSteps } = await import("../dist/paid-calls.js");
     const { recoverDirectCuts } = await import("../dist/direct-tools.js");
-    const { direct, store, clock, reclaim } = await fixture(t, true);
+    const { direct, store, clock, reclaim, file } = await fixture(t, true);
     const { journal } = direct, { runId } = claim;
     const input = { ...call, carrier, route: "direct", provider: carrier === "web" ? "parallel" : "monid",
       operation: carrier === "web" ? "search" : fixed, call_id: carrier + "-cut" };
@@ -840,11 +841,30 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
     const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
     await journal.decide(c, decision);
     const first = await openToolSession(store, runId, claim.epoch);
-    await bookToolDecision(direct.runner, first.paid, c, decision);
+    const old = await bookToolDecision(runnerLedger(store, claim, 1, undefined, () => 2), first.paid, c, decision);
     assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
-    await journal.ack(await journal.record({ ...observation(c, "metered"), actual_provider_micros: 384000 }));
-    await first.close();
-    const blocked = mode === "skip" || mode === "failed write";
+    const job = mode === "remembered" ? "job" : undefined;
+    if (job) {
+      await journal.ack(await journal.record(observation(c, "accepted", job)));
+      await old.remember(c.call_id, { key: "monid:run:" + job });
+    }
+    const meter = await journal.record({ ...observation(c, "metered", job), actual_provider_micros: 384000 });
+    await journal.ack(meter);
+    if (mode === "late response") {
+      await first.sessions.read(TOOL_SESSION);
+      t.after(first.close);
+    } else await first.close();
+    if (mode === "wrong quote") {
+      // The decision closed but the only receipt present belongs to another quote.
+      const { raw } = await import("./store-target.mjs");
+      const db = await raw(file);
+      try {
+        const row = await db.run("UPDATE tool_outcomes SET event = ? WHERE run_id = ? AND call_id = ?",
+          JSON.stringify({ ...meter, quote_id: "other" }), runId, c.call_id);
+        assert.equal(row.changes, 1);
+      } finally { await db.close(); }
+    }
+    const blocked = ["skip", "failed write", "wrong quote"].includes(mode);
     for (let left = mode === "recover twice" ? 2 : 1; left; left--) {
       const epoch = await reclaim();
       const runner = runnerLedger(store, { ...claim, epoch }, 1, undefined, () => 2);
@@ -860,7 +880,15 @@ for (const carrier of ["web", "monid"]) for (const mode of ["skip", "recover twi
         } else if (mode === "held") {
           const { withinCarried, paidLedger } = await import("../dist/paid-calls.js");
           await withinCarried({ call: "cut", paid }, () => recoverDirectCuts(tools, paidLedger(), steps), runner);
-        } else if (!blocked) await recoverDirectCuts(tools, paid, steps);
+        } else if (mode === "late response") {
+          // The earlier attempt committed but its acknowledgement was lost.
+          const lost = { ...paid, async amend(...args) { await paid.amend(...args); throw new Error("lost reply"); } };
+          await assert.rejects(recoverDirectCuts(tools, lost, steps), /lost reply/);
+          assert.deepEqual(await journal.record(meter), meter);
+          await assert.rejects(old.settle(c.call_id, 384000), /newer writer|another claim|fenced/);
+          await recoverDirectCuts(tools, paid, steps);
+        } else if (mode !== "skip") await recoverDirectCuts(tools, paid, steps);
+        assert.equal(await runner.spentUsd(), mode === "wrong quote" ? 0.384 : 0.768);
         assert.equal((await records()).filter(r => r.kind === "runner.charge").length, blocked ? 0 : 1);
         assert.equal(paid.spentUsd(), blocked ? 0.192 : 0.384);
       } finally { await close(); }
