@@ -14,7 +14,7 @@
 //
 // Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
 // neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root, or root's group) the CLI runs
-// without it, as the runner's user, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
+// without it, keeping its assigned account if any, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
 // of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
 // runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
 // the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
@@ -28,9 +28,9 @@
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
 // pane_listen.go).
 import { spawn, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, sep } from "node:path";
+import { dirname, isAbsolute, sep } from "node:path";
 
 /** Where the image puts the jail (packages/serve/docker/Dockerfile): root's, no capabilities. */
 export const PANE_JAIL = "/usr/local/bin/agentrun-jail";
@@ -172,6 +172,9 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
     let said = "";
     let child: ChildProcess;
     try {
+      // With an account, spawn reports errors for the helper itself. Check the installed
+      // jail path separately. A broken symlink or an installed jail that fails is fatal.
+      if (probe.account && isAbsolute(jail) && !lstatSync(jail, { throwIfNoEntry: false })) return resolve({ missing: true });
       child = spawnPaneJailed({ env: {}, ...probe, ...(networkOnly ? { read: [] } : {}), write: [], connect: [] }, jail, networkOnly);
     } catch (error) {
       return failed((error as Error).message);
