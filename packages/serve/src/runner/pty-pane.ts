@@ -157,7 +157,8 @@ export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail
   const env = { ...TERMINAL_ENV, ...program.env };
   if (!inJail(isolation)) return { ...program, env };
   // With none, in the network-only jail: its ports alone, no file confined, its listening sockets the jail's.
-  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
+  const cli = { program: program.file, args: program.args, cwd: program.cwd, env, ...reach };
+  return { file: jail, args: paneJailArgs(cli, process.pid, isolation.tier === "none", isolation.uid), cwd: program.cwd, env };
 }
 
 /** The most of the jail's own lines, and of their bytes, that jailHead takes from the head of a terminal's output. */

@@ -15,8 +15,8 @@ const own = { write: ["/private"], connect: [41000, 41001, 41002] };
 
 test("a CLI that reads /proc runs in the jail only under tier A; under tier B alone, without it, saying why", () => {
   const proc = { proc: "Claude Code reads its own /proc/self at its start" };
-  assert.deepEqual(ptyIsolation({ tier: "A" }, proc), { tier: "A" });
-  assert.deepEqual(ptyIsolation({ tier: "A+B" }, proc), { tier: "A+B" });
+  assert.deepEqual(ptyIsolation({ tier: "A", uid: 4242 }, proc), { tier: "A", uid: 4242 });
+  assert.deepEqual(ptyIsolation({ tier: "A+B", uid: 4242 }, proc), { tier: "A+B", uid: 4242 });
   const none = ptyIsolation({ tier: "B" }, proc);
   assert.equal(none.tier, "none");
   assert.match(none.why, /^Claude Code reads its own \/proc\/self at its start, and a pane reads \/proc only with a uid of its own \(tier A\); this host gives tier B alone$/);
@@ -27,10 +27,19 @@ test("a CLI that reads /proc runs in the jail only under tier A; under tier B al
 
 test("its reach: its reads, /proc only under tier A, its writes and the private folder, the session's ports and its own", () => {
   const withProc = { ...jailed, proc: "reads /proc" };
-  assert.deepEqual(ptyReach(withProc, { tier: "A" }, own), { read: ["/opt/claude", "/usr/lib", "/proc"], write: ["/h", "/w", "/private"], connect: [41000, 41001, 41002, 41003] });
+  assert.deepEqual(ptyReach(withProc, { tier: "A", uid: 4242 }, own), { read: ["/opt/claude", "/usr/lib", "/proc"], write: ["/h", "/w", "/private"], connect: [41000, 41001, 41002, 41003] });
   assert.ok(!ptyReach(withProc, { tier: "B" }, own).read.includes("/proc"), "never /proc under tier B");
   assert.ok(!ptyReach(withProc, { tier: "none", why: "x" }, own).read.includes("/proc"));
-  assert.ok(!ptyReach(jailed, { tier: "A" }, own).read.includes("/proc"), "nor for a CLI that doesn't read it");
+  assert.ok(!ptyReach(jailed, { tier: "A", uid: 4242 }, own).read.includes("/proc"), "nor for a CLI that doesn't read it");
+});
+
+test("a terminal keeps its dedicated account alongside its listening sockets", () => {
+  for (const tier of ["A", "A+B"]) {
+    const isolation = { tier, uid: 4242 };
+    const reach = ptyReach({ ...jailed, listens: 2 }, isolation, own);
+    const { args } = ptyProgramIn(program, isolation, "/usr/local/bin/agentrun-jail", reach);
+    assert.deepEqual(args.slice(3, 7), ["--pane-uid", "4242", "--listen", "2"]);
+  }
 });
 
 test("a terminal's program in the jail: the jail runs it, every name kept by name alone with the terminal's; without it, as given", () => {

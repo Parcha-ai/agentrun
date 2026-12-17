@@ -31,6 +31,28 @@ test("the jail's arguments: --parent the caller, each read, write and port once,
   assert.equal(paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [] })[2], String(process.pid), "the caller is this process by default");
 });
 
+test("a dedicated pane keeps the account named at startup for the program it spawns", async (t) => {
+  const cwd = scratch(t, "pane-account");
+  const jail = join(cwd, "jail");
+  const cli = { program: "/bin/true", args: [], cwd, env: {}, read: [], write: [], connect: [] };
+  for (const tier of ["A", "A+B"]) {
+    writeFileSync(jail, `#!/bin/sh
+echo "agentrun-jail: pane: tier ${tier}: a uid of its own (4242); Landlock ABI 7" >&2
+printf '%9000s' ' ' >&2
+`, { mode: 0o755 });
+    const isolation = await paneIsolation(jail, cli);
+    assert.deepEqual(isolation, { tier, uid: 4242 });
+    const child = spawnPane(cli, isolation, jail);
+    child.stderr.resume();
+    assert.deepEqual(await once(child, "close"), [0, null]);
+    assert.deepEqual(child.spawnargs.slice(1, 6), ["pane", "--parent", String(process.pid), "--pane-uid", "4242"]);
+  }
+  for (const account of ["", "0", "1.5", "4294967295"]) {
+    writeFileSync(jail, `#!/bin/sh\necho "agentrun-jail: pane: tier A: a uid of its own (${account})" >&2\n`);
+    await assert.rejects(paneIsolation(jail, cli), /dedicated uid/);
+  }
+});
+
 test("a port below 1024 (the metadata service, the web) is refused before the jail starts", () => {
   for (const port of [80, 443, 1023, 0, 70_000]) {
     assert.throws(() => paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [port] }), /connects only to ports 1024 and above/);
