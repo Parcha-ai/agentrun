@@ -14,7 +14,7 @@ const DEFINITION_VERSION = 1;
 const DEFINITION = { name: "Media program", instructions: "Run the supplied media program.", tools: ["fal"], input_schema: { type: "object" } };
 
 export async function startMedia(
-  req: IncomingMessage, call: Dispatch, bodyOf: (req: IncomingMessage) => Promise<Json>,
+  req: IncomingMessage, call: Dispatch, bodyOf: (req: IncomingMessage) => Promise<Json>, turnBudget = false,
 ) {
   const workspace = workspaceNow();
   // The HTTP listener accepts a workspace only on an API-only server, from a server token.
@@ -28,6 +28,7 @@ export async function startMedia(
     const given = await bodyOf(req);
     const issues = unknownFields(given, BODY_FIELDS.createMediaRun);
     for (const field of MEDIA_REQUIRED) {
+      if (field === "max_cost_usd" && turnBudget && given.host_scope !== undefined) continue;
       if (given[field] === undefined) issues.push({ field, reason: "missing", message: `Send ${field} for the media run.` });
     }
     if (issues.length) throw invalid(issues);

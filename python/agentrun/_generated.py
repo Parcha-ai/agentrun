@@ -4266,6 +4266,7 @@ class _RunSummaryPending3Required(TypedDict):
 
 
 class RunSummaryPending3(_RunSummaryPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -7964,6 +7965,7 @@ class _RunPending3Required(TypedDict):
 
 
 class RunPending3(_RunPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -11575,6 +11577,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    pane_ceiling: bool
     rates: bool
     cap_pricing: bool
     raises: bool

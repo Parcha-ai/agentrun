@@ -33,7 +33,8 @@ test("gate starts both checks together and records only result moderation metada
   const { "agentrun.latency_ms": latency, ...fields } = attributes;
   assert.ok(typeof latency === "number" && latency >= 0);
   assert.deepEqual(fields, {
-    "agentrun.mode": "gate", "agentrun.surface": "mcp", "agentrun.server": "example", "agentrun.tool": ask.tool,
+    "agentrun.mode": "gate", "agentrun.surface": "agentrun_mcp", "agentrun.server": "example", "agentrun.tool": ask.tool,
+    "agentrun.run_id": "run-a", "agentrun.route": "host+direct", "agentrun.judged_chars": "8",
     "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.injection": "0.1",
     "agentrun.harm": "refuse", "agentrun.reason_class": "sample", "agentrun.action": "withhold",
   });
@@ -156,11 +157,17 @@ for (const mode of ["gate", "shadow"]) {
     const { attributes } = logRecordOf(logs[0], "info");
     assert.equal(attributes["agentrun.harm"], harm);
     assert.equal(attributes["agentrun.injection"], injection);
+    if (!deps.check && !deps.decider) {
+      assert.equal(attributes["agentrun.judge"], "none");
+      assert.equal(attributes["agentrun.judged_chars"], "0");
+    }
+    assert.ok(attributes["agentrun.reason_class"]);
+    assert.ok(attributes["agentrun.route"]);
     assert.equal(attributes["agentrun.action"], mode === "shadow" && action === "withhold" ? "would_withhold" : action);
   });
 }
 
-test("the operator result mode defaults to shadow, rejects unknown values and reaches children", async () => {
+test("the operator result mode defaults to shadow and reaches children", async () => {
   const { resultGuardFrom } = await import("../dist/env-switch.js");
   const { forRun, runEnv } = await import("../dist/runner/run-env.js");
   assert.equal(resultGuardFrom({}), "shadow");
@@ -169,7 +176,20 @@ test("the operator result mode defaults to shadow, rejects unknown values and re
     const env = runEnv({ AGENTRUN_RESULT_GUARD: " " + mode + " " });
     assert.equal(resultGuardFrom(env), mode);
   }
-  assert.throws(() => resultGuardFrom({ AGENTRUN_RESULT_GUARD: "warn" }), /AGENTRUN_RESULT_GUARD/);
+});
+
+test("invalid result moderation settings fall back to shadow and warn once per setting without echoing input", async t => {
+  const { resultGuardFrom, webResultGuardFrom } = await import("../dist/env-switch.js");
+  const lines = [];
+  t.mock.method(process.stderr, "write", line => { lines.push(String(line)); return true; });
+  for (const [name, read] of [["AGENTRUN_RESULT_GUARD", resultGuardFrom], ["AGENTRUN_WEB_RESULT_GUARD", webResultGuardFrom]]) {
+    for (const value of ["MODE-A", "MODE-B"]) assert.equal(read({ [name]: value }), "shadow");
+    const warnings = lines.filter(line => line.includes(name));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /level=warn/);
+    assert.match(warnings[0], /shadow/);
+    assert.doesNotMatch(warnings[0], /MODE-/);
+  }
 });
 
 test("a stop bounds both pending checks and an unavailable host cannot pass on a good page score", async () => {
