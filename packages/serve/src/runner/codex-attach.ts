@@ -68,7 +68,7 @@ export type CodexBox = { readonly client: ComputerClient; release(): Promise<voi
 
 export type CodexAttachOptions = {
   readonly claim: PaneCommon["claim"];
-  readonly codexSlot?: PaneCommon["codexSlot"];
+  readonly paneSlot?: PaneCommon["paneSlot"];
   readonly runId: string;
   /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. `lost`
    *  is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the next
@@ -701,7 +701,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
     await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
-    if (!opts.codexSlot) stops.push(() => rm(environmentFile, { force: true }));
+    if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(
       environmentFile,
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, `auth_bearer_token = ${toml(bridgeToken)}`, "initialize_timeout_sec = 120", ""].join("\n"),
@@ -709,7 +709,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     );
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    if (!opts.codexSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    if (!opts.paneSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
     // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
     // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
@@ -720,7 +720,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
-    const account = await opts.codexSlot?.prepare();
+    const account = await opts.paneSlot?.prepare();
     const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
     const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
