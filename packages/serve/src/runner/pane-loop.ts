@@ -969,6 +969,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               : undefined;
             holds.hold({ github: operatorGithub });
             const common = {
+              serverFacts: host.serverFacts,
               runId: claim.runId,
               ...(operatorGithub ? { github: { commandEnv: operatorGithub.commandEnv, shown: () => operatorGithub.shown() } } : {}),
               claim: {
