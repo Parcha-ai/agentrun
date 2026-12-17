@@ -56,14 +56,14 @@ function capacity(gpuType, ...availableSandboxes) {
 }
 const box = (gpuCount, onDemand) => ({ gpuCount, onDemand, spot: 4 });
 
-test("Daytona lists each on-demand sandbox size in earth and starts only its exact snapshot", async () => {
+test("Daytona lists each on-demand sandbox size in earth and starts only its exact snapshot over exec", async () => {
 	const data = { observedAt: stamp, capacity: [
 		capacity("H100", box(1, 0), box(2, 1)),
 		capacity("H200", box(1, 2), box(2, 0), box(4, 1)),
 		capacity("B200", box(1, 0), box(8, 1)),
 	] };
 	const fetch = reply("https://app.daytona.io/api/organizations/own/gpu-capacity", data);
-	const provider = daytona({ apiKey, organizationId: "own", fetch });
+	const provider = daytona({ apiKey, organizationId: "own", fetch, connect: "exec" });
 	const rows = await provider.available({ ...ctx, organizationId: "other" });
 	const row = (type, count) => ({ type, gpu: { type, count }, arch: "amd64", observed_at: stamp, regions_with_capacity: ["earth"] });
 	assert.deepEqual(rows, [row("H100", 2), row("H200", 1), row("H200", 4), row("B200", 8)].map((r) => ({ ...r, startable: false })));
@@ -71,6 +71,8 @@ test("Daytona lists each on-demand sandbox size in earth and starts only its exa
 	assert.deepEqual(await provider.available(ctx), []);
 	data.capacity[0].availableSandboxes[0].onDemand = 1;
 	assert.deepEqual(await provider.available(ctx), [row("H100", 1)]);
+	const dial = daytona({ apiKey, organizationId: "own", fetch, connect: "dial" });
+	assert.deepEqual(await dial.available(ctx), [{ ...row("H100", 1), startable: false }]);
 });
 
 test("Daytona resolves the key's organization once per provider, even on concurrent reads, and always refreshes capacity", async () => {

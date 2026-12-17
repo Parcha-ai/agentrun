@@ -940,7 +940,7 @@ interface Command {
 function gpuCapacity(data: { observedAt: string; capacity: {
 	gpuType: string;
 	availableSandboxes: { gpuCount: number; onDemand: number }[];
-}[] }, snapshot: DaytonaGpuSnapshot, arch: "amd64" | "arm64"): AvailabilityRow[] {
+}[] }, snapshot: DaytonaGpuSnapshot, arch: "amd64" | "arm64", connect: "exec" | "dial"): AvailabilityRow[] {
 	const { observedAt, capacity } = data;
 	if (!Array.isArray(capacity) || typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) throw new Error("Invalid GPU capacity");
 	const rows: AvailabilityRow[] = [];
@@ -952,7 +952,7 @@ function gpuCapacity(data: { observedAt: string; capacity: {
 			rows.push({
 				type: gpuType, gpu: { type: gpuType, count: gpuCount }, arch, observed_at: observedAt,
 				regions_with_capacity: [DAYTONA_GPU_REGION],
-				...(gpuType === snapshot.type && gpuCount === snapshot.count ? {} : { startable: false }),
+				...(connect === "exec" && gpuType === snapshot.type && gpuCount === snapshot.count ? {} : { startable: false }),
 			});
 		}
 	}
@@ -1057,7 +1057,7 @@ export class DaytonaProvider extends HostedProvider {
 			});
 			const id = await owner;
 			const data = await get(`/organizations/${id}/gpu-capacity`, signal, "GPU capacity check failed");
-			return gpuCapacity(data, snapshot, arch);
+			return gpuCapacity(data, snapshot, arch, via);
 		};
 	}
 }
