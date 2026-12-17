@@ -188,7 +188,7 @@ export function observerCommand(argv, env) {
     const key = normalized && (normalized === originOfBase(env.AGENTRUN_BASE_URL) && env.AGENTRUN_API_KEY ||
       normalized === originOfBase(saved.base_url) && saved.api_key);
     if (key && (option(args, "--workspace-id") || process.stdin.isTTY || action === "disconnect")) {
-      if (action === "disconnect" && explicitOrigin === undefined) args.push("--origin", normalized);
+      if (action === "disconnect" && explicitOrigin === undefined) args.push("--origin", selected);
       childEnv.AGENTRUN_CONNECT_ENROLLMENT = key;
       args.push("--credential-env", "AGENTRUN_CONNECT_ENROLLMENT");
     }

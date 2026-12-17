@@ -33,7 +33,7 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   const home = join(root, "home");
   await mkdir(join(config, "agentrun"), { recursive: true, mode: 0o700 });
   await mkdir(join(home, ".agentrun"), { recursive: true, mode: 0o700 });
-  await writeFile(join(config, "agentrun", "config.json"), JSON.stringify({ base_url: "https://QA.EXAMPLE:443/v2", api_key: "fake-test-key" }), { mode: 0o600 });
+  await writeFile(join(config, "agentrun", "config.json"), JSON.stringify({ base_url: "https://qa.example/v2", api_key: "fake-test-key" }), { mode: 0o600 });
   const env = { XDG_CONFIG_HOME: config, HOME: home };
 
   // No enrolled connection yet: do not forward the saved login or inject --origin.
@@ -42,10 +42,10 @@ test("disconnect forwards the saved login only when it matches the enrolled conn
   assert.deepEqual(empty.args, ["disconnect"]);
 
   // URL parsing recognizes a mixed-case host and its default port as the same origin.
-  await writeFile(join(home, ".agentrun", "config.json"), JSON.stringify({ connector_id: "conn_1", origin: "https://qa.example", workspace_id: "team" }), { mode: 0o600 });
+  await writeFile(join(home, ".agentrun", "config.json"), JSON.stringify({ connector_id: "conn_1", origin: "https://QA.EXAMPLE:443", workspace_id: "team" }), { mode: 0o600 });
   const sameDefault = observerCommand(["disconnect"], env);
   assert.equal(sameDefault.env.AGENTRUN_CONNECT_ENROLLMENT, "fake-test-key");
-  assert.deepEqual(sameDefault.args, ["disconnect", "--origin", "https://qa.example", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
+  assert.deepEqual(sameDefault.args, ["disconnect", "--origin", "https://QA.EXAMPLE:443", "--credential-env", "AGENTRUN_CONNECT_ENROLLMENT"]);
 
   // Explicit --state-dir enrolled at the same origin also works with AGENTRUN_BASE_URL + AGENTRUN_API_KEY.
   const matchingState = join(root, "state-matching");
