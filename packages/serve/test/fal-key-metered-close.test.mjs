@@ -571,9 +571,25 @@ test("park across a change: parked with the switch on, then off, a raise resumes
 // coverage samples them (usageJournalSample), each billable line's provider cost in micros. A marked call measured no
 // provider cost, so its line's stays unknown (null), mixed lines included, and the cut is not complete.
 const HOST = { host_scope: { source: "example", kind: "session", id: "a-01", version: "01" }, features: { live_usage_v1: true } };
-async function coverageOf(server) {
-  const sample = await usageJournalSample(server, "run-1");
-  await server.usageSnapshots.recordSource(sample);
+// The host's coverage of the run, read as its sampler reads it. `prior`: a whole sample of the run's lines before the
+// unresolved call was stored first (as the live sampler may store one while the run works), so the incomplete sample
+// keeps those lines and only its reason says the fal cost is unknown (usage-snapshots.ts evidenceOf).
+async function coverageOf(server, { prior = false } = {}) {
+  // As the host's coverage records one (usage-coverage.ts refresh): a sample another producer's revision made stale is
+  // observed again, never recorded onto the later sequence.
+  const record = async (shape) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const sample = shape(await usageJournalSample(server, "run-1"));
+      const result = await server.usageSnapshots.recordSource(sample);
+      if (result !== "stale") return { sample, result };
+    }
+    assert.fail("the journal sample stayed stale after three observations");
+  };
+  if (prior) {
+    const { result } = await record((first) => ({ ...first, complete: true, lines: first.lines.filter((line) => line.providerMicros !== null) }));
+    assert.equal(result, "stored", "the prior sample is stored");
+  }
+  const { sample } = await record((one) => one);
   const head = await server.usageSnapshots.head("run-1");
   const cut = await server.usageSnapshots.cut("run-1", head.sequence).catch((error) => error);
   let budget;
@@ -582,7 +598,7 @@ async function coverageOf(server) {
   } catch (error) {
     budget = error;
   }
-  return { sample, cut, budget, tools: sample.lines.filter((line) => line.meter === "tools") };
+  return { sample, head, cut, budget, tools: sample.lines.filter((line) => line.meter === "tools") };
 }
 
 for (const [what, submits, on, provider] of [
@@ -597,7 +613,7 @@ for (const [what, submits, on, provider] of [
     assert.deepEqual(coverage.tools.map((line) => line.providerMicros), provider, JSON.stringify(coverage.tools));
     const unknown = provider.includes(null);
     assert.equal(coverage.sample.complete, !unknown, "complete only when every billable line measured its provider cost");
-    if (unknown) assert.equal(coverage.budget?.name, "UsageCutUnavailable", `the host's turn budget is unavailable: ${coverage.budget}`);
+    if (unknown) assert.equal(coverage.cut.falCostUnknown, true, "the cut says its fal cost is unknown");
     else assert.equal(coverage.budget.turn_budget?.turn_spent_micros, 250000 + 420000, `the host's turn budget: ${JSON.stringify(coverage.budget)}`);
   });
 }
@@ -605,25 +621,42 @@ for (const [what, submits, on, provider] of [
 // Turn limits (the journal-through prefix the host's turn budget reads, run-usage.ts JournalPrefixes): it proves the
 // overlap of booked charges with what the host already counted, never a bill and never a hold. A marked call's $0 is the
 // bill's decision, not a measured cost: no overlap is proved against its line, so the prefix of the paid-tools session
-// stops short of it whichever side of a priced call it sits, and its hold stays on the reservation; the budget itself is
-// unavailable (UsageCutUnavailable: the host's follow-up is refused, 409) until its cost is measured.
+// stops short of it whichever side of a priced call it sits, and its hold stays on the reservation. Its cut says its fal
+// cost is unknown (falCostUnknown), whether or not the host's sampler stored a whole sample of the run before (`prior`,
+// whose lines an incomplete sample keeps): that reason is what the host's readers refuse on, the ended run's budget
+// unavailable and its follow-up 409 not_continuable, consuming nothing (turn-budget.test.mjs, fal_cost_unknown). A
+// budget computed from the cut alone is not that decision: with no prior it cannot be computed at all, and with one it
+// leaves no room.
 for (const [order, submits] of [["known then unknown", ["0.42", "lost-503"]], ["unknown then known", ["lost-503", "0.42"]], ["control: both known", ["0.42", "0.30"]]]) {
-  for (const on of [true, false]) test(`turn limits, ${order}, switch ${on ? "on" : "off"}: no overlap is proved past an unresolved call, and the budget fails closed`, async (t) => {
-    const run = await falRun(t, { submits, price: 0.35, on, launch: HOST });
-    const lost = submits.indexOf("lost-503");
-    assert.deepEqual(run.mark, on && lost >= 0 ? { rule: KEY_METERED_RULE, turns: [run.paidTurns[lost]] } : undefined);
-    const coverage = await coverageOf(run.server);
-    const through = coverage.sample.journalThrough?.["paid-tools"];
-    if (lost < 0) {
-      assert.deepEqual(through, { through: 2, rated: 420000 + 300000 }, `every known booking proved: ${JSON.stringify(coverage.sample.journalThrough)}`);
-      assert.equal(coverage.budget.turn_budget?.turn_spent_micros, Math.round(run.stored * 1e6), `the model's requests and both jobs: ${JSON.stringify(coverage.budget)}`);
-      return;
+  for (const on of [true, false]) {
+    for (const prior of [false, true]) {
+      test(`turn limits, ${order}, switch ${on ? "on" : "off"}, ${prior ? "a whole sample before" : "no sample before"}: no overlap is proved past an unresolved call, and the cut fails closed`, async (t) => {
+        const run = await falRun(t, { submits, price: 0.35, on, launch: HOST });
+        const lost = submits.indexOf("lost-503");
+        assert.deepEqual(run.mark, on && lost >= 0 ? { rule: KEY_METERED_RULE, turns: [run.paidTurns[lost]] } : undefined);
+        const coverage = await coverageOf(run.server, { prior });
+        const through = coverage.sample.journalThrough?.["paid-tools"];
+        const budget = coverage.budget instanceof Error ? `${coverage.budget.name}${coverage.budget.reason ? ` ${coverage.budget.reason}` : ""}` : coverage.budget.turn_budget;
+        t.diagnostic(`decision ${JSON.stringify({ order, on, prior, mark: run.mark ?? null, through: through ?? null, providerMicros: coverage.tools.map((line) => line.providerMicros), complete: coverage.cut.complete, falCostUnknown: coverage.cut.falCostUnknown ?? false, budget })}`);
+        if (lost < 0) {
+          assert.deepEqual(through, { through: 2, rated: 420000 + 300000 }, `every known booking proved: ${JSON.stringify(coverage.sample.journalThrough)}`);
+          assert.equal(coverage.cut.falCostUnknown, undefined);
+          assert.equal(coverage.budget.turn_budget?.turn_spent_micros, Math.round(run.stored * 1e6), `the model's requests and both jobs: ${JSON.stringify(coverage.budget)}`);
+          return;
+        }
+        assert.equal(through, undefined, `no paid-tools prefix proved beside the unresolved call: ${JSON.stringify(coverage.sample.journalThrough)}`);
+        assert.deepEqual(coverage.tools.map((line) => line.providerMicros), [null], JSON.stringify(coverage.tools));
+        assert.equal(coverage.sample.complete, false);
+        assert.equal(coverage.cut.complete, false, "the cut is not complete");
+        assert.equal(coverage.cut.falCostUnknown, true, "the cut keeps the reason the host's readers refuse on, whatever lines it kept");
+        if (!prior) assert.equal(coverage.budget?.name, "UsageCutUnavailable", `no budget from a cut with an unmeasured line: ${coverage.budget}`);
+        else {
+          assert.ok(!coverage.cut.lines.some((line) => line.providerMicros === null), "the kept lines are the prior sample's");
+          assert.deepEqual([coverage.budget.turn_budget?.guard_remaining_micros, coverage.budget.turn_budget?.cap_remaining_micros], [0, null], `no room from an incomplete cut: ${JSON.stringify(coverage.budget)}`);
+        }
+      });
     }
-    assert.equal(through, undefined, `no paid-tools prefix proved beside the unresolved call: ${JSON.stringify(coverage.sample.journalThrough)}`);
-    assert.deepEqual(coverage.tools.map((line) => line.providerMicros), [null], JSON.stringify(coverage.tools));
-    assert.equal(coverage.sample.complete, false);
-    assert.equal(coverage.budget?.name, "UsageCutUnavailable", `the turn budget fails closed: ${coverage.budget}`);
-  });
+  }
 }
 
 // The rule itself, over journals no harness writes: a request with no booking, a gateway decision's item, a mark of
