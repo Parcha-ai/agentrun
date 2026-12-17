@@ -48,13 +48,13 @@ test("only a server token acting in a workspace may launch a media run", async (
   assert.deepEqual((await answered(api("GET", "/agents", undefined, first), 200)).body.agents, []);
 });
 
-async function ready(t, withModel = true) {
+async function ready(t, withModel = true, prices = { "demo/edit": 0.125 }) {
   const launcher = join(await scratch(t), "launch");
   await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
   withEnv(t, {
     AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
     ...(withModel ? { AGENT_MODEL: "demo", AGENT_MODEL_PRICE: "1,2,1" } : {}),
-    AGENT_FAL_PRICES: JSON.stringify({ "demo/edit": 0.125 }),
+    AGENT_FAL_PRICES: JSON.stringify(prices),
     [SCRIPT_JAIL_PATH_ENV]: process.env[SCRIPT_JAIL_PATH_ENV] || launcher, [SCRIPT_JAIL_ENV]: "required",
   }, ["AGENT_MODEL", "AGENT_MODEL_PRICE"]);
   t.after(() => keepWarmChild(false));
@@ -220,4 +220,44 @@ for (const on of [true, false]) test(`a media run's lost fal job on the model ga
     assert.equal(result.cost.usd, null, JSON.stringify(result.cost));
     assert.deepEqual([lines[0].usd, lines[0].key_metered_unknown_calls], [null, undefined]);
   }
+});
+
+// An unpriced media job on the model gateway (no operator price) whose submit states no charge: its step's durable state
+// keeps that its own submit was unpriced, so its collection books a completed result with no price evidence at $0, and
+// the run's cost is known with the server's switch off. Its submit's answer lost instead: the step is unmarked, and the
+// run's cost stays unknown with the switch off (its close reads it at $0 only with the switch on).
+for (const [what, lost, on, usd] of [
+  ["collected, the switch off: its result books it $0, the run's cost known", false, false, 0],
+  ["its submit's answer lost, the switch off: unmarked, the run's cost unknown", true, false, null],
+  ["its submit's answer lost, the switch on: the close reads it at $0", true, true, 0],
+]) test(`a media run's unpriced fal job on the model gateway, ${what}`, async (t) => {
+  withEnv(t, on ? { AGENTRUN_FAL_GATEWAY_METERED_CLOSE: "on" } : {}, on ? [] : ["AGENTRUN_FAL_GATEWAY_METERED_CLOSE"]);
+  const { inFirst } = await ready(t, false, {});
+  let posts = 0;
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname } = new URL(url);
+    if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit" }] });
+    if (pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+    if (pathname === "/fal-submit/demo/edit") return (posts += 1, lost ? new Response("upstream unavailable", { status: 503 }) : Response.json({ request_id: "request-1" }));
+    if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+    if (pathname === "/fal-requests/demo/edit/requests/request-1") return Response.json({ text: "done" });
+    return new Response(null, { status: 404 });
+  });
+  const request = make();
+  request.media_program.code = 'return (await media.run({model:"demo/edit",input:{prompt:"first"}})).data.text';
+  const id = (await answered(inFirst("POST", path, request, { "idempotency-key": request.run_id }), 202)).body.run_id;
+  await follow(inFirst, id, ["completed", "failed"]);
+  const { body: result } = await answered(inFirst("GET", "/runs/" + id), 200);
+  const { body: usage } = await answered(inFirst("GET", "/runs/" + id + "/usage"), 200);
+  const lines = usage.lines.filter((line) => line.meter === "tools");
+  assert.equal(posts, 1, "sent once");
+  assert.equal(result.status, lost ? "failed" : "completed", JSON.stringify(result.error));
+  assert.equal(result.cost.usd, usd, JSON.stringify(result.cost));
+  assert.equal(lines.length, 1, JSON.stringify(usage.lines));
+  assert.equal(lines[0].usd, usd);
+  assert.equal(lines[0].key_metered_unknown_calls, lost && on ? 1 : undefined);
 });
