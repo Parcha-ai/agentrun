@@ -1772,6 +1772,77 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   assert.equal(routes.bodies.length, made, "no run made");
 });
 
+test("a held GPU start carries both minimums through the claim to the live catalog choice", async () => {
+  const { fakeLambda, offer } = await import("../../computer/test/fake-lambda.mjs");
+  const { create } = await import("../../computer/dist/lambda.js");
+  const { resolveComputer } = await import("../dist/workspace/index.js");
+  const { KINDS } = await import("./workspace-kinds-fixture.mjs");
+  const f = fakeLambda();
+  // All three shapes are smaller than the static listing. The two cheaper ones each miss one minimum.
+  for (const [name, cpus, memory, price] of [["gpu_1x_gh200", 7, 48, 100], ["gpu_1x_gh200_sxm", 12, 32, 110], ["gpu_1x_gh200_sxm2", 12, 48, 120]]) {
+    const row = offer(name, ["west"], price);
+    Object.assign(row.instance_type.specs, { vcpus: cpus, memory_gib: memory });
+    f.types[name] = row;
+  }
+  const { host } = await create(f.options);
+  const routes = fakeRoutes({ kind: "sandbox", providers: async () => PROVIDERS, ready: ["lambda"] });
+  const gpu = { type: "GH200", count: 1 };
+  const body = { kind: "sandbox", provider: "lambda", wait: false, needs: { gpu, cpus: 8, memory_gb: 32.1 } };
+  await routes.route("startHeldComputer", { body });
+  const { definition, run_id } = routes.bodies[0];
+  const ctx = { timeoutMs: 900_000 };
+  let minimums;
+  const resolved = await resolveComputer(definition.computer, 2, KINDS, {
+    keysOf: async () => ({ LAMBDA_API_KEY: f.options.apiKey }),
+    launch: async (entry, spec) => {
+      minimums = spec.size;
+      const { id } = await host.create({
+        name: "computer-0123456789ab", labels: { "agentrun.run": run_id, "agentrun.epoch": "1" },
+        image: entry.defaultImage.sandbox, gpu: spec.gpu, ...spec.size,
+        backstopAt: new Date(f.now + ctx.timeoutMs).toISOString(), lifetimeMs: ctx.timeoutMs,
+      }, ctx);
+      return { id, client: { call: () => assert.fail("no guest calls") }, release: () => host.delete(id, ctx) };
+    },
+  }, { noFolder: true });
+  assert.equal(resolved.refused, undefined);
+  const held = await resolved.start({});
+  await held.release();
+  assert.deepEqual(f.launches.map((one) => one.instance_type_name), ["gpu_1x_gh200_sxm2"]);
+  assert.deepEqual(minimums, { cpus: 8, memoryMb: 32871 });
+  assert.deepEqual(definition.computer, { kind: "sandbox", provider: "lambda", gpu, cpus: 8, memory_mb: 32871 });
+});
+
+test("a named size still sends its fitted dimensions while a GPU shape only sends explicit minimums", async () => {
+  const start = async (provider, needs) => {
+    const routes = fakeRoutes({ kind: "sandbox", providers: async () => PROVIDERS, ready: [provider] });
+    await routes.route("startHeldComputer", { body: { kind: "sandbox", provider, needs, wait: false } });
+    return routes.bodies[0].definition.computer;
+  };
+  const named = { kind: "sandbox", provider: "agent37", cpus: 4, memory_mb: 8192 };
+  assert.deepEqual(await start("agent37", { size: "cpu-4x8" }), named);
+  assert.deepEqual(await start("agent37", { cpus: 3, memory_gb: 7 }), named);
+  const gpu = { type: "GH200", count: 1 };
+  const base = { kind: "sandbox", provider: "lambda", gpu };
+  assert.deepEqual(await start("lambda", { gpu }), base);
+  assert.deepEqual(await start("lambda", { gpu, cpus: 8 }), { ...base, cpus: 8 });
+  assert.deepEqual(await start("lambda", { gpu, memory_gb: 32.1 }), { ...base, memory_mb: 32871 });
+});
+
+test("a slow GPU provider shows its hourly basis and gets its declared boot window", async () => {
+  const routes = fakeRoutes({ kind: "sandbox", providers: async () => PROVIDERS, ready: ["lambda"], script: { lambda: [STARTING] } });
+  const query = new URLSearchParams({ kind: "sandbox", gpu_type: "GH200", gpu_count: "1" });
+  const [pick] = (await routes.route("listComputerProviders", { query })).body.picks;
+  assert.equal(pick.billing, "per hour, from launch");
+  assert.equal(pick.usd_per_hour, 2.59);
+  const body = { kind: "sandbox", provider: "lambda", wait: false, needs: { gpu: { type: "GH200", count: 1 } } };
+  const { id } = (await routes.route("startHeldComputer", { body }, {})).body;
+  routes.runs.get(id).created -= 14 * 60_000;
+  assert.equal((await routes.route("getHeldComputer", { id }, {})).body.state, "starting");
+  routes.runs.get(id).created -= 2 * 60_000;
+  await assert.rejects(routes.route("getHeldComputer", { id }, {}), { code: "computer_unavailable" });
+  assert.equal(routes.runs.get(id).cancelled, true);
+});
+
 test("network visibility follows the claim decision and distinguishes the vendor from the server", async () => {
   const { networkPolicy } = await import("../dist/computer-network.js");
   const hosts = ["pypi.org", "*.example.org"];

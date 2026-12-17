@@ -3450,6 +3450,7 @@ export type ListComputerProvidersResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    billing?: string;
   }>;
   skipped: Array<{
     provider: string;
@@ -3536,6 +3537,7 @@ export type ListComputerProvidersResponse = {
       } | null;
       volumes: string | null;
       ports: "provider_token" | null;
+      billing?: string;
     }>;
     skipped: Array<{
       provider: string;
@@ -3730,6 +3732,7 @@ export type StartHeldComputerResponse = {
     } | null;
     volumes: string | null;
     ports: "provider_token" | null;
+    billing?: string;
   } | "named" | "volumes" | "replayed";
   tried: Array<{
     provider: string;

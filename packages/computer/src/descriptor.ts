@@ -94,6 +94,9 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly startMs?: number;
 	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
 	readonly usdPerHour?: number;
+	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */
+	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
+	readonly billing?: string;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on
 	 * every create, the vendor's figure over the spec's. A metered provider's time is priced by that size, so one
