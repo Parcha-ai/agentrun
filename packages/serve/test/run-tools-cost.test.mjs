@@ -30,10 +30,10 @@ async function server(t, extra = {}) {
 }
 
 /** Run `id` (saved with `tools`) on `content` to its end; its read. */
-async function ran(api, id, tools, content) {
+async function ran(api, id, tools, content, extra = {}) {
   const saved = await api("POST", "/agents", agent(id, { tools, tool_settings: allowed(...tools) }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const run = await api("POST", `/agents/${id}/runs`, { input: { content } });
+  const run = await api("POST", `/agents/${id}/runs`, { input: { content }, ...extra });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   return (await api("GET", `/runs/${run.body.run_id}`)).body;
@@ -76,14 +76,19 @@ test("a run with a priced MCP call and a monid call: tools_usd is their sum, ins
   assert.equal(view.cost.tools_usd, 0.053, "tools_usd: $0.05 and $0.003");
 });
 
-test("a run whose paid call charged an unknown amount: usd is null, the call absorbed (`cut_unpriced`) and out of tools_usd, never billed at a figure", { timeout: 120_000 }, async (t) => {
+test("a run whose paid call charged an unknown amount: usd is null, the call absorbed (`cut_unpriced`) and out of tools_usd, billable_usd its known lines", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
   // monid's /late is a 408 (TIMED_OUT): it may have charged, and says no cost.
   const view = await ran(api, "late", [LATE], 'Call monid__faux__late with {"body":{"name":"Ada"}}');
   assert.equal(view.cost.usd, null, "usd: unknown");
-  assert.ok(view.cost.so_far_usd >= 0, "usd's known part is said beside it");
+  assert.equal(view.cost.unpriced, 1, "the one call with no figure, counted as before");
+  const requests = view.cost.tokens.requests;
+  assert.equal(micro(view.cost.so_far_usd), micro(requests * REQUEST_USD), "usd's known part is said beside it: the model's requests");
   assert.equal(view.cost.tools_usd, 0, "tools_usd: the calls with a figure, here none; the unknown one is absorbed");
-  assert.equal(view.cost.billable_usd, null, "billable_usd: null with usd, never a figure");
+  assert.equal(micro(view.cost.billable_usd), micro(requests * REQUEST_USD), "billable_usd: the known lines, the absorbed call left out, never its hold");
+  const spend = view.cost.learning_spend;
+  assert.equal(spend.room_usd, null, "no cap: no room");
+  assert.equal(micro(spend.bill_usd), micro(view.cost.billable_usd + spend.billable_usd), `bill_usd follows: the known lines and the billable learning: ${JSON.stringify(view.cost)}`);
   const usage = (await api("GET", `/runs/${view.run_id ?? view.id}/usage`)).body;
   const tools = usage.lines.filter((line) => line.meter === "tools");
   assert.deepEqual(tools.map((line) => [line.charged_by, line.absorbed, line.billable, line.usd]), [["monid", "cut_unpriced", false, null]], "its own absorbed line, not billable, no figure");
@@ -174,4 +179,15 @@ test("a learning run a follow-up opened again whose ledger row an earlier build 
   assert.deepEqual([micro(view.cost.usd), micro(view.cost.learning_usd), micro(view.cost.followup_usd)], [micro(now.cost.usd), micro(now.cost.learning_usd), micro(now.cost.followup_usd)], `this build's split, as the run's end recorded it: ${JSON.stringify([view.cost, now.cost])}`);
   const usage = (await api("GET", `/runs/${runId}/usage`)).body;
   assert.equal(micro(usage.total.usd), micro(view.cost.usd), `the lines join to usd: ${JSON.stringify([usage.total, view.cost])}`);
+});
+
+test("the same run under a cap: its learning's room and its bill are read against the known lines", { timeout: 120_000 }, async (t) => {
+  const { api } = await server(t);
+  const view = await ran(api, "late-capped", [LATE], 'Call monid__faux__late with {"body":{"name":"Ada"}}', { max_cost_usd: 1 });
+  assert.equal(view.cost.usd, null, "usd: unknown, as before");
+  const requests = view.cost.tokens.requests;
+  assert.equal(micro(view.cost.billable_usd), micro(requests * REQUEST_USD), "billable_usd: the known lines");
+  const spend = view.cost.learning_spend;
+  assert.equal(micro(spend.room_usd), micro(1 - requests * REQUEST_USD), `room: the cap less the known lines: ${JSON.stringify(spend)}`);
+  assert.equal(micro(spend.bill_usd), micro(Math.min(1, view.cost.billable_usd) + spend.billable_usd), "bill_usd: the known lines at most the cap, and the billable learning");
 });
