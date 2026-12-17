@@ -71,6 +71,7 @@ import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../wor
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
+import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
@@ -697,8 +698,11 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
   let staged: unknown;
+  /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
+   *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
+  let ending = false;
   /** The stage being cut (off the event loop, run-cut-pool.ts): a commit after it waits for it, so it lands in order. */
   let staging: Promise<void> = Promise.resolve();
   return async (method: string, args: unknown[]): Promise<unknown> => {
@@ -710,6 +714,9 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
           staged = undefined;
           throw error;
         }
+        // The runner's ledger writes land before the run's end commit can fence them (`beforeFinal`: its flush). Every
+        // commit while the final patch waits flushes, a no-op once nothing is pending.
+        if (ending) await beforeFinal?.();
         const seqs: [number, unknown][] = [];
         const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
         return { result: dataOnly(result), seqs };
@@ -719,6 +726,8 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // journal writes it as it comes (markCarriedCut). A cut refused (RunCutUnserved) is the stage's failure: nothing of
         // it is written, and the next commit fails with it.
         const given = args[0];
+        const patch = given as { run?: { state?: unknown }; also?: unknown } | undefined;
+        if (patch?.run !== undefined || patch?.also !== undefined) ending = isFinalRunState(patch.run?.state);
         const run = carried();
         const answers = answersCutOf(cut);
         staging = staging.then(async () => {
@@ -1590,8 +1599,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
       } finally {
         // The ledger's writes land before the run is given back (the claim's end awaits this release on every path: a
-        // release, a park, a hand-back, a stop, a lost claim), after every release above, which may settle a computer's
-        // time on it: the next claim's first read then sees this claim's last settle.
+        // release, a park, a hand-back, a lost claim), after every release above, which may settle a computer's time on
+        // it: the next claim's first read then sees this claim's last settle. A run its process ends itself (ended,
+        // stopped, failed) flushed before that end's commit too (journalTarget's `beforeFinal`).
         await ledger.flush(reads.ledgerFlushMs ?? RELEASE_MARGIN_MS);
       }
     })(),
@@ -2415,7 +2425,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => heldSide.ledger.flush(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS)));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
