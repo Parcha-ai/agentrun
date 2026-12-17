@@ -194,9 +194,21 @@ export function browserTime(history: History, entries: readonly EntryLike[]): Ev
     const charged = decimal(session.charged_seconds ?? 0);
     const duration = decimal(Math.max((end - from) / 1000, minimumS));
     if (charged >= duration) continue;
-    const quantity = duration - charged;
-    sums.add({ ...origin(history, tags.atTime(from)), provider, unit: "second" },
-      quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+    const estimate = (at: AttemptTag, quantity: bigint) => {
+      if (quantity > 0n) sums.add({ ...origin(history, at), provider, unit: "second" },
+        quantity, usdPerHour === null ? null : round(quantity * decimal(usdPerHour), 3600n));
+    };
+    // Journal entries own the charged prefix. Each claim owns the time that
+    // accrues in its window. Any minimum beyond elapsed time is due at open.
+    let elapsed = 0n;
+    let covered = charged;
+    for (const { at, ms } of tags.spans(from, end)) {
+      elapsed += decimal(ms) / 1000n;
+      if (elapsed <= covered) continue;
+      estimate(at, elapsed - covered);
+      covered = elapsed;
+    }
+    estimate(tags.atTime(from), duration - covered);
   }
   return openBrowsers ? { ...sums.result(), openBrowsers } : sums.result();
 }

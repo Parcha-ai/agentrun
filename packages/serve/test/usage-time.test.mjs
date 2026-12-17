@@ -106,6 +106,46 @@ test("the live browser estimate covers only the uncharged tail and closes at rel
   assert.equal(race.lines[0].billable, false);
 });
 
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+
+const handoff = { ...history, through: 20000,
+  attempts: [...history.attempts, { epoch: 3, attempt: 2, claimedAt: 10000, journalFrom: 5 }],
+  turns: [...history.turns, { turnId: "b", afterEpoch: 1 }],
+};
+const paid = { ...charge, data: { ...charge.data, seconds: 9, usd: 0.0009 } };
+
+for (const cap of [undefined, 1]) test(`the browser tail draws on the ${cap ? "run cap" : "new turn guard"} before settlement`, async () => {
+  const live = browserTime(handoff, [browser, paid]);
+  const usage = ratedTurn({ turnId: "b", lines: live.lines, unmatched: [] });
+  let row;
+  const settings = { get: async () => row, putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value) };
+  const ledger = runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch: 3 },
+    cap, undefined, undefined, async () => ({ turnId: "b", spentUsd: usage.turnMicros / 1e6,
+      earlierUsd: usage.earlierMicros / 1e6, heldUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 })).over(undefined);
+  const admit = holdUsd => ledger.admit({ id: "next", name: "job", basis: "quote", holdUsd });
+  const room = cap ? 0.9981 : 999.999;
+  await assert.rejects(admit(room + 0.000001), { name: "CapRefusal" });
+  await admit(room);
+  assert.equal(usage.runMicros, 1900);
+  if (cap === undefined) assert.equal(usage.turnMicros, 1000);
+});
+
+test("browser estimates span the handoff until journal entries assign the final charges", () => {
+  const split = entries => browserTime(handoff, [browser, ...entries]).lines.map(l =>
+    [l.turnId, l.attempt, l.quantity, l.providerMicros]);
+  const expected = [["a", 1, "9", 900], ["b", 2, "10", 1000]];
+  for (const entries of [[], [charge], [paid]]) assert.deepEqual(split(entries), expected);
+  const minimum = { ...browser, data: { ...browser.data, price: { usdPerHour: 0.36, minimumS: 20 } } };
+  const estimate = browserTime(handoff, [minimum, charge]);
+  assert.equal(estimate.lines.reduce((total, line) => total + line.providerMicros, 0), 2000);
+  const end = { id: 6, kind: BROWSER_SESSION_ENDED, data: { tag: "session", provider: "sample",
+    started_at: new Date(1000).toISOString(), ended_at: new Date(20000).toISOString() } };
+  const last = { id: 5, kind: BROWSER_CHARGED, data: { ...charge.data, seconds: 10, usd: 0.001 } };
+  assert.deepEqual(split([paid, last, end]), expected);
+  assert.deepEqual(split([{ ...paid, id: 5 }, { ...last, id: 6 }, { ...end, id: 7 }]), [["b", 2, "19", 1900]]);
+});
+
 import { sampleTime, startTimeSampler } from "../dist/usage-sampler.js";
 
 function driver() {
