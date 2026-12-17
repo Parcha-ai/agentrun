@@ -125,9 +125,9 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
       const measured = new Map<string, number>();
       for (const { call_id, input_digest, quote_id, provider_micros } of itemsOf(c)) {
         let event: Result = seen.get(call_id) ?? { call_id, outcome: "uncertain", record_id: randomUUID() };
-        // A null quote booked no amount. It is not evidence of a free call.
-        // Preserve the provider observation even if the runner cannot rate it.
-        if (provider_micros === null && event.outcome === "metered") {
+        // Keep the admitted rating (including floors and sponsorship) within
+        // the hold. An unquoted meter or overage needs a fresh rating.
+        if (event.outcome === "metered" && (provider_micros === null || event.actual_provider_micros! > provider_micros)) {
           const actual = event.actual_provider_micros!;
           const rated = actual === 0 ? 0 : booking.measuredMicros(call_id, actual);
           if (rated === undefined) {

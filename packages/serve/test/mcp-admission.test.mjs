@@ -124,7 +124,8 @@ for (const unsafe of [false, true]) {
     assert.equal(sent.length, 1);
     assert.equal(assessed[0].provider_micros, 192000);
     assert.equal(await bridge.runner.spentUsd(), unsafe ? 0.384 : 0.768);
-    assert.equal(bridge.paid.spentUsd(), unsafe ? 0.192 : 0.384);
+    assert.equal(bridge.paid.spentUsd(), unsafe ? 0 : 0.384);
+    assert.equal(bridge.paid.heldUsd(), unsafe ? 0.192 : 0);
     assert.equal(receipts[0].outcome, unsafe ? "uncertain" : "metered");
     assert.equal(receipts[0].actual_provider_micros, actual);
     assert.equal(await bridge.journal.hasUnpricedMcp(key.run_id), unsafe);

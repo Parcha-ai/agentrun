@@ -493,25 +493,26 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     async hasUnpricedMcp(runId: string) {
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
         WHERE run_id = ? AND state IN ('dispatching', 'accepted', 'uncertain')`, runId);
-      const pending = new Set<string>();
+      const unpriced = new Map<string, boolean>();
       for (const row of decisions) {
         const c: Candidate = JSON.parse(row.candidate);
         for (const item of itemsOf(c)) {
-          if (item.carrier === "mcp" && item.provider_micros === null) {
-            pending.add(JSON.stringify([c.turn_id, c.decision_id, item.call_id]));
+          if (item.carrier === "mcp") {
+            unpriced.set(JSON.stringify([c.turn_id, c.decision_id, item.call_id]), item.provider_micros === null);
           }
         }
       }
-      if (!pending.size) return false;
+      if (!unpriced.size) return false;
       const rows = await db.all<{ event: string }>(`SELECT event FROM tool_outcomes
         WHERE run_id = ? AND call_id LIKE 'mcp-%'`, runId);
       for (const row of rows) {
         const e: Receipt = JSON.parse(row.event);
-        if (e.outcome === "metered" || e.outcome === "not_charged") {
-          pending.delete(JSON.stringify([e.turn_id, e.decision_id, e.call_id]));
-        }
+        const id = JSON.stringify([e.turn_id, e.decision_id, e.call_id]);
+        if (e.outcome === "metered" || e.outcome === "not_charged") unpriced.delete(id);
+        // Even a quoted call can have an overage that could not be rated.
+        else if (unpriced.has(id) && e.outcome === "uncertain" && e.actual_provider_micros) unpriced.set(id, true);
       }
-      return pending.size > 0;
+      return [...unpriced.values()].some(Boolean);
     },
 
     // The outbox scan includes earlier turns. For each turn,
