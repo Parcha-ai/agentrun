@@ -309,8 +309,7 @@ const hosted = (gw, route = "operator_gateway") => ({
 for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${route} selects the configured payer even with saved provider keys`, async t => {
   clearEnv(t);
   const { JEV_MODEL } = await import("@parcha/agentrun-web");
-  const models = [];
-  const gw = await gatewayFor(t, { keys: [RUN_KEY, OPERATOR], observe: (model, long) => models.push([model, long]) });
+  const gw = await gatewayFor(t, { keys: [RUN_KEY, OPERATOR] });
   const env = hosted(gw, route);
   const sealed = { TYPESAFE_API_KEY: TYPESAFE_KEY, OPENROUTER_API_KEY: OPENROUTER_KEY };
   const { rows, journal } = await workflowRuns(t, { gw, env, sealed, runs: [
@@ -321,7 +320,7 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted Jev: ${rou
   assert.equal(rows["run-2"].state === "ended", operator);
   assert.deepEqual(gw.requests.map(r => [r.path, r.bearer]), operator
     ? [[SYSTEMONE_PATH, OPERATOR], [SYSTEMONE_PATH, OPERATOR]] : [[SYSTEMONE_PATH, RUN_KEY]]);
-  assert.deepEqual(models, gw.requests.map(() => [JEV_MODEL, false]));
+  assert.deepEqual(gw.requests.map(r => r.model), gw.requests.map(() => JEV_MODEL));
   assert.ok(!JSON.stringify(journal).includes(OPERATOR));
   assert.match(decisionsOf(env)[0].note, operator ? /operator/i : /run's own/);
 });
@@ -404,8 +403,10 @@ test("hosted Jev: only the runner holds the operator key and a child can use its
   const deps = childDeps({ jev: judge }, {}, {}, {}, child);
   assert.equal(deps.env.AGENTRUN_JEV_OPERATOR_KEY, undefined);
   const registry = await decisionProvidersIn(deps.env);
-  await registry.providers.jev.decide({ label: "x", kind: "judge", state: {}, questions: QUESTION }, CTX());
+  const doc = "x".repeat(64_000);
+  await registry.providers.jev.decide({ label: "x", kind: "judge", state: { doc }, questions: QUESTION }, CTX());
   assert.deepEqual(gw.requests.map(r => r.bearer), [OPERATOR]);
+  assert.ok(gw.requests[0].doc.length < doc.length, "the gateway accepts only standard context");
 });
 
 test("hosted Jev: ranking uses only the selected account across key changes and still records its fee", async t => {
