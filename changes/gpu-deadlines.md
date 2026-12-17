@@ -8,4 +8,6 @@ If a claim handoff or turn change occurs while a GPU start is pending, the serve
 
 If a successful start has a saved provider ID but its usage interval is missing, the server keeps the original deadline or shortens it. Cleanup uses that ID and blocks purge until the provider confirms billing has stopped.
 
-Protected GPU starts currently require a runner in the server process. A separate `agentrun-serve runner --data DIR` process cannot reach the server's funding check or receive its stop signal, so it refuses the start before contacting the provider. Keep this feature disabled for separate runners.
+Protected GPU starts (`live_usage_v1` with `turn_budget_v1`) require a runner in the server process. A separate `agentrun-serve runner --data DIR` process cannot reach the server's funding check or receive its stop signal. The server accepts the run, but the runner refuses the GPU start before contacting the provider and reports “The GPU start has no current room within its deadline.”
+
+Before enabling protected GPU starts with separate runners, add cross-process admission and stop delivery or refuse these runs at launch.

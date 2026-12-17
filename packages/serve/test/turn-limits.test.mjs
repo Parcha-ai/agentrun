@@ -165,7 +165,7 @@ test("a runner adds new settlements to the cut across claims until the journal p
   }
 });
 
-function ledgerFixture(initial, cap) {
+function ledgerFixture(initial, cap, rateOf) {
   let row = initial;
   const settings = {
     get: async () => row,
@@ -174,11 +174,55 @@ function ledgerFixture(initial, cap) {
   };
   const turn = { guardUsd: 1000, turnId: "now", spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 };
   const claim = epoch => runnerLedger({ settings, commands: async () => [] }, { runId: "r", epoch },
-    cap, undefined, undefined, async () => turn);
+    cap, undefined, rateOf, async () => turn);
   return { turn, claim, read: () => row };
 }
 
 const job = (id, holdUsd) => ({ id, name: "job", basis: "quote", holdUsd });
+
+for (const state of ["open", "settled"]) {
+  test(`a reclaimed ${state} estimate keeps its price limits and lowers the same turn booking once`, async () => {
+    const { claim, turn, read } = ledgerFixture(undefined, undefined, provider => provider === "fal" ? 2 : 1);
+    const limits = { limitUsd: 100, unitLimit: 20, secondUsd: 5, baseUsd: 0, leastSeconds: 1 };
+    const receipt = { key: "clip", unitUsd: 5, ceilingUsd: 100, ...limits };
+    let ledgerId;
+    const child = {
+      admit: async request => { ledgerId = request.ledgerId; },
+      settle: async () => {},
+      amend: (key, price) => price(undefined, key),
+    };
+    const first = claim(1);
+    const booking = first.over(child);
+    await booking.admit({ ...job("render", 100), chargedBy: "fal" });
+    assert.ok(ledgerId);
+    if (state === "open") await booking.rememberCharge("render", receipt);
+    else await booking.settle("render", 100, { awaitingCharge: receipt });
+    assert.equal(await first.spentUsd(), 200);
+
+    const reclaimed = claim(2);
+    assert.equal(await reclaimed.spentUsd(), 200);
+    assert.equal(read().turn.settled, 200_000_000);
+    assert.deepEqual(read().charges[ledgerId], { turnId: turn.turnId, micros: 200_000_000 });
+    const next = reclaimed.over(child);
+    const price = (unit, _key, ceiling, _evidence, kept) => {
+      assert.equal(unit, 5);
+      assert.equal(ceiling, 100);
+      assert.deepEqual(kept, limits);
+      return 10 * kept.secondUsd;
+    };
+    assert.equal(await next.amend("clip", price), 50);
+    assert.equal(await next.amend("clip", price), undefined);
+    assert.equal(await reclaimed.spentUsd(), 100);
+    assert.deepEqual(read().charges[ledgerId], { turnId: turn.turnId, micros: 100_000_000 });
+    assert.equal(read().turn.settled, 100_000_000);
+    // The measured total already includes the corrected booking at its rated price.
+    turn.spentUsd = 600;
+    turn.ledgerCharges = { [ledgerId]: { turnId: turn.turnId, micros: 100_000_000 } };
+    const again = claim(3).over();
+    await again.admit(job("fits", 400));
+    await assert.rejects(again.admit(job("extra", 0.000001)), { name: "CapRefusal" });
+  });
+}
 
 test("a certified follow-up starts an untagged ledger at the turn baseline, while the explicit cap stays cumulative", async () => {
   for (const cap of [undefined, 1000]) {
