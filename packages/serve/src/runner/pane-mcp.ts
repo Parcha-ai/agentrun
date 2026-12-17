@@ -127,7 +127,7 @@ export interface PaneMcpOptions {
    *  the text the model reads and whether it was done. Each is told its call's id as journaled (`callId`), which its paid
    *  requests are booked under on the run's ledger (pane-loop.ts bookedWeb). Absent: neither tool is offered. */
   readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal, callId: string) => Promise<{ ok: boolean; text: string }> };
-  /** Asked before each web call, each push_branch and open_pull_request, and each call of an agent's server runs, once its start is journaled, by the name the
+  /** Asked before each web call and each call of an agent's server runs, once its start is journaled, by the name the
    *  run's gate knows the tool by (web_search, web_fetch, or the server tool's `catalog`): undefined runs it; words
    *  refuse it, in those words, nothing sent (the run's tool settings read now, a deny saved since among them, and its
    *  tool quotas: pane-loop.ts). Absent: every call runs. */
@@ -324,10 +324,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     if (!repo) return server;
     server.registerTool("push_branch", { description: PANE_MCP_TOOLS.push_branch.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.push_branch.input as never) }, (args: unknown, ctx) => {
       const given = (args ?? {}) as { branch?: unknown };
-      return call("push_branch", given as Record<string, unknown>, ctx.mcpReq.signal, async (callId) => {
-        // The run's gate first, as a web call's: a deny on push_branch (or its quota spent) pushes nothing.
-        const refused = await opts.gate?.("push_branch", given as Record<string, unknown>, callId);
-        if (refused !== undefined) return { ok: false, refused: true, text: refused };
+      return call("push_branch", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
         if (given.branch !== undefined && typeof given.branch !== "string") return { ok: false, refused: true, text: "Nothing was pushed: branch is a branch's name, a string." };
         const branch = given.branch;
         const push = (from?: Pick<PushOptions, "workspace" | "where">) => pushBranch({ ...repo, ...from, signal: ctx.mcpReq.signal, ...(branch !== undefined ? { branch } : {}) });
@@ -338,9 +335,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     });
     server.registerTool("open_pull_request", { description: PANE_MCP_TOOLS.open_pull_request.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.open_pull_request.input as never) }, (args: unknown, ctx) => {
       const given = (args ?? {}) as { title?: unknown; body?: unknown; base?: unknown };
-      return call("open_pull_request", given as Record<string, unknown>, ctx.mcpReq.signal, async (callId) => {
-        const refused = await opts.gate?.("open_pull_request", given as Record<string, unknown>, callId);
-        if (refused !== undefined) return { ok: false, refused: true, text: refused };
+      return call("open_pull_request", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
         if (typeof given.title !== "string" || given.title.trim() === "" || typeof given.body !== "string" || (given.base !== undefined && (typeof given.base !== "string" || given.base === ""))) return { ok: false, refused: true, text: "No pull request was opened: title and body are strings (title not empty), and base, when given, a branch's name." };
         if (!pushed) return { ok: false, refused: true, text: "No pull request was opened: push_branch has pushed no branch in this session. Commit on a branch of its own, call push_branch, then open the pull request." };
         // EXPERIMENTAL: GitHub's REST API, logged plainly as such.
