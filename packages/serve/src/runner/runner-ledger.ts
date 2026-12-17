@@ -216,6 +216,8 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     if (!keyed.length) return at;
     const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
     let open: Record<string, Open> | undefined;
+    let charges: Charges | undefined;
+    const turn = at.turn && { ...at.turn };
     let settled = at.settled;
     for (const [id, step] of Object.entries(at.open)) {
       const meter = meters.get(id);
@@ -225,9 +227,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       if (charge === undefined) { unpricedMeter = true; continue; }
       open ??= { ...at.open };
       settled += charge;
+      // Match close(): the turn guard counts the charge until its ledger
+      // id shows up in measured usage.
+      if (turn) turn.settled += charge;
+      if (step.ledgerId && turn && charge > 0) {
+        charges ??= { ...at.charges };
+        charges[step.ledgerId] = { turnId: turn.id, micros: charge };
+      }
       delete open[id];
     }
-    return open ? { ...at, open, settled } : at;
+    return open ? { ...at, open, settled, ...(turn && { turn }), ...(charges && { charges }) } : at;
   };
 
   /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
