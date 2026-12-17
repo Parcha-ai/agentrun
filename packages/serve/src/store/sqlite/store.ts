@@ -1862,13 +1862,15 @@ class SqliteStore implements Store, LeaseStore {
 
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
-      timeSources: async () => (await db.all<{ id: string; epoch: string | number }>(
-        `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
-          WHERE r.runner IS NULL AND r.purged_at IS NULL AND r.id IN (
-            SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
-            UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
-          ) AND ${d.jsonText(readableJson(d, "l.body"), ["features", "live_usage_v1"])} IS NOT NULL`
-      )).map(r => ({ runId: r.id, epoch: Number(r.epoch) })),
+      timeSources: async () => {
+        const at = clock();
+        return (await db.all<{ id: string; epoch: string | number }>(
+          `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
+            WHERE (r.runner IS NULL OR r.claimed_until < ${at.sql}) AND r.purged_at IS NULL AND r.id IN (
+              SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
+              UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
+            ) AND ${d.jsonText(readableJson(d, "l.body"), ["features", "live_usage_v1"])} IS NOT NULL`, ...at.params)).map(r => ({ runId: r.id, epoch: Number(r.epoch) }));
+      },
       turnBudget: async (claim) => {
         // Rating loads the model catalog, which itself uses the store.
         const { readClaimBudget } = await import("../turn-limits.js");
