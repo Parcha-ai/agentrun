@@ -107,7 +107,7 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
-import { WEB_LOCATION_CHARS } from "../web-result.js";
+import { WEB_LOCATION_CHARS, withWebResult } from "../web-result.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -1146,6 +1146,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!tools) throw refusedSpend();
       paidWeb = withFetchRun(copyEnv(claimed), claim.runId);
       paidWeb[TOOL_PLANE_ENV] = JSON.stringify(launch.plane);
+      // Protected fetches run in the parent, so bind the result check here
+      // with the same trusted identity used for checks relayed by the child.
+      if (deps.resultCheck) withWebResult(paidWeb, { agentId: run.agentId, labels: run.labels ?? {}, check: deps.resultCheck });
       bindDirectWeb(paidWeb, tools);
     }
     const web = webOf(paidWeb);
@@ -2315,6 +2318,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The slot's take and its first reap (the run-as helper's).
         mark("runner.slot", at);
         at = stepNow();
+        const resultCheck = await webCheckFor(deps);
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
@@ -2322,7 +2326,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv, resultCheck }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2455,7 +2459,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
-          const resultCheck = await webCheckFor(deps);
           // A log line the run's process posts that is not text is not written: said once a run, and never read (its
           // toString may be a handle into that process).
           let notText = false;

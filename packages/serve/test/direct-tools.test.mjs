@@ -732,16 +732,21 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
       ...(first === "exa-keyless" ? { AGENTRUN_SERVE_FAUX_EXA: new URL("./fixtures/faux-exa.mjs", import.meta.url).pathname } : {}),
     };
     const plane = { [tool]: keyless ? first : "parallel" };
-    const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null },
+    const checks = [];
+    const resultCheck = async question => {
+      checks.push(question);
+      return { verdict: "refuse", text: "Page withheld by host", reason_class: "sample" };
+    };
+    const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null, labels: { batch: "blue" } },
       launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
       revision: { kind: "agentic", body: { tools: [tool], toolSettings: { [tool]: { permission: "ask" } } } },
-      claimed: { ...env, PARALLEL_API_KEY: CANARY,
+      claimed: { ...env, PARALLEL_API_KEY: CANARY, AGENTRUN_WEB_RESULT_GUARD: "gate",
         ...fakes,
         AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
         AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname } };
     const paid = await toolLedger(1);
     const open = async () => {
-      const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {},
+      const side = heldFor({ store: { ...store, commands }, sealKey: Buffer.alloc(32), env: {}, resultCheck,
         directTools: (_, runner) => ({ ...direct, runner }) }, reads, heldRedactor(text => text), () => {});
       const [left, right] = duplexPair();
       const runner = runChannel(left, () => {}, undefined, { ledger: side.ledger });
@@ -777,9 +782,17 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
       ask = await open();
       retry = true;
     }
-    await ask(approval, args);
+    const answer = await ask(approval, args);
     assert.deepEqual(await spent(), [approval]);
     await assert.rejects(ask(approval, args));
+    if (tool === "web_fetch") {
+      assert.equal(checks.length, 1);
+      const [q] = checks;
+      assert.deepEqual([q.run_id, q.agent_id, q.labels, q.tool], [claim.runId, "held", reads.run.labels, "web_fetch"]);
+      assert.ok(q.result_text.length);
+      assert.match(JSON.stringify(answer), /Page withheld by host/);
+      assert.ok(!JSON.stringify(answer).includes(q.result_text));
+    }
     if (keyless) {
       assert.deepEqual(assessed, []);
       if (firecrawl) assert.equal(firecrawl.toolCalls().length, 1);
