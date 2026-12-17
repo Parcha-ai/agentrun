@@ -594,7 +594,10 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
       release();
     }
   };
-  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, runnerOptions);
+  // Match the CLI's runner beside this server. A replacement after a crash has its own identity.
+  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, {
+    ...runnerOptions, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation, ...runnerOptions.runnerTiming },
+  });
   // Runners a test crashed (crashRunner), closed with the rest at the stop.
   const crashed = [];
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The

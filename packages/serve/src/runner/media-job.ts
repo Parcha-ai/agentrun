@@ -106,6 +106,10 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
     (row.data as { call?: unknown } | null)?.call === "media-" + state.step);
   const turn = (request?.data as { turn?: unknown } | undefined)?.turn;
   if (typeof turn !== "number" || answered.has(turn)) return;
+  // A keyed intent may already be in flight. Let the cap keep it pending
+  // until submit recovery sees acceptance or an acknowledged retirement.
+  if (job.tools && !("request_id" in state) && records.some(row =>
+    row.kind === "runner.pending" && (row.data as { turn?: unknown } | null)?.turn === turn)) return;
   // A paid runner.request may outlive an unused approval. Close its local
   // turn at zero and let submitMedia retire the old generation before staging.
   const receipt = "request_id" in state ? receiptOf(state, state) : job.tools ? undefined : await reconcile(job, state);

@@ -39,6 +39,7 @@ import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings,
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
+import { paneRaiseIssue } from "../run-limits.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -58,7 +59,8 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
@@ -296,19 +298,27 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(RUNNER_RECORDS.turn, data);
             bookedOne(RUNNER_RECORDS.turn, data);
           }
-          // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
-          const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
-          let capUsd = lastRaise ?? launch.maxCostUsd;
-          let raisedTo = lastRaise;
-          // A raise, by the cap's one rule (checkRaise): taken by its entry's commit, and held from the next request on.
+          // Only the committed cap is spendable. A ceiling bounds raises but grants no room on its own.
+          let { capUsd, ceilingUsd } = paneBudgetNowOf(launch, previous);
+          let lastRaise = foldCapRaiseState(previous).lastRaise;
           raiseOn = async (command) => {
-            const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
-            const answer = checkRaise({ capUsd, ...(raisedTo !== undefined ? { lastRaise: { to: raisedTo } } : {}) }, typeof usd === "number" ? usd : Number.NaN);
+            const body = command.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
+            const usd = typeof body?.capUsd === "number" ? body.capUsd : Number.NaN;
+            const answer = checkRaise({ capUsd, ...(lastRaise ? { lastRaise } : {}) }, usd);
             if (answer.refused !== undefined) return { refused: answer.refused };
+            let nextCeiling = ceilingUsd;
+            if (ceilingUsd !== undefined) {
+              const issue = paneRaiseIssue(ceilingUsd, usd, body?.ceilingUsd);
+              if (issue) return { refused: issue.message };
+              if (answer.raised && typeof body?.ceilingUsd === "number") nextCeiling = body.ceilingUsd;
+            }
+            // Take the row and journal the two figures together. In-flight requests keep their original holds.
+            await append(KINDS.raise, { capUsd: answer.raised ? usd : capUsd, takes: [command.id], ...(nextCeiling !== undefined ? { ceilingUsd: nextCeiling } : {}) }, undefined, command.id);
             if (answer.raised) {
-              await append(KINDS.raise, { capUsd: usd, takes: [command.id] }, undefined, command.id);
-              capUsd = raisedTo = usd as number;
-            } else await append(KINDS.raise, { capUsd, takes: [command.id] }, undefined, command.id);
+              capUsd = usd;
+              ceilingUsd = nextCeiling;
+              lastRaise = { to: usd };
+            }
             return { taken: true };
           };
 
@@ -592,7 +602,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
             // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
@@ -604,6 +614,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   store: host.store,
                   sealKey: host.sealKey,
                   grants,
+                  ...(launch.paneMcpPin ? { paneMcpPin: launch.paneMcpPin } : {}),
                   // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
                   harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
                   toolSettings: body0.toolSettings,

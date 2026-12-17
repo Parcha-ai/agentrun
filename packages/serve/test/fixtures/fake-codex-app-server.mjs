@@ -32,6 +32,11 @@ process.stdin.on("data", (chunk) => {
   for (const line of lines) {
     const message = JSON.parse(line);
     if (message.method === undefined || message.id === undefined) continue;
+    // A turn from an attached test client makes another request through this session's model proxy.
+    if (message.method === "turn/start") {
+      void ask().then((answer) => process.stdout.write(`${JSON.stringify({ id: message.id, result: { answer } })}\n`));
+      continue;
+    }
     const result = message.method === "initialize" ? { userAgent: "stand-in/0.172.0", platformFamily: "unix", platformOs: "linux" } : { echoed: message.method };
     process.stdout.write(`${JSON.stringify({ id: message.id, result })}\n`);
   }
