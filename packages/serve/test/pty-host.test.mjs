@@ -297,6 +297,17 @@ test("a viewer whose socket falls behind by more than the bound is let go, and t
   await next.sees("0123456789abcdef");
 });
 
+test("an account stop failure reaches the pane loop and still closes the viewer", async (t) => {
+  const h = await startPtyHost({
+    program: async () => sh("echo READY; exec sleep 30"),
+    stopProcesses: async () => { throw new Error("account stop failed"); },
+  });
+  const v = await viewer(h);
+  await v.until((s) => s.screen.includes("READY"), "the terminal started");
+  await assert.rejects(h.stop(), /account stop failed/);
+  await v.until((s) => s.closed, "the viewer closed");
+});
+
 test("the stop ends a CLI that ignores TERM, and what it started, with KILL; lets every viewer go; and listens no more", async (t) => {
   const { h } = await host(t, "trap '' TERM; sleep 300 & echo \"CHILD=$!.\"; while :; do sleep 1; done");
   const v = await viewer(h);

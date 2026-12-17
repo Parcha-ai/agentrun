@@ -18,7 +18,7 @@ import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -106,6 +106,37 @@ test("two runners on one data directory never run two runs on one slot at once, 
   for (const end = Date.now() + 5_000; (again = await three.take()) === undefined; await sleep(50)) assert.ok(Date.now() < end, "the dead runner's slot stayed locked");
   assert.equal(again, 6);
   held.push([three, again]);
+});
+
+test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = scratchDir(t, "codex-slot");
+  const helper = join(dir, "helper");
+  const log = join(dir, "calls");
+  const fail = join(dir, "fail");
+  writeFileSync(helper, `#!/bin/sh
+echo "$1 $2" >> "${log}"
+if [ -f "${fail}" ] && [ "$(cat "${fail}")" = "$1" ]; then exit 1; fi
+`, { mode: 0o755 });
+  const slots = new Slots(3, 2, dir);
+  const isolation = { kind: "uid", helper, first: 3, slots: 2 };
+  const take = () => takePaneSlot(isolation, slots, () => {});
+  const busy = await slots.take();
+  t.after(() => slots.give(busy));
+  const pane = await take();
+  assert.equal(await takePaneSlot(isolation, new Slots(3, 2, dir), () => {}), undefined);
+  writeFileSync(fail, "own");
+  await assert.rejects(pane.prepare(), /home could not be given/);
+  await Promise.all([pane.release(), pane.release()]);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["reap 4", "own 4", "reap 4"]);
+  assert.throws(() => statSync(pane.root), { code: "ENOENT" });
+  const next = await take();
+  assert.notEqual(next.root, pane.root);
+  writeFileSync(fail, "reap");
+  await assert.rejects(next.stopProcesses(), /could not stop/);
+  await next.release();
+  assert.deepEqual(slots.retired, [4]);
+  assert.equal(await take(), undefined);
+  await slots.give(4); // End the test's retired lock holder.
 });
 
 test("a slot's reap sweeps every folder of the host its uid can leave a file in (/tmp, /var/tmp, /dev/shm, /run/lock, /var/lock and /dev/mqueue), then gives the run's folders back to the server's user", async (t) => {

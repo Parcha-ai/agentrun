@@ -14,7 +14,7 @@
 //
 // Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
 // neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root, or root's group) the CLI runs
-// without it, as the runner's user, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
+// without it, keeping its assigned account if any, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
 // of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
 // runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
 // the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
@@ -28,9 +28,9 @@
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
 // pane_listen.go).
 import { spawn, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, sep } from "node:path";
+import { dirname, isAbsolute, sep } from "node:path";
 
 /** Where the image puts the jail (packages/serve/docker/Dockerfile): root's, no capabilities. */
 export const PANE_JAIL = "/usr/local/bin/agentrun-jail";
@@ -59,9 +59,14 @@ export const paneIsolationLine = (isolation: PaneIsolation): string => {
 /** Whether `isolation` starts the CLI as the jail's child: in the jail at a tier, or in the network-only jail. */
 export const inJail = (isolation: PaneIsolation): boolean => isolation.tier !== "none" || isolation.network?.held === true;
 
+/** A runner slot held for the whole CLI session, including its version probe. */
+export type PaneAccount = { readonly helper: string; readonly slot: number; readonly uid: number; kill(): Promise<void> };
+
 /** A CLI to start in a pane's jail: its program and arguments, its working folder, its whole environment, and what the
  *  jail lets it reach. */
 export type PaneJailed = {
+  readonly account?: PaneAccount;
+  readonly terminalSession?: string;
   readonly program: string;
   readonly args: readonly string[];
   readonly cwd: string;
@@ -102,6 +107,7 @@ export function portOf(url: string): number {
  *  launch carries the uid from the successful version probe. */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false, uid?: number): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
+  if (cli.terminalSession && uid !== undefined && !networkOnly) args.splice(1, 0, "--terminal-session", cli.terminalSession);
   if (uid !== undefined) args.push("--pane-uid", String(uid));
   if (cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
@@ -118,7 +124,17 @@ export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly 
 /** Starts `cli` in its jail (`jail`, the image's by default), its stdio three pipes of this process's, its environment
  *  the driver's alone. */
 export function spawnPaneJailed(cli: PaneJailed, jail = PANE_JAIL, networkOnly = false, uid?: number): ChildProcess {
-  return spawn(jail, paneJailArgs(cli, process.pid, networkOnly, uid), { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const expected = networkOnly ? undefined : cli.account?.uid ?? uid;
+  return startProgram(cli, jail, paneJailArgs(cli, process.pid, networkOnly, expected));
+}
+
+// runas execs the program in place, preserving the jail's parent and the runner's pipes.
+// Even on a kernel that only supports the network rules, keep the same account.
+function startProgram(cli: PaneJailed, file: string, args: readonly string[]): ChildProcess {
+  const opts = { cwd: cli.cwd, env: { ...cli.env }, stdio: "pipe" as const };
+  if (!cli.account) return spawn(file, args, opts);
+  const { helper, slot } = cli.account;
+  return spawn(helper, ["run", String(slot), "--", file, ...args], opts);
 }
 
 /** The jail's refusal, when a jailed CLI's end was one: its status JAIL_REFUSED and its own last words that nothing ran.
@@ -158,12 +174,16 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
     let said = "";
     let child: ChildProcess;
     try {
+      // With an account, spawn reports errors for the helper itself. Check the installed
+      // jail path separately. A broken symlink or an installed jail that fails is fatal.
+      if (probe.account && isAbsolute(jail) && !lstatSync(jail, { throwIfNoEntry: false })) return resolve({ missing: true });
       child = spawnPaneJailed({ env: {}, ...probe, ...(networkOnly ? { read: [] } : {}), write: [], connect: [] }, jail, networkOnly);
     } catch (error) {
       return failed((error as Error).message);
     }
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      if (probe.account) void probe.account.kill();
+      else child.kill("SIGKILL");
       failed(`no answer in ${PROBE_MS / 1000} s`);
     }, PROBE_MS);
     timer.unref();
@@ -177,7 +197,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
     });
     child.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      if (error.code === "ENOENT") resolve({ missing: true });
+      if (error.code === "ENOENT" && !probe.account) resolve({ missing: true });
       else failed(error.message);
     });
     child.once("close", (code, signal) => {
@@ -189,7 +209,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 
@@ -213,11 +233,15 @@ export async function paneIsolation(jail: string, probe: PaneProbe): Promise<Pan
   if (code !== 0 || signal !== null) throw failed(`its probe ended with ${code !== null ? `exit ${code}` : signal}: ${lastWords(said)}`);
   const gate = /^agentrun-jail: (?:pane|gate): tier (A\+B|A|B)\b.*$/m.exec(end.head);
   const tier = gate?.[1];
-  if (tier === "B") return { tier };
+  if (tier === "B") {
+    if (probe.account) throw failed("the gate did not confirm the assigned account");
+    return { tier };
+  }
   if (gate && (tier === "A" || tier === "A+B")) {
     // Each subsequent launch uses this account, as does the PTY proxy.
     const uid = Number(/: a uid of its own \(([1-9]\d*)[),]/.exec(gate[0])?.[1]);
     if (!Number.isSafeInteger(uid) || uid >= 0xffff_ffff) throw failed("the gate named no valid dedicated uid");
+    if (probe.account && uid !== probe.account.uid) throw failed("the gate named a different account");
     return { tier, uid };
   }
   throw failed(`it named no tier (${code ?? signal}): ${lastWords(said)}`);
@@ -260,7 +284,7 @@ export async function holdNetwork(isolation: PaneIsolation, jail: string, probe:
 export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {
   if (isolation.tier !== "none") return spawnPaneJailed(cli, jail, false, isolation.uid);
   if (isolation.network?.held) return spawnPaneJailed(cli, jail, true);
-  return spawn(cli.program, [...cli.args], { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
+  return startProgram(cli, cli.program, cli.args);
 }
 
 /** How long jailedProcessOf looks for the jail's CLI before it gives up. */

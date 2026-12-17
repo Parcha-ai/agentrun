@@ -58,6 +58,7 @@ export async function readClaimBudget(tx: Tx, claim: Pick<Claim, "runId" | "epoc
   return {
     turnId: head.turnId, baselineSequence: head.baselineSequence, heldByFlight,
     compute: { through: Date.parse(compute[0]?.measured_to ?? "") || 0, turn: time.spentMicros, run: time.runMicros },
+    ...(cut.journalThrough && { journalThrough: cut.journalThrough }),
     ...(cut.ledgerProof && { ledgerProof: cut.ledgerProof }),
     ...(cut.ledgerCharges && { ledgerCharges: Object.fromEntries(cut.ledgerCharges.map(charge => [charge.id, {
       turnId: charge.turnId, micros: Math.floor(charge.providerMicros * (rate?.(charge.provider ?? undefined) ?? 1)),

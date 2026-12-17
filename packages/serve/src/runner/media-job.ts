@@ -6,7 +6,7 @@ import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, r
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
-import { lookupMedia, submitMedia, MediaWait, type MediaTools } from "../media-tools.js";
+import { lookupMedia, MediaLookupWait, recoverRejectedMedia, submitMedia, MediaWait, type MediaTools } from "../media-tools.js";
 import { MediaProblem } from "./media-failure.js";
 
 // `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
@@ -63,7 +63,7 @@ function receiptOf(intent: Intent, value: unknown): MediaReceipt {
 // gateway without the lookup route, can never prove the job was not made.
 async function reconcile(job: Pick<MediaJob, "gateway" | "signal" | "tools">, intent: Intent): Promise<MediaReceipt> {
   const { gateway, signal } = job;
-  if (job.tools) return receiptOf(intent, { ...intent, ...await lookupMedia(job.tools, intent.model, intent.step, signal) });
+  if (job.tools) return receiptOf(intent, { ...intent, ...await lookupMedia(job.tools, intent.model, intent.step, signal, intent.decision_id) });
   try {
     const key = gateway.key?.();
     if (!key) throw new Error(UNKNOWN);
@@ -103,6 +103,10 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
     (row.data as { call?: unknown } | null)?.call === "media-" + state.step);
   const turn = (request?.data as { turn?: unknown } | undefined)?.turn;
   if (typeof turn !== "number" || answered.has(turn)) return;
+  // A keyed intent may already be in flight. Let the cap keep it pending
+  // until submit recovery sees acceptance or an acknowledged retirement.
+  if (job.tools && !("request_id" in state) && records.some(row =>
+    row.kind === "runner.pending" && (row.data as { turn?: unknown } | null)?.turn === turn)) return;
   // A paid runner.request may outlive an unused approval. Close its local
   // turn at zero and let submitMedia retire the old generation before staging.
   const receipt = "request_id" in state ? receiptOf(state, state) : job.tools ? undefined : await reconcile(job, state);
@@ -133,7 +137,16 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     return { state: "parked", wakeAt };
   };
   if (job.tools && job.tools.key.run_id !== runId) throw new Error("Invalid media run binding.");
-  if (job.tools && prior?.decision_id) {
+  if (job.tools?.rejectedCall) {
+    // Even an interrupted intent may already have a provider receipt. A
+    // rejection permits only collection of that exact job, never submit.
+    if (!prior) throw new Error("Media receipt rejected.");
+    if (!("request_id" in prior)) {
+      if (!intent.decision_id) throw new Error("Missing media decision.");
+      const handle = await recoverRejectedMedia(job.tools, model, step, intent.decision_id, job.paid, signal);
+      return park(receiptOf(intent, { ...intent, ...handle }), 0);
+    }
+  } else if (job.tools && prior?.decision_id) {
     const saved = await job.tools.journal.lookup({ ...job.tools.key, call_id: "media-" + step });
     if (!saved) throw new Error("Media decision binding changed.");
     if (saved.candidate.decision_id !== prior.decision_id) {
@@ -180,10 +193,19 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   }
   if (job.tools) {
     if (!prior) await job.persist(intent);
-    const handle = await submitMedia({ ...job.tools, rememberDecision: async id => {
+    const tools = job.tools;
+    const handle = await submitMedia({ ...tools, rememberDecision: async id => {
       intent.decision_id = id;
       await job.persist({ ...intent });
-    } }, model, step, job.input, job.paid, signal);
+    } }, model, step, job.input, job.paid, signal).catch(async error => {
+      // A denial can arrive before either the reply or the local settlement.
+      if (tools.rejectedCall && intent.decision_id) {
+        const key = { ...tools.key, call_id: "media-" + step, decision_id: intent.decision_id };
+        if (await tools.journal.mediaForLookup(key) || (await tools.journal.history(key)).some(e =>
+          e.decision_id === key.decision_id && e.outcome === "accepted" && e.provider_request_id)) throw new MediaLookupWait();
+      }
+      throw error;
+    });
     return park(receiptOf(intent, { ...intent, ...handle }), 0);
   }
   if (prior) return park(await reconcile(job, intent), 0);

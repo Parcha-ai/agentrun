@@ -10,9 +10,14 @@ const env = {
   AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: "0.002384",
   AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0.36",
 };
+const prices = [
+  { resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.0001 },
+  { resource: "memory", gpuType: null, perSecond: 1.5, rate: 0.00002 },
+  { resource: "gpu", gpuType: "fast", perSecond: 1, rate: 0.002384 },
+];
 const history = {
   activeEpoch: 1,
-  holds: [{ provider: "sample", providerId: "test", from: 0, to: 5000, epoch: 1 }],
+  holds: [{ provider: "sample", providerId: "test", from: 0, to: 5000, epoch: 1, prices }],
   through: 5000, env, turns: [{ turnId: "a", afterEpoch: 0 }],
   attempts: [{ epoch: 1, attempt: 1, claimedAt: 0, journalFrom: 1, from: "queued" }],
 };
@@ -36,6 +41,21 @@ test("the first sample prices open CPU, memory and GPU through five seconds, bef
   assert.equal(sample.lines[0].sourceLineId, next.lines[0].sourceLineId);
   const closed = computeTime({ ...history, through: 22000 }, [{ ...open, endedAt: 7500 }]);
   assert.deepEqual(resources(closed.lines)[0], ["vcpu", "vcpu_second", "15", 1500, "5", 0]);
+});
+
+test("an attachment without saved prices stays incomplete across a settings change", () => {
+  const closed = { ...open, endedAt: 5000 };
+  for (const rate of ["0.0003", "0"]) {
+    const reading = { ...history, env: { ...env, AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_SAMPLE: rate,
+      AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_SAMPLE_FAST: rate } };
+    const missing = computeTime({ ...reading, holds: [{ ...history.holds[0], prices: undefined }] }, [closed]);
+    assert.equal(missing.complete, false);
+    assert.deepEqual(resources(missing.lines)[0], ["vcpu", "vcpu_second", "10", null, "0", 0]);
+    assert.equal(missing.lines[2].providerMicros, null);
+    const recorded = computeTime(reading, [closed]);
+    assert.equal(recorded.complete, true);
+    assert.deepEqual(recorded.lines.map(line => line.providerMicros), [1000, 150, 11920]);
+  }
 });
 
 test("claims and logical turns have independent identities across restart", () => {
@@ -768,6 +788,24 @@ test("purge retains custody until final usage and removes it with the run conten
   assert.deepEqual(await usage.computeHolds(runId), []);
 });
 
+test("an open computer with no price is incomplete even at the instant of creation", () => {
+  const sample = computeTime({ ...history, through: 0, holds: [], env: {} }, [open]);
+  assert.equal(sample.complete, false);
+  assert.deepEqual(sample.lines.map(line => [line.quantity, line.providerMicros]), [["0", null], ["0", null], ["0", null]]);
+});
+
+test("a claimed computer that closes at creation costs zero without custody or prices", () => {
+  const sample = computeTime({ ...history, holds: [], activeEpoch: null, env: {} }, [{ ...open, endedAt: 0 }]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(sample.lines.map(line => [line.quantity, line.providerMicros]), [["0", 0], ["0", 0], ["0", 0]]);
+});
+
+test("missing custody on a claimed computer stays incomplete after provider close", () => {
+  const sample = computeTime({ ...history, holds: [], activeEpoch: null }, [{ ...open, endedAt: 5000 }]);
+  assert.equal(sample.complete, false);
+  assert.deepEqual(resources(sample.lines)[0], ["vcpu", "vcpu_second", "10", null, null, 0]);
+});
+
 test("a standalone computer has no claim, so its entire interval stays unheld", () => {
   const row = { ...open, gpuType: null, gpuCount: null };
   for (const [through, endedAt, quantity, count] of [
@@ -1180,4 +1218,42 @@ for (const live of [false, true]) test(live ? "a rejected custody stop still boo
   await meter.stopAll();
   assert.deepEqual(events, live ? ["stop", 0.001, 0] : [0.001, 0]);
   if (live) assert.match(logs.join(" "), /sample.*one.*write unavailable/);
+});
+
+test("a provider billing disk needs its size as well as CPU and memory", () => {
+  const read = (provider, diskGb, end = 5000, priced = true) => {
+    const recorded = prices.slice(0, 2);
+    if (priced) recorded.push({ resource: "disk", gpuType: null, rate: 0.08, perSecond: (diskGb ?? 0) / (730 * 3600) });
+    const holds = [{ ...history.holds[0], provider, to: end, prices: recorded }];
+    return computeTime({ ...history, holds }, [{ ...open, provider, gpuType: null, gpuCount: null, diskGb, endedAt: end }]);
+  };
+  const missing = read("agent37", null);
+  assert.deepEqual(missing.lines.map(line => [line.resource, line.providerMicros]), [["vcpu", 1000], ["memory", 150]]);
+  assert.equal(missing.complete, false);
+  const unpriced = read("agent37", null, 5000, false);
+  assert.equal(unpriced.complete, true);
+  assert.deepEqual(unpriced.lines.map(line => line.providerMicros), [1000, 150]);
+  const known = read("agent37", 100);
+  assert.equal(known.complete, true);
+  assert.deepEqual(known.lines.map(line => line.providerMicros), [1000, 150, 15]);
+  const other = read("sample", null);
+  assert.equal(other.complete, true);
+  assert.deepEqual(other.lines.map(line => line.providerMicros), [1000, 150]);
+  const closed = read("agent37", null, 0);
+  assert.equal(closed.complete, true);
+  assert.deepEqual(closed.lines.map(line => line.providerMicros), [0, 0]);
+});
+
+test("missing disk size on a standalone computer matters only with a configured disk price", () => {
+  const row = { ...open, provider: "agent37", gpuType: null, gpuCount: null, endedAt: 5000 };
+  for (const priced of [false, true]) {
+    const settings = {
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_AGENT37: "0.0001",
+      AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_AGENT37: "0.00002",
+      ...(priced && { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_AGENT37: "0.08" }),
+    };
+    const result = computeTime({ ...history, holds: [], attempts: [], activeEpoch: null, env: settings }, [row]);
+    assert.equal(result.complete, !priced);
+    assert.deepEqual(result.lines.map(line => line.providerMicros), [1000, 150]);
+  }
 });

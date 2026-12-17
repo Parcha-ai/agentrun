@@ -7,9 +7,10 @@ import { handedSecretValues } from "../handed-values.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import type { createIdempotency } from "../idempotency.js";
 import { SAID_MAX } from "../learning.js";
+import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
 import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
-import type { LaunchSealed, Store } from "../store/index.js";
+import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
@@ -23,6 +24,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface RunCommandDeps<Handed> {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
+  readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage">;
@@ -49,7 +51,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 }
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
+  store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
   triggers, targets, runWrite, cutHeld, beforeSubmit, purgeInTurn,
 }: RunCommandDeps<Handed>) {
@@ -184,29 +186,40 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
       // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
-      // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
-      // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
-      // (412), never sent as a steer or a follow-up.
+      // The store checks the version of the view that identified the question before writing the command.
       // A keyed steer never opens another turn. Record its acknowledgement with the
       // command, before the runner can move on or the connection can lose the reply.
       const snapshot = target ? { status: "queued", state: "working" } as const
+        : key && asked !== undefined && (expected === undefined || expected === "answer") ? { status: "working", state: "working" } as const
         : key && expected === "steer" ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
       const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
-        const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
+        // Capture the view version before reading the question. A second replica can
+        // enter its own runWrite while this one is preparing the command.
+        const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
+        const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
+        const now = question === undefined && expected === undefined ? run : await needRun(run.id);
         if (target && (!now.terminal || now.terminalKind !== "completed")) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
-        if (asked !== undefined && now.questionAskedAt !== asked) {
-          const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
+        if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
+          const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
         const content = await cutHeld(run.id, given, handedSecretValues(secrets));
         const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
         return message(store, now, content, {
+          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+      }).catch(async (error: unknown) => {
+        if (!(error instanceof CommandRaced)) throw error;
+        const current = await needRun(run.id);
+        if (current.questionAskedAt && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+          throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
+        }
+        throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message");

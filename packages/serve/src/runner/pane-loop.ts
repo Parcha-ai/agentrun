@@ -36,9 +36,10 @@ import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
-import { paneMessageRefusal } from "../attach-clis.js";
+import { CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
+import { paneRaiseIssue } from "../run-limits.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -58,7 +59,8 @@ import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
@@ -72,6 +74,7 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import type { PaneSlot } from "./run-child-host.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -287,19 +290,27 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(RUNNER_RECORDS.turn, data);
             bookedOne(RUNNER_RECORDS.turn, data);
           }
-          // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
-          const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
-          let capUsd = lastRaise ?? launch.maxCostUsd;
-          let raisedTo = lastRaise;
-          // A raise, by the cap's one rule (checkRaise): taken by its entry's commit, and held from the next request on.
+          // Only the committed cap is spendable. A ceiling bounds raises but grants no room on its own.
+          let { capUsd, ceilingUsd } = paneBudgetNowOf(launch, previous);
+          let lastRaise = foldCapRaiseState(previous).lastRaise;
           raiseOn = async (command) => {
-            const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
-            const answer = checkRaise({ capUsd, ...(raisedTo !== undefined ? { lastRaise: { to: raisedTo } } : {}) }, typeof usd === "number" ? usd : Number.NaN);
+            const body = command.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
+            const usd = typeof body?.capUsd === "number" ? body.capUsd : Number.NaN;
+            const answer = checkRaise({ capUsd, ...(lastRaise ? { lastRaise } : {}) }, usd);
             if (answer.refused !== undefined) return { refused: answer.refused };
+            let nextCeiling = ceilingUsd;
+            if (ceilingUsd !== undefined) {
+              const issue = paneRaiseIssue(ceilingUsd, usd, body?.ceilingUsd);
+              if (issue) return { refused: issue.message };
+              if (answer.raised && typeof body?.ceilingUsd === "number") nextCeiling = body.ceilingUsd;
+            }
+            // Take the row and journal the two figures together. In-flight requests keep their original holds.
+            await append(KINDS.raise, { capUsd: answer.raised ? usd : capUsd, takes: [command.id], ...(nextCeiling !== undefined ? { ceilingUsd: nextCeiling } : {}) }, undefined, command.id);
             if (answer.raised) {
-              await append(KINDS.raise, { capUsd: usd, takes: [command.id] }, undefined, command.id);
-              capUsd = raisedTo = usd as number;
-            } else await append(KINDS.raise, { capUsd, takes: [command.id] }, undefined, command.id);
+              capUsd = usd;
+              ceilingUsd = nextCeiling;
+              lastRaise = { to: usd };
+            }
             return { taken: true };
           };
 
@@ -325,7 +336,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             stopTelling = undefined;
             clearTimeout(settling);
           };
-          const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+          let scratchHome: string | undefined;
+          let paneSlot: PaneSlot | undefined;
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
@@ -403,9 +415,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
-            await rm(home, { recursive: true, force: true });
+            let home: string;
+            if (driver.claimSlot && host.takePaneSlot) {
+              paneSlot = await host.takePaneSlot();
+              if (!paneSlot) return { state: "interrupted", unstarted: true } as const;
+              home = paneSlot.root;
+            } else {
+              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              home = scratchHome;
+              await rm(home, { recursive: true, force: true });
+            }
             const sessionHome = join(home, driver.home);
-            const paneRun = { agentId: run.agentId, runId: claim.runId };
+            const paneRun = { agentId: run.agentId, runId: claim.runId, ...(paneSlot ? { slotRoot: home } : {}) };
             const sessions = driver.sessionsOf?.(host, paneRun) ?? driver.sessions;
             const sizes = sessions !== undefined ? await restoreThreads(sessionHome, previous, sessions) : new Map<string, number>();
             // The files the CLI rewrites in place (agy's SQLite conversations), written back whole from the journal's newest
@@ -583,7 +604,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // The revision's MCP servers and any extra servers pinned at pane start, opened as a headless run's are
             // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
             // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
             // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
@@ -595,6 +616,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   store: host.store,
                   sealKey: host.sealKey,
                   grants,
+                  ...(launch.paneMcpPin ? { paneMcpPin: launch.paneMcpPin } : {}),
                   // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
                   harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
                   toolSettings: body0.toolSettings,
@@ -956,6 +978,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
+              ...(paneSlot ? { paneSlot } : {}),
               hooks,
               // A request its proxy refused unsent, journaled as such: the CLI's error for it is no request and no cost.
               refused: ({ status, message }: { readonly status: number; readonly message: string }) => {
@@ -1028,7 +1051,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!snapshot) return;
               const taken: Record<string, unknown>[] = [];
               stateSaid = [];
-              snapshot.take({ append: (_stream: string, data: unknown) => taken.push(data as Record<string, unknown>) > 0 });
+              // Some CLIs replace a state file with a private copy. Retry a denied
+              // read only after the slot made that file readable by the runner.
+              const retried = new Set<string>();
+              for (;;) {
+                try {
+                  snapshot.take({ append: (_stream: string, data: unknown) => taken.push(data as Record<string, unknown>) > 0 });
+                  break;
+                } catch (error) {
+                  const { code, path } = error as NodeJS.ErrnoException;
+                  if (code !== "EACCES" || !path?.startsWith(sessionHomeReal + "/") || retried.has(path) || retried.size >= 16 || !(await paneSlot?.share(path))) throw error;
+                  retried.add(path);
+                }
+              }
               if (!taken.length) return;
               const said = stateSaid.map((summary) => ({ kind: HOST_PHASE, data: { summary, at: Date.now() } }));
               try {
@@ -1044,7 +1079,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
             mirror = (drain = false) => {
               const attempt = mirroring.catch(() => undefined).then(async () => {
-                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { under: sessions, keep: driver.keep, drain });
+                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { under: sessions, keep: driver.keep, drain, ...(paneSlot && driver.cli === CLAUDE_CLI ? { share: paneSlot.share } : {}) });
                 await snap();
               });
               mirroring = attempt;
@@ -1093,6 +1128,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               return { state: "interrupted" as const };
             }
             await mirror(true);
+            // A parked or stopped row can be observed immediately. Finish the slot cleanup
+            // before publishing it, so a wake can take even a runner's only account.
+            await paneSlot?.release();
             await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
@@ -1118,6 +1156,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await paneSlot?.release();
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
@@ -1137,6 +1176,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
             // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
             // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // Interrupted claims return above without publishing an end. Release is idempotent.
+            await paneSlot?.release();
             await boxGoing;
             boxPaid.never();
             deps.signal.removeEventListener("abort", cut);
@@ -1152,7 +1193,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             holds.releasePassed();
             await holds.release();
             drop();
-            await rm(home, { recursive: true, force: true }).catch(() => undefined);
+            if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
         const running = work();
@@ -1211,7 +1252,7 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
  *  not the CLI's to write, so it stays put); `under` must be a folder there, not a link; and each file is read from a
  *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
  *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, opts: { under?: string; keep?: (path: string) => boolean; drain?: boolean } = {}): Promise<void> {
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, opts: { under?: string; keep?: (path: string) => boolean; share?: PaneSlot["share"]; drain?: boolean } = {}): Promise<void> {
   const { under = SESSIONS, keep } = opts;
   const root = join(home, under);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
@@ -1230,7 +1271,7 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
     // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
     for (;;) {
       const from = sizes.get(path) ?? 0;
-      let grown = await ownGrowth(at, from);
+      let grown = await ownGrowth(at, from, PROC_FD, MIRROR_READ_MAX, opts.share);
       if (!grown) break;
       // Up to its last whole line. A read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
       // read) is read again up to MIRROR_LINE_MAX, so the line goes whole, in one piece: the journal's carried cut reads a
@@ -1276,8 +1317,12 @@ const PROC_FD = process.platform !== "darwin";
  *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
  *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
  *  where a pane has no jail. */
-export async function ownGrowth(at: string, from: number, procFd = PROC_FD, max = MIRROR_READ_MAX): Promise<Buffer | undefined> {
-  const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD, max = MIRROR_READ_MAX, share?: PaneSlot["share"]): Promise<Buffer | undefined> {
+  const read = () => open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await read().catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code === "EACCES" && await share?.(at)) return read().catch(() => undefined);
+    return undefined;
+  });
   if (!file) return undefined;
   try {
     const held = await file.stat();

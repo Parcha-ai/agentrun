@@ -16,6 +16,10 @@ import * as timeline from "../dist/timeline/index.js";
 import { follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 import { MESSAGE_RUN, fakeClock, firings, made, schedule } from "./trigger-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+
+// Browserbase, which a server holding a test key for it asks, is answered here, off the network.
+const browserbase = offlineBrowserbase();
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -279,4 +283,8 @@ test("a webhook's message to a working run is queued for it at once and taken af
   const entries = await journalUserEntries(store, run.body.run_id);
   assert.deepEqual(entries.map((e) => e.origin), [undefined, origin], "the person's first message, then the trigger's, once");
   assert.match(entries[1].text, /^A new event came in\./);
+});
+
+test("nothing above reached browserbase.com: its answers to a test key were given here", () => {
+  assert.deepEqual(browserbase.refused, []);
 });

@@ -230,7 +230,7 @@ export async function agyLastConversation(home: string, cwd: string): Promise<st
     // The folder as agy saved it, else the run's folder under another runner's data (a parked run woken on a runner with
     // its own --data): the same run's folder by its last segment, the run's id (pane-drivers.ts agyCwd). The home is the
     // run's alone, restored from its journal, so no other run's folder is in it.
-    const moved = Object.keys(lasts).find((saved) => saved !== cwd && basename(saved) === basename(cwd));
+    const moved = Object.keys(lasts).reverse().find((saved) => saved !== cwd && basename(saved) === basename(cwd));
     const last = lasts[cwd] ?? (moved === undefined ? undefined : lasts[moved]);
     if (typeof last !== "string" || !CONVERSATION_ID.test(last)) return undefined;
     await stat(join(dir, "conversations", `${last}.db`));
@@ -301,6 +301,12 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       }),
     configure: async ({ bridge, sandbox, proxy }) => {
       await agyHomeFiles(opts.home, opts.cwd);
+      // Each slot has a fresh working directory. Keep a single pointer for
+      // this run so a later wake cannot select a previous claim's conversation.
+      if (opts.paneSlot) {
+        const last = await agyLastConversation(opts.home, opts.cwd);
+        if (last) await writeFile(join(opts.home, AGY_SETTINGS_DIR, "cache", "last_conversations.json"), JSON.stringify({ [opts.cwd]: last }), { mode: 0o600 });
+      }
       const told = agyTold(opts.cwd, sandbox.name, opts.mcp, opts.instructions);
       const servers = agyServersOf(sandbox, opts.mcp);
       await mkdir(join(opts.cwd, ".agents", "agents"), { recursive: true, mode: 0o700 });
@@ -327,6 +333,7 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       };
       const base = ["--model", `${opts.route.model}-${AGY_PANE_LEVEL}`, ...(opts.effort ? ["--effort", opts.effort] : [])];
       return async (ask: PtyAsk): Promise<PtyProgram> => {
+        if (ask.continue && opts.paneSlot) await opts.paneSlot.share(join(opts.home, AGY_SETTINGS_DIR, "cache", "last_conversations.json"));
         const last = ask.continue ? await agyLastConversation(opts.home, opts.cwd) : undefined;
         const resume = agyResumeArgs(ask, last);
         // A resumed conversation keeps the agent it began with: agy ignores --agent there and prints a warning above its
@@ -342,6 +349,7 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
     // The agent file and the MCP config hold this claim's tokens: gone with the session.
     stop: async () => {
       await pane.stop();
+      if (opts.paneSlot) return; // The slot sweeps the whole home after the final snapshot.
       await rm(agentFile, { force: true }).catch(() => undefined);
       await rm(mcpConfig, { force: true }).catch(() => undefined);
     },
