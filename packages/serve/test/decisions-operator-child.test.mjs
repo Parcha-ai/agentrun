@@ -373,6 +373,28 @@ test("turn spend counts the host-settled decision and the journal booking only o
   assert.equal(updated.cap_remaining_micros, 740_000);
 });
 
+for (const [name, gateway] of [["lost response", { unknown: true }], ["answer without usage", { omitUsage: true }], ["reported cost", { cost: 0.000005 }]]) {
+  test(`operator decision usage: ${name}`, async t => {
+    const f = await fixture(t, { live: true, turnRoom: 1_000_000_000, ceiling: String(hold / 1e6), gateway });
+    const [result, next] = await f.start(async ({ decide, outcome }) => [await outcome(decide()), await outcome(decide())]);
+    if (gateway.unknown) assert.equal(result.code, "outcome_unknown");
+    else assert.equal(result, "ok");
+    assert.equal(next.code, "payment_required");
+    assert.match(next.message, /operator.*ceiling/i);
+    assert.equal(f.gw.requests.length, 1);
+    assert.equal((await f.operator()).spent, gateway.cost ? 5 : hold);
+
+    await f.store.runs.update(await f.store.claim("run", "runner"), { state: "ended" });
+    const sample = await usageJournalSample(f.store, "run");
+    const usage = await runUsageOverStore(f.store, "run");
+    assert.equal(sample.complete, gateway.cost !== undefined);
+    assert.deepEqual(sample.lines.map(line => [line.charged_by, line.providerMicros]), [["typesafe", gateway.cost ? 5 : null]]);
+    assert.deepEqual(usage.total, gateway.cost ? { usd: gateway.cost } : { usd: null, so_far_usd: 0, unpriced: 1 });
+    assert.deepEqual(usage.lines.map(line => [line.charged_by, line.quantity, line.usd, line.basis]),
+      [["typesafe", 1, gateway.cost ?? null, gateway.cost ? "reported" : "unpriced"]]);
+  });
+}
+
 for (const absorbed of [false, true]) test(`three direct decisions have one usage line, guards have none (absorbed=${absorbed})`, async t => {
   const f = await fixture(t, { absorbed, gateway: { cost: 0.01 } });
   await f.start(async ({ decide, page }) => { await decide(); await page("bounded"); });
