@@ -6,11 +6,12 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { END_MARK_WAIT_MS, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { drainReportsFor } from "../dist/runner/end-reports.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { journalSessions } from "../dist/runner/sessions.js";
-import { liveUsageOverStore, runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { liveUsageOverStore, runUsageOverStore, unpricedPaidCalls, usageJournalSample } from "../dist/run-usage.js";
 import { storeOn } from "./store-helpers.mjs";
 import { call } from "./tool-admission-support.mjs";
 
@@ -173,6 +174,71 @@ for (const live of [true, false]) {
     t => stopDuringReport(t, { live, drainReports: true, order: "missing" }));
 }
 
+test("before the spec is ready an aborted claim still attempts an amendment without live usage", async t => {
+  const { store } = await queued(t, false);
+  const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const owner = new AbortController();
+  const failure = new Error("spec unavailable");
+  let amendment;
+  const loop = createAdapterLoop((_claim, run) => {
+    owner.abort();
+    amendment = run.ledger.paid.amend("receipt", () => assert.fail("no session")).catch(error => error);
+    throw failure;
+  })({
+    journal: () => store.journal(claim), signal: owner.signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor(s => s),
+  });
+  await loop.start(claim);
+  assert.equal(await amendment, failure, "the amendment waits for the spec and fails with it");
+});
+
+const bareHold = { id: "H", name: "reservation", basis: "estimate", chargedBy: "reserved", holdUsd: 1, hold: true };
+for (const live of [true, false]) {
+  test("an ended run with only a bare hold, live usage " + live, async t => {
+    const { store, clock } = await queued(t, live);
+    const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+    const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+    const sessions = journalSessions(harness, ctx, store);
+    const paid = await runCap({ ...cap, sessions }).tools(await sessions.open(TOOL_SESSION));
+    await paid.admit(bareHold);
+    await harness.close(ctx);
+    await store.runs.update(claim, { state: "ended" });
+    const lines = await usage(store, clock, live ? false : undefined);
+    assert.equal(lines.length, 1);
+    const [line] = lines;
+    assert.equal(line.provider, "reserved");
+    assert.equal(line.usd, null);
+    assert.equal(line.basis, "unpriced");
+    assert.equal(line.billable, live);
+    assert.equal(line.absorbed, live ? undefined : "cut_unpriced");
+    if (live) {
+      await assert.rejects(store.runs.purge(runId, { meters: null, spend: null }), { name: "UsageNotFinal" });
+      assert.equal((await store.runs.get(runId)).purgedAt, null);
+    }
+  });
+}
+
+test("a keyed booking uses its decision guard before and after the turn is cut", async t => {
+  const { store } = await queued(t, true);
+  const claim = await store.claim(runId, "first", { leaseMs: 60_000 });
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    const sessions = journalSessions(harness, ctx, store);
+    const capSession = runCap({ ...cap, sessions });
+    const writer = await sessions.open(TOOL_SESSION);
+    const paid = await capSession.tools(writer);
+    await paid.admit({ ...job("A", "mcp", 1), pending: true, pendingReceiptKey: "tool-booking:decision:0" });
+    for (const cut of [false, true]) {
+      if (cut) await capSession.tools(writer);
+      const reports = new Set();
+      assert.equal(unpricedPaidCalls(await records(store), reports).size, 1);
+      assert.equal(reports.size, 0, "keyed step, cut " + cut);
+    }
+  } finally {
+    await harness.close(ctx);
+  }
+});
+
 // Leave the first claim at the settle append, or refuse that write and
 // lose the runner on the reopened session's cut. Only its journal survives.
 async function retryEnd(t, live, mode) {
@@ -191,6 +257,7 @@ async function retryEnd(t, live, mode) {
     await paid.rememberCharge("C", { key: "estimate", ceilingUsd: 1 });
     await paid.admit({ ...job("D", "mismatch", 1), pending: true });
     await paid.rememberCharge("D", { key: "different ceiling", ceilingUsd: 2 });
+    await paid.admit(bareHold);
     await paid.admit({ id: "E", name: "lookup", basis: "estimate", chargedBy: "bare", holdUsd: 1 });
   }
   const stop = await store.command(runId, { kind: "stop" });
@@ -242,7 +309,7 @@ async function retryEnd(t, live, mode) {
     assert.equal(line.usd, live ? expected : null);
     assert.equal(line.absorbed, live ? undefined : "cut_unpriced");
     if (mode === "mixed") {
-      assert.equal(lines.length, 5);
+      assert.equal(lines.length, 6);
       for (const other of lines.filter(row => row !== line)) {
         assert.equal(other.usd, null);
         assert.equal(other.absorbed, undefined);
