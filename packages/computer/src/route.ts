@@ -89,7 +89,7 @@ export interface RouteOptions {
  * measured one that passed.
  */
 export type RoutePick =
-	{ readonly provider: string; readonly setting?: RouteSetting; readonly size?: SizeFit } & (
+	{ readonly provider: string; readonly setting?: RouteSetting; readonly size?: SizeFit; readonly billing?: string } & (
 		| { readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow; readonly demoted?: string }
 		| { readonly unmeasured: true; readonly usdPerHour?: number }
 	);
@@ -130,7 +130,7 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 			continue;
 		}
 		const { setting, size } = offered;
-		const pick = { provider: entry.id, ...(setting === undefined ? {} : { setting }), ...(size === undefined ? {} : { size }) };
+		const pick = { provider: entry.id, ...(entry.billing === undefined ? {} : { billing: entry.billing }), ...(setting === undefined ? {} : { setting }), ...(size === undefined ? {} : { size }) };
 		const sweep = sweepOf(setting?.type ?? request.type);
 		const sweptAt = latest(sweep)?.measuredAt;
 		const rows = sweep.filter((row) => row.provider === entry.id && row.kind === request.kind && row.setting?.image === setting?.image);
@@ -204,6 +204,13 @@ export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities
  *  (GpuCapability.perGpu) and sizes none per call, is that size alone. With no size asked, only a metered provider's declared default is known. */
 function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly KindCapabilities[]): { fit?: SizeFit } | { reason: string } {
 	const ask = { ...(request.size === undefined ? {} : { size: request.size }), ...(request.cpus === undefined ? {} : { cpus: request.cpus }), ...(request.memoryGb === undefined ? {} : { memoryGb: request.memoryGb }) };
+	if (entry.gpuShapes) {
+		if (!request.gpu) return { reason: `${entry.label} needs a GPU type and count` };
+		const shape = entry.gpuShapes.find((s) => s.type === request.gpu?.type && s.count === request.gpu.count);
+		if (!shape || ask.size || (ask.cpus ?? 0) > shape.cpus || (ask.memoryGb ?? 0) > shape.memoryGb) return { reason: `${entry.label} has no such GPU size` };
+		const { cpus, memoryGb, usdPerHour } = shape;
+		return { fit: { via: "default", cpus, memoryGb, usdPerHour } };
+	}
 	if (!asksSize(ask)) {
 		if (!entry.metered || request.gpu !== undefined || request.type !== undefined) return {};
 		const image = request.image === undefined ? undefined : selectingImage(entry, callerImageKey(request.image));

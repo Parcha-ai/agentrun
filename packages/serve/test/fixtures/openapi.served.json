@@ -10756,6 +10756,10 @@
                                   null
                                 ],
                                 "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
+                              },
+                              "billing": {
+                                "type": "string",
+                                "description": "The unit and starting point of the provider’s hourly rate."
                               }
                             }
                           },
@@ -11291,6 +11295,10 @@
                                         null
                                       ],
                                       "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
+                                    },
+                                    "billing": {
+                                      "type": "string",
+                                      "description": "The unit and starting point of the provider’s hourly rate."
                                     }
                                   }
                                 },
@@ -12341,6 +12349,10 @@
                                 null
                               ],
                               "description": "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none."
+                            },
+                            "billing": {
+                              "type": "string",
+                              "description": "The unit and starting point of the provider’s hourly rate."
                             }
                           }
                         },

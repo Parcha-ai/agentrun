@@ -24,18 +24,15 @@
 // model and booked on the run. agy holds the proxy's key, never a provider's. Every other request it would make (updates, telemetry) is pointed at a closed port. Its `!` lines run in
 // $SHELL: the pane's sandbox shell (pane-sh.ts), so they run in the sandbox, never here.
 //
-// It never runs in the pane's jail at a tier (AGY_UNJAILED): its terminal UI starts only with its language server, which
-// listens on a loopback port, and the jail at a tier takes no listening socket. It runs as the runner's user then, its
-// environment the names set here alone (pty-pane.ts), with none of the runner's, and its network held by the network-only
-// jail where the host gives that: TCP to its own ports on loopback alone, its language server's two listening sockets
-// the jail's own, which nothing can connect to (AGY_LISTENS). Where the host can't, its network is open, saying why.
+// The language server resolves localhost through /etc/hosts and uses two loopback listeners. The jail supplies
+// those listeners without granting the CLI permission to bind its own sockets (AGY_LISTENS).
 //
 // Its working directory on the runner is a folder of the run's own (`cwd`, the same at every claim of the run: agy keys
 // its last conversation by it), private to this user (0700). The agent file there and the MCP config in agy's home are
 // written at the start and removed at the stop. The sandbox gets a link at that path to /workspace before each command,
 // so a path under it names the same files there.
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CAP_REFUSAL_CODE, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
@@ -95,30 +92,23 @@ export type AgyAttachOptions = PtyPaneCommon & {
 
 export type AgyAttach = PtyPane;
 
-/** What agy reads beside its install where the pane's jail would hold: the system's programs and libraries (it is a
- *  dynamically linked binary, and its sandbox shell is a POSIX shell script), never /etc or a home. */
-const AGY_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
-
-/** Why agy never runs in the pane's jail: it starts no terminal UI without its language server, which it starts by
- *  resolving localhost and listening on a loopback port, and the jail at a tier takes no listening socket (pane.go). It runs
- *  without the jail then, saying so (pty-pane.ts ptyIsolation), with the same scrubbed environment. */
-export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail at a tier takes no listening socket";
+/** agy resolves localhost at startup. Its dynamically linked binary and sandbox shell also need system libraries
+ *  and programs. Keep the hosts file as the only read under /etc. */
+const AGY_SYSTEM_READ = ["/etc/hosts", "/usr/bin", "/usr/lib", "/usr/lib64"] as const;
 
 /** How many listening sockets agy makes at its start: its language server binds 127.0.0.1 port 0 twice and reads each
- *  port back (the pinned 1.5.14). Under the network-only jail they are the jail's (`--listen`), which nothing can connect
+ *  port back (the pinned 1.5.14). Under the jail they are the jail's (`--listen`), which nothing can connect
  *  to: nothing does in a pane's session, agy included. */
 export const AGY_LISTENS = 2;
 
-/** What the pane's jail would let agy reach (its install, the system's programs and libraries, node, the sandbox
- *  shell's program (claudeBinOf) and its script's folder; its home and its working directory to write; the pane's MCP
- *  server's port), why it runs without it at a tier (AGY_UNJAILED), and the listening sockets the network-only jail
- *  makes for it (AGY_LISTENS). Its version answers with no /proc, so it never asks for it. */
+/** What the pane's jail lets agy reach (its install, the system's programs and libraries, node, the sandbox
+ *  shell and its standalone module (claudeBinOf); its home and its working directory to write; the pane's MCP
+ *  server's port), and its listening sockets. Its version answers with no /proc, so it never asks for it. */
 export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
-    read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
-    unjailed: AGY_UNJAILED,
+    read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), claudeBinOf(opts.dir)],
     listens: AGY_LISTENS,
     write: [opts.home, opts.cwd],
     ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
@@ -265,14 +255,17 @@ export function agyResumeArgs(ask: PtyAsk, last?: string): string[] {
 export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach> {
   await mkdir(opts.cwd, { recursive: true, mode: 0o700 });
   // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's. Its
-  // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write, so it still runs the day
-  // agy runs jailed (a jail never executes beneath a write path). Made before the pane starts, since a jail's probe opens
+  // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write (the jail never
+  // executes beneath a write path). Made before the pane starts, since a jail's probe opens
   // every path it is given. Not secret (two paths); gone with the claim's folder.
   const bin = claudeBinOf(opts.dir);
   if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The sandbox shell's folder ${bin} is beneath one the CLI may write.`);
   await mkdir(bin, { recursive: true, mode: 0o755 });
   const shell = join(bin, "pane-sh");
-  await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
+  // An explicit module extension lets Node run this standalone bridge without searching parent manifests.
+  const bridgeModule = join(bin, "pane-sh.mjs");
+  await writeFile(bridgeModule, await readFile(PANE_SH), { mode: 0o644 });
+  await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(bridgeModule)} "$@"\n`, { mode: 0o755 });
   const agentFile = join(opts.cwd, ".agents", "agents", `${AGY_PANE_AGENT}.md`);
   const mcpConfig = join(opts.home, AGY_MCP_CONFIG);
   const link = linkScript(opts.cwd);
