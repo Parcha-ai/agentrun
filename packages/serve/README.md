@@ -3935,7 +3935,8 @@ agentrun-serve secrets disconnect 1password --data DIR
 The host command opens the store as the server does, so it refuses one a running server holds: with the server up,
 save the token on the page. Either way the token is checked by signing in with it (a read of the vaults it sees, given
 15 s), kept only when 1Password accepts it, and sealed like any saved key. A refusal says 1Password's words, never the
-token. No run is ever handed the token: it is the server's own secret, beside the seal key.
+token. The service account token stays out of the run's general environment. Only an operator can
+[give a pane's commands the connection](#service-account-access-for-one-pane).
 
 The server reads 1Password through its official SDK, `@1password/sdk` 0.6.0 (MIT, 146 KB) and its core
 `@1password/sdk-core` (MIT, 15 MB of WebAssembly, no native binary). It imports the SDK only when a token is checked or
@@ -4011,7 +4012,7 @@ no command after it, and an answer after that gives no command a value: each nam
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
-workspace (which outlives the claim) is cut too. No command gets a value it did not ask for, and the timeline names only
+workspace (which outlives the claim) is cut too. A command gets only the named keys it asks for, and the timeline names only
 what commands were given. The bridge puts each value as `*`s of its own length in what it shows the CLI: a command's
 output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
 or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
@@ -4024,9 +4025,44 @@ cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
 
-A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
+A pane is told the names it may ask for in a generated "Keys" section (`Keys: GH_TOKEN,
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
 value. An agent granted nothing gets no such section.
+
+#### Service account access for one pane
+
+**Off by default.** Enable this only for a trusted agent, repository and everyone who can run commands in the pane.
+Every command and its children can use **all** the service account's permissions, including access beyond the named
+grants above. Use a dedicated service account with only the vault access that these commands need.
+
+On a server and runner that support this option, start a saved agent's pane with a server token from
+`AGENTRUN_TOKENS`, without `AgentRun-Caller`. The request carries the opt-in and never the 1Password token.
+
+```http
+POST /v2/agents/coder/runs
+Authorization: Bearer <server-token>
+Content-Type: application/json
+AgentRun-OnePassword: token_in_box
+
+{"pane":"codex","input":{"content":""}}
+```
+
+Console keys, browser sessions and delegated requests receive 403. A non-pane start, an inline agent or a shell
+policy is incompatible with this option. A retry must request the same access. To change access, stop the live
+pane and start a new one. An attach or a wake continues the existing pane with its original setting.
+
+The runner stores only the opt-in on the launch. Before each command it reads its current connection
+(the runner's environment first, then the sealed setting), registers the value for masking and supplies
+`OP_SERVICE_ACCOUNT_TOKEN` in that process's environment. A missing or unreadable connection refuses the command.
+AgentRun keeps the value out of arguments, files, Git configuration and the coding CLI's environment. The timeline
+records the grant by name. Ending the pane stops new grants. It does not revoke the account at 1Password or erase
+a value a command already received.
+
+Use an image with the 1Password CLI or its first-use installer and allow the network access it needs.
+Use `op run --env-file .env -- <command>` with references in the file. Send output from `op read` or `op inject`
+directly to its consumer. Never print a secret or persist the service account token. The runner masks the token
+in command output, live views and the journal, including across output chunks. It cannot automatically mask
+other secrets a command retrieves directly with `op`.
 
 ## MCP servers
 

@@ -304,6 +304,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const driver = paneDriverOf(launch.pane);
           const { cli, name } = driver;
           let session: PaneSession | undefined;
+          const commandEnd = new AbortController();
           // The turn's listener and its settle timer (below): let go before the session stops, on every way out, so a stop's
           // own end of work never writes a turn after the run's state is set.
           let stopTelling: (() => void) | undefined;
@@ -889,16 +890,21 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               },
               drop: () => host.store.agentAttaches.drop(claim, cli),
             };
-            const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+            const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${redact(line)}`);
             // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
             // (shared with its MCP servers'), each value carried into the run's redactor before the command starts, each
             // grant or refusal on the run's root by name.
             const sealKey = host.sealKey;
-            const secrets = sealKey
+            const policy = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings);
+            if (launch.tokenInBox && (!sealKey || policy !== undefined)) throw new Error("A pane with 1Password access requires a runner with a seal key and no shell policy.");
+            // Keep the claim's lease itself. A late callback must not acquire another lease after this one is dropped.
+            const lease = sealKey && leaseFor(claim, { store: host.store, sealKey, env: host.env });
+            const secrets = lease
               ? paneSecrets({
                   agentId: run.agentId,
                   settings: host.store.settings,
-                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
+                  lease: () => lease,
+                  ...(launch.tokenInBox ? { tokenInBox: AbortSignal.any([deps.signal, stopping.signal, commandEnd.signal]) } : {}),
                   carry: (values) => deps.redact.carry(claim.runId, values),
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
                   // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command
@@ -919,7 +925,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the bridge runs is handed
             // the token in its environment, each carried into the run's redactor first and cut from what the CLI is
             // shown, and each revoked when the claim's holds go. None under a bash policy, as run-tools.ts does.
-            const operatorGithub = launch.github === GITHUB_OPERATOR && bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined
+            const operatorGithub = launch.github === GITHUB_OPERATOR && policy === undefined
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
@@ -950,6 +956,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               // then the sections the runner's sources generate for this claim (pane-instructions.ts).
               instructions: composePaneInstructions({
                 operatorSystem: launch.operatorSystem,
+                ...(launch.tokenInBox ? { tokenInBox: true } : {}),
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
@@ -1057,6 +1064,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Its turn is told no more: the session's end, parked or stopped, is the run's state now.
             quietTurn();
             const { reason: stopped } = stop.snapshot;
+            commandEnd.abort();
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
@@ -1090,6 +1098,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
             return { state: "parked" as const };
           } catch (error) {
+            commandEnd.abort();
             quietTurn();
             // Drained only behind a stop that held: a session whose stop failed may still be writing.
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));

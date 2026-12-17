@@ -561,7 +561,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
         const data = p.out.subarray(params.offset);
         return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
       }
-      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+      if (method === "exec.run") return made.exec?.(params) ?? { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
       return { ok: false, error: { code: "unknown_method", method } };
     },
   };
@@ -659,6 +659,44 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   return { server, store, sandbox, logged, requests, entries, runner, dir };
 }
+
+test("a claimed pane tells Codex how to use op and masks its saved connection on the way to the viewer and journal", { timeout: 120_000 }, async (t) => {
+  const { WebSocket } = await import("ws");
+  const { putSealedKey, removeSealedKey } = await import("../dist/server-keys.js");
+  const value = "fixture-pane-connection-0123456789";
+  const { server, sandbox, logged, entries } = await paneRun(t, {
+    launched: { onepassword: { token_in_box: true } },
+    setup: (store) => putSealedKey(store, SEAL_KEY, "OP_SERVICE_ACCOUNT_TOKEN", value),
+  });
+  const hand = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "pane attached");
+  const instructions = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT)
+    .flatMap((e) => e.data.text.trim().split("\n")).map((line) => JSON.parse(line)).find((line) => line.instructions)?.instructions, "instructions mirrored");
+  assert.match(instructions, /op run --env-file.*op read.*op inject.*never print a secret/i);
+  const calls = [];
+  sandbox.made.exec = (params) => {
+    calls.push(params);
+    const stdout = Buffer.from(params.env?.OP_SERVICE_ACCOUNT_TOKEN ?? "missing").toString("base64");
+    return { ok: true, value: { exitCode: 0, stdout, stderr: "" } };
+  };
+  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
+  t.after(() => ws.terminate());
+  const got = [];
+  ws.on("message", (data) => got.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  const run = (id) => {
+    ws.send(JSON.stringify({ id, method: "command/exec", params: { command: ["printenv", "OP_SERVICE_ACCOUNT_TOKEN"] } }));
+    return until(() => got.find((m) => m.id === id)?.result, "the command result");
+  };
+  assert.equal((await run(1)).stdout, "*".repeat(value.length));
+  assert.deepEqual(calls[0].env, { OP_SERVICE_ACCOUNT_TOKEN: value });
+  assert.deepEqual(calls[0].argv, ["printenv", "OP_SERVICE_ACCOUNT_TOKEN"]);
+  await removeSealedKey(server, "OP_SERVICE_ACCOUNT_TOKEN");
+  assert.equal((await run(2)).exitCode, 2);
+  assert.equal(calls.length, 1);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", "the pane stopped");
+  assert.ok(!JSON.stringify([got, logged, await entries(), await server.runs.launch(RUN)]).includes(value));
+});
 
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
   const keys = { ids: ["keys"], sections: async (ctx) => [{ id: "keys", title: "Keys", body: `granted for ${ctx.agentId} in ${ctx.cli}: A, B` }] };

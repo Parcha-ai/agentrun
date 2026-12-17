@@ -15,6 +15,18 @@ test("with no layer and no generated section, a pane is told its agent's instruc
   assert.equal(composePaneInstructions({}), "");
 });
 
+test("the pane tells the agent how to use op only with the host opt-in, independently of named grants", () => {
+  for (const generated of [[], [KEYS]]) {
+    const parts = { agent: "Code.", generated };
+    const plain = composePaneInstructions(parts);
+    assert.doesNotMatch(plain, /op run --env-file/);
+    const opted = composePaneInstructions({ ...parts, tokenInBox: true });
+    assert.ok(opted.startsWith(plain + "\n\n"));
+    assert.match(opted, /op run --env-file.*op read.*op inject.*Never print a secret/);
+    assert.doesNotMatch(opted, /OP_SERVICE_ACCOUNT_TOKEN=/);
+  }
+});
+
 test("the layers come after the agent's instructions, workspace then agent then repository, under the line that says which wins; generated sections come last", () => {
   const told = composePaneInstructions({
     agent: "Code.",
