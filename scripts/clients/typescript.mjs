@@ -114,6 +114,13 @@ export function clientProblems(ops, map, commandOf) {
   return problems;
 }
 
+// Dispatch by field name is safe only if the schema cannot admit extra keys.
+function closedBody(schema) {
+  if (!schema || schema.anyOf || schema.allOf) return false;
+  if (schema.oneOf) return !schema.properties && schema.oneOf.every(closedBody);
+  return schema.type === 'object' && schema.additionalProperties === false;
+}
+
 /** The generated file. */
 export function clientText(ops, map, commandOf) {
   const types = typesOf();
@@ -165,8 +172,8 @@ export function clientText(ops, map, commandOf) {
     const late = op.optionsSecond;
     const names = params.map(p => p.name);
     const bodyFields = op.body?.properties.map(field => field.name) ?? [];
-    if (late && op.body && (op.body.required || !bodyFields.length || bodyFields.some(field => [...names, ...OPTION_KEYS].includes(field)))) {
-      throw new Error(`${id} needs an optional object body distinct from its parameters and options`);
+    if (late && op.body && (op.body.required || !closedBody(op.body.type) || !bodyFields.length || bodyFields.some(field => [...names, ...OPTION_KEYS].includes(field)))) {
+      throw new Error(`${id} needs an optional closed object body distinct from its parameters and options`);
     }
     if (late && (download || rawBody || !params.length || params.some((p) => p.required) || params.some((p) => OPTION_KEYS.includes(p.name)))) {
       throw new Error(`${id} is x-agentrun-options-second, which takes no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);

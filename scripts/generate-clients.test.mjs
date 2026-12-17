@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { commandOf, commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
 import { clientText } from './clients/typescript.mjs';
 import { offered } from './clients/offered.mjs';
@@ -109,15 +111,51 @@ test('a closed empty alternative keeps the control flags optional', () => {
   }
 });
 
-test('an optional body preserves both previous call forms and explicit empty bodies', async () => {
+function optionalClient(schema) {
   const ops = operationsOf({ paths: { '/things/{id}': { post: {
     operationId: 'updateThing', tags: ['things'], 'x-agentrun-options-second': 'legacy',
     parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } },
       { name: 'Idempotency-Key', in: 'header', schema: { type: 'string' } }],
-    requestBody: { content: { 'application/json': { schema: { oneOf: [object({}), object({ label: { type: 'string' } })] } } } },
+    requestBody: { content: { 'application/json': { schema } } },
     responses: {},
   } } } });
-  const source = stripTypeScriptTypes(clientText(ops, map, commandOf));
+  return clientText(ops, map, commandOf);
+}
+
+const labeled = object({ label: { type: 'string' } });
+
+test('dispatch by field name refuses open optional bodies, including open alternatives', () => {
+  assert.doesNotThrow(() => optionalClient(labeled));
+  for (const additionalProperties of [true, undefined, { type: 'string' }]) {
+    const open = { ...labeled, additionalProperties };
+    for (const schema of [open, { oneOf: [object({}), open] }])
+      assert.throws(() => optionalClient(schema), /updateThing.*closed/);
+  }
+});
+
+test('the generated optional body overload type-checks both legacy calls and explicit bodies', () => {
+  // Compile in place of the generated module so its imports resolve to the real transport types.
+  const file = fileURLToPath(new URL('../packages/client/src/operations.generated.ts', import.meta.url));
+  const options = { strict: true, noEmit: true, skipLibCheck: true, types: [], target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.NodeNext };
+  const host = ts.createCompilerHost(options);
+  const read = host.readFile;
+  const code = optionalClient({ oneOf: [object({}), labeled] }) + `
+    declare const client: Resources;
+    const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
+    client.things.updateThing('a', options);
+    client.things.updateThing('a', params, options);
+    client.things.updateThing('a', {}, params);
+    client.things.updateThing('a', {}, params, options);
+    client.things.updateThing('a', { label: 'blue' }, params, options);
+  `;
+  host.readFile = path => path === file ? code : read(path);
+  const program = ts.createProgram([file], options, host);
+  assert.equal(program.getSourceFile(file)?.text, code);
+  assert.equal(ts.formatDiagnostics(ts.getPreEmitDiagnostics(program), host), '');
+});
+
+test('an optional body preserves both previous call forms and explicit empty bodies', async () => {
+  const source = stripTypeScriptTypes(optionalClient({ oneOf: [object({}), labeled] }));
   const { resources } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
   const { updateThing } = resources((operation, path, ...args) => args).things;
   const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
