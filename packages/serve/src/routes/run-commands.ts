@@ -19,6 +19,8 @@ import { ID, type Json, unknownFields } from "../validate.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+/** Why an approval's answer with a note is refused on a run whose computer has open egress (answerApproval). */
+const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -227,11 +229,6 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return send(res, answer.status, answer.body, answer.headers);
   }
 
-  /** Whether run `runId`'s launch records open egress, or cannot be read just now to say (heldEgressOf's 503): either way an
-   *  approval's note does not reach its model. */
-  const openRunSays = (runId: string): Promise<boolean> =>
-    heldEgressOf(store.runs, runId, "unread").then((egress) => egress === RUN_EGRESS_OPEN, () => true);
-
   async function answerApproval(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {
     // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
     const run = await needRun(id);
@@ -242,13 +239,14 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
-    const said = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
-    // On a run whose computer has open egress (its launch's `egress`, a server token's start alone) the answer goes through
-    // and its note does not: a deny's note is words the run's model reads (tool-gate.ts refusedText), which would steer a
-    // run only a server token drives (refuseOpenRun). No token answers here (the owner's session alone), so no answer
-    // here keeps one; a deny reads the default refusal. A launch that cannot be read now is taken for open: the note is
-    // dropped, never the answer.
-    const note = said === undefined || !(await openRunSays(run.id)) ? said : undefined;
+    const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run whose computer
+    // does not have open egress, which a server token's start alone opens and drives (refuseOpenRun). On such a run an
+    // answer with a note is refused, nothing written, so its owner knows and answers again without one; a launch that
+    // cannot be read just now to say is a retryable 503 (heldEgressOf), nothing written. An answer with no note reads none.
+    if (note !== undefined && (await heldEgressOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`)) === RUN_EGRESS_OPEN) {
+      throw new ApiError("not_continuable", OPEN_RUN_NOTE, { details: { reason: "open_egress" } });
+    }
     await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
     return empty(res);
   }

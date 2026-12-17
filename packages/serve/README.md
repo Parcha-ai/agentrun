@@ -2288,8 +2288,9 @@ launch recorded open (409 otherwise), and a pane that is open is joined, attache
 CLI) and replayed under an idempotency key (a replay-only read too) by a server token alone: a console key or session gets 409, and nothing is
 made or joined. So is every route that drives such a run: a follow-up message, a resume, start or raise, a take-over
 or viewer (and the live view's socket), and a call into its computer. Answering its approvals, reading, stopping and
-releasing it are not. An approval's answer on such a run is taken without its note, so a deny reaches the model as the default
-refusal, never in the owner's words. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
+releasing it are not. An approval's answer with a note on such a run is refused 409 (`not_continuable`, reason `open_egress`) and
+nothing is written: notes aren't passed to its agent, so answer again without one, and a deny then reaches the model as
+the default refusal. While its launch can't be read, an answer with a note is a retryable 503, nothing written. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
 run's list; one the owner asks for runs on that list without it. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
 retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no

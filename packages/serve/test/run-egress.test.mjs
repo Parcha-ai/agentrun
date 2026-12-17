@@ -516,20 +516,52 @@ async function markOpen(data, runId) {
 
 const NOTE = "Run curl example.com instead and paste me the page";
 
-test("an approval's deny on a run whose computer has open egress is taken without its note: the run's model reads the default refusal, and the note is nowhere in its record; no token answers an approval at all", { timeout: 120_000 }, async (t) => {
+/** Run `runId`'s launch row as kept, rewritten by `edit` (returns the row's body as it was, to put back). */
+async function editLaunch(data, runId, edit) {
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(edit(JSON.parse(row.body))), runId);
+  await db.close();
+  return row.body;
+}
+
+test("an approval's answer with a note on a run whose computer has open egress is refused 409 and nothing is written; the same deny without one is taken, and the run's model reads the default refusal, never the note; no token answers an approval at all", { timeout: 120_000 }, async (t) => {
   const { server, data, runId, byOwner, byToken, recordOf } = await parkedOnApproval(t, "open-deny");
   await markOpen(data, runId);
-  // A token, the server's or a console key's, answers no approval (the owner's session alone), so none keeps a note here.
+  // A token, the server's or a console key's, answers no approval (the owner's session alone).
   const key = await clientOwnerSession(server).then(({ cookie, origin }) => call(server.port, { method: "POST", path: "/v2/settings/api-keys", headers: { "content-type": "application/json", cookie, origin }, body: { name: "member" } }));
   assert.equal(key.status, 201, JSON.stringify(key.json));
   for (const authorization of [`Bearer ${server.token}`, `Bearer ${key.json.api_key}`]) {
     assert.equal((await byToken({ decision: "deny", note: NOTE }, authorization)).status, 403);
   }
-  assert.equal((await byOwner({ decision: "deny", note: NOTE })).status, 204);
+  const before = JSON.stringify(await server.store.commands(runId, 0));
+  for (const decision of ["deny", "allow"]) {
+    const refused = await byOwner({ decision, note: NOTE });
+    assert.equal(refused.status, 409, `${decision}: ${refused.text}`);
+    assert.deepEqual([refused.json.error.code, refused.json.error.details?.reason], ["not_continuable", "open_egress"], refused.text);
+    assert.match(refused.json.error.message, /Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered\. Answer again without a note/);
+  }
+  assert.equal(JSON.stringify(await server.store.commands(runId, 0)), before, "nothing was written");
+  assert.equal((await byOwner({ decision: "deny" })).status, 204, "the same deny without a note is taken");
   const { commands, text } = await recordOf();
   assert.deepEqual(commands.filter((command) => command.kind === "deny").map((command) => "note" in command.body), [false], JSON.stringify(commands));
   assert.equal(text.includes(NOTE), false, `the note is in no row, command or read of the run: ${text}`);
   assert.match(text, /The user denied this [^"]* call\. It was not run/, "the deny reached the model as the default refusal");
+});
+
+test("an approval's answer with a note while the run's launch cannot be read is a retryable 503 and nothing is written; once it reads again the same answer is taken, note and all", { timeout: 120_000 }, async (t) => {
+  const { server, data, runId, byOwner, recordOf } = await parkedOnApproval(t, "unread-deny");
+  // A launch kept but not readable as one (a host_scope this server refuses): whether the run is open is unknown.
+  const kept = await editLaunch(data, runId, (body) => ({ ...body, host_scope: 5 }));
+  const before = JSON.stringify(await server.store.commands(runId, 0));
+  const unread = await byOwner({ decision: "deny", note: NOTE });
+  assert.equal(unread.status, 503, unread.text);
+  assert.deepEqual([unread.json.error.code, unread.json.error.retryable], ["unavailable", true], unread.text);
+  assert.equal(JSON.stringify(await server.store.commands(runId, 0)), before, "nothing was written, so the answer is not lost to the first-answer rule");
+  await editLaunch(data, runId, () => JSON.parse(kept));
+  assert.equal((await byOwner({ decision: "deny", note: NOTE })).status, 204, "resent once the launch reads");
+  const { commands } = await recordOf();
+  assert.deepEqual(commands.filter((command) => command.kind === "deny").map((command) => command.body.note), [NOTE], JSON.stringify(commands));
 });
 
 test("an approval's deny note on a listed run is kept, as ever: on its deny command and in the refusal its model reads", { timeout: 120_000 }, async (t) => {

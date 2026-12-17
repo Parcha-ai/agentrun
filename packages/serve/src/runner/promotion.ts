@@ -672,10 +672,12 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
   // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
   // would run its caller's input with the tools that caller denied.
+  // Nor is a run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress): its replay's claim is
+  // refused (workspace/computer-deps.ts claimComputer), so it would be scored a failed input of a workflow that never ran.
   const own = (await Promise.all(listed.map(async (row) => {
     const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
     return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
-  }))).filter(({ launch, denied }) => !denied && (!("caller" in of) || launch?.caller === of.caller));
+  }))).filter(({ launch, denied }) => !denied && launch?.unreadEgress === undefined && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade

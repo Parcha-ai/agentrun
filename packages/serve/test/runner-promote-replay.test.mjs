@@ -30,7 +30,6 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
-const { egressUnread } = await import("../dist/run-egress.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -260,24 +259,24 @@ test("each replay run has its earlier run's list with its egress, never the clai
   assert.equal(seen.size, 2, "both an open and a listed run's input were replayed");
 });
 
-// An earlier run's egress this server does not read (a later server's "open-v2", or a damaged "closed") is carried onto
-// its replay's launch as it was kept, never dropped to the list, which may reach more than it: the replay's claim
-// refuses it as the earlier run's would (workspace/computer-deps.ts claimComputer), so the replay makes no computer.
-test("a replay keeps an earlier run's egress this server does not read as it was kept, so its claim refuses it", { timeout: 180_000 }, async (t) => {
-  const unread = (i) => (i % 2 === 0 ? "open-v2" : "closed");
-  const { server, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => ({ egress: unread(i) }) });
+// An earlier run whose launch keeps an egress this server does not read (a later server's "open-v2", or a damaged
+// "closed") is no input of a check: its replay's claim would be refused (workspace/computer-deps.ts claimComputer), and
+// the refused run scored a failed input of a workflow that never ran, holding a right one and spending its attempt.
+test("an earlier run whose egress this server does not read is never a check's input: never replayed, never scored", { timeout: 180_000 }, async (t) => {
+  const unread = { 0: "open-v2", 1: "closed" };
+  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha) });
   await ended("run-1");
-  const runs = await replaysEnded(6);
-  for (const row of runs) {
-    const body = (await server.runs.launch(row.id)).body;
-    const prior = Number(/^prior-(\d+)$/.exec(body.replay.of)?.[1]);
-    assert.ok(Number.isInteger(prior), `a replay of an earlier run: ${body.replay.of}`);
-    assert.equal(body.egress, unread(prior), `the replay of ${body.replay.of} keeps its egress as kept`);
-    // What a claim reads to refuse it (claimComputer; its refusal is workspace-computer-deps.test.mjs's): this world's
-    // replays run on the runner's place, with no computer to claim.
-    assert.equal(egressUnread(body), true, `the replay of ${body.replay.of}: its claim refuses it`);
-  }
+  const readable = PRIORS.slice(2);
+  const runs = await replaysEnded(readable.length);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), readable, "only the runs whose launch reads are replayed");
+  // Decided at the next claim: on those inputs alone, with nothing failed.
+  await start("run-2", "What is seven times six");
+  const decided = (await promotionsOf(server.learning, "agent-1")).find((one) => one.decided !== "replaying");
+  assert.ok(decided?.check, JSON.stringify(await promotionsOf(server.learning, "agent-1")));
+  assert.deepEqual([[...decided.check.of].sort(), decided.check.n, decided.check.outcomes.failed], [readable, readable.length, 0], JSON.stringify(decided.check));
 });
 
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
