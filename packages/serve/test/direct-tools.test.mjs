@@ -3,15 +3,29 @@ import { test } from "node:test";
 import { reportedTurns } from "@parcha/agentrun-kernel";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { usageLinesOf } from "../dist/run-usage.js";
-import { toolLedger } from "./support.mjs";
+import { paidBookings, scratch, toolLedger, withEnv } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { call, read, scenario } from "./tool-admission-support.mjs";
+import { call, cases, read, request, response, scenario } from "./tool-admission-support.mjs";
 import { calls, KEY } from "./fixtures/faux-monid.mjs";
 import { FAUX_MONID_ENV } from "../dist/monid.js";
 import { FAUX_ENV } from "../dist/model.js";
-import { bookedIn } from "../dist/paid-calls.js";
-import { monidCaller } from "../dist/runner/monid-run.js";
-import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { bookToolDecision, bookedIn, carriedLedger } from "../dist/paid-calls.js";
+import { monidCaller, monidWhereHeld, readMonidReceipts } from "../dist/runner/monid-run.js";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { duplexPair } from "node:stream";
+import { heldFor, runChannel } from "../dist/runner/run-child-host.js";
+import { heldRedactor } from "../dist/runner/redact.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { setHeld } from "../dist/runner/held.js";
+import { CANARY } from "./fixtures/faux-parallel.mjs";
+import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
+import { FAUX_FIRECRAWL_ENV, bindDirectWeb, webOf, webPay, withWebApproval } from "../dist/web-run.js";
+import { TOOLS } from "../dist/tools.js";
+import { dispatchTool, flushDirect, observation } from "../dist/direct-tools.js";
+import { keyedClient } from "../../web/dist/providers/keyed.js";
+import { PARALLEL_EXTRACT_URL, PARALLEL_SEARCH_URL, parallelExtract } from "../../web/dist/providers/parallel.js";
+import { directMonid, receipts } from "../dist/runner/monid-direct.js";
+import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 
 const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname, MONID_API_KEY: KEY };
 const operation = "monid:metered/rows";
@@ -103,21 +117,10 @@ test("fixed price is inspected before assessment and rechecked after booking", a
 });
 
 test("a held CLI call reads back the original Monid receipt after a missing lookup without another POST", async t => {
-  const { duplexPair } = await import("node:stream");
-  const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
-  const { heldRedactor } = await import("../dist/runner/redact.js");
-  const { Channel } = await import("../dist/runner/run-channel.js");
-  const { setHeld } = await import("../dist/runner/held.js");
-  const { monidWhereHeld } = await import("../dist/runner/monid-run.js");
-  const { carriedLedger } = await import("../dist/paid-calls.js");
-  const { paidBookings } = await import("./support.mjs");
   const { attempts } = await import("./fixtures/faux-monid-receipt.mjs");
   const { store, direct, events, assessed } = await fixture(t);
   const pin = { [fixed]: { usd: 0.003, description: "Read.", input: { type: "object" } } };
   await store.agents.create({ id: "held", name: "held" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [fixed] }, monidPin: pin });
-  const { CANARY } = await import("./fixtures/faux-parallel.mjs");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { bindDirectWeb, webOf } = await import("../dist/web-run.js");
   const plane = { web_search: "parallel", web_fetch: "direct" };
   const reads = { claim, run: { agentId: "held", revisionId: "rev", signInHanded: null },
     launch: { plane, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope: key.host_scope },
@@ -139,7 +142,6 @@ test("a held CLI call reads back the original Monid receipt after a missing look
   await run();
   assert.deepEqual(attempts, ["/v1/run", "/v1/runs/example-run"]);
   assert.deepEqual(events.map(e => e.outcome), ["accepted"]);
-  const { readMonidReceipts } = await import("../dist/runner/monid-run.js");
   heldTools.key = { ...key, turn_id: "next" };
   await readMonidReceipts({}, undefined, false, paid);
   heldTools.key = key;
@@ -166,10 +168,6 @@ test("a held CLI call reads back the original Monid receipt after a missing look
 });
 
 for (const path of ["tool", "workflow"]) test(`paid ${path} search dispatches once for an immutable slot`, async t => {
-  const { TOOLS } = await import("../dist/tools.js");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { CANARY } = await import("./fixtures/faux-parallel.mjs");
-  const { bindDirectWeb } = await import("../dist/web-run.js");
   const { direct, assessed, paid, events, booked } = await fixture(t);
   const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }), PARALLEL_API_KEY: CANARY,
     [FAUX_ENV]: "1", AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname };
@@ -247,11 +245,7 @@ for (const reported of [false, true]) test(`pane search and ranking use separate
   if (reported) process.env.AGENTRUN_TEST_FAUX_JEV_COST = "0.00003";
   else delete process.env.AGENTRUN_TEST_FAUX_JEV_COST;
   const { bookedWeb } = await import("../dist/runner/pane-loop.js");
-  const { TOOLS } = await import("../dist/tools.js");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { CANARY } = await import("./fixtures/faux-parallel.mjs");
   const { CANARY: jev } = await import("./fixtures/faux-jev-web.mjs");
-  const { webOf, bindDirectWeb } = await import("../dist/web-run.js");
   const { direct, assessed, paid, events } = await fixture(t);
   const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }),
     PARALLEL_API_KEY: CANARY, TYPESAFE_API_KEY: jev, [FAUX_ENV]: "1",
@@ -271,9 +265,6 @@ for (const reported of [false, true]) test(`pane search and ranking use separate
 
 test("a denied web assessment does not send or assess again", async t => {
   const { direct, paid, restart } = await fixture(t);
-  const { CANARY } = await import("./fixtures/faux-parallel.mjs");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { bindDirectWeb, webOf } = await import("../dist/web-run.js");
   const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), PARALLEL_API_KEY: CANARY,
     [FAUX_ENV]: "1", AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname };
   globalThis.fauxParallelBodies = [];
@@ -315,7 +306,6 @@ test("a paid result survives a failed delivery and release retries the receipt",
   assert.ok((await run(2, fixed)).runId);
   assert.equal((await direct.journal.pending(key)).length, 1);
   direct.host.toolOutcome = post;
-  const { flushDirect } = await import("../dist/direct-tools.js");
   await flushDirect(direct);
   assert.deepEqual(events.map(e => e.outcome), ["metered"]);
 });
@@ -331,16 +321,12 @@ for (const status of [409, 422]) test(`a ${status} is parked without starving th
   assert.ok((await run(2, fixed)).runId);
   const tool = monidCaller(pin, env, key.run_id, undefined, undefined, direct);
   await bookedIn({ call: "z", paid }, () => tool(fixed, {}, { callId: "z" }));
-  const { flushDirect } = await import("../dist/direct-tools.js");
   await flushDirect(direct);
   assert.deepEqual(posts, ["slot", "z"]);
 });
 
 test("protected unpriced web requests need a billing source before dispatch", async t => {
   const { direct, paid, assessed, booked } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
-  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
-  const { parallelExtract, PARALLEL_SEARCH_URL } = await import("../../web/dist/providers/parallel.js");
   const web = {};
   bindDirectWeb(web, direct);
   let sends = 0;
@@ -358,8 +344,6 @@ test("protected unpriced web requests need a billing source before dispatch", as
 
 test("a protected unpriced web reply missing its expected bill remains uncertain", async t => {
   const { direct, paid, events, booked } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
-  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
   const web = {};
   bindDirectWeb(web, direct);
   const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000,
@@ -383,8 +367,6 @@ async function reclaimTools(first) {
 
 test("priced web holds and local charge fallbacks cannot stand in for a provider bill", async t => {
   const { direct, paid, events, booked, reclaim } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
-  const { parallelExtract, PARALLEL_SEARCH_URL, PARALLEL_EXTRACT_URL } = await import("../../web/dist/providers/parallel.js");
   const web = {};
   bindDirectWeb(web, direct);
   const pay = webPay(web, false);
@@ -411,8 +393,6 @@ test("priced web holds and local charge fallbacks cannot stand in for a provider
 
 test("web uses provider costs before the local multiple and hold clamp", async t => {
   const { direct, paid, booked, events } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
-  const { keyedClient } = await import("../../web/dist/providers/keyed.js");
   const web = {};
   bindDirectWeb(web, direct);
   const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000, refuseOn: [],
@@ -426,9 +406,6 @@ test("web uses provider costs before the local multiple and hold clamp", async t
 
 for (const state of ["ready", "unsent", "consumed"]) test(`restart with ${state === "unsent" ? "an" : "a"} ${state} decision reconciles the hold`, async t => {
   const { direct, events, store, reclaim, restart } = await fixture(t);
-  const { dispatchTool } = await import("../dist/direct-tools.js");
-  const { bookToolDecision } = await import("../dist/paid-calls.js");
-  const { request, response, cases } = await import("./tool-admission-support.mjs");
   const first = await toolLedger(1);
   const action = { ...request("equality"), route: "direct", carrier: "web", provider: "parallel", operation: "/v1/search" };
   const { candidate } = await direct.journal.begin(action, read);
@@ -464,7 +441,6 @@ for (const state of ["ready", "unsent", "consumed"]) test(`restart with ${state 
 
 test("unverified relays cannot send and changed web prices invalidate the claim", async t => {
   const { direct, paid, assessed, events } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
   const web = {};
   bindDirectWeb(web, direct);
   let sends = 0;
@@ -485,7 +461,6 @@ test("unverified relays cannot send and changed web prices invalidate the claim"
 
 test("a changed inspection below the pin releases the booking and posts the last proof", async t => {
   const { direct, paid, events, booked } = await fixture(t);
-  const { directMonid } = await import("../dist/runner/monid-direct.js");
   let inspected = 0, sends = 0;
   const client = { run: async () => { sends++; return {}; } };
   await directMonid(direct, paid, new AbortController().signal, fixed, "price", { provider: "faux", endpoint: "/price", input: {} },
@@ -497,8 +472,6 @@ test("a changed inspection below the pin releases the booking and posts the last
 
 test("workflow hold calculation leaves protected web pricing to the direct sender", async () => {
   const { callHoldOf } = await import("../dist/runner/workflow-spec.js");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { bindDirectWeb } = await import("../dist/web-run.js");
   const web = { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }) };
   const holds = () => ["web_search", "web_fetch"].map(tool => callHoldOf(tool, {}, web, () => undefined).usd);
   assert.ok(holds().every(x => x > 0));
@@ -508,8 +481,6 @@ test("workflow hold calculation leaves protected web pricing to the direct sende
 
 for (const vector of ["unknown", "requote", "estimate"]) test(`direct dispatch applies the ${vector} fixture`, async t => {
   const { direct, paid, events, booked } = await fixture(t);
-  const { dispatchTool, observation } = await import("../dist/direct-tools.js");
-  const { cases, request, response } = await import("./tool-admission-support.mjs");
   const { expect } = cases[vector];
   let sends = 0;
   const submit = async (name, stale = false) => {
@@ -570,8 +541,6 @@ for (const vector of ["unknown", "requote", "estimate"]) test(`direct dispatch a
 
 test("an estimate cannot authorize a partial reservation on the direct route", async t => {
   const { direct, paid, booked } = await fixture(t);
-  const { dispatchTool } = await import("../dist/direct-tools.js");
-  const { request, response } = await import("./tool-admission-support.mjs");
   const { call_id, carrier, provider, operation, input_digest, provider_micros, estimated, quote_basis } = request("estimate");
   const expected = response("estimate");
   assert.ok(provider_micros > expected.provider_ceiling_micros);
@@ -583,11 +552,6 @@ test("an estimate cannot authorize a partial reservation on the direct route", a
 });
 
 test("reclaimed Monid receipts wait for both ledgers after a crash between remember and awaiting", async t => {
-  const { bookToolDecision } = await import("../dist/paid-calls.js");
-  const { observation } = await import("../dist/direct-tools.js");
-  const { receipts } = await import("../dist/runner/monid-direct.js");
-  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
-  const { request } = await import("./tool-admission-support.mjs");
   const { direct, store, reclaim, restart, events } = await fixture(t);
   const paid = await toolLedger(1);
   const action = { ...request("equality"), carrier: "monid", provider: "monid", route: "direct", provider_micros: 3000 };
@@ -624,7 +588,6 @@ test("reclaimed Monid receipts wait for both ledgers after a crash between remem
 
 for (const outcome of ["unsent", "uncertain", "not_charged"]) test(`web approval after a provider reports ${outcome}`, async t => {
   const { direct, paid, events } = await fixture(t);
-  const { bindDirectWeb, webPay, withWebApproval } = await import("../dist/web-run.js");
   const web = {}, steps = [];
   direct.beforeClaim = async () => { steps.push("check"); };
   bindDirectWeb(web, direct);
@@ -643,7 +606,6 @@ for (const outcome of ["unsent", "uncertain", "not_charged"]) test(`web approval
 
 test("Parallel replay keeps the objective and nested fields bound, and a changed wire body cannot dispatch", async t => {
   const { direct, paid, assessed, events } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
   const web = {};
   bindDirectWeb(web, direct);
   const pay = webPay(web, false);
@@ -666,9 +628,6 @@ test("Parallel replay keeps the objective and nested fields bound, and a changed
 });
 
 test("a refused approval prevents even the keyless provider handshake", async t => {
-  const { webOf, withWebApproval, FAUX_FIRECRAWL_ENV } = await import("../dist/web-run.js");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
   const provider = await firecrawlServer(t);
   const web = webOf({ [FAUX_ENV]: "1", [FAUX_FIRECRAWL_ENV]: provider.url,
     [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "firecrawl-keyless" }) });
@@ -678,9 +637,6 @@ test("a refused approval prevents even the keyless provider handshake", async t 
 });
 
 test("a stopped keyless search returns before a delayed spend and gives it back when it commits", async t => {
-  const { webOf, withWebApproval, FAUX_FIRECRAWL_ENV } = await import("../dist/web-run.js");
-  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
   const provider = await firecrawlServer(t);
   const web = webOf({ [FAUX_ENV]: "1", [FAUX_FIRECRAWL_ENV]: provider.url,
     [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "firecrawl-keyless" }) });
@@ -706,7 +662,6 @@ test("a stopped keyless search returns before a delayed spend and gives it back 
 
 test("a malformed Parallel snapshot blocks fallback without spending approval", async t => {
   const { direct, paid, assessed } = await fixture(t);
-  const { bindDirectWeb, webPay, withWebApproval } = await import("../dist/web-run.js");
   const web = {}, steps = [];
   bindDirectWeb(web, direct);
   const pay = webPay(web, false);
@@ -724,18 +679,7 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
   "send", "pause", "lost claim", "firecrawl-keyless", ...(tool === "web_search" ? ["exa-keyless"] : []),
 ]) {
   test(`held ${path} ${tool} spends only the approved call ID and original tool arguments after ${first}`, async t => {
-    const { duplexPair } = await import("node:stream");
-    const { heldFor, runChannel } = await import("../dist/runner/run-child-host.js");
-    const { heldRedactor } = await import("../dist/runner/redact.js");
-    const { Channel } = await import("../dist/runner/run-channel.js");
-    const { setHeld } = await import("../dist/runner/held.js");
-    const { carriedLedger } = await import("../dist/paid-calls.js");
-    const { scratch, withEnv } = await import("./support.mjs");
     const { approvalCardDigest } = await import("../dist/approval-card.js");
-    const { TOOLS } = await import("../dist/tools.js");
-    const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-    const { bindDirectWeb } = await import("../dist/web-run.js");
-    const { CANARY } = await import("./fixtures/faux-parallel.mjs");
     const { store, direct, assessed, stops, events, reclaim, restart } = await fixture(t);
     const { runnerApprovalsKey } = await import("../dist/runner/held-mcp-gate.js");
     const spent = async () => (await store.settings.get(runnerApprovalsKey(claim.runId)))?.calls ?? [];
@@ -839,8 +783,6 @@ for (const tool of ["web_search", "web_fetch"]) for (const path of ["agent", "wo
 
 test("a single Parallel search unit confirms the base rate but no extra results", async t => {
   const { direct, paid, events, booked } = await fixture(t);
-  const { bindDirectWeb, webPay } = await import("../dist/web-run.js");
-  const { parallelExtract, PARALLEL_SEARCH_URL } = await import("../../web/dist/providers/parallel.js");
   const web = {};
   bindDirectWeb(web, direct);
   const client = parallelExtract("example", async () => Response.json({ usage: [{ name: "sku_search", count: 1 }] }), webPay(web, false));
