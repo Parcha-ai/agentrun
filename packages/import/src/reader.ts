@@ -105,8 +105,11 @@ export type Reader<S extends string = string, C = unknown> = {
   children?: (home: string, env?: Env) => Promise<{ locator: Locator; of: Locator }[]>;
 };
 
-/** A directory's entries, none when it cannot be read. */
-export const entries = async (dir: string): Promise<Dirent[]> => readdir(dir, { withFileTypes: true }).catch(() => []);
+/** A directory's entries, or none when the directory does not exist. Other failures stay visible to the caller. */
+export const entries = async (dir: string): Promise<Dirent[]> => readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT") return [];
+  throw error;
+});
 
 /** A user turn counted in `session`: its users, its first prompt, and the person's first words. */
 export function rememberUser(session: SessionOf, turn: Turn): void {

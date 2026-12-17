@@ -247,6 +247,16 @@ test("one timed-out or unavailable source does not block a finished source, and 
   ]);
 });
 
+test("a built-in history folder that cannot be listed is unavailable, never a complete empty source", async (t) => {
+  const home = await tempHome(t);
+  await mkdir(join(home, ".claude"), { recursive: true });
+  await writeFile(join(home, ".claude", "projects"), "not a directory");
+
+  const wrapped = await wrappedHome(home, 2026, nothing);
+  const claude = wrapped.coverage.find(({ source }) => source === "claude-code");
+  assert.deepEqual([claude.status, claude.sessions, claude.requests], ["unavailable", 0, 0]);
+});
+
 test("the exported mixed-harness fixture produces stable Claude Code and pi counts", async (t) => {
   const home = await tempHome(t);
   await writeMixedHarnessWrappedHome(home);
