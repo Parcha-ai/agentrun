@@ -4072,6 +4072,10 @@ records the grant by name. Ending the pane stops new grants. A command started a
 cannot inherit an earlier command's connection lookup. Running commands keep their environment, and commands can
 write the token into workspace files. To invalidate a token already in the box, rotate it at 1Password.
 
+When a command requests named keys, the keys and the token must come from the same connection. If the
+connection rotates during lookup, the runner rechecks the grants and reads both again once. A second rotation
+or a refused lookup stops the command before it starts.
+
 For Codex `command/exec` and `!command`, the timeout includes the lookup. If time runs out during lookup,
 the command never starts in the box and `command/exec` reports exit code 124. Interrupting a `!command`
 during lookup ends the turn immediately, even if the connection answers later.

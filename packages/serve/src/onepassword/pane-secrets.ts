@@ -105,7 +105,7 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
     },
-    async grant(names, signal, deadline) {
+    grant: async function grant(names, signal, deadline, retryAt?: number): ReturnType<PaneSecrets["grant"]> {
       if (tokenInBox?.aborted) return { refused: "the pane has ended" };
       if (tokenInBox && names.includes(TOKEN_ENV)) return { refused: `${TOKEN_ENV} is reserved for this pane's 1Password connection` };
       const granted = names.length ? grantedTo(await readGrants(deps.settings), deps.agentId) : new Map<string, string>();
@@ -120,12 +120,19 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
       }
       const lease = deps.lease();
+      const generation = retryAt ?? lease.connectionGeneration;
       const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease, carry: deps.carry, to: PANE_TO });
       const audit = [...got.audit];
       // A lookup can finish after its deadline before the timer's callback gets a turn.
       const stopped = () => signal?.aborted || (deadline !== undefined && performance.now() >= deadline);
       if (tokenInBox && !Object.keys(got.refused).length && !stopped()) {
-        const token = await connection(lease);
+        let token = await connection(lease);
+        // Rotation purges the lease, but the named values above may still belong to the previous account.
+        // Recheck the owner's grants and both reads once, within the original command's deadline.
+        if (names.length && "value" in token && generation !== lease.connectionGeneration && !stopped()) {
+          if (retryAt === undefined) return grant(names, signal, deadline, lease.connectionGeneration);
+          token = { refused: "the 1Password connection changed again while reading the named keys" };
+        }
         const slot = { name: TOKEN_ENV, to: PANE_TO, source: "1password" as const };
         if ("value" in token) {
           got.values[TOKEN_ENV] = token.value;
@@ -136,9 +143,12 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         }
       }
       if (tokenInBox?.aborted) return { refused: "the pane has ended" };
-      // A deadline or a missing connection refuses the whole command, including any names resolved before it.
+      // A command that needs the connection gets all requested keys and the token together, or none of them.
       const late = stopped();
-      const reason = late ? LATE : tokenInBox && got.refused[TOKEN_ENV];
+      const refused = Object.entries(got.refused);
+      const reason = late ? LATE
+        : tokenInBox && refused.length ? got.refused[TOKEN_ENV] ?? "another key requested by the command was refused"
+        : undefined;
       const lines = reason ? audit.map((line): SecretAudit => (line.outcome === "granted" ? { ...line, outcome: "refused", reason } : line)) : audit;
       const changed = lines.filter((line) => {
         const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
@@ -147,7 +157,6 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
         return true;
       });
       if (changed.length) deps.audit(changed);
-      const refused = Object.entries(got.refused);
       if (late) return { refused: `1Password answered after the command was refused: ${audit.map((line) => line.name).join(", ")} given to no command` };
       if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
       // Each value is cut from what the pane is shown before the command that gets it runs.

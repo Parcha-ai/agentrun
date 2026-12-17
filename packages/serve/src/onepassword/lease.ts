@@ -52,11 +52,18 @@ export class VaultLease {
   /** A lookup can be shared until it samples the connection. Later requests share the next lookup. */
   private generation = 0;
   private connecting: { generation: number; read: Promise<Connection | undefined> } | undefined;
+  private changes = 0;
   private dropped = false;
 
   constructor(private readonly deps: LeaseDeps) {
     this.ttl = deps.ttlMs ?? LEASE_TTL_MS;
     this.now = deps.now ?? Date.now;
+  }
+
+  /** A pane can combine values read across lookups while this stays the same. Sampling the same connection
+   *  again closes a lookup for sharing but leaves its values valid. */
+  get connectionGeneration(): number {
+    return this.changes;
   }
 
   /** Every reference this claim was asked for so far: the only ones it reads, and an Environment's variables kept are
@@ -250,9 +257,7 @@ export class VaultLease {
     }
     if (this.connection && this.connection.version === version && this.connection.token === token) return this.connection;
     // A token saved since (or the first read): nothing read with another token stays.
-    if (this.connection) this.generation++;
-    this.held.clear();
-    this.refusals.clear();
+    if (this.connection) this.discardConnection();
     const maker = this.deps.maker ?? (await makerFor(this.deps.env));
     // A sealed row or the reader's factory may have answered after the claim ended.
     if (this.dropped) return undefined;
@@ -260,12 +265,17 @@ export class VaultLease {
     return this.connection;
   }
 
-  /** Every value dropped, and why each ask is refused until a read succeeds. */
-  private purge(failure: VaultFailure | undefined, words?: string): void {
+  private discardConnection(): void {
     this.generation++;
+    this.changes++;
     this.held.clear();
     this.refusals.clear();
     this.connection = undefined;
+  }
+
+  /** Every value dropped, and why each ask is refused until a read succeeds. */
+  private purge(failure: VaultFailure | undefined, words?: string): void {
+    this.discardConnection();
     this.failed = words ?? (failure ? `1Password refused the connection (${failure.message})` : NOT_CONNECTED);
   }
 

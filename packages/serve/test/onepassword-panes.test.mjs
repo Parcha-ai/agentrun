@@ -254,6 +254,75 @@ test("a connection read that finishes after pane or claim release can no longer 
   }
 });
 
+for (const change of ["rotation", "second rotation", "disconnect", "new account lacks access", "no change"]) {
+  test(`a pane command gets named keys and its token from one account: ${change}`, { timeout: 15_000 }, async (t) => {
+    const { putSealedKey } = await import("../dist/server-keys.js");
+    const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], { lease: () => lease, tokenInBox: new AbortController().signal });
+    const next = onePasswordFixture(await scratch(t));
+    if (change === "new account lacks access") next.edit((fixture, token) => { fixture.tokens[token].vaults = []; });
+    const sealKey = randomBytes(32);
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    let row, reads = 0;
+    const store = { sealedKeys: {
+      get: async () => {
+        // The named key has resolved. Hold the token lookup before it samples the saved connection.
+        if (++reads === 2) {
+          started.resolve();
+          await release.promise;
+        } else if (reads === 4 && change === "second rotation") await save(fx.token);
+        return row;
+      },
+      put: async (_name, value) => { row = value; },
+    } };
+    const save = (token) => putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", token);
+    const named = [], environments = [];
+    const maker = async (token) => {
+      const client = await fakeMaker(token === fx.token ? fx.path : next.path)(token);
+      return {
+        ...client,
+        secrets: { resolveAll: (refs) => (named.push(token), client.secrets.resolveAll(refs)) },
+        environments: { getVariables: (id) => (environments.push(token), client.environments.getVariables(id)) },
+      };
+    };
+    const lease = new VaultLease({ env: {}, store, sealKey, maker });
+    await save(fx.token);
+    const starts = [];
+    const { sh } = await bridged(t, secrets, (client) => ({
+      ...client,
+      call(method, params) {
+        if (method === "process.start") starts.push(params.env);
+        return client.call(method, params);
+      },
+    }));
+    const keys = ["GH_TOKEN", "LINEAR_API_KEY"];
+    const pending = sh(`agentrun-secret exec --keys ${keys.join(",")} -- true`);
+    await started.promise;
+    if (change === "disconnect") row = undefined;
+    else if (change !== "no change") await save(next.token);
+    release.resolve();
+    const { code } = await pending;
+    const runs = change === "rotation" || change === "no change";
+    if (runs) {
+      const account = change === "rotation" ? next : fx;
+      assert.equal(code, 0);
+      assert.equal(starts.length, 1);
+      assert.equal(starts[0].OP_SERVICE_ACCOUNT_TOKEN, account.token);
+      assert.equal(starts[0].GH_TOKEN, account.values.github);
+      assert.equal(starts[0].LINEAR_API_KEY, account.values.envLinear);
+    } else {
+      assert.equal(code, 2);
+      assert.equal(starts.length, 0);
+    }
+    // A partial refusal stops the whole grant, even for the Environment the new account can still read.
+    const audited = change === "new account lacks access" ? keys : [...keys, "OP_SERVICE_ACCOUNT_TOKEN"];
+    assert.deepEqual(audit.map(({ name, outcome }) => [name, outcome]), audited.map((name) => [name, runs ? "granted" : "refused"]));
+    const retry = change !== "disconnect" && change !== "no change";
+    assert.deepEqual(named, retry ? [fx.token, next.token] : [fx.token]);
+    assert.deepEqual(environments, named);
+    assert.equal(reads, !retry ? 2 : change === "new account lacks access" ? 3 : 4);
+  });
+}
+
 test("a connection withdrawn while named keys resolve leaves no grant on the timeline for an unsent command", async (t) => {
   const env = {};
   const { secrets, fx, audit } = await paneKeys(t, GRANTS, [], {
