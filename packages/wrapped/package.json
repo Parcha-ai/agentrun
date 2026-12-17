@@ -37,8 +37,8 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json && cp -R src/wall/assets dist/wall/assets",
     "prepack": "npm run build",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test 'test/*.test.mjs' && npm run test:types",
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm run test:types",
+    "test": "node --test 'test/*.test.mjs'",
     "test:types": "tsc --noEmit --strict --allowJs --target ES2023 --module NodeNext --moduleResolution NodeNext test/wall-types.test.ts"
   },
   "repository": {
