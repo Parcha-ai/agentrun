@@ -592,19 +592,21 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
-  const dir = scratch(t, "pane-run");
-  const server = await storeOpen({ dataDir: dir, role: "server" });
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+  const dir = started?.data ?? scratch(t, "pane-run");
+  const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
   t.after(async () => {
     await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    if (!started) await server.close().catch(() => {});
   });
-  // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
-  const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  // A run started through the public API has its own revision, launch and seal in this same store.
+  if (!started) {
+    const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
+    await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+    const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
+    await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  }
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
   await setup?.(server);
 
@@ -657,7 +659,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
       : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
-  const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  const entries = async () => (await journalEntries(server.readJournal(started?.runId ?? RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   return { server, store, sandbox, logged, requests, entries, runner, dir };
 }
 
@@ -2024,6 +2026,88 @@ test("a Codex pane of an agent with an MCP server: Codex is given the server und
     assert.ok(!bytes.includes(token), `${path} holds the server's credential`);
   }
   assert.ok(!JSON.stringify(journal).includes(token), "nor the run's journal");
+});
+
+test("mcp_grants on a server-token start reach the Codex pane with the run's credential and the definition's limits", { timeout: 120_000 }, async (t) => {
+  const { agent, serve, withEnv } = await import("./support.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const boxKey = "fake-pane-computer";
+  withEnv(t, {
+    [CODEX_TUI_FLAG]: "1", AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64"),
+    AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: boxKey, E2B_API_KEY: boxKey,
+  }, ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const { api, data, store } = await serve(t, { runner: false });
+  const saved = await startFakeMcp();
+  const listing = "fake-listing-credential";
+  const credential = "fake-personal-pane-credential";
+  let expected = listing;
+  const extra = await startFakeMcp({ token: (value) => value === `Bearer ${expected}` });
+  t.after(() => Promise.all([saved.close(), extra.close()]));
+  const save = async (name, url, auth, prices) => {
+    const reply = await api("PUT", `/settings/mcp-servers/${name}`, { url, auth, prices });
+    assert.equal(reply.status, 200, JSON.stringify(reply.body.error));
+  };
+  const auth = { type: "per_run", headers: { authorization: `Bearer ${listing}` } };
+  await save("shared", saved.url, { type: "none" });
+  await save("blocked", saved.url, { type: "none" });
+  await save("personal", extra.url, auth, { paid: 0, delete_thing: 0.01 });
+  await save("disconnected", extra.url, auth);
+  expected = credential;
+  const made = await api("POST", "/agents", agent("coder", {
+    approvals: "never", computer: { kind: "sandbox", provider: "e2b" }, tools: ["mcp:shared/slow_write"],
+  }));
+  assert.equal(made.status, 201, JSON.stringify(made.body.error));
+  const start = await api("POST", "/agents/coder/runs", {
+    input: { content: "" }, pane: "codex",
+    mcp_grants: [
+      { server: "shared" }, // The definition's narrower grant wins.
+      { server: "personal", tools: ["add", "add"] },
+      { server: "personal", tools: ["paid", "add"] },
+      { server: "blocked" },
+      { server: "disconnected" },
+    ],
+    mcp_auth: { personal: { headers: { authorization: `Bearer ${credential}` } } },
+    tool_settings: { "mcp:blocked/add": { permission: "deny" } },
+  }, { "AgentRun-Caller": "reader" });
+  assert.equal(start.status, 202, JSON.stringify(start.body.error));
+  const runId = start.body.run_id;
+  const launch = (await store.runs.launch(runId)).body;
+  assert.ok(!JSON.stringify(launch).includes(credential));
+  assert.ok(!JSON.stringify(launch).includes(listing));
+  assert.deepEqual(launch.pane_mcp_pin.personal.prices, { paid: 0 }, "the selected tools keep even a zero price");
+  assert.deepEqual(Object.keys((await store.mcp.pin(runId)).body), ["shared"], "the revision pin is unchanged");
+  const unauthenticated = await api("POST", "/agents/coder/runs", {
+    input: { content: "" }, pane: "codex", mcp_grants: [{ server: "personal" }],
+  }, { authorization: `Bearer ${credential}` });
+  assert.deepEqual([unauthenticated.status, unauthenticated.body.error?.code], [401, "unauthenticated"], "the run's key cannot start a pane");
+
+  // A refresh between start and claim must not widen even a whole-server grant.
+  saved.tools.later = saved.tools.add;
+  const refreshed = await api("POST", "/settings/mcp-servers/blocked/refresh");
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual(refreshed.body.added, ["later"]);
+  const { entries, logged, runner } = await paneRun(t, { started: { data, store, runId }, hosted: { mcpLoopback: true } });
+  try {
+    const servers = await until(async () => {
+      const lines = (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const listed = lines.filter((line) => line.server);
+      return listed.length >= 3 && listed;
+    }, "Codex listed the agent's server and both connected extra servers");
+    const byName = Object.fromEntries(servers.map((line) => [line.server, line]));
+    assert.deepEqual(Object.keys(byName).sort(), ["blocked", "personal", "shared"]);
+    assert.deepEqual(byName.shared.tools, ["slow_write"]);
+    assert.deepEqual(byName.personal.tools, ["add", "paid"]);
+    assert.equal(byName.personal.add, "5");
+    assert.deepEqual(byName.blocked.tools, ["add", "delete_thing", "paid", "slow_write"]);
+    assert.match(byName.blocked.add, /mcp:blocked\/add/);
+    assert.equal(saved.log.filter((row) => row.method === "tools/call").length, 0, "a run deny still gates the extra server");
+    assert.equal(extra.log.filter((row) => row.method === "tools/call" && row.authorization).length, 1);
+    assert.ok(logged.some((line) => line.includes("disconnected")), "the server without mcp_auth was left out");
+    const shown = JSON.stringify([start.body, await entries(), logged]);
+    assert.ok(!shown.includes(credential) && !shown.includes(listing));
+  } finally {
+    await runner.close();
+  }
 });
 
 /** A Codex pane of an agent with an MCP server (agentMcp's `body`) whose session calls its add, on `launched`: what the call

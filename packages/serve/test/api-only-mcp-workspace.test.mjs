@@ -127,6 +127,37 @@ test("the names: a workspace's own and the shared ones; the unscoped token's, th
   assert.equal((await s.server.store.mcp.server("shared")).url, s.two.fake.url);
 });
 
+test("mcp_grants resolve in the agent's workspace even for an unscoped operator, with no access to another workspace's servers", async (t) => {
+  const boxKey = "fake-pane-computer";
+  withEnv(t, {
+    AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64"),
+    AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: boxKey, E2B_API_KEY: boxKey,
+  }, ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const s = await setup(t, { runner: false });
+  const made = await s.w1("POST", "/agents", { definition: {
+    version: 1, name: "Coder", instructions: "Code.", tools: [], skills: [], computer: { kind: "sandbox", provider: "e2b" },
+  } });
+  assert.equal(made.status, 201, JSON.stringify(made.body.error));
+  const start = () => s.ops("POST", `/agents/${made.body.agent_id}/runs`, {
+    input: { content: "" }, pane: "codex", mcp_grants: [{ server: "contextforge" }, { server: "shared", tools: ["add"] }],
+  });
+  const absent = await start();
+  assert.equal(absent.status, 422, JSON.stringify(absent.body.error));
+  assert.equal((await s.w2("PUT", PATH, perRun(s.two.fake.url))).status, 200);
+  assert.deepEqual(bare(await start()), bare(absent), "another workspace's server is indistinguishable from an unknown name");
+  assert.equal((await s.ops("PUT", PATH, perRun(s.two.fake.url))).status, 200);
+  assert.equal((await s.ops("PUT", "/settings/mcp-servers/shared", perRun(s.two.fake.url))).status, 200);
+  assert.equal((await s.w1("PUT", PATH, perRun(s.one.fake.url))).status, 200);
+  const before = [s.one.sent.length, s.two.sent.length];
+  const run = await start();
+  assert.equal(run.status, 202, JSON.stringify(run.body.error));
+  const pin = (await s.server.store.runs.launch(run.body.run_id)).body.pane_mcp_pin;
+  assert.equal(pin.contextforge.url, s.one.fake.url, "the workspace's own server wins");
+  assert.equal(pin.shared.url, s.two.fake.url, "a shared server is available too");
+  assert.deepEqual(pin.shared.tools.map((tool) => tool.name), ["add"]);
+  assert.deepEqual([s.one.sent.length, s.two.sent.length], before, "starting uses the saved listings");
+});
+
 test("a name that holds a row key's '/' (sent as %2F) reaches no row, and a request never reads another workspace's record by it", async (t) => {
   const s = await setup(t);
   assert.equal((await s.w1("PUT", PATH, perRun(s.one.fake.url))).status, 200);

@@ -4256,6 +4256,38 @@ a per_run server's tools with no credential: save it again with `headers` for a 
 knows. The tools are those it listed at its save, so a server whose tool list varies by caller shows each run the saved
 list.
 
+### Grant saved MCP servers to one pane
+
+A host can give a person's pane access to connected apps without editing the agent. Check
+`GET /v2/capabilities` for `features.run_mcp_grants: true` and enable panes with
+`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1` on the server and runner. Start a pane
+with a server token on `POST /v2/agents/{agent_id}/runs`. For example, this body grants two tools on
+`issues` and every grantable tool on `docs`.
+
+```json
+{
+  "input": { "content": "" },
+  "pane": "codex",
+  "mcp_grants": [
+    { "server": "issues", "tools": ["list_issues", "get_issue"] },
+    { "server": "docs" }
+  ]
+}
+```
+
+Each name must resolve to a saved server in the agent's workspace or a shared server. If the definition
+already grants any tool on a server, its selection wins for that entire server. Otherwise repeated entries
+combine, and each tool appears once. The pane keeps the selected tools from the saved listing at start,
+including after a wake. Calls pass through the same tool settings and quotas as the agent's own grants.
+
+Send per-run credentials separately in `mcp_auth`. A pane omits a server that requires a per-run credential
+when none was supplied. The runner holds the credentials and serves the tools through the pane's MCP proxy.
+
+A console session or a key created in the console gets `403 forbidden`. A non-pane start, an inline run,
+an unknown server or an invalid grant gets `422 input_invalid`. A fresh start gets `409 agent_not_runnable`
+if it would join a live pane and either start added servers. Retry with the original `Idempotency-Key` to
+recover that run, or end the live pane before starting a new one.
+
 ### Signing in with OAuth
 
 A server whose preview answers `details.auth: "oauth"` is signed in to by this server, which keeps the tokens: the
