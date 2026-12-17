@@ -8,8 +8,8 @@
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import type { PaneSlot } from "./run-child-host.js";
 import type { PaneGithub } from "./pane-bridge.js";
-import { chmod } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { chmod, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { AGY_CLI, CLAUDE_CLI, CLAUDE_HARNESS, CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
@@ -301,11 +301,16 @@ async function installedClaude(host: PaneHost): Promise<string> {
     const lock = host.harnessLocks?.[CLAUDE_HARNESS];
     await (host.installForClaim ?? install.installForClaim)(entry, dir, async () => pins, lock ? { lock } : {});
   }
-  if (host.takePaneSlot) {
-    await install.shareInstall(dir);
-    for (const parent of [host.data, install.harnessesOf(host.data)]) await chmod(parent, 0o711);
-  }
   const cli = await install.claudeCliOf(dir, pins);
+  // An image install runs from its own tree. A fresh runner may have no
+  // harnesses folder at all. Only a local install needs traversable parents.
+  if (host.takePaneSlot && cli) {
+    const local = install.installDirOf(await realpath(host.data), CLAUDE_HARNESS);
+    if (cli.startsWith(local + sep)) {
+      await install.shareInstall(dir);
+      for (const parent of [host.data, install.harnessesOf(host.data)]) await chmod(parent, 0o711);
+    }
+  }
   const checked = await claude.verifyClaudeAgentCliAsync(cli);
   if (checked instanceof Error) throw checked;
   return (checked as { path: string }).path;
