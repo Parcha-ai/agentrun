@@ -192,7 +192,14 @@ async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", co
     routes[`GET ${results}`] = json({ video: videoOf(seconds), ...(stated === undefined ? {} : { usage: { cost: stated } }) }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model: endpoint, request_id: REQ }, deps));
   };
-  return { answer, paid, open, admits, turns, reports, collect, store };
+  /** Collects another job of the same run by its own id `id`, its result stating `stated` as its cost. */
+  const collectOther = async (id, stated) => {
+    const other = results.replace(REQ, id);
+    routes[`GET ${other}/status`] = json({ status: "COMPLETED" });
+    routes[`GET ${other}`] = json({ video: videoOf(null), usage: { cost: stated } });
+    return bookedIn({ call: "other", paid: counted }, () => falJob({ model: endpoint, request_id: id }, deps));
+  };
+  return { answer, paid, open, admits, turns, reports, collect, collectOther, store };
 }
 
 /** `store`'s paid steps as the run's journal reads them back (journal-reader.ts, which folds each charge into its turn). */
@@ -340,6 +347,20 @@ for (const first of ["done", "pending", "503"]) {
       await readersAgree(run, usd, "collected again after a restart");
     });
   }
+}
+
+// A report lowers only the job whose receipt names its request id: another job of the same run, collected by its own id at
+// a stated $0, lowers nothing here, on the claim that booked the estimate or on the next.
+const OTHER_REQ = "6d2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5c";
+for (const [what, endpoint, input, unitPrice, held] of [["LTX 2.5 fast left to the model", LTX, { prompt: "a fox" }, 0.01, 2.6], ["H3 relight", RELIGHT, { video_url: VIDEO, reference_image_url: IMAGE }, 0.05, 1.2]]) {
+  test(`built-in fal tool on fal's own queue, ${what}: another request id's $0 report in the same run lowers nothing`, async () => {
+    const run = await builtIn(endpoint, input, "units", unitPrice, { route: "direct", length: null });
+    near(run.paid.spentUsd(), held, "charged its estimate");
+    await run.collectOther(OTHER_REQ, 0);
+    near(run.paid.spentUsd(), held, "another job's $0: still its estimate");
+    near((await run.open()).spentUsd(), held, "and on the next claim");
+    assert.equal((await run.reports()).length, 0, "no correction");
+  });
 }
 
 // A job whose length arrives on a later collection by its id alone (its first read named none, ended pending past the

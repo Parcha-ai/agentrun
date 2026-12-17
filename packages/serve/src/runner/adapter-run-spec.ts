@@ -99,7 +99,7 @@ import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { type ModelRoute, type RouteCost, watchedRoute } from "./model-route.js";
 import type { KeyHeard } from "../key-refusals.js";
 import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { agentDiskOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
@@ -1755,7 +1755,7 @@ export function buildToolHost(opts: {
         // A separate run process has the workspace, while its parent owns the disk handle.
         // Read the same launch or agent disk identity the runner used to open the folder.
         const location = opts.archilRun
-          ? opts.archilRun.disk ?? (await agentDiskOf(opts.store, opts.archilRun.agentId))?.diskId
+          ? opts.archilRun.disk ?? await agentDiskIdOf(opts.store, opts.archilRun.agentId)
           : root;
         return workspace === undefined || !location ? undefined : JSON.stringify([workspace, location]);
       },
