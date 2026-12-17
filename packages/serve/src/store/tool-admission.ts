@@ -259,7 +259,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
 
   async function checkDenial(tx: Tx, r: ToolKey, call: string) {
     if (await tx.get(`SELECT 1 FROM tool_outcomes
-      WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged IN (-2, -3)`, ...key(r), call)) {
+      WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= -2`, ...key(r), call)) {
       throw Object.assign(new Error("tool host denied outcome"), { status: 403, retryable: false, hook: "toolOutcome" });
     }
   }
