@@ -1343,6 +1343,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
+  // Bound by its cap or, with none, by its turn's guard: checked as a capped start is (run-launch.ts spendBound), so a
+  // model or tool a capped start can't price is refused here, not at its first step.
+  const bound = cap !== undefined || protectedTurn;
   if (mediaProgram) {
     if (!ownModelKey || (cap === undefined && !protectedTurn)) {
       throw invalid([{ field: "media_program", reason: "not_allowed", message: "A media program requires a run key and a spending cap." }]);
@@ -1404,7 +1407,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pinWorkspace = deps.archilRegions && pane !== undefined && !agentless;
   const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
+  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: bound, carried, held: hold !== undefined, ...(inlineMedia ? { mediaOnly: true } : {}), ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that
@@ -1422,7 +1425,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // grant would run, else left out with why, never refused. A native run's tools are its source's, a pane's its CLI's, and
   // a computer held with no agent runs none: none of them gets any.
   const planeEnv = withCarried(deps.planeEnv(), carried);
-  const defaults = native || pane !== undefined || internal ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined, ...(runSettings ? { runSettings } : {}) });
+  const defaults = native || pane !== undefined || internal ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: bound, ...(runSettings ? { runSettings } : {}) });
   const own = await toolingOf(asRun(revision));
   // A tool it names that its check above left out (runnable.ts Blocker.leftOut, a pane's too) is left out as a default
   // is: an agent's run is never granted it. A workflow's model nodes keep it on their plane, and each call of it answers
@@ -1431,7 +1434,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
   const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
-  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
+  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: bound, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.

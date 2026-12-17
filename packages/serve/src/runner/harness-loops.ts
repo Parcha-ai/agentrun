@@ -22,7 +22,7 @@ import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd, runner
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
-import { personStarted, type RunLaunch } from "../run-launch.js";
+import { personStarted, type RunLaunch, spendBound } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES, runAndRevision } from "./adapter-run-spec.js";
 import { createAdapterLoop } from "./adapter-loop.js";
@@ -152,7 +152,7 @@ export async function underServerCeilings(deps: AdapterSpecDeps, launch: RunLaun
   const tooling = await toolingOf(revision);
   if (!overCeilings(launch.plane, tooling, settings, { unread })) return launch;
   const model = launch.model ? `${launch.model.provider}/${launch.model.modelId}` : undefined;
-  const plane = claimPlane(launch.plane, unread ? deps.env ?? process.env : await savedNamesOver(deps), tooling, settings, { capped: launch.maxCostUsd !== undefined, unread, ...(model ? { model } : {}) });
+  const plane = claimPlane(launch.plane, unread ? deps.env ?? process.env : await savedNamesOver(deps), tooling, settings, { capped: spendBound(launch), unread, ...(model ? { model } : {}) });
   return { ...launch, plane };
 }
 

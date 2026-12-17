@@ -11,6 +11,8 @@ const { scopedRunFeatures, turnBudgetUnready, TURN_FEATURES } = await import("..
 const { knowsTurnBudget, TURN_BUDGET_FLOOR } = await import("../dist/runner/presence.js");
 const { prepareLaunch } = await import("../dist/runs-over-store.js");
 const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+const { spendBound } = await import("../dist/run-launch.js");
+const { claimMetering } = await import("../dist/runner/mcp-run.js");
 
 const SERVER = "0.1.0-beta.83";
 const row = (runner, version, refused = null) => ({ runner, incarnation: runner + "-1", refused, host: null, port: null, seenAt: Date.now(), version, slots: 1 });
@@ -20,9 +22,11 @@ const ready = (rows, extra = {}) => ({ coverage: true, switches: ON, runners: ru
 const notReady = { code: "unavailable" };
 
 test("the floor is the first release whose runners hold a turn budget, by the release rule", () => {
-  assert.equal(TURN_BUDGET_FLOOR, "0.1.0-beta.989");
-  assert.equal(knowsTurnBudget("0.1.0-beta.989", SERVER), true);
+  assert.equal(TURN_BUDGET_FLOOR, "0.1.0-beta.1012");
   assert.equal(knowsTurnBudget("0.1.0-beta.1012", SERVER), true);
+  // The release before the live time sampler can't read a protected turn at all.
+  assert.equal(knowsTurnBudget("0.1.0-beta.1011", SERVER), false);
+  assert.equal(knowsTurnBudget("0.1.0-beta.989", SERVER), false);
   assert.equal(knowsTurnBudget("0.1.0-beta.988", SERVER), false);
   assert.equal(knowsTurnBudget(null, SERVER), false);
   assert.equal(knowsTurnBudget("0.1.0-beta.83", SERVER), false, "main's package version says the last release, not the floor");
@@ -85,13 +89,13 @@ test("R8 (unit): readiness is read at each call, never kept", async () => {
 function prepare(body, { scoped, ownModelKey = true, media = false } = {}) {
   const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {} } };
   const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
-  const calls = { scoped: 0 };
+  const calls = { scoped: 0, capped: [] };
   const deps = {
     runFeatures: {},
     ...(scoped ? { scopedRunFeatures: async () => { calls.scoped++; return scoped(); } } : {}),
     runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
     inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
-    runnable: async () => undefined, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
+    runnable: async (_revision, _place, options) => void calls.capped.push(options.capped), readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
     serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
     mediaReady: async () => true,
   };
@@ -140,6 +144,24 @@ test("R7: a ready host-scoped media program with a run key and no cap starts und
   assert.equal(launch.maxCostUsd, undefined, "the guard is not stored as the run's cap");
   const unready = async () => { throw Object.assign(new Error("not ready"), { code: "unavailable" }); };
   await assert.rejects(prepare({ host_scope: scope }, { scoped: unready, media: true }).launched, notReady);
+});
+
+test("R11: a protected start with no cap is checked as a capped start, and its claim holds its metered jobs as a capped run's", async () => {
+  const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON });
+  const { launch } = await launched;
+  assert.equal(launch.maxCostUsd, undefined);
+  assert.deepEqual(calls.capped, [true], "a model or tool no capped start can price is refused at the start, not at its first step");
+  const plain = prepare({ host_scope: scope }, { ownModelKey: false });
+  await plain.launched;
+  assert.deepEqual(plain.calls.capped, [false], "an unprotected start with no cap is checked as on main");
+  assert.equal(spendBound(launch), true);
+  assert.equal(spendBound({ maxCostUsd: 5 }), true);
+  assert.equal(spendBound({}), false);
+  assert.equal(spendBound({ features: { live_usage_v1: true } }), false);
+  const metering = (one) => claimMetering({ env: {} }, undefined, one).capped;
+  assert.equal(metering(launch), true, "an unpriced job is held against the turn's guard");
+  assert.equal(metering({ maxCostUsd: 5 }), true);
+  assert.equal(metering({}), false);
 });
 
 /** A live runner row at `version`, put directly (no runner process): a test's server runs none. */
