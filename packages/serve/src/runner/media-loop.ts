@@ -15,7 +15,7 @@ import { fetchOptions } from "../web-run.js";
 import { FAUX_ENV } from "../model.js";
 import { hasActiveBalanceStop } from "../store/balance-stop.js";
 import { readUsageHead } from "../store/usage-snapshots.js";
-import { MediaWait } from "../media-tools.js";
+import { MediaLookupWait, MediaWait } from "../media-tools.js";
 import { flushToolOutcomes, permanentDeliveryFailure } from "../tool-admission.js";
 import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
@@ -83,7 +83,7 @@ async function mediaWorkspace(host: AdapterSpecDeps, deps: LoopDeps, claim: Clai
   return mountRefused(ws.workspace);
 }
 
-async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, activeTurn: string | undefined, pending?: MediaJobState): Promise<MediaHost> {
+async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, activeTurn: string | undefined, started: boolean, pending?: MediaJobState): Promise<MediaHost> {
   const { runId } = claim;
   const { run, revision } = await runAndRevision(host, runId);
   if (!run || revision?.kind !== "agentic" || launch.native || launch.sdk || launch.hold || launch.pane ||
@@ -117,8 +117,17 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   };
   let tools: MediaHost["tools"];
   if (launch.features?.tool_admission_v1) {
-    tools = await host.mediaTools?.(claim, launch, gateway);
-    if (!tools || !activeTurn || tools.key.turn_id !== activeTurn ||
+    try {
+      tools = await host.mediaTools?.(claim, launch, gateway);
+    } catch (error) {
+      if (!started) throw error;
+      throw new MediaWait("route", "Protected media route unavailable.");
+    }
+    if (!tools || typeof tools.host?.toolOutcome !== "function") {
+      if (started) throw new MediaWait("route", "Protected media route unavailable.");
+      throw new Error("Protected media route unavailable.");
+    }
+    if (!activeTurn || tools.key.turn_id !== activeTurn ||
         (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
         !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
     const read = tools.read;
@@ -187,8 +196,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       let harness: Harness | undefined;
       let end: EndData;
       let cancelled: boolean | undefined;
-      let budgetDelayMs = 5_000;
-      let midReceiptDelayMs = 5_000;
+      let wait: { reason?: string; budgetDelayMs?: number; receiptDelayMs?: number; delayMs?: number; turn_id?: string } | undefined;
       let receiptRejected = false;
       let activeTurn: string | undefined;
       async function takeCancel(summary: string) {
@@ -223,31 +231,37 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           // Only the receipt journal and the host sink are needed on a delivery wake.
           outcome = { state: "ended", output: delivery.output };
         } else {
-          if (launch.features?.tool_admission_v1 && typeof host.mediaOutcomeHost?.toolOutcome !== "function") {
-            throw new Error("Protected media requires a receipt sink.");
+          const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
+          const started = history.some(entry => entry.type === "job");
+          // A prior intent can already have reached the provider. Its runner
+          // can collect and drain through the tool host without a separate sink.
+          if (launch.features?.tool_admission_v1) {
+            if (!started && typeof host.mediaOutcomeHost?.toolOutcome !== "function") {
+              throw new Error("Protected media requires a receipt sink.");
+            }
+            wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as typeof wait;
+            if (wait?.turn_id !== activeTurn) wait = undefined;
+            if (started && !host.mediaTools) throw new MediaWait("route", "Protected media route unavailable.");
           }
           const commands = launch.features?.tool_admission_v1 ? await host.store.commands(claim.runId, 0) : [];
           const effective = { ...launch, maxCostUsd: capOf(launch.maxCostUsd, commands), limits: limitsNowOf(launch.limits, commands) };
           harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
-          const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
-          // A raise wakes the run. Poll for other changes in room until cancellation
-          // or program end. A different wait or a new turn resets the delay.
-          if (last?.type === "job" && !("request_id" in last.job)) {
-            const wait = entries.findLast(e => e.conversationId === root && e.kind === MEDIA_WAIT)?.data as
-              { budgetDelayMs?: number; receiptDelayMs?: number; turn_id?: string } | undefined;
-            if (wait && wait.turn_id === activeTurn) {
-              budgetDelayMs = nextDelay(wait.budgetDelayMs);
-              midReceiptDelayMs = nextDelay(wait.receiptDelayMs);
-            }
-          }
           actions = await mediaHost(host, deps, claim, effective, holds, signal, harness, journal,
-            () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, last?.type === "job" ? last.job : undefined);
+            () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", activeTurn, started, last?.type === "job" ? last.job : undefined);
           if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
             const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
             await actions.persist(entry);
             history.push(entry);
           }
-          if (actions.tools) actions.tools.onReceiptRejected = call => { failedCall = call; };
+          if (actions.tools) {
+            const tools = actions.tools;
+            if (last?.type === "job") failedCall = last.failedCall;
+            tools.rejectedCall = failedCall;
+            tools.onReceiptRejected = call => {
+              failedCall = call;
+              tools.rejectedCall = call;
+            };
+          }
           try {
             outcome = await mediaEffects(program, actions, history);
           } catch (error) {
@@ -277,6 +291,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           const rejected = new Set(previousWait?.rejected ?? delivery?.rejected);
           if (failedCall) rejected.add(failedCall);
           const sink = actions?.tools?.host ?? host.mediaOutcomeHost;
+          if (!sink) host.log?.(`media run ${claim.runId}: receipt sink unavailable`);
           const failure = sink
             ? await flushToolOutcomes(host.store.toolAdmissions, sink, key, signal, actions?.tools?.log ?? host.log, undefined, rejected)
             : { error: new Error("Media receipt delivery unavailable."), failures: undefined };
@@ -310,17 +325,24 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
       } catch (error) {
         if (signal.aborted) return { state: "interrupted" };
-        if (error instanceof MediaWait && (!stop.snapshot.reason || error.reason === "receipt")) {
-          const budget = error.reason === "pause_budget";
-          const receipt = error.reason === "receipt";
-          if (receipt) await takeCancel("Waiting for media receipts.");
-          const delay = budget ? budgetDelayMs : receipt ? midReceiptDelayMs : 5_000;
-          const wake = error.reason === "pause_balance" ? {} : { wakeAt: Date.now() + delay };
-          await append(journal, MEDIA_WAIT, { ...wake, reason: error.reason,
-            ...(budget ? { budgetDelayMs, turn_id: activeTurn } : {}),
-            ...(receipt ? { receiptDelayMs: midReceiptDelayMs, turn_id: activeTurn } : {}) },
-            { summary: receipt ? "Waiting for media receipts." : "Waiting for media admission." });
-          return { state: "parked", again: true, ...wake };
+        if (error instanceof MediaWait) {
+          const reason = error instanceof MediaLookupWait ? "lookup" : error.reason;
+          const budget = reason === "pause_budget";
+          const receipt = reason === "receipt";
+          const recovery = reason === "route" || reason === "lookup";
+          if (!stop.snapshot.reason || receipt || recovery) {
+            const summary = receipt ? "Waiting for media receipts." : recovery ? "Waiting for a media job." : "Waiting for media admission.";
+            if (reason === "route") host.log?.(`media run ${claim.runId}: protected route unavailable`);
+            if (receipt || recovery) await takeCancel(summary);
+            // A raise wakes the run. Keep polling for other changes in room.
+            // A different wait or a new turn starts again at five seconds.
+            const delay = nextDelay(budget ? wait?.budgetDelayMs : receipt ? wait?.receiptDelayMs
+              : recovery && wait?.reason === reason ? wait.delayMs : undefined);
+            const wake = reason === "pause_balance" ? {} : { wakeAt: Date.now() + delay };
+            await append(journal, MEDIA_WAIT, { ...wake, reason, turn_id: activeTurn,
+              ...(budget ? { budgetDelayMs: delay } : receipt ? { receiptDelayMs: delay } : recovery ? { delayMs: delay } : {}) }, { summary });
+            return { state: "parked", again: true, ...wake };
+          }
         }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
@@ -339,7 +361,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
         // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
         // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.
-        host.log?.(mediaFailureLine(claim.runId, cause, error));
+        if (cancelled === undefined && stop.snapshot.reason?.kind !== "command") host.log?.(mediaFailureLine(claim.runId, cause, error));
       } finally {
         await harness?.close(ctx).catch(() => {});
         await holds.release();

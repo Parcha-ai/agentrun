@@ -246,11 +246,14 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     }, { full: true });
   }
 
-  async function fence(tx: Tx, runId: string, epoch: number) {
+  async function fence(tx: Tx, runId: string, epoch: number, purpose: "admission" | "proxy_retirement" = "admission") {
     const f = claimFence({ runId, epoch }, storeNow(tx.dialect, now));
-    if (!await tx.get(`SELECT 1 FROM runs WHERE ${f.where} AND state = 'running' AND purged_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND refused IS NULL
-        AND (kind = 'cancel' OR (kind = 'stop' AND taken_at IS NULL)))`, ...f.params)) throw new Fenced(runId, epoch);
+    // Cancellation bars new sends. A live claim can still propose retirement
+    // of a dispatched proxy call. Only the host can confirm nonexecution.
+    const stop = purpose === "proxy_retirement" ? "" : `AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND refused IS NULL
+      AND (kind = 'cancel' OR (kind = 'stop' AND taken_at IS NULL)))`;
+    if (!await tx.get(`SELECT 1 FROM runs WHERE ${f.where} AND state = 'running' AND purged_at IS NULL ${stop}`,
+      ...f.params)) throw new Fenced(runId, epoch);
   }
 
   return {
@@ -447,7 +450,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         }
         if (event.outcome === "unsent") {
           const proxy = proxyEpoch !== undefined && item.carrier === "fal" && item.route === "gateway";
-          await fence(tx, c.run_id, proxy ? proxyEpoch : c.claim_epoch);
+          await fence(tx, c.run_id, proxy ? proxyEpoch : c.claim_epoch,
+            proxy && (state === "dispatching" || state === "uncertain") ? "proxy_retirement" : "admission");
           requireThat(!("items" in c) && (state === "ready" || state === "dispatching" || (proxy && state === "uncertain"))
             && event.reason && event.billable === false, "unsent proof required");
           if (proxy) {
