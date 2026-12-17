@@ -4,7 +4,7 @@ import { reportedTurns } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
-import { bookToolDecision } from "../dist/paid-calls.js";
+import { bookToolDecision, pendingToolSteps, recoverMcpCuts } from "../dist/paid-calls.js";
 import { admitTool } from "../dist/tool-admission.js";
 import { usageJournalSample, usageLinesOf } from "../dist/run-usage.js";
 import { call, read, response, scenario } from "./tool-admission-support.mjs";
@@ -113,11 +113,11 @@ for (const mode of ["once", "again", "failed write"]) {
       const { sessions, paid, close } = await openToolSession(store, runId, epoch);
       const failed = mode === "failed write";
       const child = failed ? { ...paid, async amend() { throw new Error("lost write"); } } : paid;
-      const recover = async () => {
-        await runner.spentUsd();
-      };
+      const recover = async () => recoverMcpCuts({ runner, paid: child, journal, key: { ...call, claim_epoch: epoch } },
+        pendingToolSteps(await sessions.read(TOOL_SESSION)));
       try {
-        await recover().catch(error => { assert.ok(failed); assert.match(error.message, /lost write/); });
+        if (failed) await assert.rejects(recover(), /lost write/);
+        else await recover();
         assert.equal(await runner.spentUsd(), 0.768);
         assert.equal(paid.spentUsd(), failed ? 0.192 : 0.384);
         assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, failed ? 0 : 1);
