@@ -1,6 +1,7 @@
 // Only the trusted resolver can quote a resolved operation or certify its receipt.
 // No price, route, hold or outcome comes from the model's arguments.
 import { createHash, randomUUID } from "node:crypto";
+import { mcpReceiptKey } from "./paid-calls.js";
 import { readUsageHead } from "./store/usage-snapshots.js";
 import { canonical } from "./store/agent-body.js";
 import { itemsOf, type Candidate, type Observation, type ToolItem, type ToolKey, type ToolDecision } from "./store/tool-admission.js";
@@ -77,8 +78,12 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
     else if (saved.state !== "unsent") throw unknown();
     await deliverToolOutcomes(journal, host, key, signal, bindings.map(i => i.call_id));
     replace = saved.candidate.decision_id;
-    if (saved.decision?.decision === "allow") {
-      for (const i of bindings.keys()) await tools.runner.releaseUnusedTool?.(replace + ":" + i);
+    for (const id of await journal.acknowledgedUnused(saved.candidate, key.claim_epoch)) {
+      for (const i of bindings.keys()) {
+        const step = id + ":" + i;
+        await tools.runner.releaseUnusedTool?.(step);
+        await tools.paid.amend?.(mcpReceiptKey(step), () => 0);
+      }
     }
   }
   signal.throwIfAborted();

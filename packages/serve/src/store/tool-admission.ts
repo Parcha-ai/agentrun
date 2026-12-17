@@ -257,26 +257,47 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       ...f.params)) throw new Fenced(runId, epoch);
   }
 
+  async function requireAcknowledged(tx: Tx, r: ToolRequest) {
+    for (const item of itemsOf(r)) {
+      requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
+        WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
+    }
+  }
+
+  async function unusedGenerations(tx: Tx, r: ToolRequest) {
+    const rows = await tx.all<{ decision_id: string; decision: string }>(
+      `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+        AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
+    return rows.filter(row => JSON.parse(row.decision).decision === "allow").map(row => row.decision_id);
+  }
+
   // A call can have several generations. Only the exact decision and
   // ordinal that booked a step can supply its meter on a later claim.
-  async function mcpMeters(runId: string) {
-    const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
-      FROM tool_outcomes o JOIN tool_decisions d ON d.run_id = o.run_id AND d.turn_id = o.turn_id
-      JOIN tool_intents i ON i.run_id = o.run_id AND i.turn_id = o.turn_id AND i.call_id = o.call_id AND i.group_id = d.group_id
-      WHERE o.run_id = ? AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
-      ORDER BY o.sequence`, runId);
+  async function mcpMeters(runId: string, open: readonly string[]) {
     const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
-    for (const row of rows) {
-      const e: Receipt = JSON.parse(row.event);
-      if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
-      const c: Candidate = JSON.parse(row.candidate);
-      if (c.decision_id !== e.decision_id) continue;
-      const items = itemsOf(c);
-      const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
-        && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
-      if (index >= 0) meters.set(c.decision_id + ":" + index, {
-        quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
-      });
+    const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
+    // Limit the lookup to outstanding decisions. Page the bind parameters
+    // even when a long run accumulates many unresolved steps.
+    for (let start = 0; start < ids.length; start += 256) {
+      const page = ids.slice(start, start + 256);
+      const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
+        FROM tool_decisions d JOIN tool_intents i ON i.run_id = d.run_id AND i.turn_id = d.turn_id AND i.group_id = d.group_id
+        JOIN tool_outcomes o ON o.run_id = i.run_id AND o.turn_id = i.turn_id AND o.call_id = i.call_id
+        WHERE d.run_id = ? AND d.decision_id IN (${page.map(() => "?").join(",")})
+          AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+        ORDER BY o.sequence`, runId, ...page);
+      for (const row of rows) {
+        const e: Receipt = JSON.parse(row.event);
+        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
+        const c: Candidate = JSON.parse(row.candidate);
+        if (c.decision_id !== e.decision_id) continue;
+        const items = itemsOf(c);
+        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
+          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+        if (index >= 0) meters.set(c.decision_id + ":" + index, {
+          quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+        });
+      }
     }
     return meters;
   }
@@ -290,6 +311,18 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           ORDER BY generation DESC LIMIT 1`, ...key(r), id);
         return row && decode(row);
       }, true);
+    },
+
+    // Recover the child ledger before resolving a replacement quote.
+    // A prior generation could only be replaced after all its proofs
+    // landed. Check the current group's proofs under the same lock.
+    acknowledgedUnused(c: Candidate, epoch: number) {
+      return locked(c, async tx => {
+        await fence(tx, c.run_id, epoch);
+        requireThat((await current(tx, c)).state === "unsent" && c.claim_epoch < epoch, "unsent proof required");
+        await requireAcknowledged(tx, c);
+        return unusedGenerations(tx, c);
+      });
     },
 
     // begin only advances a group after acknowledged non-dispatch with
@@ -323,14 +356,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         await fence(tx, r.run_id, r.claim_epoch);
         // The ledger may have missed cleanup for any earlier generation.
         // Read the complete group under the same lock as the replacement.
-        const unusedAllows: string[] = [];
+        const unusedAllows = saved ? await unusedGenerations(tx, r) : [];
         if (saved) {
-          const rows = await tx.all<{ decision_id: string; decision: string }>(
-            `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
-              AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
-          for (const row of rows) {
-            if (JSON.parse(row.decision).decision === "allow") unusedAllows.push(row.decision_id);
-          }
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
@@ -342,9 +369,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           for (const [i, item] of items.entries()) {
             const prior = itemsOf(saved.candidate)[i]!;
             if (item.quote_id === prior.quote_id) requireThat(same(itemTerms(prior), itemTerms(item)));
-            requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
           }
+          await requireAcknowledged(tx, r);
         } else {
           requireThat(!replace);
           for (const [i, item] of items.entries()) {
@@ -524,7 +550,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (ledger) {
         const open = JSON.parse(ledger.value).open;
         if (open && Object.keys(open).length) {
-          for (const id of (await mcpMeters(runId)).keys()) if (open[id]?.admittedUsd !== undefined) return true;
+          for (const id of (await mcpMeters(runId, Object.keys(open))).keys()) if (open[id]?.admittedUsd !== undefined) return true;
         }
       }
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions

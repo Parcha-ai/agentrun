@@ -139,8 +139,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   // settle can leave it ahead of this ledger, even within the same claim.
   // Only open steps can change, so concurrent or repeated closes are inert.
   const replayMcp = async (at: Row): Promise<Row> => {
-    if (!store.toolAdmissions || !Object.values(at.open).some(step => step.admittedUsd !== undefined)) return at;
-    const meters = await store.toolAdmissions.mcpMeters(claim.runId);
+    if (!store.toolAdmissions) return at;
+    const keyed = Object.keys(at.open).filter(id => at.open[id]!.admittedUsd !== undefined);
+    if (!keyed.length) return at;
+    const meters = await store.toolAdmissions.mcpMeters(claim.runId, keyed);
     let open: Record<string, Open> | undefined;
     let settled = at.settled;
     for (const [id, step] of Object.entries(at.open)) {

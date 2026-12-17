@@ -3,7 +3,7 @@
 import { retryableToolStatus } from "./tool-host.js";
 import { randomUUID } from "node:crypto";
 import { hasActiveBalanceStop } from "./store/balance-stop.js";
-import { bookToolDecision, mcpReceiptKey, type PaidBooking } from "./paid-calls.js";
+import { bookToolDecision, type PaidBooking } from "./paid-calls.js";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
 import {
   itemsOf, type Amounts, type Candidate, type ReadTurnLimits, type Receipt, type ToolAdmissions,
@@ -141,16 +141,7 @@ export async function admitTool<T>(options: Admission, input: ToolRequest, send:
     const releaseUnused = async (id: string) => {
       for (const i of itemsOf(c).keys()) await options.runner.releaseUnusedTool?.(id + ":" + i);
     };
-    for (const id of saved.unusedAllows) {
-      await releaseUnused(id);
-      // Only a fresh replacement passed begin's check that the entire
-      // group's unsent proofs were acknowledged. Include missed generations.
-      if (owner && replace) {
-        for (const [i, item] of itemsOf(c).entries()) {
-          if (item.carrier === "mcp") await options.paid.amend?.(mcpReceiptKey(id + ":" + i), () => 0);
-        }
-      }
-    }
+    for (const id of saved.unusedAllows) await releaseUnused(id);
     const recover = async (decision: ToolDecision) => {
       if (c.claim_epoch === input.claim_epoch && owners.has(c.decision_id)) return { decision: { ...decision, replayed: true } };
       const checked = await journal.claim(c, read, () => options.roomRevision(), { epoch: input.claim_epoch });
