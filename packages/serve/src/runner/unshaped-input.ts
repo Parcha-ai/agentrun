@@ -121,8 +121,11 @@ export function emptyNote(empty: readonly Unshaped[]): string {
 
 /** `tool` with its shapeless fields offered as their value or JSON text, the text read back before each call leaves (a
  *  text that is not JSON of its kind refused unsent), and a failed call with one of them empty answered with emptyNote
- *  after the tool's own words. A tool with no such field is returned as it is. */
-export function withUnshapedInput(tool: HostTool): HostTool {
+ *  after the tool's own words. A tool with no such field is returned as it is.
+ *  `asGiven`: the tool is handed the call's arguments as the model wrote them, and reads the text back itself: a call the
+ *  runner makes for the run's process (monid-run.ts monidWhereHeld) is checked there against a person's approval, whose
+ *  card holds the model's own arguments, so it is read back only after that check (run-child-host.ts monidCall). */
+export function withUnshapedInput(tool: HostTool, options?: { readonly asGiven?: boolean }): HostTool {
   const fields = unshapedFields(tool.inputSchema);
   if (!fields.length || !isPlain(tool.inputSchema)) return tool;
   return {
@@ -131,7 +134,7 @@ export function withUnshapedInput(tool: HostTool): HostTool {
     call: async (args, context) => {
       const decoded = decodedArguments(isPlain(args) ? args : {}, fields);
       if ("refused" in decoded) return { text: decoded.refused, isError: true };
-      const result = await tool.call(decoded.args, context);
+      const result = await tool.call(options?.asGiven ? args : decoded.args, context);
       const empty = result.isError ? emptyFields(decoded.args, fields) : [];
       return empty.length ? { ...result, text: `${result.text}\n\n${emptyNote(empty)}` } : result;
     },
