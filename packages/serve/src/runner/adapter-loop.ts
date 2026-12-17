@@ -679,7 +679,8 @@ export function bookingOfAnswer(records: readonly SessionRecord[], given: Readon
   for (const record of records) {
     if (record.kind !== RUNNER_RECORDS.turn) continue;
     const turn = record.data as { turn?: unknown; usd?: unknown; bookedUsd?: unknown; rule?: unknown; billing?: unknown };
-    if (typeof turn.turn !== "number" || given.has(turn.turn)) continue;
+    // A turn's second record (a refused write that landed, written again) is the first's: read once.
+    if (typeof turn.turn !== "number" || given.has(turn.turn) || turns.includes(turn.turn)) continue;
     if (side.has(turn.turn)) {
       turns.push(turn.turn);
       continue;

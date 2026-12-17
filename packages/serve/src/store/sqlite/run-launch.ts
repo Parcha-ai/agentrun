@@ -3,6 +3,7 @@
 // helper, with no second copy of the SQL. The launch body itself is opaque here (run-launch.ts owns its shape); sealed
 // bytes are the caller's, which the store never opens.
 import { type LaunchSealed, type RunLaunchInput, type RunLaunchRow, type Runs, StoreLaunchMissing } from "../store.js";
+import { initializeUsage } from "../usage-snapshots.js";
 import type { Dialect } from "../dialect.js";
 import { claimFence, type StoreNow } from "../fence.js";
 import type { SqliteExecutor } from "./connection.js";
@@ -19,8 +20,8 @@ export const readableJson = (dialect: Dialect, column: string): string => (diale
 
 /** Writes a run's launch row inside `tx` (the same transaction as the queued run it belongs to): the run path and the
  *  trigger path both call it, so the row lands with its run or not at all. Its census is null until an end writes one. */
-export function writeLaunch(tx: Pick<SqliteExecutor, "run">, runId: string, launch: RunLaunchInput, at: number): Promise<void> {
-  return tx.run("INSERT INTO run_launch (run_id, body, sealed, created_at) VALUES (?, ?, ?, ?)", runId, JSON.stringify(launch.body ?? null), launch.sealed ?? null, at);
+export async function writeLaunch(tx: Pick<SqliteExecutor, "run">, runId: string, launch: RunLaunchInput, at: number): Promise<void> {
+  return tx.run("INSERT INTO run_launch (run_id, body, sealed, created_at) VALUES (?, ?, ?, ?)", runId, JSON.stringify(await initializeUsage(tx, runId, launch.body) ?? null), launch.sealed ?? null, at);
 }
 
 /** The disk a launch body names as the run's own (runs.disk, RunRow.disk): its `archil_disk` of kind "launch", by its id

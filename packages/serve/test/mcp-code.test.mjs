@@ -415,7 +415,7 @@ test("served: whoami says the deployed commit and the hash of tools/list; a numb
   const me = (await mcp.tool("whoami", {})).structuredContent;
   assert.deepEqual([me.commit, me.schema], ["0123456789abcdef0123456789abcdef01234567", schema]);
 
-  for (const [args, field] of [[{ kind: "desktop", minutes: "5" }, "minutes"], [{ kind: "sandbox", gpu: { type: "H100", count: "2" } }, "gpu.count"], [{ kind: "desktop", cpus: " 4 " }, "cpus"]]) {
+  for (const [args, field] of [[{ kind: "desktop", minutes: "5" }, "minutes"], [{ kind: "sandbox", gpu: { type: "H100", count: "2" } }, "gpu.count"], [{ kind: "sandbox", gpu: [{ type: "H100" }, { type: "A100", count: "2" }] }, "gpu[1].count"], [{ kind: "desktop", cpus: " 4 " }, "cpus"]]) {
     const refused = (await mcp.tool("computers_start", args, { ok: false })).structuredContent;
     assert.equal(refused.error.code, "input_invalid", JSON.stringify(refused));
     assert.equal(refused.error.fields[0].field, field);

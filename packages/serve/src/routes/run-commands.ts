@@ -10,6 +10,7 @@ import { SAID_MAX } from "../learning.js";
 import type { RunMoment, State, Status } from "../run-view.js";
 import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
+import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { ID, type Json, unknownFields } from "../validate.js";
@@ -122,7 +123,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
     // Resolution may fence an absent key without entering the write callback. Check the
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
-    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
     const given = body.content;
     if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -155,6 +156,16 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (token !== undefined && (!target?.every(Number.isSafeInteger) || expected !== "follow_up" || asked !== undefined || hostFiring)) {
       throw invalid([{ field: "follow_up_after", reason: "not_allowed", message: "Use a completed_turn with expect_mode follow_up, without a question or firing." }]);
     }
+    const turn = body.expected_turn_id;
+    if (turn !== undefined && (typeof turn !== "string" || !turn.trim() || !target)) {
+      throw invalid([{ field: "expected_turn_id", reason: "invalid", message: "Send a turn ID with a guarded follow-up." }]);
+    }
+    if (turn !== undefined) {
+      const { body: launch } = await store.runs.launch(run.id);
+      if (!(launch as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1) {
+        throw invalid([{ field: "expected_turn_id", reason: "not_allowed", message: "This run does not use turn budgets." }]);
+      }
+    }
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
@@ -181,13 +192,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         : key && expected === "steer" ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
-      const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
+      const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
         const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
         const now = question === undefined && expected === undefined ? run : await needRun(run.id);
-        if (target && (!now.terminal || now.terminalKind !== "completed")) throw modeNotExpected(modeOf(now));
+        if (target && (!now.terminal || now.terminalKind !== "completed")) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
@@ -197,7 +208,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
         return message(store, now, content, {
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark } : {}),
-          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]! } } : {}),
+          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
@@ -208,8 +219,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         }
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
-      return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
-    });
+      return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
+    }, turn === undefined ? undefined : "message");
     return send(res, answer.status, answer.body, answer.headers);
   }
 
