@@ -1692,9 +1692,11 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       // A loop that ended with no end written after a close found a person's stop or cancel for it (closesUnder: its
       // process was gone, so the stop reached nothing that could write it): the run ends stopped on that row here, as a
-      // failed loop's waiting stop does above. Never handed back: a machine's stop counts no death and cuts no retry.
+      // failed loop's waiting stop does above. Never handed back: a machine's stop counts no death and cuts no retry. No
+      // next claim books what the process left out, so this end books it and keeps the run's booking as its cost
+      // (bookedOf), as every end with no loop does.
       if (!threw && end.state === "interrupted" && held.closeStop) {
-        if (!(await endStopped(claim, held.closeStop, landed))) return;
+        if (!(await endStopped(claim, held.closeStop, landed, await bookedOf(claim)))) return;
         end = { state: "stopped" };
       }
       if (isFinalRunState(end.state)) {
