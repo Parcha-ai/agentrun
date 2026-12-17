@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { readLaunchBody, launchBody } from "../dist/run-launch.js";
+import { openStore } from "../dist/store/index.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
@@ -71,6 +72,41 @@ test("a pane with both 1Password and MCP grants keeps both on replay and refuses
   assert.equal((await api("POST", path, both, { ...headers, "AgentRun-Caller": "writer" })).status, 403);
   assert.equal((await api("POST", path, pane, optIn)).status, 409);
   assert.equal((await api("POST", path, both, optIn)).status, 409);
+});
+
+// Let an opted-in start win after the other request's live-pane lookup but before its insert.
+async function raceForPane(t, headers) {
+  let db, winner;
+  const { api, store } = await panes(t, { openStore: async (options) => (db = await openStore(options)) });
+  const create = db.runs.create;
+  const attempt = t.mock.method(db.runs, "create", async (...args) => {
+    winner = await api("POST", path, pane, optIn);
+    return create(...args);
+  }, { times: 1 });
+
+  const reply = await api("POST", path, pane, headers);
+  assert.equal(winner.status, 202);
+  const runId = winner.body.run_id;
+  await assert.rejects(attempt.mock.calls[0].result, { name: "PaneLive", runId });
+  assert.equal(readLaunchBody((await store.runs.launch(runId)).body).tokenInBox, true);
+  assert.deepEqual((await store.runs.list({ agentId: "coder" })).map((row) => row.id), [runId]);
+  return { reply, runId };
+}
+
+test("a start that loses the pane race without opting into 1Password is refused", async (t) => {
+  const { reply, runId } = await raceForPane(t, {});
+  assert.equal(reply.status, 409);
+  assert.equal(reply.body.error.code, "agent_not_runnable");
+  assert.match(reply.body.error.message, /1Password/);
+  assert.equal(reply.headers.has("location"), false);
+  assert.ok(!JSON.stringify(reply.body).includes(runId));
+});
+
+test("a start that loses the pane race with the same 1Password opt-in joins the winner", async (t) => {
+  const { reply, runId } = await raceForPane(t, optIn);
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.existing, true);
+  assert.equal(reply.body.run_id, runId);
 });
 
 test("a console key, page session or delegated request cannot enable the pane token, even on a replay", async (t) => {
