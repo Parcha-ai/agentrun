@@ -3337,7 +3337,7 @@ runs. Check its effects before repeating any action.
 With either gate active, an allowed browser read longer than the checked prefix files and shows only
 that prefix with a truncation notice. The inline result can be shorter than the file. Otherwise the full
 body stays available. In page shadow mode, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
-and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
+and delivered before inline clipping, whether gate would truncate, cache status, the check's failure code as `guard_error` (`none` when the check ran) and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
 The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
