@@ -859,7 +859,7 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
 }
 
 // Only turns with a receipt can have been amended. Keep the ledger read out of all other runs.
-export function usageReports(store: Store, runId: string, entries: readonly Pick<EntryLike, "kind" | "data">[]) {
+function usageReports(store: Store, runId: string, entries: readonly Pick<EntryLike, "kind" | "data">[]) {
   return entries.some((e) => e.kind === RUNNER_RECORDS.turn && (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge)
     ? chargeMismatches(store, runId) : [];
 }
@@ -880,10 +880,10 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   if (store.runAttempts) await store.runAttempts.forRun(runId);
 }
 
-/** Correct the read copy only. The journal reader has already folded the first
+/** Correct the usage copy only. The journal reader has already folded the first
  * charge into each turn. Undo a redirected fold on its destination, then let an
  * independent charge on that receipt fold normally. */
-export function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<typeof chargeMismatches>>): EntryLike[] {
+function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<typeof chargeMismatches>>): EntryLike[] {
   if (!mismatches.length) return entries;
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown })?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   if (!paid) return entries;
