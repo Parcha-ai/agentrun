@@ -3905,12 +3905,22 @@ class SqliteStore implements Store, LeaseStore {
   // The underlying commit has succeeded. A missed observation must not
   // make the caller retry a release that already happened.
   async #sampleReleased(runId: string): Promise<void> {
-    try {
+    const observe = async () => {
       if (!await this.usageSnapshots.head(runId)) return;
       const { sampleReleased } = await import("../../usage-sampler.js");
       await sampleReleased(this, runId, this.#now, process.env);
+    };
+    // Even the first lookup can wait for a connection. A late observation
+    // still has to match the pending token or leave it for the watcher.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([observe(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Release observation timed out")), 1000);
+      })]);
     } catch {
       console.warn("A release time observation could not be saved.");
+    } finally {
+      clearTimeout(timer);
     }
   }
 

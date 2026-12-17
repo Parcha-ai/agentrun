@@ -1000,3 +1000,155 @@ test("the claim sampler uses the meter pricing environment", async t => {
   const { cut } = await usage.latest(runId, clock.now());
   assert.equal(cpuSpend(cut.lines), 1000);
 });
+
+for (const path of ["release", "lease revival"]) test("browser opening price survives " + path, async t => {
+  const { withEnv } = await import("./support.mjs");
+  const { browserSpend } = await import("../dist/browser-cost.js");
+  const free = { AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0" };
+  withEnv(t, free);
+  const { store, clock, runId, claim, journal, entry } = await measuring(t, 10000);
+  t.mock.method(Date, "now", () => clock.now);
+  const meter = browserSpend("sample", { usdPerHour: 0.36, minimumS: 10 }, 60, assert.fail);
+  await meter.opening({ tag: "session", conversationId: 1, commit: write => write({
+    async appendEntry(_, { kind, data }) {
+      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, await entry(kind, data)], BACKGROUND_CONTEXT);
+      clock.now = data.opened_at + 5000;
+    },
+  }) });
+  if (path === "release") {
+    await commitWrites(journal, [await entry(BROWSER_SESSION_ENDED,
+      { tag: "session", provider: "sample", ended_at: new Date(clock.now).toISOString() })], BACKGROUND_CONTEXT);
+  } else {
+    await store.runs.update(claim, { state: "parked" });
+    clock.now += 60000;
+    const [discovered] = await store.runs.timeSources();
+    const [revived] = await store.renewMany([claim], { leaseMs: 30000, revive: true });
+    assert.equal(revived.epoch, discovered.epoch);
+    await sampleTime(store, runId, () => clock.now, free, discovered.epoch);
+  }
+  const { cut, missing } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.ok(!missing.includes("browser_time"));
+  const line = cut.lines.find(l => l.meter === "browser_time");
+  assert.equal(line.providerMicros, path === "release" ? 1000 : 6500);
+});
+
+test("the stored attachment price survives escaped launch text and different sampler settings", async t => {
+  const { store, clock } = await storeOn(t);
+  const { runId } = open;
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Meter", input: { content: "Escaped \u0000\ud800" }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 30000 });
+  await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
+  await store.computerIntervals.custody(claim, "sample", "test", clock.now, undefined, [
+    { resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.0003 },
+    { resource: "memory", gpuType: null, perSecond: 1.5, rate: 0.00002 },
+    { resource: "gpu", gpuType: "fast", perSecond: 1, rate: 0.002384 },
+  ]);
+  assert.equal((await store.usageSnapshots.computeHolds(runId)).length, 1);
+  clock.now += 5000;
+  await sampleTime(store, runId, () => clock.now, env, claim.epoch);
+  const { cut } = await store.usageSnapshots.latest(runId, clock.now);
+  assert.equal(cpuSpend(cut.lines), 3000);
+});
+
+for (const cap of [0.05, undefined]) test("later computer time remains outside the last observation: " + cap, async t => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { store, clock } = await storeOn(t);
+  const { runId } = open;
+  await agentWithRevision(store);
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Cost", input: { content: "Start." }, place: { mode: "runner" }, max_cost_usd: cap,
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" },
+    features: { live_usage_v1: true, turn_budget_v1: true },
+  } });
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const start = clock.now;
+  await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: start });
+  await store.computerIntervals.custody(claim, "sample", "test", start);
+  const ledger = runnerLedger(store, claim, cap, undefined, undefined, () => store.runs.turnBudget(claim)).over(undefined);
+  const book = async (id, ref) => {
+    await ledger.admit({ id, name: "computer time", basis: "measured", holdUsd: 0.01307, owed: true, ref, tag: "meter" });
+    await ledger.settle(id, 0.01307);
+  };
+  clock.now += 5000;
+  await book("first");
+  clock.now += 5000;
+  await sampleTime(store, runId, () => clock.now, env, claim.epoch);
+  for (const source of ["journal", "tools", "gateway"]) {
+    const { turnId, sequence } = await store.usageSnapshots.head(runId);
+    await store.usageSnapshots.recordSource({ runId, turnId, source, claimEpoch: claim.epoch, revision: sequence + 1,
+      observedThrough: new Date(clock.now).toISOString(), complete: true, lines: [], unmatched: [] });
+  }
+  clock.now += 5000;
+  await book("later", "compute:sample:test:meter@" + (start + 10000) + "-" + clock.now);
+  await assert.rejects(ledger.admit({ id: "job", name: "job", basis: "quote", holdUsd: (cap ?? 1000) - 0.03 }),
+    error => error.figures?.spentUsd === 0.03921);
+  assert.equal((await store.runs.turnBudget(claim)).compute.through, start + 10000);
+});
+
+test("a time lookup stall after release cannot hold the caller, even without live usage", { timeout: 6000 }, async t => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: open.runId, agentId: "agent-1", revisionId: "rev-1" });
+  await store.computerIntervals.opened({ ...open, kind: "sandbox", startedAt: clock.now });
+  const read = t.mock.method(store.usageSnapshots, "head", () => new Promise(() => {}));
+  await store.computerIntervals.ended(open.provider, open.providerId, clock.now + 1000);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+async function queuedMeter() {
+  const clock = fakeClock(1_800_000_000_000);
+  const { server, runners: [store] } = await stores({ time: clock.now });
+  const runId = open.runId;
+  await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    title: "Meter", input: { content: "Start." }, place: { mode: "runner" },
+    host_scope: { source: "sample", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+  } });
+  return { clock, server, store, runId };
+}
+
+for (const cancel of [false, true]) test("a finishing observation cannot block " +
+  (cancel ? "closing after a queued cancellation" : "the next claim"), { timeout: 20000 }, async t => {
+  const { until } = await import("./runner-support.mjs");
+  const { clock, server, store, runId } = await queuedMeter();
+  if (cancel) await server.command(runId, { kind: "cancel" });
+  let calls = 0;
+  const record = store.usageSnapshots.recordTimeSample;
+  store.usageSnapshots.recordTimeSample = (...args) => ++calls > 2 ? new Promise(() => {}) : record(...args);
+  const { createLoop, loops } = fauxLoops({ turns: 0, park: true });
+  const runner = startRunner({ store, createLoop: cancel ? assert.fail : createLoop, clock, now: clock.now,
+    ...STEADY_LEASE, name: "bounded", usageEnv: env });
+  t.after(() => runner.kill());
+  await until(async () => calls > 2, "finishing observation", 10000);
+  if (!cancel) {
+    await until(async () => (await server.runs.get(runId)).state === "parked", "parked", 10000);
+    await server.command(runId, { kind: "steer", body: { content: "Again." } });
+    await until(async () => { clock.advance(1000); return loops.length >= 2; }, "another claim", 8000);
+  }
+  await runner.close();
+});
+
+test("the runner released-time watcher uses its settings for older browser records", async t => {
+  const { withEnv } = await import("./support.mjs");
+  const { until } = await import("./runner-support.mjs");
+  withEnv(t, { AGENTRUN_BROWSER_USD_PER_HOUR_SAMPLE: "0" });
+  const { clock, server, store, runId } = await queuedMeter();
+  const claim = await server.claim(runId, "first", { leaseMs: 30000 });
+  const journal = server.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: {
+    ...browser, id: await journal.mintId(), conversationId: 1, data: { ...browser.data, opened_at: clock.now() },
+  } }], BACKGROUND_CONTEXT);
+  await server.release(claim, { state: "parked" });
+  const timer = fakeClock(clock.now());
+  const runner = startRunner({ store, createLoop: assert.fail, clock, now: clock.now, ...STEADY_LEASE,
+    name: "watcher", usageEnv: env, releasedTimeTimer: timer });
+  t.after(() => runner.close());
+  clock.advance(5000);
+  timer.advance(5000);
+  await until(async () => (await server.usageSnapshots.head(runId)).sequence >= 2, "browser observation");
+  const { cut } = await server.usageSnapshots.latest(runId, clock.now());
+  assert.equal(cut.lines.find(l => l.meter === "browser_time").providerMicros, 500);
+});
