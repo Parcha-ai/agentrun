@@ -823,13 +823,25 @@ async function callOpening(spend, inside = () => {}, callId = "c1", tag = "ar-ne
 const ownerTime = spend => spend.personTime("taking over the browser", 900, { pauses: false });
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
-test("take-over during the ledger read cannot take the room between a call and its reserve", async t => {
+async function takeDuringRead(t, cap) {
   t.mock.timers.enable({ apis: ["Date"], now: T0 });
-  const paid = await toolLedger(0.035);
+  const paid = await toolLedger(cap);
   const reading = Promise.withResolvers(), resume = Promise.withResolvers();
   const order = [], paused = [], logs = [];
   const spend = browserSpend("browserbase", BROWSERBASE, 180, async () => {}, line => logs.push(line),
     { paid, pause: async refusal => void paused.push(refusal) });
+  const admit = paid.admit.bind(paid);
+  paid.admit = async request => {
+    if (request.name !== "taking over the browser") return admit(request);
+    try {
+      const result = await admit(request);
+      order.push("held");
+      return result;
+    } catch (error) {
+      order.push(error.code);
+      throw error;
+    }
+  };
   const settle = paid.settle.bind(paid);
   paid.settle = async (id, usd, options) => {
     const result = await settle(id, usd, options);
@@ -854,11 +866,25 @@ test("take-over during the ledger read cannot take the room between a call and i
   await reading.promise;
   await nextTurn();
   resume.resolve();
-  await call;
-  const take = await person;
+  assert.deepEqual(await call, { content: [{ type: "text", text: "seen" }] });
+  return { take: await person, order, logs, paused, paid };
+}
+
+test("take-over during the ledger read cannot take the room between a call and its reserve", async t => {
+  const { take, order, logs, paused, paid } = await takeDuringRead(t, 0.035);
   assert.equal(take.refused, "spend_cap_reached: Not sent: this run has spent less than a cent and holds $0.01 for steps still running, of its $0.035 cap, and the next step, taking over the browser, could cost up to $0.03 (browserbase's session time at $0.12 an hour for the 15 minutes it may last). Raise the cap to at least $0.04 to continue.");
-  assert.deepEqual(order, ["read", "given back"]);
+  assert.deepEqual(order, ["read", "spend_cap_reached", "given back", "spend_cap_reached"]);
   assert.deepEqual([logs, paused], [[], []]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
+});
+
+test("take-over refused beside a returning call fits beside its reserve and is held exactly once", async t => {
+  // A $0.03 take fits beside the $0.009 reserve but not beside the $0.018 call.
+  const { take, order, logs, paused, paid } = await takeDuringRead(t, 0.045);
+  assert.deepEqual(order, ["read", "spend_cap_reached", "given back", "held"]);
+  assert.deepEqual([logs, paused], [[], []]);
+  assert.ok(Math.abs(paid.heldUsd() - 0.039) < 1e-9);
+  await take.drop();
   assert.ok(Math.abs(paid.heldUsd() - 0.009) < 1e-9);
 });
 
