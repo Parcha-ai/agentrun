@@ -530,3 +530,61 @@ test("a persisted protected reservation fences stale claims and races model and 
   await assert.rejects(turnAdmission(launch, store, { ...claim, epoch: claim.epoch + 1 }).turnBudget(), { name: "Fenced" });
   assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), row);
 });
+
+for (const room of [0, 75]) test("a billable unknown keeps its reservation between paid steps with " + room + " micros left", async t => {
+  const { store, usage, turnId } = await started(t, { max_cost_usd: (25 + room) / 1e6 });
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { turnBudget } = await import("../dist/turn-budget.js");
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const cap = (25 + room) / 1e6;
+  const ledger = protectedLedger(store, claim, { turnRates: { "*": 1 }, maxCostUsd: cap });
+  const basis = { name: "decision", chargedBy: "example", basis: "estimate" };
+  for (const [i, source] of ["journal", "gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const sample = { runId, turnId, claimEpoch: claim.epoch, source, revision: i + 1,
+      observedThrough: iso(T0), complete: true, lines: [] };
+    assert.equal(i < 3 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const lost = ledger.over({
+    async admit({ holdUsd, ledgerId }) {
+      await commitWrites(journal, [
+        { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+        await entry("agentrun.session.key", { key: TOOL_SESSION, conversation }, 1),
+        await entry("runner.request", { turn: 1, model: "paid:decision", paid: true, charged_by: "example", ledgerId, heldUsd: holdUsd }),
+      ], BACKGROUND_CONTEXT);
+    },
+    async settle() {
+      await commitWrites(journal, [await entry("runner.turn", { turn: 1, usd: null })], BACKGROUND_CONTEXT);
+    },
+  });
+  await lost.admit({ ...basis, id: "lost", holdUsd: 25 / 1e6 });
+  await lost.settle("lost", null);
+  await ledger.flush(5000);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.complete, false);
+  assert.equal(sample.lines.find(l => l.billable).providerMicros, null);
+  assert.equal(await usage.recordSource(sample), "stored");
+  const cut = await usage.cut(runId, sample.revision);
+  assert.equal(cut.complete, false);
+  assert.equal((await liveUsageOverStore(store, runId, T0)).final, false);
+  const read = await store.runs.turnBudget(claim);
+  assert.equal(read.heldUsd, 25 / 1e6);
+  const ack = turnBudget(cut, cap).turn_budget;
+  assert.equal(ack.turn_spent_micros, 0);
+  assert.equal(ack.guard_remaining_micros, 1_000_000_000 - 25);
+  assert.equal(ack.cap_remaining_micros, room);
+  const ask = (id, micros) => ledger.over().admit({ ...basis, id, holdUsd: micros / 1e6 });
+  if (room) {
+    await ask("another decision", 25);
+    await ask("unrelated tool", 50);
+  }
+  await assert.rejects(ask("over", 1), { code: "spend_cap_reached" });
+  assert.equal(await ledger.spentUsd(), cap);
+});
