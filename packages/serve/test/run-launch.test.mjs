@@ -7,6 +7,15 @@ import { test } from "node:test";
 
 const { launchBody, readLaunchBody, keepInputOrigin, learningStartOf } = await import("../dist/run-launch.js");
 
+test("a pane keeps the region checked before it had an Archil disk without inventing a disk pin", () => {
+  const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" }, pane: "pi" };
+  const body = launchBody({ ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.equal(body.archil_disk, undefined);
+  assert.equal(body.pane_disk_region, "aws-us-east-1");
+  assert.deepEqual(readLaunchBody(body), { ...launch, paneDiskRegion: "aws-us-east-1" });
+  assert.deepEqual(readLaunchBody(launchBody(launch)), launch, "an old launch keeps the region absent");
+});
+
 test("a launch body round-trips its per-run fields", () => {
   const launch = {
     input: { messages: [{ role: "user", content: "hi" }] },

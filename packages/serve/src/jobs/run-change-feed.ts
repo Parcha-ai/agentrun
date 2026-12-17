@@ -8,6 +8,7 @@ import type { Webhooks } from "../webhooks.js";
 import type { createRunNotices } from "./run-notices.js";
 
 type FeedDeps = {
+  usageChanged?(runId: string): void;
   store: Pick<Store, "runs">;
   webhooks: Pick<Webhooks, "catchUp">;
   slack: Pick<SlackPosts, "catchUp">;
@@ -32,6 +33,7 @@ export function createRunChangeFeed(deps: FeedDeps) {
    *  waitsLeft, by its run, which each read tries first until it is: a run that stays undone holds back no other. A wait is
    *  read from the run as it is now (a run gone since, or moved on, has none to tell). */
   const handle = async (change: RunChange): Promise<void> => {
+    deps.usageChanged?.(change.id);
     if (notices.final(change)) {
       if (!(await notices.tellEnd(change.id))) endsLeft.add(change.id);
       return;

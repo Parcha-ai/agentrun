@@ -16,7 +16,8 @@
     "instabox",
     "northflank",
     "maritime",
-    "freestyle"
+    "freestyle",
+    "tensorlake"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -54,6 +55,10 @@
     "./e2b": {
       "types": "./dist/e2b.d.ts",
       "default": "./dist/e2b.js"
+    },
+    "./lambda": {
+      "types": "./dist/lambda.d.ts",
+      "default": "./dist/lambda.js"
     },
     "./agent37": {
       "types": "./dist/agent37.d.ts",
@@ -114,6 +119,10 @@
     "./northflank": {
       "types": "./dist/northflank.d.ts",
       "default": "./dist/northflank.js"
+    },
+    "./tensorlake": {
+      "types": "./dist/tensorlake.d.ts",
+      "default": "./dist/tensorlake.js"
     },
     "./orgo": {
       "types": "./dist/orgo.d.ts",

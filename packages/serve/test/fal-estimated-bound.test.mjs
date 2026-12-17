@@ -1,13 +1,14 @@
-// A fal job held at a length no one read is charged that hold, its estimate: a video's length, which is never read (H3
-// relight), and a duration left to the model ("auto" or left out: LTX 2.5 by its rate table, Seedance 2.0 and 2.5 by their
-// token bound). Its quote's words start "estimated:", as an unread audio's do (fal-estimated-length.test.mjs). The estimate
-// counts against the run's cap and is lowered once to fal's bill: the cost fal states ($0 included); else, on the MCP
-// route, a length the model picked and its output states; else the units fal billed, only where its endpoint's unit basis
-// is verified (fal-price.ts FAL_VERIFIED_UNITS, empty) and they are at most its bound's, priced at the matching rate. A
-// bill above the estimate is never booked: the charge is lowered, never raised. On the model gateway it is the charge the
-// gateway states, else a known $0: the gateway bills the run's key for it. A duration the job names, the longest too, is
-// exact: held at the same figure and booked at it, as before. get_pricing, the gateway and fal's queue are fakes; no live
-// fal call.
+// A fal job held at a length or frame size no one read is charged that hold, its estimate: a video's length, which is
+// never read (H3 relight), a duration left to the model ("auto" or left out: LTX 2.5 by its rate table), and every
+// Seedance 2.0 and 2.5 job, named duration included, by its token bound: its tokens follow the frame size fal renders,
+// which no input states. Its quote's words start "estimated:", as an unread audio's do (fal-estimated-length.test.mjs).
+// The estimate counts against the run's cap and is lowered once to fal's bill: the cost fal states ($0 included); else, on
+// the MCP route, a length the model picked and its output states; else the units fal billed, only where its endpoint's
+// unit basis is verified (fal-price.ts FAL_VERIFIED_UNITS, empty) and they are at most its bound's, priced at the
+// matching rate. A bill above the estimate is never booked: the charge is lowered, never raised. On the model gateway it
+// is the charge the gateway states, else a known $0: the gateway bills the run's key for it. A duration an LTX job names,
+// the longest too, is exact: held at the same figure and booked at it, as before. get_pricing, the gateway and fal's
+// queue are fakes; no live fal call.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
@@ -25,7 +26,7 @@ import { bookedSpend, costWordsOf } from "../dist/runner/metrics.js";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { serve } from "./support.mjs";
 
-const { falMeter, FAL_VERIFIED_UNITS } = await import("../dist/fal-price.js");
+const { falMeter, falQuote, FAL_VERIFIED_UNITS } = await import("../dist/fal-price.js");
 const REQ = "5c1e2f3a-4b5c-4d6e-8f7a-9b0c1d2e3f4b";
 const VIDEO = "https://v3b.fal.media/files/b/x/clip.mp4";
 const IMAGE = "https://v3b.fal.media/files/b/x/a.png";
@@ -53,9 +54,11 @@ const CASES = [
   ["H3 relight, a video's length (never read)", RELIGHT, "units", 0.05, { video_url: VIDEO, reference_image_url: IMAGE }, undefined, 15 * 0.08],
   ["LTX 2.5 fast, duration left out", LTX, "units", 0.01, { prompt: "a fox" }, { prompt: "a fox", duration: 20 }, 20 * 0.13],
   ["LTX 2.5 fast, duration null", LTX, "units", 0.01, { prompt: "a fox", duration: null }, { prompt: "a fox", duration: 20 }, 20 * 0.13],
-  ["Seedance 2.0 fast, duration left out", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox" }, { prompt: "a fox", duration: "15" }, undefined],
-  ["Seedance 2.0 fast, duration \"auto\"", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox", duration: "auto" }, { prompt: "a fox", duration: 15 }, undefined],
-  ["Seedance 2.5 flash, duration left out", SEEDANCE_25, "1000 tokens", 0.014, { prompt: "a fox" }, { prompt: "a fox", duration: "30" }, undefined],
+  ["Seedance 2.0 fast, duration left out", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox" }],
+  ["Seedance 2.0 fast, duration \"auto\"", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox", duration: "auto" }],
+  ["Seedance 2.5 flash, duration left out", SEEDANCE_25, "1000 tokens", 0.014, { prompt: "a fox" }],
+  ["Seedance 2.0 fast, fixed length", SEEDANCE_20, "1000 tokens", 0.0112, { prompt: "a fox", duration: "15" }],
+  ["Seedance 2.5 flash, square", SEEDANCE_25, "1000 tokens", 0.014, { prompt: "a fox", duration: 10, aspect_ratio: "1:1" }],
 ];
 
 const askOf = (unit, unitPrice) => async (tool, args) => {
@@ -135,7 +138,7 @@ test("fal MCP, an endpoint whose units are verified: units at most its bound pri
   assert.equal(quote.chargeOf(text(entry({ status: "completed", submission_replayed: true, billable_units: 100 }))), 0, "a replay");
   near(quote.chargeOf(completed({ video: { url: OUT }, usage: { cost: 0 } }, { billable_units: 100 })), 0, "a stated $0 wins over its units");
   const named = await meterQuote("run_model", SEEDANCE_20, { prompt: "a fox", duration: "15" }, "1000 tokens", 0.0112, verified);
-  near(named.chargeOf(completed({ video: { url: OUT } }, { billable_units: 100 })), named.holdUsd, "the duration named: exact, at its hold, as before");
+  near(named.chargeOf(completed({ video: { url: OUT } }, { billable_units: 100 })), 1.12, "a named duration still uses the verified output tokens");
 });
 
 test("no inferred alias: a verified id verifies itself alone, never a sibling path, prefix or the /us/ endpoint", async () => {
@@ -192,7 +195,14 @@ async function builtIn(endpoint, input, unit, unitPrice, { route = "gateway", co
     routes[`GET ${results}`] = json({ video: videoOf(seconds), ...(stated === undefined ? {} : { usage: { cost: stated } }) }, 200, again === undefined ? {} : { "x-fal-billable-units": again });
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model: endpoint, request_id: REQ }, deps));
   };
-  return { answer, paid, open, admits, turns, reports, collect, store };
+  /** Collects another job of the same run by its own id `id`, its result stating `stated` as its cost. */
+  const collectOther = async (id, stated) => {
+    const other = results.replace(REQ, id);
+    routes[`GET ${other}/status`] = json({ status: "COMPLETED" });
+    routes[`GET ${other}`] = json({ video: videoOf(null), usage: { cost: stated } });
+    return bookedIn({ call: "other", paid: counted }, () => falJob({ model: endpoint, request_id: id }, deps));
+  };
+  return { answer, paid, open, admits, turns, reports, collect, collectOther, store };
 }
 
 /** `store`'s paid steps as the run's journal reads them back (journal-reader.ts, which folds each charge into its turn). */
@@ -342,6 +352,20 @@ for (const first of ["done", "pending", "503"]) {
   }
 }
 
+// A report lowers only the job whose receipt names its request id: another job of the same run, collected by its own id at
+// a stated $0, lowers nothing here, on the claim that booked the estimate or on the next.
+const OTHER_REQ = "6d2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5c";
+for (const [what, endpoint, input, unitPrice, held] of [["LTX 2.5 fast left to the model", LTX, { prompt: "a fox" }, 0.01, 2.6], ["H3 relight", RELIGHT, { video_url: VIDEO, reference_image_url: IMAGE }, 0.05, 1.2]]) {
+  test(`built-in fal tool on fal's own queue, ${what}: another request id's $0 report in the same run lowers nothing`, async () => {
+    const run = await builtIn(endpoint, input, "units", unitPrice, { route: "direct", length: null });
+    near(run.paid.spentUsd(), held, "charged its estimate");
+    await run.collectOther(OTHER_REQ, 0);
+    near(run.paid.spentUsd(), held, "another job's $0: still its estimate");
+    near((await run.open()).spentUsd(), held, "and on the next claim");
+    assert.equal((await run.reports()).length, 0, "no correction");
+  });
+}
+
 // A job whose length arrives on a later collection by its id alone (its first read named none, ended pending past the
 // deadline, or failed with a 503): its receipt's length price lowers it the same, once, on this ledger or a fresh one
 // over the same store (a restart), and never on another run's.
@@ -419,14 +443,14 @@ const SEEDANCE = [
 ];
 const seedanceInput = (endpoint) => (endpoint.endsWith("image-to-video") ? { prompt: "a fox", image_url: IMAGE } : endpoint.endsWith("reference-to-video") ? { prompt: "a fox", image_urls: [IMAGE] } : { prompt: "a fox" });
 
-test("all 15 Seedance endpoints: left out or \"auto\" is estimated and charged that estimate, its units alone unverified; the longest named is exact and booked at the same hold", async () => {
+test("all 15 Seedance endpoints: left out, \"auto\" or the longest named is estimated and charged that estimate, its units alone unverified, lowered to a stated cost", async () => {
   assert.equal(SEEDANCE.length, 15);
   for (const [endpoint, longest] of SEEDANCE) {
     assert.equal(FAL_VERIFIED_UNITS.has(endpoint), false, endpoint);
     const input = seedanceInput(endpoint);
     const named = await meterQuote("run_model", endpoint, { ...input, duration: longest }, "1000 tokens", 0.014);
     assert.equal(named.unpriceable, undefined, `${endpoint}: ${named.unpriceable}`);
-    for (const form of [input, { ...input, duration: "auto" }]) {
+    for (const form of [input, { ...input, duration: "auto" }, { ...input, duration: longest }]) {
       const left = await meterQuote("run_model", endpoint, form, "1000 tokens", 0.014);
       assert.equal(left.unpriceable, undefined, `${endpoint}: ${left.unpriceable}`);
       near(left.holdUsd, named.holdUsd, `${endpoint} ${JSON.stringify(form.duration)}: the same hold as ${longest} s`);
@@ -434,9 +458,31 @@ test("all 15 Seedance endpoints: left out or \"auto\" is estimated and charged t
       near(left.chargeOf(completed({ video: { url: OUT, duration: 5 } })), named.holdUsd, endpoint);
       near(left.chargeOf(completed({ video: { url: OUT, duration: 5 } }, { billable_units: 10 })), named.holdUsd, `${endpoint}: small units, unverified, lower nothing`);
     }
-    assert.equal(named.estimatedLengths, undefined, endpoint);
-    near(named.chargeOf(completed({ video: { url: OUT, duration: 5 } })), named.holdUsd, endpoint);
+    assert.equal(named.chargeOf(completed({ usage: { cost: 0 } })), 0, endpoint);
+    near(named.chargeOf(completed({ usage: { cost: 0.25 } })), 0.25, endpoint);
   }
+});
+
+test("Seedance 2.5 /us/ image-to-video, a named 10 s at 720p and 1:1: estimated at $6.0669, the widest frame's tokens, lowered once to fal's bill", async (t) => {
+  const endpoint = "bytedance/seedance-2.5/us/image-to-video";
+  const input = { prompt: "a fox", image_url: IMAGE, duration: 10, resolution: "720p", aspect_ratio: "1:1" };
+  assert.equal(FAL_VERIFIED_UNITS.has(endpoint), false, "its unit basis is not verified");
+  const admitted = await falQuote(endpoint, input, { unit: "1000 tokens", unitPrice: 0.0214 });
+  assert.equal(admitted.usd, 6.0669, admitted.words);
+  assert.match(admitted.words, /^estimated: /, "a named duration's quote is an estimate");
+  const quote = await meterQuote("run_model", endpoint, input, "1000 tokens", 0.0214);
+  near(quote.holdUsd, 6.0669, "held at 283.5 thousand tokens at $0.0214");
+  assert.equal(quote.estimatedLengths, 1);
+  near(quote.chargeOf(completed({ video: { url: OUT } })), 6.0669, "neither cost nor units: its estimate");
+  near(quote.chargeOf(completed({ video: { url: OUT } }, { billable_units: 87.086 })), 6.0669, "units alone, unverified: its estimate");
+  near(quote.chargeOf(completed({ video: { url: OUT }, usage: { cost: 1.86364 } })), 1.86364, "a stated cost lowers it");
+  assert.equal(quote.chargeOf(completed({ video: { url: OUT }, usage: { cost: 0 } })), 0, "a stated $0 wins");
+  const kept = keptLines(t);
+  near(quote.chargeOf(completed({ video: { url: OUT }, usage: { cost: 9 } })), 6.0669, "a higher bill keeps its estimate");
+  assert.ok(kept.some((line) => line.includes("why=over_estimate")), `logged: ${JSON.stringify(kept)}`);
+  const [open] = (await meterQuote("submit_job", endpoint, input, "1000 tokens", 0.0214)).openOf(text({ status: "submitted", request_id: REQ }));
+  near(open.atHoldUsd, 6.0669, "an open job no answer ends: its estimate");
+  near(open.chargeOf(entry({ status: "completed", result: { video: { url: OUT }, usage: { cost: 1.86364 } } })), 1.86364, "a stated cost lowers it");
 });
 
 // ---- POST /v2/fal/quote, and a proxy that charges on it, replayed through the built-in tool.

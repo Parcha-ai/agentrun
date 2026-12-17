@@ -8,7 +8,7 @@
 
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
-//	agentrun-jail pane --parent PID [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
+//	agentrun-jail pane --parent PID [--pane-uid UID] [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
 //	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
@@ -92,6 +92,8 @@ type panePolicy struct {
 	fsize   uint64
 	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
 	networkOnly bool
+	// The assigned uid to verify before exec. Zero leaves account selection to the existing signal gate.
+	paneUID int
 	// listens: how many listening sockets the jail makes for a pane's CLI (--listen N, pane_listen.go).
 	listens int
 }
@@ -171,6 +173,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 			return refuse("%v", err)
 		}
 		switch flag {
+		case "--pane-uid":
+			if p.paneUID != 0 || n == 0 || n >= 1<<32-1 {
+				return refuse("--pane-uid needs one nonzero uid")
+			}
+			p.paneUID = int(n)
 		case "--parent":
 			if n == 0 || n > maxPid {
 				return refuse("--parent %q is not a pid", value)
@@ -216,6 +223,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	}
 	if p.fsize == 0 {
 		return refuse("--fsize 0 leaves the CLI no file to write")
+	}
+	if p.networkOnly && p.paneUID != 0 {
+		return refuse("--pane-uid requires a tiered pane")
 	}
 	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
 		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
@@ -502,10 +512,15 @@ func keptEnv(names, environ []string) []string {
 // signalGate decides how a pane's signals are confined, from the Landlock ABI and the uids (real, effective, saved):
 // by the kernel's uid check (none of the pane's uids is any of its caller's, nor its own three different), by
 // Landlock's signal scope (ABI 6), or both. Neither: an error, and no pane.
-func signalGate(abi int, uids, caller [3]int) (string, error) {
+func signalGate(abi int, uids, caller [3]int, expectedUID int) (string, error) {
 	ownUID, scoped := uids[0] == uids[1] && uids[1] == uids[2], abi >= 6
 	for _, c := range caller {
 		ownUID = ownUID && c != uids[0]
+	}
+	// An assigned account must match all three ids and be distinct from the caller,
+	// even on a host that also supports Landlock signal scope.
+	if expectedUID != 0 && (!ownUID || uids[0] != expectedUID) {
+		return "", fmt.Errorf("the pane is not running as its assigned user")
 	}
 	switch {
 	case ownUID && scoped:
@@ -652,7 +667,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, liste
 			if err != nil {
 				return "", err
 			}
-			tier, err := signalGate(abi, uids, caller.uids)
+			tier, err := signalGate(abi, uids, caller.uids, p.paneUID)
 			if err != nil {
 				return "", err
 			}

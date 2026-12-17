@@ -4,7 +4,7 @@
 // a Unix socket, which both networks see:
 //   - port-in, one of the computer's programs (its user, in its network, started through process.start): listens on the
 //     socket, the user's alone, and carries each connection to the port on the programs' own loopback.
-//   - port-out, root in the machine's network, from the vendor's exec: listens on the port on every address and carries
+//   - port-out, root in the machine's network, from the vendor's exec: listens on the port (loopback alone for an SSH tunnel) and carries
 //     each connection to the socket, once that socket's listener is the computer's user (SO_PEERCRED). A program that
 //     put another socket in port-in's place (root's own, the egress proxy's) is handed nothing.
 //
@@ -281,11 +281,16 @@ func lock(dir string, port uint16) (*os.File, error) {
 	return file, nil
 }
 
-// ListenOut listens on port on every address of the machine. A port something else listens on is refused in words:
+// ListenOut binds the same IPv4 loopback address that SSH forwards to for a tunnel ending inside the
+// machine. External tunnels still need every address. A port something else listens on is refused in words:
 // only a claim's mark says a relay of ours serves a port (Claim), so a vendor's own service there is never handed a
 // tunnel.
-func ListenOut(port uint16) (net.Listener, error) {
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(int(port)))
+func ListenOut(port uint16, loopback bool) (net.Listener, error) {
+	host := ""
+	if loopback {
+		host = loopbacks[0]
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err == nil {
 		return l, nil
 	}
