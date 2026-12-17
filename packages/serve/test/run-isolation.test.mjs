@@ -18,7 +18,7 @@ import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, runsAsOwnUser, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -204,6 +204,23 @@ const helperOf = (t, code, said = "") => {
   chmodSync(file, 0o755);
   return file;
 };
+
+test("the image requires its account helper by default, while a local install and explicit same-user runs can start without it", async (t) => {
+  const missing = join(scratchDir(t, "none-"), "agentrun-runas");
+  const image = { AGENTRUN_IN_IMAGE: "1" };
+  const log = () => {};
+  for (const env of [image, { ...image, AGENTRUN_RUN_USER: "" }]) {
+    await assert.rejects(runIsolationOf(env, 1, log, missing), (error) => error instanceof RunIsolationRefused && error.message.includes(missing));
+    assert.equal(runsAsOwnUser(env, missing), false);
+  }
+  for (const env of [{}, { ...image, AGENTRUN_RUN_USER: "same" }]) {
+    assert.equal(runsAsOwnUser(env, missing), true);
+    assert.equal((await runIsolationOf(env, 1, log, missing)).kind, "process");
+  }
+  const helper = helperOf(t, 0);
+  assert.equal(runsAsOwnUser(image, helper), false);
+  assert.equal((await runIsolationOf(image, 1, log, helper)).kind, "uid");
+});
 
 test("a host gives uid isolation when the helper can switch, process isolation when it has none or is told same, and refuses in words naming the setting otherwise", async (t) => {
   const lines = [];
