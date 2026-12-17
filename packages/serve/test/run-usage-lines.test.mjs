@@ -816,3 +816,23 @@ test("only a matching bound entirely on excluded lines can give an exact bill", 
   const alsoBound = { ...paid, upper_bound: true, so_far_usd: 0, unpriced: 1 };
   assert.equal(billAtBound(mixed, { total: mixed, lines: [alsoBound, retry, absorbed] }), undefined);
 });
+
+test("a retry bound with a learning turn reserves only the job when splitting the bill", async () => {
+  const { billAtBound } = await import("../dist/run-usage.js");
+  const { learningSpendOf } = await import("../dist/learning-cost.js");
+  const job = {
+    total: { usd: 1.6414, upper_bound: true, so_far_usd: 0.003, unpriced: 1 },
+    lines: [{ usd: 1.6384, upper_bound: true, so_far_usd: 0, unpriced: 1, billable: false }, { usd: 0.003, billable: true }],
+  };
+  const total = { ...job.total, usd: 1.7414, so_far_usd: 0.103 };
+  const all = { total, lines: [...job.lines, { usd: 0.1, billable: true }] };
+  const billableUsd = billAtBound(total, job, all);
+  assert.equal(billableUsd, 0.003);
+  const spend = learningSpendOf({ capUsd: 100, usd: job.total.usd, billableUsd,
+    lines: { compile: 0.1, followup: 0, shadow: 0, check: 0 } });
+  assert.equal(spend.room_usd, 98.3586);
+  assert.equal(spend.bill_usd, 0.103);
+  assert.equal(billAtBound(total, job, { ...all, lines: job.lines }), undefined);
+  assert.equal(billAtBound(total, job, { ...all, total: job.total }), undefined);
+  assert.equal(billAtBound(total, { ...job, lines: all.lines }, all), undefined);
+});
