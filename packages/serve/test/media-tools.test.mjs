@@ -494,3 +494,24 @@ for (const phase of ["dispatch", "lookup"]) {
     assert.equal(f.sends.length, 1);
   });
 }
+
+test("a keyed gateway cut keeps its hold until lookup proves acceptance", async t => {
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); throw new Error("lost"); };
+  await assert.rejects(f.run());
+  const writer = interrupted(f.sends[0]);
+  const key = f.bookings[0].pendingReceiptKey;
+  assert.ok(key);
+  writer.rows.push({ kind: "runner.pending", data: { turn: 1, awaitingCharge: { key } } });
+  await f.reopen();
+  const corrections = [];
+  f.job.paid.amend = async (id, price) => corrections.push([id, await price()]);
+  await recoverMediaTurn(writer, f.job, f.prior());
+  assert.equal(writer.rows.some(row => row.kind === "runner.turn"), false);
+  await assert.rejects(f.run());
+  assert.deepEqual(corrections, []);
+  f.adapter.lookup = async c => [f.event(c, "accepted")];
+  assert.equal((await f.run()).state, "parked");
+  assert.deepEqual(corrections, [[key, 0]]);
+  assert.equal(f.sends.length, 1);
+});
