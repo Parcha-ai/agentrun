@@ -335,9 +335,12 @@ test("hosted Jev: the operator refuses a different workflow model before sending
   const runs = [{ id: "run-1", doc: "sample", key: RUN_KEY }];
   const { journal } = await workflowRuns(t, { gw, env, runs, model: "jev-preview" });
   assert.deepEqual(gw.requests, []);
-  const failure = journal.tasks.find(task => task.kind === "agentrun.workflow")?.state?.outcome?.error;
-  assert.equal(failure?.detail?.code, "invalid_request");
-  assert.ok(failure.message.includes("operator route serves only " + JEV_MODEL));
+  const { providers } = await decisionProvidersIn(env);
+  assert.deepEqual(providers.jev.capabilities.models, [JEV_MODEL]);
+  assert.match(JSON.stringify(journal), /pins the model jev-preview/);
+  await assert.rejects(providers.jev.decide({ label: "x", kind: "judge", questions: QUESTION, state: {}, model: "jev-preview" }, CTX()),
+    e => e.code === "invalid_request" && e.unsent && e.message.includes("operator route serves only " + JEV_MODEL));
+  assert.deepEqual(gw.requests, []);
   const offer = decisionsOf(env)[0];
   assert.deepEqual(offer.models, [JEV_MODEL]);
   assert.equal(offer.closed, true);
@@ -346,6 +349,31 @@ test("hosted Jev: the operator refuses a different workflow model before sending
     assert.equal(rows["run-1"].state, "ended");
   }
   assert.deepEqual(gw.requests.map(r => r.model), [JEV_MODEL, JEV_MODEL]);
+});
+
+test("the beside runner binds the operator transport to this start's faux switches only", async t => {
+  clearEnv(t);
+  const { besideRunEnv } = await import("../dist/runner/main.js");
+  const gw = await gatewayFor(t);
+  const switches = { [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY };
+  const decide = async env => (await decisionProvidersIn(env)).providers.jev.decide({ label: "x", kind: "judge", questions: QUESTION, state: {} }, CTX());
+  const n = asked.length;
+  await decide(besideRunEnv(hosted(gw), switches));
+  assert.equal(asked.length, n + 1);
+  await decide(besideRunEnv({ ...hosted(gw), ...switches }, {}));
+  assert.equal(asked.length, n + 1);
+  await assert.rejects(decide(besideRunEnv(hosted(gw), { [FAUX_ENV]: "1" })));
+  assert.equal(gw.requests.length, 2);
+});
+
+for (const exhaustedStatus of [400, 429]) test(`a ${exhaustedStatus} gateway budget refusal keeps the sent state on the failed decision`, async t => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { exhausted: [OPERATOR], exhaustedStatus });
+  const doc = "a".repeat(64000);
+  const { journal } = await workflowRuns(t, { gw, env: hosted(gw), runs: [{ id: "run-1", doc }] });
+  assert.equal(gw.requests.length, 1);
+  assert.ok(gw.requests[0].doc.length < doc.length);
+  assert.ok(JSON.stringify(journal).includes('"state_cut"'));
 });
 
 test("hosted Jev: the run's own account can select another workflow model", async t => {
