@@ -217,7 +217,7 @@ export interface components {
     places: {
       modes: ("runner" | "sandbox")[];
       boxes: {
-        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
         available: boolean;
         state: "ready" | "unavailable";
         reason?: string;
@@ -229,7 +229,7 @@ export interface components {
         mode: "runner";
       } | {
         mode: "sandbox";
-        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
       } | null;
       default_reason?: string;
       allow: string[];
@@ -475,7 +475,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -1201,7 +1201,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -3259,6 +3259,7 @@ export interface operations {
           folder: string;
           instructions: string;
         }[];
+        region?: string;
       } | null;
       made: boolean;
       created: string[];
@@ -3622,7 +3623,7 @@ export interface operations {
       provider: string | null;
       kind: string | null;
       state: "starting" | "waiting" | "ended" | null;
-      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
       network: {
         mode: "allow";
         managed_by: "server";
@@ -3652,6 +3653,7 @@ export interface operations {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      size_text: string | null;
       size_file: string | null;
       name: string | null;
       limits: {
@@ -3691,6 +3693,18 @@ export interface operations {
       } | {
         mode: "unknown";
       };
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_text: string | null;
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
@@ -3921,6 +3935,65 @@ export interface operations {
       checks: {
         event_loop: "ok" | "stalled";
       };
+    };
+  };
+  getLiveRunUsage: {
+    body: never;
+    answer: {
+      run_id: string;
+      host_scope: {
+        source: string;
+        kind: string;
+        id: string;
+        version: string;
+      };
+      turn_id: string;
+      sequence: number;
+      baseline_sequence: number;
+      observed_through: string | null;
+      state: "running" | "paused" | "ended" | "released";
+      complete: boolean;
+      final: boolean;
+      missing_sources: string[];
+      covered_call_ids: string[];
+      covered_gateway_request_ids: string[];
+      pending_call_ids: string[];
+      coverage: {
+        source: string;
+        revision: number;
+        observed_through: string;
+      }[];
+      lines: {
+        source_line_id: string;
+        turn_id: string;
+        meter: "tokens" | "tools" | "browser_time" | "compute_time";
+        attempt: number | null;
+        billable: boolean;
+        provider: string | null;
+        charged_by: string | null;
+        unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
+        quantity: string | null;
+        basis: "reported" | "estimate" | "unpriced";
+        provider_micros: number | null;
+        model?: string | null;
+        tokens?: {
+          input: number;
+          output: number;
+          cache_read: number;
+          cache_write: number;
+        };
+        charged_by_fallback?: true;
+        resource?: "vcpu" | "memory" | "gpu" | "disk";
+        gpu_type?: string | null;
+        unheld_quantity?: string | null;
+        on_model_key?: true;
+        absorbed?: "create_race" | "cut_unpriced";
+        not_metered_calls?: number;
+        open_computers?: number;
+        measured_to?: string;
+      }[];
+      claim_epoch?: number;
+      purged_at?: string;
     };
   };
   getLocalModel: {
@@ -5336,6 +5409,7 @@ export interface operations {
           folder: string;
           instructions: string;
         }[];
+        region?: string;
       } | null;
     };
   };
@@ -6276,11 +6350,15 @@ export interface operations {
         provider: string | null;
         kind: string | null;
         state: "starting" | "waiting" | "ended";
-        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
         until: string | null;
         image: {
           ref: string;
           id: string | null;
+        } | null;
+        gpu: {
+          type: string;
+          count: number;
         } | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
@@ -6289,6 +6367,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        size_text: string | null;
         name: string | null;
         limits: {
           max_seconds: number;
@@ -9065,6 +9144,7 @@ export interface operations {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      size_text: string | null;
       size_file: string | null;
       name: string | null;
       limits: {
@@ -9197,6 +9277,18 @@ export interface operations {
       } | {
         mode: "unknown";
       };
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_text: string | null;
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";

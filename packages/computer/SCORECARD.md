@@ -29,7 +29,7 @@ Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src
 (`src/northflank.ts`) and Freestyle's (`src/freestyle.ts`, a dial sandbox), hosted sandboxes whose unverified facts
 wait on their live runs. Maritime's row came after that count, built (`src/maritime.ts`, a dial sandbox whose
 unverified facts wait on its live run), and so did Archil's (`src/archil.ts`, a sandbox alone whose unverified facts
-wait on its live run). The Tensorlake design also awaits live verification.
+wait on its live run). Tensorlake requires a certificate-capable OpenSSH client.
 
 | Vendor | Rents | Fit | Size (estimate) | Shared pieces it would use |
 | --- | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ wait on its live run). The Tensorlake design also awaits live verification.
 | [Railway Sandboxes](https://docs.railway.com/sandboxes) | VMs in a project environment | needs a workaround (no name or labels: labels kept in create's variables and read by exec; errors mapped by message text) | 420-470 | [prepareImage][pi] |
 | [Render Sandboxes](https://render.com/docs/sandboxes) | Firecracker microVMs | needs a workaround (built as a dial sandbox, `src/render.ts`: no stdin, so the sandbox dials the server, `agentrun-dial` started by one `runs/sync` call; no label, so the labels live in a file in the sandbox; Core passed live over dial) | 505, built | [dial][dl], [prepareImage][pi] |
 | [Runloop Devboxes](https://docs.runloop.ai/docs/devboxes/overview.md) | VMs | needs a workaround (two SSE feeds merged by hand) | 270-290 | [framedExec][fe] with [sse][ss], [backstopAt][bs], [prepareImage][pi] |
-| [Tensorlake Sandboxes](https://docs.tensorlake.ai/llms.txt) | microVMs from Tensorlake's images or a project's registered ones | needs a workaround (sandbox only: no labels, so the run, epoch and deadline go in the name and the rest in a root-only file read through the processes API; exec over the sandbox's own sshd, enabled per process key and reached through the proxy's TCP tunnel; no desktop or Archil, since only registered images boot; no live run yet, so unverified: the SSH enable and its host key, sshd on loopback 22, tunnel traffic as activity, `sudo` in the processes API, a 63-character name and a taken one's 409, a deleted sandbox's read, amd64, root's network namespace, 75 s of SSH silence) | estimate pending | [ssh-exec][se], [backstopAt][bs], [sse][ss] |
+| [Tensorlake Sandboxes](https://docs.tensorlake.ai/llms.txt) | microVMs from Tensorlake's images or a project's registered ones | needs a workaround (sandbox only: no labels, so the run, epoch and deadline go in the name and the rest in a root-only file read through the processes API; exec over the sandbox's own sshd, using short-lived OpenSSH certificates with control-plane host key pinning over the sandbox proxy) | estimate pending | [ssh-exec][se], [backstopAt][bs], [sse][ss] |
 | [Together Code Sandbox](https://docs.together.ai/docs/together-code-sandbox.md) | Firecracker microVMs booted from snapshots | fits if (unverified: root makes a network namespace; the SSE feed holds 75 s of silence; the `ttl` cap; the tag value limit; amd64) | 240-270 | [framedExec][fe] with [sse][ss], [packed labels][pl], [prepareImage][pi] |
 | [Vercel Sandbox](https://vercel.com/docs/sandbox) | Firecracker microVMs | built (`src/vercel.ts`; unverified until the live run: the log stream keeps a character split across two chunks whole and holds 75 s of silence; a taken name's status reads as `exists`; root makes a network namespace) | 283, built | [framedExec][fe], [packed labels][pl], [prepareImage][pi] |
 
@@ -585,14 +585,9 @@ provider spec.
   image registered in the project, at most 16 vCPUs on Pro with 1 to 8 GB a vCPU, billed per second of active use
   ([docs](https://docs.tensorlake.ai/llms.txt), [OpenAPI](https://docs.tensorlake.ai/api-reference/openapi.yaml),
   [billing](https://docs.tensorlake.ai/platform/billing.md)).
-- **Exec:** SSH with [`SshExec`](PROVIDERS.md#exec-shapes-that-work) to the sandbox's own sshd, as `tl-user` with its
-  passwordless sudo ([images](https://docs.tensorlake.ai/sandboxes/tensorlake-images.md)): the proxy's
-  `POST /api/v1/ssh/enable` takes this process's public key, and its TCP tunnel (`/api/v1/tunnels/tcp?port=22`, a
-  WebSocket, [tunnels](https://docs.tensorlake.ai/sandboxes/tunnels.md)) carries the stream. The sshd's host key is
-  pinned to the enable's `host_key_fingerprint`, which is required: an enable that names none (null, or the field
-  left out) is refused before any tunnel opens, so no command runs through an sshd it can't verify. The processes API answers
-  output as lines with their line ends dropped, so it is used for the labels file alone. Dial is out: a sandbox boots
-  only a registered image, never the box image by its OCI name.
+- **Exec** uses [OpenSSH certificates](https://docs.tensorlake.ai/sandboxes/pty-sessions) as `tl-user` with sudo.
+  After setup the control plane reports the host public key. The adapter pins that key and carries authenticated
+  channels over the [sandbox TCP tunnel](https://docs.tensorlake.ai/sandboxes/tunnels.md).
 - **Labels and lifetime:** no labels, a name unique in the project, so the name carries the run's hash, the epoch and
   the deadline (the janitor reads the deadline there), and the rest go in a root-only file read through the processes
   API with [`sse`](PROVIDERS.md#output-as-server-sent-events). `timeout_secs` is an idle threshold
@@ -608,12 +603,8 @@ provider spec.
   mount.
 - **Offline fixture:** `test/fake-tensorlake.mjs` models the API, the proxy, the tunnel
   and the sshd, the exec pre-check and the provider's Core cases included. No `upload` and no `extend`.
-- **Open:** no live run has been made. Unverified until one: the SSH enable letting this process's key in as `tl-user`
-  and another key's enable replacing it; sshd on 127.0.0.1:22 for the tunnel; `host_key_fingerprint`'s form, and its
-  never being null (a null refuses every exec, and so every create); tunnel
-  traffic keeping the sandbox awake; `sudo` with no password in the processes API; a 63-character name and a taken
-  name's 409; a deleted sandbox reading 404 or `terminated`; `sandbox_url` in every read; amd64; root's `unshare -n`;
-  the plan's longest `timeout_secs`; vendor listeners on 22 and 9501 alone; a silent SSH channel holding 75 s.
+- **Live verification** confirmed certificate login, the 409 response for a taken name and deletion readback.
+  Recheck these and the complete sandbox contract with the target account and image before deployment.
 
 ### Together Code Sandbox
 

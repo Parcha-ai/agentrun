@@ -43,6 +43,7 @@
         "GET /runs/{run_id}/trace",
         "GET /rollouts",
         "GET /runs/{run_id}/rollouts",
+        "GET /runs/{run_id}/usage/live",
         "GET /runs/{run_id}/usage",
         "GET /runs/{run_id}/export",
         "GET /runs/{run_id}/browser",
@@ -7163,6 +7164,394 @@
         "x-agentrun-audience": "customer"
       }
     },
+    "/runs/{run_id}/usage/live": {
+      "get": {
+        "x-agentrun-serve": "liveusage/1",
+        "operationId": "getLiveRunUsage",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Read cumulative usage for a negotiated run",
+        "description": "Requires a server token without AgentRun-Caller and a run launched with live_usage_v1. A newer complete sequence replaces earlier amounts. Incomplete observations cannot release pending exposure. A retained cut remains readable after deletion.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Measured amounts in provider USD micros and exact covered IDs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id",
+                    "host_scope",
+                    "turn_id",
+                    "sequence",
+                    "baseline_sequence",
+                    "observed_through",
+                    "state",
+                    "complete",
+                    "final",
+                    "missing_sources",
+                    "covered_call_ids",
+                    "covered_gateway_request_ids",
+                    "pending_call_ids",
+                    "coverage",
+                    "lines"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "type": "string"
+                    },
+                    "host_scope": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "source",
+                        "kind",
+                        "id",
+                        "version"
+                      ],
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                        },
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255
+                        },
+                        "version": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      },
+                      "description": "Opaque reference kept for this run across turns. Only a server token without AgentRun-Caller may set it. Omit unless the required run features are advertised.",
+                      "x-agentrun-serve": "hostscope/1"
+                    },
+                    "turn_id": {
+                      "type": "string"
+                    },
+                    "sequence": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "baseline_sequence": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "observed_through": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "state": {
+                      "enum": [
+                        "running",
+                        "paused",
+                        "ended",
+                        "released"
+                      ]
+                    },
+                    "complete": {
+                      "type": "boolean"
+                    },
+                    "final": {
+                      "type": "boolean"
+                    },
+                    "missing_sources": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "covered_call_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "covered_gateway_request_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "pending_call_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "coverage": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "source",
+                          "revision",
+                          "observed_through"
+                        ],
+                        "properties": {
+                          "source": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "observed_through": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    },
+                    "lines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "source_line_id",
+                          "turn_id",
+                          "meter",
+                          "attempt",
+                          "billable",
+                          "provider",
+                          "charged_by",
+                          "unit",
+                          "quantity",
+                          "basis",
+                          "provider_micros"
+                        ],
+                        "properties": {
+                          "source_line_id": {
+                            "type": "string"
+                          },
+                          "turn_id": {
+                            "type": "string"
+                          },
+                          "meter": {
+                            "enum": [
+                              "tokens",
+                              "tools",
+                              "browser_time",
+                              "compute_time"
+                            ],
+                            "description": "`tokens`: model requests, by model. `tools`: paid tool calls, by who charged for them; a workflow decision Parallel answered on its own API (this server's PARALLEL_API_KEY) is one, on the `parallel` line, never on `tokens`. `browser_time`: browser session time, by browser provider. `compute_time`: the time of the computers the run made, by provider and resource (`resource`, a GPU's `gpu_type`), priced by the operator's per-resource settings; sum a provider's lines for its compute figure.",
+                            "x-agentrun-serve": "runusage/5"
+                          },
+                          "attempt": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 1,
+                            "description": "The attempt at its turn this was made in: 1 the turn's first, 2 its first redo, and so on. A turn is redone when the claim working it was cut (its runner drained for a deploy, crashed or lost its lease, or the turn was tried again) and another claim worked it again. Null for a run whose claims kept no attempt (one from before this server kept them).",
+                            "x-agentrun-serve": "runusage/5"
+                          },
+                          "billable": {
+                            "type": "boolean",
+                            "description": "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.",
+                            "x-agentrun-serve": "runusage/5"
+                          },
+                          "provider": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none."
+                          },
+                          "charged_by": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "On `tokens`: whose money the run's own model requests drew, the name a run's allowance for it is kept under (`openai`, `azure`, `anthropic`): the provider of the deployment the model gateway's response said served them (LiteLLM's api_base: `*.openai.azure.com` and `*.services.ai.azure.com` are `azure`, `api.openai.com` is `openai`, `api.anthropic.com` is `anthropic`), else the provider this server sent them to, else the model's primary provider, marked `charged_by_fallback`. The same model served by two deployments is a line each. Null for a workflow decision's and for a model no provider's money pays (a ChatGPT plan's, a Claude login's, a local or faux model). On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on `browser_time`, and when the record names none."
+                          },
+                          "unit": {
+                            "enum": [
+                              "token",
+                              "call",
+                              "second",
+                              "vcpu_second",
+                              "gib_second",
+                              "gpu_second",
+                              "gb_month"
+                            ]
+                          },
+                          "quantity": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "basis": {
+                            "enum": [
+                              "reported",
+                              "estimate",
+                              "unpriced"
+                            ],
+                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
+                          },
+                          "provider_micros": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "model": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "On `tokens`: the model the requests were sent on, as the run's booking names it (a workflow decision's model too, but for a decision Parallel charged, which is on the `parallel` `tools` line). One line per model and route: the same model reached two ways is two lines. Null on the other meters, and when the record names none."
+                          },
+                          "tokens": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "input",
+                              "output",
+                              "cache_read",
+                              "cache_write"
+                            ],
+                            "properties": {
+                              "input": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "Input not read from cache."
+                              },
+                              "output": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "cache_read": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "cache_write": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            },
+                            "description": "On `tokens`: `quantity` by kind."
+                          },
+                          "charged_by_fallback": {
+                            "const": true,
+                            "description": "On `tokens`: `charged_by` is the model's primary provider, because the requests' responses named no deployment that served them. Absent when `charged_by` is the deployment's or this server's own route's.",
+                            "x-agentrun-serve": "runusage/8"
+                          },
+                          "resource": {
+                            "enum": [
+                              "vcpu",
+                              "memory",
+                              "gpu",
+                              "disk"
+                            ],
+                            "description": "On `compute_time`: the resource the line counts."
+                          },
+                          "gpu_type": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "On `compute_time` for `gpu`: the provider's own name for the GPU type. Null on the other resources."
+                          },
+                          "unheld_quantity": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "on_model_key": {
+                            "const": true,
+                            "description": "On `tools`: these charges were sent through the model gateway on the run's own model key (`model_key`): a job of the built-in `fal` tool, held at fal's list price for its input (or the operator's price for its model where AGENT_FAL_PRICES names one) and booked at what the gateway's answer says it charged the key (x-litellm-response-cost), else at that hold. The gateway bills that key for them beside the run's model requests, so a caller that bills the key's spend at its gateway has billed them already. Booked on the run's ledger (its cap holds them) and in `total` and `cost.usd`, never in `cost.tools_usd`; a line of its own beside the same charger's other calls. Absent on every other line.",
+                            "x-agentrun-serve": "runusage/9"
+                          },
+                          "absorbed": {
+                            "enum": [
+                              "create_race",
+                              "cut_unpriced"
+                            ],
+                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.",
+                            "x-agentrun-serve": "runusage/7"
+                          },
+                          "not_metered_calls": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "On `tools`: calls with no price set (an MCP tool its owner set none for), as GET /usage counts them. They ran outside the run's cost and its cap, so they are in neither `quantity` nor `usd`: a line of such calls alone has `quantity` 0 and `usd` 0."
+                          },
+                          "open_computers": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "On `compute_time`: how many of the line's computers no delete has ended yet (still running, or their delete failed), counted up to `measured_to`."
+                          },
+                          "measured_to": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "On `compute_time` with an open computer: the moment its time is counted to, this read's."
+                          }
+                        }
+                      }
+                    },
+                    "claim_epoch": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "purged_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
     "/runs/{run_id}/usage": {
       "get": {
         "x-agentrun-serve": "runusage/1",
@@ -11808,7 +12197,7 @@
           "computers"
         ],
         "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
-        "description": "Starts a computer of `kind` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: `needs` picks only among the providers that give it. `provider` absent (or `auto`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within 90 s), its run is let go and the next is tried, up to 3; `tried` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its `id` and `tried`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers `skipped` or `tried`. With `wait` (default) the answer is 201 once the computer is up; with `wait: false` it is 202 at once, with the computer's `id` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (90 s for each provider tried): a client whose requests time out sooner sends `wait: false` and reads it. A start has 375 s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with `hold: true` and no agent: its `computer.held.agent` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled `agentrun.mcp: computer`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with `max_cost_usd` is 422 `not_allowed` at it, since a cap stops a run at its next model request and a held computer's run has no agent. `limits.max_seconds` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for `hold_minutes` (default 30), at its `limits.max_seconds`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its `name`, `limits`, `expires_at`, `age_s` and `gpu_seconds`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: `needs.size` names one of a provider's sizes (a pick's `sizes`), or `needs.cpus` and `needs.memory_gb` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside `needs.gpu` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's `size` says what the computer got, `size_file` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (`needs.gpu`, say).",
+        "description": "Starts a computer of `kind` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: `needs` picks only among the providers that give it. `provider` absent (or `auto`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within its start window, 90 s by default), its run is let go and the next is tried, up to 3; `tried` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its `id` and `tried`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers `skipped` or `tried`. With `wait` (default) the answer is 201 once the computer is up; with `wait: false` it is 202 at once, with the computer's `id` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (90 s for each provider tried): a client whose requests time out sooner sends `wait: false` and reads it. A start has 375 s by default, extended for images and longer provider windows: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with `hold: true` and no agent: its `computer.held.agent` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled `agentrun.mcp: computer`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with `max_cost_usd` is 422 `not_allowed` at it, since a cap stops a run at its next model request and a held computer's run has no agent. `limits.max_seconds` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for `hold_minutes` (default 30), at its `limits.max_seconds`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its `name`, `limits`, `expires_at`, `age_s` and `gpu_seconds`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: `needs.size` names one of a provider's sizes (a pick's `sizes`), or `needs.cpus` and `needs.memory_gb` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside `needs.gpu` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's `size` says what the computer got, `size_file` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (`needs.gpu`, say).",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -12053,6 +12442,7 @@
                     "image",
                     "gpu",
                     "size",
+                    "size_text",
                     "size_file",
                     "name",
                     "limits",
@@ -12214,7 +12604,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Its GPUs, as its run reads them: null for none."
+                      "description": "The GPU model and count for this attempt. Null for none."
                     },
                     "size": {
                       "oneOf": [
@@ -12257,6 +12647,13 @@
                         }
                       ],
                       "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "size_file": {
                       "type": [
@@ -12969,6 +13366,9 @@
                   "additionalProperties": false,
                   "required": [
                     "network",
+                    "gpu",
+                    "size",
+                    "size_text",
                     "id",
                     "kind",
                     "state",
@@ -13056,6 +13456,82 @@
                         }
                       ],
                       "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
+                    "gpu": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "type",
+                            "count"
+                          ],
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The GPU model and count for this attempt. Null for none."
+                    },
+                    "size": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "via"
+                          ],
+                          "properties": {
+                            "via": {
+                              "enum": [
+                                "range",
+                                "type",
+                                "configuration",
+                                "default"
+                              ],
+                              "description": "How its provider gives it: `range`, sized as asked; `type`, a named size its create picks by the CPUs and memory asked; `configuration`, an exact type with its pinned image; `default`, the provider's own with none asked."
+                            },
+                            "name": {
+                              "type": "string",
+                              "description": "The size's name, where it has one."
+                            },
+                            "cpus": {
+                              "type": "number",
+                              "description": "Its CPUs."
+                            },
+                            "memory_gb": {
+                              "type": "number",
+                              "description": "Its memory, in GB."
+                            },
+                            "disk_gb": {
+                              "type": "number",
+                              "description": "Its disk, in GB, where the provider says it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "id": {
                       "$ref": "#/components/schemas/Id"
@@ -13229,7 +13705,7 @@
           "computers"
         ],
         "summary": "The computers held for you now, and those let go in the last day",
-        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. A provider's attempt that never came up is not listed.",
+        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
         "parameters": [
           {
             "name": "name",
@@ -13269,7 +13745,9 @@
                           "ended_by",
                           "until",
                           "image",
+                          "gpu",
                           "size",
+                          "size_text",
                           "name",
                           "limits",
                           "expires_at",
@@ -13387,9 +13865,11 @@
                               "expired",
                               "idle",
                               "lost",
+                              "start_failed",
+                              "start_timeout",
                               null
                             ],
-                            "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say."
+                            "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. A listed attempt that never came up can say `start_failed` or `start_timeout`. Null while it is held, or where its run does not say."
                           },
                           "until": {
                             "type": [
@@ -13427,6 +13907,33 @@
                               }
                             ],
                             "description": "The image this computer started from, including an image selected by its provider or size. Null if unknown."
+                          },
+                          "gpu": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "type",
+                                  "count"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "count": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  }
+                                },
+                                "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The GPU model and count for this attempt. Null for none."
                           },
                           "size": {
                             "oneOf": [
@@ -13469,6 +13976,13 @@
                               }
                             ],
                             "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                          },
+                          "size_text": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                           },
                           "name": {
                             "type": [
@@ -13586,6 +14100,7 @@
                     "image",
                     "gpu",
                     "size",
+                    "size_text",
                     "size_file",
                     "name",
                     "limits",
@@ -13634,9 +14149,11 @@
                         "expired",
                         "idle",
                         "lost",
+                        "start_failed",
+                        "start_timeout",
                         null
                       ],
-                      "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say."
+                      "description": "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. A listed attempt that never came up can say `start_failed` or `start_timeout`. Null while it is held, or where its run does not say."
                     },
                     "network": {
                       "oneOf": [
@@ -13775,7 +14292,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Its GPUs, as its run reads them: null for none."
+                      "description": "The GPU model and count for this attempt. Null for none."
                     },
                     "size": {
                       "oneOf": [
@@ -13818,6 +14335,13 @@
                         }
                       ],
                       "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "size_file": {
                       "type": [
@@ -13982,6 +14506,9 @@
                   "additionalProperties": false,
                   "required": [
                     "network",
+                    "gpu",
+                    "size",
+                    "size_text",
                     "id",
                     "kind",
                     "state",
@@ -14069,6 +14596,82 @@
                         }
                       ],
                       "description": "Effective network for this pick or held launch. Only allow includes hosts. Unknown means no launch snapshot."
+                    },
+                    "gpu": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "type",
+                            "count"
+                          ],
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "description": "GPUs: a type a provider declares (a pick's `gpu.types`) and how many."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The GPU model and count for this attempt. Null for none."
+                    },
+                    "size": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "via"
+                          ],
+                          "properties": {
+                            "via": {
+                              "enum": [
+                                "range",
+                                "type",
+                                "configuration",
+                                "default"
+                              ],
+                              "description": "How its provider gives it: `range`, sized as asked; `type`, a named size its create picks by the CPUs and memory asked; `configuration`, an exact type with its pinned image; `default`, the provider's own with none asked."
+                            },
+                            "name": {
+                              "type": "string",
+                              "description": "The size's name, where it has one."
+                            },
+                            "cpus": {
+                              "type": "number",
+                              "description": "Its CPUs."
+                            },
+                            "memory_gb": {
+                              "type": "number",
+                              "description": "Its memory, in GB."
+                            },
+                            "disk_gb": {
+                              "type": "number",
+                              "description": "Its disk, in GB, where the provider says it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The size this computer gets: CPUs and memory where known (a GPU computer whose provider fixes its size: what comes with its GPUs). Null where none is known (a provider that gives the size it makes, or a kind that takes no size)."
+                    },
+                    "size_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "A display size including GPUs, CPUs and memory where known, e.g. 1x T4, 2 CPU / 4 GB. Null if unknown."
                     },
                     "id": {
                       "$ref": "#/components/schemas/Id"
@@ -16772,6 +17375,12 @@
                                   }
                                 }
                               }
+                            },
+                            "region": {
+                              "type": "string",
+                              "minLength": 1,
+                              "readOnly": true,
+                              "description": "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions."
                             }
                           }
                         },
@@ -16883,6 +17492,12 @@
                                   }
                                 }
                               }
+                            },
+                            "region": {
+                              "type": "string",
+                              "minLength": 1,
+                              "readOnly": true,
+                              "description": "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions."
                             }
                           }
                         },
@@ -60088,7 +60703,8 @@
                           "northflank",
                           "maritime",
                           "freestyle",
-                          "archil"
+                          "archil",
+                          "tensorlake"
                         ],
                         "description": "The box of the revision's place, when this server does not have it (capabilities.places.boxes)."
                       },
@@ -61699,7 +62315,8 @@
                         "northflank",
                         "maritime",
                         "freestyle",
-                        "archil"
+                        "archil",
+                        "tensorlake"
                       ]
                     },
                     "available": {
@@ -61783,7 +62400,8 @@
                           "northflank",
                           "maritime",
                           "freestyle",
-                          "archil"
+                          "archil",
+                          "tensorlake"
                         ]
                       }
                     }
@@ -63951,7 +64569,8 @@
                       "northflank",
                       "maritime",
                       "freestyle",
-                      "archil"
+                      "archil",
+                      "tensorlake"
                     ]
                   }
                 }
@@ -68361,7 +68980,8 @@
                       "northflank",
                       "maritime",
                       "freestyle",
-                      "archil"
+                      "archil",
+                      "tensorlake"
                     ]
                   }
                 }
