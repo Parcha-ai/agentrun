@@ -75,6 +75,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
+import { egressUnread } from "../run-egress.js";
 import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
@@ -651,7 +652,7 @@ const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
  *  `workflow` itself, unless its newest grade gives a known answer for what the check compares (trustedGrade, on `on`,
  *  the check's agree_on) (`own`, how many); `anyRevision` (a step-down's check, learn/step-down.ts): through any revision
  *  of it, the one it stepped down from included, whose answer it would repeat. */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number }> {
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number; unread: number }> {
   const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
   const since = await sinceReset(deps.store, deps.agentId);
   const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
@@ -660,7 +661,11 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   // by id and listed first: it completed (only a completed run compiles), and no workflow answered it (none was there).
   const ending = pick.self === undefined ? undefined : await deps.store.runs.get(pick.self);
   const selfRow = ending && learns(ending) && ending.archivedAt === null && !ending.importedFrom ? [ending] : [];
-  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined) : [];
+  // A run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress) is passed over before the
+  // limit, so older runs fill the window; how many were (`unread`) says whether a check with none left waits for them.
+  let unread = 0;
+  const readable = (body: unknown): boolean => (egressUnread(body) ? (unread += 1, false) : true);
+  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined, undefined, readable) : [];
   const listed = [...selfRow, ...named, ...last.filter((row) => !pick.of.includes(row.id) && row.id !== pick.self).slice(0, pick.n)];
   // And an audit hold's disagreeing shadow runs: the agent's answers the recompile must say too.
   for (const id of audited) {
@@ -677,7 +682,7 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   const own = (await Promise.all(listed.map(async (row) => {
     const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
     return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
-  }))).filter(({ launch, denied }) => !denied && launch?.unreadEgress === undefined && (!("caller" in of) || launch?.caller === of.caller));
+  }))).filter(({ launch, denied }) => !denied && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
@@ -695,7 +700,7 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
     out.push({ run: row.id, launch });
   }
   const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length).length;
-  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted };
+  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted, unread };
 }
 
 /** Whether a run's newest grade gives the owner's known answer for everything a check compares on it (checkInputOf):
@@ -771,8 +776,14 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const down = from === undefined ? undefined : { step_down: { from } };
   const bar: CheckBar = { ...loop, attempt: down ? 1 : attemptOf(records, workflow.name, digest) };
   const self = deps.own && deps.runId !== undefined ? deps.runId : undefined;
-  const { inputs, looked, unfit, files, own } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
+  const { inputs, looked, unfit, files, own, unread } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
   const through = own ? `${own} answered through ${down ? "a revision of it" : "this revision itself"}, never counted as the agent's own answer unless graded` : "";
+  // Every run it could be checked on keeps an egress this server does not read (a newer server's, mid-deploy): no verdict,
+  // nothing recorded, so a later claim, once a server that reads them runs or they read again, checks it then.
+  if (!inputs.length && !looked && unread) {
+    log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: each of the ${plural(unread, "run")} it could be checked on keeps an egress this server does not read; a later claim checks it, and it does not serve this run`);
+    return;
+  }
   if (!inputs.length && down) {
     const why = !looked ? "the agent has no completed run of its own to check it against" : `none of the agent's last ${plural(looked, "completed run")} has an input it takes${through ? ` (${through})` : ""}`;
     await holdUnchecked(deps, workflow.name, digest, bar, `${NOTHING_TO_CHECK}: ${why}; ${STEP_DOWN_BACK}`, (was) => was === undefined, { extra: down });

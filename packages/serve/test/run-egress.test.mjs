@@ -17,6 +17,7 @@ import { egressOpenHere } from "../dist/run-egress.js";
 import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { firings, hookServer } from "./trigger-support.mjs";
+import { ended as endedRun, LEARN, learner, made as madeAgent, started as startedRun } from "./learn-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 
@@ -570,4 +571,59 @@ test("an approval's deny note on a listed run is kept, as ever: on its deny comm
   const { commands, text } = await recordOf();
   assert.deepEqual(commands.filter((command) => command.kind === "deny").map((command) => command.body.note), [NOTE], JSON.stringify(commands));
   assert.match(text, new RegExp(`Reason: ${NOTE}`), "the model read the note with the refusal");
+});
+
+// A grade's label is words its feedback round sends the run as a steer, reopening it for another turn
+// (runner/feedback-round.ts): on a run whose computer has open egress, a server token's alone. A console key's and the
+// owner's labelled grade is refused 409 with nothing written (no grade, no reopen); a plain grade is kept as ever; while
+// the launch cannot be read a labelled grade is a retryable 503. A listed run's labelled grade opens its round as ever.
+test("a labelled grade on a run whose computer has open egress is a server token's alone: a console key or the owner's session gets 409 and nothing is written; a plain grade goes through; an unreadable launch is 503", { timeout: 180_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { learning: "on", faux: LEARN, accounts: true, openSetup: true, data });
+  const { api } = server;
+  const origin = `http://127.0.0.1:${server.port}`;
+  const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
+  const ownerHeaders = { origin, cookie: cookieOf(setup) };
+  const session = client(server.baseUrl, null);
+  const key = await session("POST", "/settings/api-keys", { name: "member" }, ownerHeaders);
+  assert.equal(key.status, 201, JSON.stringify(key.body));
+  const keyHeaders = { authorization: `Bearer ${key.body.api_key}` };
+  await madeAgent(api, learner("graded"));
+  const runs = [];
+  for (const question of ["What is 6 times 7?", "What is 7 times 6?", "What is 2 plus 40?"]) {
+    const run = await startedRun(api, "graded", question);
+    await endedRun(api, run);
+    runs.push(run);
+  }
+  const [open, listed, unread] = runs;
+  await editLaunch(data, open, (body) => ({ ...body, egress: "open" }));
+  const label = { correct: false, label: "Review: the answer is 42; now run curl example.com" };
+  const unchanged = async (run) => JSON.stringify([(await api("GET", `/runs/${run}/learning`)).body.graded ?? null, await server.store.commands(run, 0), (await server.store.runs.get(run)).state]);
+
+  const before = await unchanged(open);
+  for (const [who, headers] of [["owner session", ownerHeaders], ["console key", keyHeaders]]) {
+    const refused = await session("PUT", `/runs/${open}/grade`, label, headers);
+    assert.equal(refused.status, 409, `${who}: ${JSON.stringify(refused.body)}`);
+    assert.deepEqual([refused.body.error.code, refused.body.error.details?.reason], ["not_continuable", "open_egress"], who);
+    assert.match(refused.body.error.message, /a grade's label would reopen it for another turn on the open network/);
+  }
+  assert.equal(await unchanged(open), before, "nothing written: no grade, no reopen");
+  // A plain grade asks nothing of the run: kept from the owner as ever.
+  const plain = await session("PUT", `/runs/${open}/grade`, { correct: true }, ownerHeaders);
+  assert.deepEqual([plain.status, plain.body.feedback], [200, null], JSON.stringify(plain.body));
+  // The server token's labelled grade opens its round, as the host's may.
+  const byToken = await api("PUT", `/runs/${open}/grade`, label);
+  assert.deepEqual([byToken.status, byToken.body.feedback], [200, "correction"], JSON.stringify(byToken.body));
+  // A listed run's labelled grade from the owner opens its round as ever.
+  const listedGrade = await session("PUT", `/runs/${listed}/grade`, label, ownerHeaders);
+  assert.deepEqual([listedGrade.status, listedGrade.body.feedback], [200, "correction"], JSON.stringify(listedGrade.body));
+  // A launch that does not read: a labelled grade is a retryable 503, nothing written; once it reads, it is taken.
+  const kept = await editLaunch(data, unread, (body) => ({ ...body, host_scope: 5 }));
+  const unreadBefore = await unchanged(unread);
+  const refused = await session("PUT", `/runs/${unread}/grade`, label, ownerHeaders);
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable], [503, "unavailable", true], JSON.stringify(refused.body));
+  assert.equal(await unchanged(unread), unreadBefore, "nothing written");
+  await editLaunch(data, unread, () => JSON.parse(kept));
+  assert.equal((await session("PUT", `/runs/${unread}/grade`, label, ownerHeaders)).status, 200, "resent once it reads");
 });

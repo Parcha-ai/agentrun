@@ -115,7 +115,7 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { egressOpenHere, runEgressIssues } from "./run-egress.js";
+import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
@@ -152,7 +152,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -347,6 +347,10 @@ import { BODY_FIELDS, RUN_FIELDS } from "./body-fields.js";
  *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
  *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with a
  *  note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
+/** Why a grade with words is refused on a run whose computer has open egress from any caller but a server token: its
+ *  feedback round would reopen the run for another turn on them (runner/feedback-round.ts). */
+const OPEN_RUN_LABEL = "This run's computer has open egress, and a grade's label would reopen it for another turn on the open network, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.";
+
 const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";
@@ -4012,6 +4016,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
     bodyOf, runWrite,
     lookingBack: (row) => lookingBackEnd(store, row),
+    refuseOpenLabel: async (req, runId) => {
+      if (byServerToken(req)) return;
+      if ((await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown. Nothing was graded: send it again.`)) === RUN_EGRESS_OPEN) {
+        throw new ApiError("not_continuable", OPEN_RUN_LABEL, { details: { reason: "open_egress" } });
+      }
+    },
     saveGrade: (agentId, grade, label) => keepGrade(store, agentId, grade, label, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })),
     auditGrade: (row, grade) => {
       const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));

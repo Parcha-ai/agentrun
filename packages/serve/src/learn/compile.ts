@@ -312,11 +312,20 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
  *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
  *  caller's (an agent-wide count). `upTo`: only the runs started at or before it (a run's receipt counts the runs up to
  *  its own, so it reads the same however many runs came after). */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }): Promise<RunRow[]> => {
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }, launchKept?: (body: unknown) => boolean): Promise<RunRow[]> => {
   if (caller === null) return [];
   const since = await sinceReset(store, agentId);
   const before = (row: RunRow) => upTo === undefined || row.startedAt <= upTo.startedAt;
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) }, async (row) => !(await deniedAtStart(store, row.id)));
+  // `launchKept`: a further test of each run's stored launch body, asked before the limit like the denies' (a check's
+  // inputs pass over a launch whose egress this server does not read: runner/promotion.ts checkInputs), so the older runs
+  // it keeps fill the window. A run with no launch row is kept, as for the denies.
+  const read = launchKept === undefined
+    ? async (row: RunRow) => !(await deniedAtStart(store, row.id))
+    : async (row: RunRow) => {
+      const body = await store.runs.launch(row.id).then((one) => one.body, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+      return body === undefined || (!deniedInLaunch(body) && launchKept(body));
+    };
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) }, read);
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or

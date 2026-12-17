@@ -28,6 +28,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -277,6 +278,48 @@ test("an earlier run whose egress this server does not read is never a check's i
   const decided = (await promotionsOf(server.learning, "agent-1")).find((one) => one.decided !== "replaying");
   assert.ok(decided?.check, JSON.stringify(await promotionsOf(server.learning, "agent-1")));
   assert.deepEqual([[...decided.check.of].sort(), decided.check.n, decided.check.outcomes.failed], [readable, readable.length, 0], JSON.stringify(decided.check));
+});
+
+// The runs a check passes over for an egress this server does not read are passed over before its window is cut, so
+// older runs it can read fill it: the newest two unread, a window of four is the four older ones.
+test("a check's window passes over runs whose egress this server does not read before it is cut: older readable runs fill it, and n counts only them", { timeout: 180_000 }, async (t) => {
+  const unread = { 4: "open-v2", 5: "closed" };
+  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { learning: { serve_after: 4 }, priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha) });
+  await ended("run-1");
+  const window = PRIORS.slice(0, 4);
+  const runs = await replaysEnded(window.length);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), window, "the four newest runs it can read");
+  await start("run-2", "What is seven times six");
+  const decided = (await promotionsOf(server.learning, "agent-1")).find((one) => one.decided !== "replaying");
+  assert.deepEqual([[...decided.check.of].sort(), decided.check.n, decided.check.outcomes.failed], [window, window.length, 0], JSON.stringify(decided.check));
+});
+
+// Every run a check could use keeps an egress this server does not read (mid-deploy, a newer server's): no verdict, no
+// stop; the draft is checked by a later claim once they read.
+test("a check whose every run keeps an egress this server does not read is left undecided, not stopped: once they read, the next claim checks it", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 3, priorExtra: () => ({ egress: "open-v2" }) });
+  const first = await start("run-1", "What is six times seven");
+  assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
+  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+  // The runs read again (a server that reads them, or the field repaired).
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  for (const id of ["prior-0", "prior-1", "prior-2"]) {
+    const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
+    const { egress: _unread, ...body } = JSON.parse(row.body);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(body), id);
+  }
+  await db.close();
+  await start("run-2", "What is seven times six");
+  // On them, and on run-1, which completed on the agent's path since.
+  const runs = await replaysEnded(4);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), ["prior-0", "prior-1", "prior-2", "run-1"], "the next claim checks it on them");
+  assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
 });
 
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
