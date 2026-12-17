@@ -9906,7 +9906,7 @@
           "local"
         ],
         "summary": "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved",
-        "description": "Each kind an agent's `computer` may name (none, sandbox, desktop, phone, browser): whether this server offers it now and why not, the capability groups and model tools it brings, and each provider that serves it, with its key names and whether each is saved (never a value), whether it is metered, and whether a run could have it here now. A sandbox holds the run's folder: on this server's own disk (Mode 1) only a provider that binds a local folder serves it; on the owner's Archil disk (Mode 2, PUT /workspace/archil) only one that mounts the disk.",
+        "description": "Each kind an agent's `computer` may name (none, sandbox, desktop, phone, browser, embedded): whether this server offers it now and why not, the capability groups and model tools it brings, and each provider that serves it, with its key names and whether each is saved (never a value), whether it is metered, and whether a run could have it here now. A sandbox holds the run's folder: on this server's own disk (Mode 1) only a provider that binds a local folder serves it; on the owner's Archil disk (Mode 2, PUT /workspace/archil) only one that mounts the disk.",
         "responses": {
           "200": {
             "description": "The kinds, each with its providers.",
@@ -9970,7 +9970,8 @@
                                 "sandbox",
                                 "desktop",
                                 "phone",
-                                "browser"
+                                "browser",
+                                "embedded"
                               ]
                             },
                             "description": "The kinds of an agent's computer setting it serves, from its driver's last hello: an agent's `computer` names it under one of these."
@@ -10166,7 +10167,8 @@
                               "sandbox",
                               "desktop",
                               "phone",
-                              "browser"
+                              "browser",
+                              "embedded"
                             ]
                           },
                           "offered": {
@@ -30511,6 +30513,7 @@
                           "llm",
                           "desktop",
                           "phone",
+                          "embedded",
                           "jev",
                           "parallel",
                           "openrouter"
@@ -30756,6 +30759,7 @@
                         "llm",
                         "desktop",
                         "phone",
+                        "embedded",
                         "jev",
                         "parallel",
                         "openrouter"
@@ -31086,6 +31090,19 @@
                       }
                     }
                   },
+                  "embedded": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
                   "jev": {
                     "type": "object",
                     "additionalProperties": false,
@@ -31260,6 +31277,7 @@
                           "llm",
                           "desktop",
                           "phone",
+                          "embedded",
                           "jev",
                           "parallel",
                           "openrouter"
@@ -63825,7 +63843,8 @@
                     "sandbox",
                     "desktop",
                     "phone",
-                    "browser"
+                    "browser",
+                    "embedded"
                   ]
                 },
                 "description": "The kinds of computer this server offers now (GET /computers says why another is not)."
@@ -64861,7 +64880,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {
@@ -64989,7 +65009,7 @@
                 "description": "The programs a sandbox must have on its PATH for the agent's work, such as `[\"chrome\", \"ffmpeg\", \"ffprobe\", \"hyperframes\"]` to render video, or the libraries its code loads: a Python package by the name pip installs it by, which the box's `python3` has installed, or a Node package a script of the box's `node` requires, such as `[\"python-pptx\", \"pptxgenjs\"]` to make decks. It says what the box must hold, never which image it is: a Docker box's image is the server's `AGENTRUN_DOCKER_IMAGE` (else the default recipe's), another provider's its own. Each run's claim asks the box it started (`command -v` of each, else `python3` and `node` for a library, in one `sh`) before the run's first model request; a box that lacks one, or that cannot be asked, is let go and the run ends `failed` (`run_failed`, as a claim's refusal of its computer is), its words naming the programs it lacks and how to give the box an image that has them (on Docker, the media image of the computer package's `media/Dockerfile`, or its documents image, `documents/`). Nothing is installed and nothing falls back. Only a sandbox takes it (422 not_allowed on another kind)."
               }
             },
-            "description": "The computer the revision's runs are given (Settings → Computers): its kind, the provider that serves it, the image it starts from, a sandbox's GPUs, whether the agent keeps it between runs, and, for a desktop or a phone, how the agent drives it, whether it may run programs on it and whether its runs record its screen. `place` is its v2 view where it can say it: `{kind: none}` is `place {mode: runner}`, `{kind: sandbox, provider: X}` is `place {mode: sandbox, box: X}`; a desktop, phone or browser computer leaves the run's folder on the runner, so its place reads runner. Writing either sets both, and both given must agree (422). Absent on a create, the server's default (as `place`); an edit that names neither keeps the agent's.",
+            "description": "For an embedded computer, use the paired computer ID as provider on a server without workspace scope. The run gets `computer_wasm_run` under the `embedded` permission. The computer the revision's runs are given (Settings → Computers): its kind, the provider that serves it, the image it starts from, a sandbox's GPUs, whether the agent keeps it between runs, and, for a desktop or a phone, how the agent drives it, whether it may run programs on it and whether its runs record its screen. `place` is its v2 view where it can say it: `{kind: none}` is `place {mode: runner}`, `{kind: sandbox, provider: X}` is `place {mode: sandbox, box: X}`; a desktop, phone or browser computer leaves the run's folder on the runner, so its place reads runner. Writing either sets both, and both given must agree (422). Absent on a create, the server's default (as `place`); an edit that names neither keeps the agent's.",
             "x-agentrun-serve": "computer/1"
           },
           "tool_settings": {
@@ -65019,6 +65039,7 @@
                     "llm",
                     "desktop",
                     "phone",
+                    "embedded",
                     "jev",
                     "parallel",
                     "openrouter"
@@ -65419,6 +65440,19 @@
                 }
               },
               "phone": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  }
+                }
+              },
+              "embedded": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -69355,7 +69389,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {
@@ -71041,7 +71076,8 @@
                   "sandbox",
                   "desktop",
                   "phone",
-                  "browser"
+                  "browser",
+                  "embedded"
                 ]
               },
               "provider": {

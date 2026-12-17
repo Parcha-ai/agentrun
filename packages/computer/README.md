@@ -550,7 +550,9 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
 
 ### Paired embedded devices
 
-Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device. Its hello declares
+Select `{ kind: "embedded", provider: "cmp-…" }` with the ID of an operator-paired device.
+Set `definition.tool_settings.embedded.permission` to `"allow"` on the agent. A server denial overrides this grant.
+The device hello declares
 `esp-idf` and only the `wasm` group. The agent calls `computer_wasm_run`, which maps to `surface.call("wasm.run", args)`.
 Pass exactly one of `wat` (UTF-8 WebAssembly text), `module` (standard base64) or a supported `preset`.
 The source and decoded module each have a 16 KiB limit. The host compiles text with WABT and sends

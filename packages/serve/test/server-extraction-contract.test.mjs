@@ -233,6 +233,14 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   const { accounts, document } = await servedOpenapi(t);
   await checkServedOpenapi(document);
   const { schemas, securitySchemes } = document.components;
+  const { paths } = document;
+  const settings = schemas.DefinitionInput.properties.tool_settings.properties;
+  const updating = paths["/settings/tools"].put.requestBody.content["application/json"].schema.properties;
+  for (const fields of [settings, updating]) {
+    const permission = fields.embedded.properties.permission;
+    assert.deepEqual(permission.enum, ["allow", "deny"]);
+    assert.equal(permission.description, fields.read.properties.permission.description);
+  }
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.ok(schemas.Capabilities.required.includes("result_guard"));
   assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "unavailable"]);
