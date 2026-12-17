@@ -55,13 +55,22 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   if (!base || new URL(base).hostname === "api.typesafe.ai" || (route !== "operator_gateway" && route !== "run_gateway")) return { route: "unavailable" };
   const key = ownKey ?? (savedIn(env).has(OPERATOR_KEY) ? undefined : env[OPERATOR_KEY]);
   if (!key?.trim()) return route === "run_gateway" ? { route, base } : { route: "unavailable" };
-  const provider = jevProvider({
-    provider: "typesafe", apiKey: key, baseURL: base, model: JEV_MODEL, longContext: false,
+  const transport = jevProvider({
+    provider: "typesafe", apiKey: key, baseURL: base, longContext: false,
     async fetch(url, init) {
       const send = env[FAUX_ENV] ? await import("./decisions.js").then(d => d.fauxFetch(env, d.FAUX_JEV_ENV)) : undefined;
       return (send ?? fetch)(url, { ...init, redirect: "error" });
     },
   });
+  const provider: DecisionProvider = {
+    ...transport,
+    async decide(request, ctx) {
+      if (request.model !== undefined && request.model !== JEV_MODEL) {
+        throw new DecisionProviderError("invalid_request", `The Jev operator route serves only ${JEV_MODEL}. Omit model or name that version.`, { unsent: true });
+      }
+      return transport.decide({ ...request, model: JEV_MODEL }, ctx);
+    },
+  };
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
   return {
     route, base, ...(route === "operator_gateway" ? { provider } : {}),

@@ -2509,6 +2509,9 @@ to `/typesafe/v1/systemone`. Supply a separate virtual key restricted to this ro
 | `operator_gateway` | Operator account, including runs without a model key | Operator account |
 | `run_gateway` | Run's own model key. Without one, decisions fail and ranking is skipped. | Operator account |
 
+On `operator_gateway`, omit the workflow node's `model` or name the pinned Jev version listed in capabilities.
+Serve rejects any other model before sending a request. On `run_gateway`, the run may choose its decision model.
+
 Both selections keep decision and ranking receipts and spend limits. Guard checks have no run ledger charge.
 A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
 Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
