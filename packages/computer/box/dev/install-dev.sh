@@ -4,6 +4,7 @@
 #
 #   sh install-dev.sh            the whole build
 #   sh install-dev.sh checked    the checks alone
+#   sh install-dev.sh tool_uid   the tool user's ids alone
 #
 # It reads the network through apt (the base's Debian mirrors), and for Go, Node 22, bun, uv and pnpm through their
 # release downloads over https alone, each checked against the sum pinned here before it is unpacked. A sum is the
@@ -36,6 +37,9 @@ PG_MAJOR=17
 SERVICES=/usr/local/bin/agentrun-dev-services
 # The 1Password CLI's shim (this folder's op): the binary itself is never in the image.
 OP_SHIM=/usr/local/bin/op
+# The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
+# ssh-keysign and ssh-agent come with them, and lose them here; a tool runs with no_new_privs anyway).
+SETID_BASE=/usr/local/share/agentrun-box-dev/base-setid
 
 here=$(dirname "$0")
 
@@ -44,6 +48,9 @@ fetch() {
 	curl -fsSL --proto =https -o "$2" "$1"
 	echo "$3  $2" | "$4" -c -
 }
+
+# Every setuid or setgid file on the image's own filesystem, sorted.
+setid() { find / -xdev -type f -perm /6000 2>/dev/null | LC_ALL=C sort; }
 
 arch="$(dpkg --print-architecture)"
 case "$arch" in
@@ -57,6 +64,7 @@ esac
 # cluster is the tool user's own (agentrun-dev-services). postgresql-common's ssl-cert makes a snakeoil key at install,
 # the same in every copy of a published image: no cluster here uses it, so it is removed.
 packages() {
+	if [ ! -f "$SETID_BASE" ]; then mkdir -p "${SETID_BASE%/*}" && setid >"$SETID_BASE"; fi
 	apt-get update -qq
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends postgresql-common >/dev/null
 	sed -i -E 's/^#? *create_main_cluster *=.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
@@ -126,6 +134,11 @@ pnpm_release() {
 	fi
 }
 
+# What this build brought with a setuid or setgid bit loses it.
+setid_stripped() {
+	setid | LC_ALL=C comm -13 "$SETID_BASE" - | while IFS= read -r file; do chmod ug-s "$file"; done
+}
+
 services() {
 	install -m 0755 -o root -g root "$here/agentrun-dev-services" "$SERVICES"
 	install -m 0755 -o root -g root "$here/op" "$OP_SHIM"
@@ -133,10 +146,17 @@ services() {
 
 # Each tool at its pinned version, where the tool user's PATH finds it, the box image's Node still the default, and
 # still no way to root: Debian's packages here bring no sudo, and a build that finds one fails.
+# The tool user is the box image's 2510:2510 (its own step, so a test can run it against a passwd of its own).
+tool_uid() {
+	[ "$(id -u agentrun-tool):$(id -g agentrun-tool)" = "2510:2510" ] || { echo "agentrun-tool is not 2510:2510" >&2; exit 1; }
+}
+
 checked() {
 	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
 	[ ! -e /etc/sudoers ] && [ ! -e /etc/sudoers.d ] || { echo "the image has a sudoers file" >&2; exit 1; }
-	[ "$(id -u agentrun-tool):$(id -g agentrun-tool)" = "2510:2510" ] || { echo "agentrun-tool is not 2510:2510" >&2; exit 1; }
+	tool_uid
+	added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)
+	[ -z "$added" ] || { echo "the dev image adds setuid or setgid files: $added" >&2; exit 1; }
 	for x in gcc g++ make pkg-config jq zip unzip ssh ps lsof less psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
 		command -v "$x" >/dev/null || { echo "the image has no $x" >&2; exit 1; }
 	done
@@ -153,7 +173,7 @@ checked() {
 }
 
 case "$*" in
-"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; checked ;;
-checked) checked ;;
-*) echo "usage: sh install-dev.sh [checked]" >&2; exit 2 ;;
+"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; setid_stripped; checked ;;
+checked | tool_uid) "$1" ;;
+*) echo "usage: sh install-dev.sh [checked|tool_uid]" >&2; exit 2 ;;
 esac

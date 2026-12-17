@@ -321,6 +321,14 @@ test("a kind's images, and the configuration a setting selects: by its image; no
 	assert.equal(configurationOf([windows], undefined, undefined), windows, "else the first");
 });
 
+test("image dev names a configuration on Archil alone: on every other descriptor it selects none, so it is never another provider's first", () => {
+	for (const { id, capabilities, defaultImage } of DESCRIPTORS) {
+		const dev = configurationOf(capabilities, "dev", defaultImage?.sandbox);
+		if (id === "archil") assert.deepEqual([dev?.image, dev?.options], ["dev", { box: "dev" }], id);
+		else assert.equal(dev, undefined, `${id} has no dev configuration`);
+	}
+});
+
 /** The E2B SDK's Sandbox slice, never called: these build a provider only to read what it declares. */
 const E2B_SANDBOX = Object.fromEntries(["create", "connect", "getInfo", "setTimeout", "kill", "list"].map((name) => [name, () => assert.fail(`Sandbox.${name} was called`)]));
 /** boxd's SDK slice: a client whose every machines call fails the test. */

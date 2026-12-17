@@ -43,7 +43,9 @@ hash, and the snapshot named by it, stay as they are.
 `dev/` is a second recipe, built FROM the box image: the same tool user and no sudo, plus the tools a coding agent
 builds and tests with. Those are gcc, g++ and make with the common C headers, Go, pnpm, bun, uv, Node 22 at `/opt/node22`
 (the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, and Valkey (also `redis-server` and `redis-cli`).
-Tools never get root, so anything a run needs from apt has to be baked in here. `dev/install-dev.sh` is the whole build.
+Tools never get root, so anything a run needs from apt has to be baked in here. The build adds no setuid or setgid file: what
+its packages bring with one (openssh-client's `ssh-keysign` and `ssh-agent`) loses the bit, and the build's checks fail on
+any it adds. `dev/install-dev.sh` is the whole build.
 It pins every release download by version and sha256 (pnpm's npm tarball by sha512) and installs the rest from Debian.
 `dev/licenses.json` lists each tool's license, and `docs/dependencies.md` repeats that list.
 
@@ -51,7 +53,9 @@ Postgres and Valkey are installed with no cluster and nothing running. `agentrun
 whoever runs it, listening on 127.0.0.1 only. Their data goes in `$AGENTRUN_DEV_SERVICES_DIR`, which defaults to
 `$HOME/.agentrun-dev-services`. The command then prints `DATABASE_URL`, `REDIS_URL` and the `PG*` variables to eval.
 `stop`, `status` and `env` do what their names say. A port another server already answers on is refused rather than
-shared, and `stop` ends only the servers that folder started.
+shared, and `stop` ends only the servers that folder started: a pid file counts only while its process works in that
+folder's data folder. A home kept across a restart can hold pid files whose pids now belong to other processes, and
+those files are removed without signalling anyone. `env` prints the ports the running servers use.
 
 A computer ends everything a command started when that command returns, daemons included, unless the command was
 started to keep them. So an agent runs `agentrun-dev-services start` with its background tool (`bash_background`), or
@@ -69,7 +73,10 @@ files in `dev/`, so a box change also makes a new dev image. Each release's `box
 `ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>` after the box image and its template, passing the box image it
 just published as `BOX_IMAGE`.
 An agent picks it with `computer: { kind: "sandbox", provider: "archil", image: "dev" }`, and its sandbox starts from
-that image (`src/box-image.ts` `boxDevImageRef`). To build it locally from the repository's root:
+that image (`src/box-image.ts` `boxDevImageRef`). Archil is the one provider with a `dev` configuration; every
+provider with a fixed image list refuses `dev`. Daytona, Modal and E2B take an image the caller names, so on them `dev`
+means a snapshot, image or template called `dev` in that account, never this image. To build it locally from the
+repository's root:
 
 ```sh
 box=$(node --input-type=module -e "import { recipeHash } from './packages/computer/box/recipe.mjs'; console.log(recipeHash())")

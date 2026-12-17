@@ -73,6 +73,41 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 		]);
 	});
 
+	it("leaves alone the processes stale pid files name after a restart, starts over them, and waits on a valkey it reuses", () => {
+		const out = asTool(image, `
+			s=$HOME/.agentrun-dev-services
+			agentrun-dev-services start >/dev/null
+			cp "$s/pg/postmaster.pid" /tmp/postmaster.pid
+			agentrun-dev-services stop
+			# As after a restart: the files name pids that are now another valkey-server's (E) and a sleep's (G).
+			mkdir -p /tmp/other
+			valkey-server --port 6391 --bind 127.0.0.1 --dir /tmp/other --daemonize yes --pidfile /tmp/other/v.pid --save '' --appendonly no --logfile /tmp/other.log
+			until [ "$(redis-cli -p 6391 ping 2>/dev/null)" = PONG ] && [ -s /tmp/other/v.pid ]; do sleep 0.1; done
+			cat /tmp/other/v.pid > "$s/run/valkey.pid"; echo 6379 > "$s/run/valkey.port"
+			sleep 300 & sleeper=$!
+			{ echo "$sleeper"; sed 1d /tmp/postmaster.pid; } > "$s/pg/postmaster.pid"
+			agentrun-dev-services status || true
+			agentrun-dev-services stop 2>/dev/null
+			redis-cli -p 6391 ping
+			kill -0 "$sleeper" && echo sleep-alive
+			eval "$(agentrun-dev-services start 2>/dev/null)"
+			psql -tAc "select 1"
+			# A valkey of this folder's that runs but does not answer: start waits on it, then says so.
+			kill -STOP "$(cat "$s/run/valkey.pid")"
+			if agentrun-dev-services start >/dev/null 2>/tmp/err; then echo started; else grep -o "valkey does not answer on 127.0.0.1:6379 within 10 s" /tmp/err; fi
+			kill -CONT "$(cat "$s/run/valkey.pid")"
+			agentrun-dev-services stop
+			kill "$sleeper"`);
+		assert.deepEqual(out.trim().split("\n"), [
+			"postgres: down",
+			"valkey: down",
+			"PONG",
+			"sleep-alive",
+			"1",
+			"valkey does not answer on 127.0.0.1:6379 within 10 s",
+		]);
+	});
+
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
 		const out = asTool(image, `
 			cd "$(mktemp -d)"
@@ -82,13 +117,15 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			uv venv -q v && echo uv
 			node --version; node22 --version; pnpm --version; make --version | head -1
 			command -v sudo || echo no-sudo
-			head -1 "$(command -v op)"`);
+			head -1 "$(command -v op)"
+			find / -xdev -type f -perm /6000 2>/dev/null | LC_ALL=C sort | LC_ALL=C comm -13 /usr/local/share/agentrun-box-dev/base-setid - | grep . || echo no-new-setid
+			stat -c %A /usr/lib/openssh/ssh-keysign /usr/bin/ssh-agent`);
 		const lines = out.trim().split("\n");
 		assert.deepEqual(lines.slice(0, 4), ["c", "go", "bun", "uv"]);
 		assert.match(lines[4], /^v24\./);
 		assert.match(lines[5], /^v22\./);
 		assert.equal(`pnpm@${lines[6]}`, JSON.parse(readFileSync(new URL("../../../../package.json", import.meta.url), "utf8")).packageManager);
 		assert.match(lines[7], /^GNU Make /);
-		assert.deepEqual(lines.slice(8), ["no-sudo", "#!/bin/sh"]);
+		assert.deepEqual(lines.slice(8), ["no-sudo", "#!/bin/sh", "no-new-setid", "-rwxr-xr-x", "-rwxr-xr-x"]);
 	});
 });

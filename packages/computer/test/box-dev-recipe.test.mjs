@@ -4,8 +4,8 @@
 // sha256 (pnpm's by sha512) at the versions this repository builds with, and agentrun-dev-services serves 127.0.0.1
 // alone, as a user that is not root.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -74,7 +74,7 @@ test("install-dev.sh is POSIX shell that stops at the first failure, reads the n
   assert.match(pin("PNPM_SHA512") ?? "", /^[0-9a-f]{128}$/);
   assert.equal(INSTALL.match(/\bfetch "https/g)?.length, 5, "every download goes through fetch");
   assert.equal(INSTALL.match(/\| sh\b|\| bash\b/g), null, "no script piped into a shell");
-  assert.match(INSTALL, /^""\) packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; checked ;;$/m, "the whole build, in order");
+  assert.match(INSTALL, /^""\) packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; setid_stripped; checked ;;$/m, "the whole build, in order");
 });
 
 test("the pins are the versions this repository builds with: pnpm its packageManager, bun its .bun-version, Go at least its go.mod's, Node 22 beside the box's 24", () => {
@@ -96,6 +96,8 @@ test("Postgres comes with no system cluster, Valkey answers to Redis's names, th
   assert.ok(!/docker|\bop\b|1password/i.test(packages), "no docker and no secret tool");
   const checked = INSTALL.match(/^checked\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
   assert.ok(checked.includes('! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo"'));
+  assert.match(checked, /^\ttool_uid$/m, "the checks run the tool user's");
+  assert.ok(checked.includes('added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)'), "and fail on a setuid or setgid file the base did not have");
   assert.ok(checked.includes('[ ! -d "/var/lib/postgresql/$PG_MAJOR/main" ]'), "no system cluster in the image");
 });
 
@@ -107,12 +109,14 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.ok(SERVICES.includes("dir=${AGENTRUN_DEV_SERVICES_DIR:-${HOME:?HOME is not set}/.agentrun-dev-services}"), "the user's own folder");
   assert.ok(SERVICES.includes("--save '' --appendonly no"), "valkey keeps nothing on disk");
   assert.ok(!SERVICES.includes("shutdown"), "stop ends the valkey this folder's pid file names, never whichever answers on the port");
-  assert.ok(SERVICES.includes('[ "$(cat "/proc/$pid/comm" 2>/dev/null)" = valkey-server ]'), "the pid file is trusted only while it names a live valkey-server");
+  assert.ok(SERVICES.includes('[ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$3" ]'), "a pid file is trusted only while its process works in this folder's data folder");
   assert.ok(SERVICES.includes('pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }'), "a running cluster's port comes from its postmaster.pid");
   assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$pg_port/);
   assert.match(SERVICES, /another server answers on 127\.0\.0\.1:\$redis_port/);
   assert.ok(SERVICES.indexOf("another server answers on 127.0.0.1:$redis_port") < SERVICES.indexOf('"$PG_BIN/pg_ctl" -D "$dir/pg" -l'), "both ports are checked before postgres starts");
   assert.match(SERVICES, /bash_background/, "it says to start them from a process whose daemons outlive the call");
+  const start = SERVICES.match(/^start\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
+  assert.match(start, /\n\tfi\n\tready redis "\$redis_port" 10 && valkey_pid >\/dev\/null \|\|\n/, "a valkey this call reused is waited on as one it started, outside the branch that starts one");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const run = (args, env = {}) => spawnSync("sh", [fileURLToPath(dev("agentrun-dev-services")), ...args], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, ...env } });
@@ -131,6 +135,99 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   const spaced = run(["env"], { AGENTRUN_DEV_SERVICES_DIR: `${home}/a b` });
   assert.equal(spaced.status, 2);
   assert.ok(SERVICES.includes('[ "$(id -u)" != 0 ] || { say "run it as the tool user, not root: PostgreSQL refuses root"; exit 2; }'));
+});
+
+/** A process named `name` (a copy of sleep, so /proc/<pid>/comm reads `name`) working in `cwd`, as a server would. */
+let decoys = 0;
+async function decoy(t, bin, name, cwd) {
+  const own = join(bin, String(decoys++));
+  mkdirSync(own, { recursive: true });
+  copyFileSync(spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim(), join(own, name));
+  spawnSync("chmod", ["0755", join(own, name)]);
+  const child = spawn(join(own, name), ["300"], { cwd, detached: true, stdio: "ignore" });
+  child.unref();
+  t.after(() => {
+    try {
+      process.kill(child.pid, "SIGKILL");
+    } catch {
+      // Gone already.
+    }
+  });
+  for (let i = 0; i < 100 && readFileSync(`/proc/${child.pid}/comm`, "utf8").trim() !== name; i++) await new Promise((done) => setTimeout(done, 20));
+  assert.equal(readFileSync(`/proc/${child.pid}/comm`, "utf8").trim(), name, "the decoy runs under its name");
+  return child.pid;
+}
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "Z";
+  } catch {
+    return false;
+  }
+};
+const gone = async (pid) => {
+  for (let i = 0; i < 100 && alive(pid); i++) await new Promise((done) => setTimeout(done, 20));
+  return !alive(pid);
+};
+
+test("stop and status act on this folder's servers alone: a stale pid file whose recycled pid another process holds is removed, never signalled", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "box-dev-owned-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, ".agentrun-dev-services");
+  const elsewhere = join(home, "elsewhere");
+  for (const sub of ["pg", "run", "valkey"]) mkdirSync(join(dir, sub), { recursive: true });
+  mkdirSync(elsewhere);
+  writeFileSync(join(dir, "pg/PG_VERSION"), "17\n");
+  const bin = join(home, "bin");
+  const run = (args) => spawnSync("sh", [fileURLToPath(dev("agentrun-dev-services")), ...args], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home } });
+  const postmaster = (pid, port) => writeFileSync(join(dir, "pg/postmaster.pid"), `${pid}\n${join(dir, "pg")}\n1765000000\n${port}\n${join(dir, "run")}\n127.0.0.1\n`);
+  const valkeyPid = (pid, port) => {
+    writeFileSync(join(dir, "run/valkey.pid"), `${pid}\n`);
+    writeFileSync(join(dir, "run/valkey.port"), `${port}\n`);
+  };
+
+  // E: valkey.pid names a pid another valkey-server now holds, one working elsewhere.
+  const otherValkey = await decoy(t, bin, "valkey-server", elsewhere);
+  valkeyPid(otherValkey, 6379);
+  // G: postmaster.pid names a pid a sleep now holds.
+  const sleeper = await decoy(t, bin, "sleep", elsewhere);
+  postmaster(sleeper, 5432);
+  let status = run(["status"]);
+  assert.equal(status.status, 1);
+  assert.deepEqual(status.stdout.split("\n"), ["postgres: down", "valkey: down", ""], "neither is reported up");
+  let stop = run(["stop"]);
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.match(stop.stderr, /removing a stale postmaster\.pid: its pid is not this folder's postgres/);
+  assert.ok(alive(otherValkey), "E: the other valkey-server lives");
+  assert.ok(alive(sleeper), "G: the sleep lives");
+  assert.ok(!existsSync(join(dir, "pg/postmaster.pid")) && !existsSync(join(dir, "run/valkey.pid")), "the stale files are removed");
+
+  // G: postmaster.pid names a pid another postgres now holds, one working in another cluster's folder.
+  const otherPostgres = await decoy(t, bin, "postgres", elsewhere);
+  postmaster(otherPostgres, 5432);
+  assert.match(run(["status"]).stdout, /^postgres: down$/m);
+  assert.equal(run(["stop"]).status, 0);
+  assert.ok(alive(otherPostgres), "G: the other postgres lives");
+
+  // This folder's own: each works in its data folder. Reported up on the ports they run on, and those ports are what
+  // env prints, whatever the configured ones; stop ends both.
+  const ownPostgres = await decoy(t, bin, "postgres", join(dir, "pg"));
+  const ownValkey = await decoy(t, bin, "valkey-server", join(dir, "valkey"));
+  postmaster(ownPostgres, 15433);
+  valkeyPid(ownValkey, 16380);
+  status = run(["status"]);
+  assert.equal(status.status, 0, status.stderr);
+  assert.deepEqual(status.stdout.split("\n"), ["postgres: up on 127.0.0.1:15433", "valkey: up on 127.0.0.1:16380", ""]);
+  assert.deepEqual(run(["env"]).stdout.split("\n"), [
+    "export DATABASE_URL=postgresql://postgres@127.0.0.1:15433/postgres",
+    "export REDIS_URL=redis://127.0.0.1:16380/0",
+    "export PGHOST=127.0.0.1 PGPORT=15433 PGUSER=postgres",
+    "",
+  ]);
+  stop = run(["stop"]);
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.ok((await gone(ownPostgres)) && (await gone(ownValkey)), "stop ends this folder's servers");
+  assert.ok(alive(otherValkey) && alive(sleeper) && alive(otherPostgres), "and no one else's");
 });
 
 test("op is a shim, never the 1Password CLI: its first call downloads the pinned release from 1Password's host into the user's home, and runs nothing whose sha256 is not the pinned one", (t) => {
@@ -156,6 +253,50 @@ test("op is a shim, never the 1Password CLI: its first call downloads the pinned
   else assert.match(ran.stderr, /the download reads sha256 [0-9a-f]{64}, not the pinned [0-9a-f]{64}, so it was removed and nothing runs/);
   assert.equal(spawnSync("sh", ["-c", `ls -A "${home}" | grep -v '^curl$' | grep -v '^unzip$' | grep -v '^\\.local$' || true`], { encoding: "utf8" }).stdout, "", "no download is left behind");
   assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
+});
+
+test("op downloads nothing while its pins read TODO-pin: no unpinned fallback, not one request", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "box-dev-op-todo-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const shim = join(home, "op");
+  writeFileSync(shim, read("op").replace(/^(OP_SHA256_(?:AMD64|ARM64))=\S+$/gm, "$1=TODO-pin"), { mode: 0o755 });
+  writeFileSync(join(home, "curl"), `#!/bin/sh\necho "$*" >> "${home}/curl.log"\nexit 1\n`, { mode: 0o755 });
+  const ran = spawnSync("sh", [shim, "--version"], { encoding: "utf8", env: { PATH: `${home}:${process.env.PATH}`, HOME: home, TMPDIR: home } });
+  assert.equal(ran.status, 1);
+  assert.match(ran.stderr, /not pinned in this image yet, so nothing is downloaded/);
+  assert.ok(!existsSync(join(home, "curl.log")), "curl never ran");
+});
+
+test("the dev image installs no way to root: no sudo or its kin from apt, no setuid or setgid bit set, and what the build brings with one loses it", () => {
+  const apt = [...INSTALL.matchAll(/apt-get install ([^\n]*)/g)].flatMap((match) => match[1].split(/\s+/));
+  assert.ok(apt.includes("build-essential"), "the apt lists are read");
+  for (const name of ["sudo", "doas", "opendoas", "pkexec", "polkitd", "policykit-1", "gosu", "su-exec"]) assert.ok(!apt.includes(name), `apt installs no ${name}`);
+  for (const [file, text] of [["Dockerfile", DOCKERFILE], ["install-dev.sh", INSTALL]]) {
+    assert.doesNotMatch(text, /chmod\s+(?:-\S+\s+)*(?:[ugoa]*\+[rwxXt]*s|[0-7]?[4-7][0-7]{3}\b)/, `${file} sets no setuid or setgid bit`);
+    assert.doesNotMatch(text.split("\n").filter((line) => !line.includes('|| { echo "the image has a sudoers file"')).join("\n"), /\bsudoers\b/, `${file} writes no sudoers`);
+  }
+  assert.doesNotMatch(DOCKERFILE, /^USER\b/m, "the user is the box image's: computerd runs every tool as agentrun-tool");
+  assert.match(INSTALL, /^"\"\) packages; .*; services; setid_stripped; checked ;;$/m, "the build strips what it brought, then checks");
+  assert.match(INSTALL, /^setid_stripped\(\) \{\n\tsetid \| LC_ALL=C comm -13 "\$SETID_BASE" - \| while IFS= read -r file; do chmod ug-s "\$file"; done\n\}$/m);
+});
+
+test("the build's tool-user check passes 2510:2510 alone, read from the passwd it is given", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "box-dev-uid-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // id and dpkg that read a passwd of the test's own: the check is run as the build runs it, against these entries.
+  writeFileSync(join(home, "id"), '#!/bin/sh\nfield=3; [ "$1" = -g ] && field=4\nawk -F: -v u="$2" -v f="$field" \'$1 == u { print $f; found = 1 } END { exit !found }\' "$FAKE_PASSWD"\n', { mode: 0o755 });
+  writeFileSync(join(home, "dpkg"), "#!/bin/sh\necho amd64\n", { mode: 0o755 });
+  const check = (entry) => {
+    writeFileSync(join(home, "passwd"), `root:x:0:0:root:/root:/bin/sh\n${entry}`);
+    return spawnSync("sh", [fileURLToPath(dev("install-dev.sh")), "tool_uid"], { encoding: "utf8", env: { PATH: `${home}:${process.env.PATH}`, FAKE_PASSWD: join(home, "passwd") } });
+  };
+  const ok = check("agentrun-tool:x:2510:2510::/tmp:/bin/sh\n");
+  assert.equal(ok.status, 0, ok.stderr);
+  for (const entry of ["agentrun-tool:x:0:0::/tmp:/bin/sh\n", "agentrun-tool:x:1000:1000::/tmp:/bin/sh\n", "agentrun-tool:x:2510:0::/tmp:/bin/sh\n", ""]) {
+    const refused = check(entry);
+    assert.equal(refused.status, 1, entry);
+    assert.match(refused.stderr, /agentrun-tool is not 2510:2510/, entry);
+  }
 });
 
 test("release.yml's box job builds box/dev FROM the box image it published for this tag, after the template, publicly", () => {
