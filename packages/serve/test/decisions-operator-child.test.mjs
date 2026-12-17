@@ -8,7 +8,7 @@ import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
 import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
-import { JEV_INPUT_USD } from "../dist/decision-cap.js";
+import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
 
 const ask = { label: "ask", kind: "judge", state: { doc: "a".repeat(500) }, questions: { ok: { type: "noul", instructions: "Is this valid?" } } };
 const hold = Math.ceil(Buffer.byteLength(JSON.stringify({ state: ask.state, questions: ask.questions })) * JEV_INPUT_USD * 1e6);
@@ -245,4 +245,22 @@ test("a superseded claim cannot admit a guard or refund a reservation", async t 
   await assert.rejects(reserve(0.1));
   await assert.rejects(jevAllowance(store, second, {}, () => {})(0.1), { code: "operator_jev_ceiling" });
   assert.equal((await store.settings.get("runner-jev.run")).spent, 500000);
+});
+
+test("an empty guard window passes gate without a request and the next page is still guarded", async t => {
+  const f = await fixture(t);
+  const [empty, page] = await f.start(async ({ read }) => [await read("gate", ""), await read("gate")]);
+  assert.ok(!empty.withheld && empty.shown);
+  assert.ok(page.withheld);
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal(f.lines.filter(line => line.includes("event=guard_skipped_empty")).length, 1);
+});
+
+test("the Jev hold prices every image reference in values including instructions and criteria", () => {
+  for (const uses of [2, 3]) {
+    const state = { "@img": ["@img"] };
+    const questions = { ok: { instructions: "Read @img", criteria: uses === 3 ? ["See @img"] : [] } };
+    const bytes = Buffer.byteLength(JSON.stringify({ state, questions }));
+    assert.equal(jevHoldUsd({ state, questions, images: { "@img": {} } }), (bytes + uses * DECISION_IMAGE_TOKENS) * JEV_INPUT_USD);
+  }
 });
