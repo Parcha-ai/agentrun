@@ -897,12 +897,13 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // A missing charge remains unknown in usage. Only the cap counts the hold. An estimated job on fal's own queue is
   // charged its hold, its estimate, which its receipt lowers once to fal's bill (collect); on the model gateway, at the
   // charge the gateway states ($0 included), else at $0, as the gateway bills the run's key for it and this line is no
-  // second charge. An unpriced job on the gateway, at the charge it states ($0 included, which is final), else unknown
-  // with its receipt: its result's stated cost is booked into it once when collected, else $0 (unstatedOnGateway).
+  // second charge. An unpriced job on the gateway, at a charge above $0 it states (a gateway states 0 for a model it
+  // can't price: no price), else unknown with its receipt: the cost or units its result states are booked into it once
+  // when collected, and a completed result that states no price evidence books it at $0 (unstatedOnGateway).
   const takenAt = (result: { cost?: number }): number | null => {
     const stated = deps.route === "direct" ? undefined : result.cost;
     if (estimatedLength) return deps.route === "direct" ? hold : stated ?? 0;
-    return unpriced ? stated ?? null : stated ?? settleUsd;
+    return unpriced ? stated || null : stated ?? settleUsd;
   };
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {
@@ -963,7 +964,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     submitted = stepped.result;
   } catch (error) {
     const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
-    const booked = stated !== undefined ? `it is charged ${money(stated)}, as the gateway's answer stated`
+    const booked = stated !== undefined && !(unpriced && !stated) ? `it is charged ${money(stated)}, as the gateway's answer stated`
       : estimatedLength ? (deps.route === "direct" ? "its charge is unknown until fal states one" : "it is booked at $0 here, as the model gateway bills the run's key for it")
       : unpriced ? "its charge is unknown" : "it is booked at its price";
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
@@ -999,15 +1000,36 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
  *  result read before it is ready; a status of any other type), is no result, and leaves it unknown for the result a
  *  later collection reads. Any sign of price evidence, read or not, leaves it to its receipt as before: a billed-units
  *  header (one that doesn't read too, `unitsSaid`, as `billableUnits` is null for it), or a `usage` other than an object
- *  with no `cost`. None on fal's own queue. The only unknown with a receipt on the gateway is an unpriced job whose
- *  submit stated no charge (takenAt). */
+ *  with no `cost`. None on fal's own queue. Only a receipt this server's unpriced submit wrote: the only unknown with
+ *  no ceiling a collection with no media step can match on the gateway is an unpriced job whose submit stated no charge
+ *  (takenAt). A media step's receipt (`receiptStep`) may be one a recovered submit wrote with no figure, priced or not
+ *  (runner/media-job.ts recoverMediaTurn): its provenance is unknown, so it stays unknown. */
 function unstatedOnGateway(deps: FalJobDeps, answered: { status: number; billableUnits: number | null; unitsSaid?: true }, result: unknown): number | undefined {
-  if (deps.route === "direct" || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
+  if (deps.route === "direct" || deps.receiptStep !== undefined || answered.status !== 200 || answered.billableUnits !== null || answered.unitsSaid) return undefined;
   if (result === null || typeof result !== "object" || Array.isArray(result)) return undefined;
   const { usage, status } = result as { usage?: unknown; status?: unknown };
   if (Object.hasOwn(result, "status") && status !== "COMPLETED") return undefined;
   if (Object.hasOwn(result, "usage") && (usage === null || typeof usage !== "object" || Array.isArray(usage) || "cost" in usage)) return undefined;
   return 0;
+}
+
+/** fal's queue states of a job not yet done, as a result read's envelope may name them. */
+const NOT_DONE = new Set(["IN_QUEUE", "IN_PROGRESS"]);
+
+/** The queue state a result read names when it is not the result yet: a 202 (its envelope's state, else IN_PROGRESS),
+ *  or a 2xx JSON object whose `status` is IN_QUEUE or IN_PROGRESS. None for anything else: a result that carries some
+ *  other status is still the result (it books no $0 by itself: unstatedOnGateway). */
+function resultNotReady(answered: { status: number; text: string; over?: true }): string | undefined {
+  if (answered.status < 200 || answered.status >= 300 || answered.over) return undefined;
+  let state: unknown;
+  try {
+    const body = JSON.parse(answered.text) as unknown;
+    state = body !== null && typeof body === "object" && !Array.isArray(body) ? (body as { status?: unknown }).status : undefined;
+  } catch {
+    state = undefined;
+  }
+  if (typeof state === "string" && NOT_DONE.has(state)) return state;
+  return answered.status === 202 ? "IN_PROGRESS" : undefined;
 }
 
 /** The most of the input fields' words a refusal carries. */
@@ -1113,6 +1135,11 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       ? failedResultCharge(billable_units) : charged;
     return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
   }
+  // On the model gateway, a result read that answers 202, or a queue envelope still in queue or in progress, after a
+  // COMPLETED status: not its result yet. Pending, so the job stays collectible (a delivery keeps it, a media step
+  // parks) and its receipt stays open for the result a later read finds.
+  const notReady = deps.route === "direct" ? undefined : resultNotReady(answered);
+  if (notReady) return { ok: false, model, request_id: id, pending: true, status: notReady, words: `its result is not ready yet (${notReady}): call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
   if (answered.status < 200 || answered.status >= 300) {

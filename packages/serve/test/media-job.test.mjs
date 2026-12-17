@@ -367,3 +367,27 @@ test("fal safety on a durable submission logs the run once across wakes", async 
   assert.deepEqual(posts, [{ prompt: "a pine tree" }]);
   assert.deepEqual(lines, ["event=moderation_safety_override_stripped run=example endpoint=fal-ai/flux/schnell keys=disable_safety_checker"]);
 });
+
+test("a priced durable submit reconciled at an unknown cost is never booked $0 by a result with no price evidence", async () => {
+  const f = fixture();
+  const store = memorySessionStore();
+  const open = async () => runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const send = f.job.gateway.fetch;
+  f.job.gateway.fetch = async (url, init) => {
+    const response = await send(url, init);
+    if (init.method === "POST") throw new Error("interrupted");
+    if (url.includes("/media-receipts/")) return Response.json({ ...await response.json(), usd: null });
+    return response;
+  };
+  f.job.paid = await open();
+  await f.claim();
+  assert.equal((await store.read(TOOL_SESSION)).find((e) => e.kind === "runner.turn").data.usd, null, "reconciled at an unknown cost");
+  const held = f.job.paid.spentUsd();
+  assert.ok(held > 0, `its hold is counted: ${held}`);
+  for (const at of [9000, 12000]) {
+    f.job.paid = await open();
+    await f.claim(at);
+  }
+  assert.deepEqual((await store.read(TOOL_SESSION)).filter((e) => e.kind === "runner.charge").map((e) => e.data.usd), [], "no $0 for a job priced at $0.25");
+  assert.equal(f.job.paid.spentUsd(), held, "still unknown, counted at its hold");
+});

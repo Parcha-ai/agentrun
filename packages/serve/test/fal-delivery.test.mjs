@@ -48,9 +48,11 @@ async function job(t, ready, mode = "ok", child) {
   // What each claim's release was told: the park's cause where the claim kept its computer, else null.
   const releases = [];
   const live = new Set();
-  const prices = { prices: new Map([[model, 0.35]]) };
+  // "pending-unpriced": fal states no price for the model and the gateway's submit no cost, so the job is unpriced.
+  const unpriced = mode === "pending-unpriced";
+  const prices = { prices: new Map(unpriced ? [] : [[model, 0.35]]) };
   // Only the tool and its wake clock advance. The store sees those wakes as already due.
-  let now = 0, downloads = 0, explicit;
+  let now = 0, downloads = 0, explicit, resultReads = 0;
   const trace = (line) => { if (child) appendFileSync(join(dir, "trace"), line + "\n"); };
   const inFlight = Promise.withResolvers();
   const resume = Promise.withResolvers();
@@ -85,7 +87,7 @@ async function job(t, ready, mode = "ok", child) {
         if (new URL(url).pathname === FAL_PRICING_PATH) return new Response(null, { status: 404 });
         trace(method);
         calls.push({ epoch: claim.epoch, method, url });
-        if (method === "POST") return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.35" } });
+        if (method === "POST") return Response.json({ request_id }, { headers: unpriced ? {} : { "x-litellm-response-cost": "0.35" } });
         assert.equal(method, "GET");
         if (later && mode === "loss" && claim.runner === "runner-a") {
           inFlight.resolve();
@@ -108,6 +110,13 @@ async function job(t, ready, mode = "ok", child) {
         }
         if (url.endsWith("/status")) return Response.json({ status: now >= ready * 1000 ? "COMPLETED" : "IN_PROGRESS" });
         if (later && mode === "cancel-result") await db.server.command("run-1", { kind: "cancel" });
+        // The gateway's first result read after a reclaim answers that the result is not ready yet, though its status said
+        // COMPLETED: a 202 IN_PROGRESS, an empty 202, or a 200 IN_QUEUE envelope.
+        if (later && (mode.startsWith("result-pending") || unpriced) && resultReads++ === 0) {
+          if (mode === "result-pending-empty") return new Response(null, { status: 202 });
+          if (mode === "result-pending-queue") return Response.json({ status: "IN_QUEUE", queue_position: 0 });
+          return Response.json({ status: "IN_PROGRESS" }, { status: 202 });
+        }
         if (mode === "failed") return Response.json({ detail: "Failed" }, { status: 422 });
         const kind = mode === "unsupported" ? "image/svg+xml" : "video/mp4";
         return Response.json({ file: { content_type: kind, url: mode === "unsupported" ? "https://v3.fal.media/files/out.svg" : "https://v3.fal.media/files/out.mp4" } });
@@ -225,7 +234,7 @@ async function job(t, ready, mode = "ok", child) {
   const usage = await runUsageOverStore(db.server, "run-1");
   const charges = usage.lines.filter(l => l.meter === "tools");
   assert.equal(charges.length, 1);
-  assert.deepEqual([charges[0].charged_by, charges[0].on_model_key, charges[0].quantity, charges[0].usd], ["fal", true, 1, 0.35]);
+  assert.deepEqual([charges[0].charged_by, charges[0].on_model_key, charges[0].quantity, charges[0].usd], ["fal", true, 1, unpriced ? 0 : 0.35]);
   const timeline = JSON.stringify(await runTimeline(db.server, "run-1", BACKGROUND_CONTEXT));
   return { calls, epochs, downloads, releases, files: readdirSync(dir, { recursive: true }).filter(f => f.endsWith(".mp4")), usage, timeline };
 }
@@ -256,6 +265,17 @@ if (process.env.FAL_TEST_CUT) {
       assert.equal(result.downloads, 0);
       assert.match(result.timeline, state);
       if (["changed", "moved", "deleted"].includes(mode)) assert.equal(result.calls.filter(c => c.epoch !== result.epochs[0]).length, 0);
+    });
+  }
+
+  for (const mode of ["result-pending", "result-pending-empty", "result-pending-queue", "pending-unpriced"]) {
+    test(`a result read that is not ready yet after a reclaim keeps the delivery open: a later claim saves it, one submit and one charge (${mode})`, async (t) => {
+      const result = await job(t, 601, mode);
+      assert.equal(result.downloads, 1, result.timeline);
+      assert.equal(result.files.length, 1);
+      assert.equal(result.epochs.length, 3, "parked, reclaimed to a result not ready, parked again, reclaimed to the result");
+      assert.doesNotMatch(result.timeline, /not saved/i);
+      assert.equal(result.usage.total.usd, mode === "pending-unpriced" ? 0 : 0.35, JSON.stringify(result.usage));
     });
   }
 

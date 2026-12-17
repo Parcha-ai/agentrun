@@ -1,9 +1,10 @@
-// An unpriced fal job on the model gateway (the run's own key) whose submit states no charge is booked as unknown with
-// its receipt, and its completed result books it once: at the cost the result states, else, with no price evidence at
-// all (no usage.cost, no billed units), at $0, as the gateway bills the run's key for the job. So its hold is released,
-// never kept by a figure nothing settles. A charge the submit states wins, and a stated $0 is final. fal's own queue
-// (direct) is unchanged: there, a job with no figure stays unknown. Each row reads the run cap's ledger (spend, the
-// session's charges), and the last rows read the run's usage through the real runner and store.
+// An unpriced fal job on the model gateway (the run's own key) whose submit states no charge, or the $0 a gateway states
+// for a model it can't price (no price), is booked as unknown with its receipt, and its completed result books it once:
+// at the cost or units the result states, else, with no price evidence at all (no usage.cost, no billed units), at $0,
+// as the gateway bills the run's key for the job. So its hold is released, never kept by a figure nothing settles. A
+// charge above $0 the submit states wins. fal's own queue (direct) is unchanged: there, a job with no figure stays
+// unknown. Each row reads the run cap's ledger (spend, the session's charges), and the last rows read the run's usage
+// through the real runner and store.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -102,18 +103,48 @@ test("a charge the submit states wins, and the result's stated cost does not mov
   }
 });
 
-test("a stated $0 is final: the result's stated cost does not raise it, on this collect or a later one", async () => {
+test("a $0 the submit states is no price on the gateway: unknown at its submit, and the result's stated cost books it once", async () => {
   const store = memorySessionStore();
   const cap = await capOver(store);
   const gw = fake("gateway", { submit: { [FAL_COST_HEADER]: "0" }, result: json({ usage: { cost: 0.2 } }) });
   const answer = await submit(cap, gw);
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.deepEqual(cap.settled, [0], "booked at the $0 the gateway stated");
+  assert.deepEqual(cap.settled, [null], "a stated 0 on an unpriced job: unknown with its receipt, never a final $0");
+  near(answer.usd, 0.2, "its answer");
   await collect(cap, gw);
   await Promise.all([collect(cap, gw), collect(cap, gw)]);
+  near(cap.paid.spentUsd(), 0.2, "the cap");
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0.2], "one charge");
+  near(await journalSpend(store), 0.2, "the journal");
+});
+
+test("a $0 the submit states and a result with no price evidence: $0 once, through its receipt", async () => {
+  const store = memorySessionStore();
+  const cap = await capOver(store);
+  const gw = fake("gateway", { submit: { [FAL_COST_HEADER]: "0" } });
+  const answer = await submit(cap, gw);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(cap.settled, [null]);
+  assert.equal(answer.usd, 0);
+  await collect(cap, gw);
   assert.equal(cap.paid.spentUsd(), 0);
-  assert.equal((await charges(store)).length, 0, "no charge raises a stated $0");
-  assert.equal(await journalSpend(store), 0);
+  assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0], "one charge");
+});
+
+test("a result that states a cost of 0 books $0 once: a valid zero, not the fallback", async () => {
+  for (const submitted of [{}, { [FAL_COST_HEADER]: "0" }]) {
+    const store = memorySessionStore();
+    const cap = await capOver(store);
+    const gw = fake("gateway", { submit: submitted, result: json({ usage: { cost: 0 } }) });
+    const answer = await submit(cap, gw);
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.deepEqual(cap.settled, [null], JSON.stringify(submitted));
+    assert.equal(answer.usd, 0, JSON.stringify(submitted));
+    gw.routes[`GET ${gw.requests}/${REQ}`] = json({ usage: { cost: 0.9 } });
+    await collect(cap, gw);
+    assert.equal(cap.paid.spentUsd(), 0, `${JSON.stringify(submitted)}: a later cost never raises it`);
+    assert.deepEqual((await charges(store)).map((c) => c.data.usd), [0], JSON.stringify(submitted));
+  }
 });
 
 test("no charge stated and a result that states its cost: booked once at it, whatever collects it again or at once", async () => {
@@ -226,14 +257,14 @@ test("a reclaim reads the same figure: a collect after it books the job once, an
 
 /** An unpriced job whose units fal's rate prices (whisper's compute seconds: no input states them), on the gateway with no
  *  cost header: its receipt carries the rate, so units its result states are booked at it while it is unknown. `first`:
- *  its first result's answer, read in the quoting call; `later(units)`: a collection by its request id with `units` billed. */
-async function ratedJob(first) {
+ *  its first result's answer, read in the quoting call; `submitted`: its submit's headers; `later(units)`: a collection by its request id with `units` billed. */
+async function ratedJob(first, submitted = {}) {
   const base = baseOf();
   const model = "fal-ai/whisper";
   const result = `${base}/fal-requests/${model}/requests/${REQ}`;
   const routes = {
     [`GET ${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(model)}`]: json({ prices: [{ endpoint_id: model, unit_price: 0.01, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
-    [`POST ${base}/fal-submit/${model}`]: json({ request_id: REQ }),
+    [`POST ${base}/fal-submit/${model}`]: json({ request_id: REQ }, 200, submitted),
     [`GET ${result}/status`]: json({ status: "COMPLETED" }),
     [`GET ${result}`]: first,
   };
@@ -270,6 +301,26 @@ test("a first read that does not complete leaves it unknown: units a later read 
   await job.later(300);
   near(job.cap.paid.spentUsd(), 0.9, "once");
   assert.equal((await charges(job.store)).length, 1);
+});
+
+test("a $0 the submit states leaves it unknown: a first read that does not complete books nothing, and later units book once", async () => {
+  const job = await ratedJob(json({ detail: "upstream down" }, 500), { [FAL_COST_HEADER]: "0" });
+  assert.deepEqual(job.cap.settled, [null], "a stated 0 on an unpriced job: unknown at its submit");
+  assert.equal((await charges(job.store)).length, 0);
+  assert.equal(job.cap.paid.spentUsd(), 3, "counted at its hold");
+  await job.later(90);
+  await job.later(300);
+  near(job.cap.paid.spentUsd(), 0.9, "90 units at $0.01, once");
+  assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0.9]);
+});
+
+test("a $0 the submit states with a first result that bills units: booked at fal's rate, not $0", async () => {
+  const job = await ratedJob(json({ text: "x" }, 200, { "x-fal-billable-units": "90" }), { [FAL_COST_HEADER]: "0" });
+  assert.equal(job.answer.ok, true, JSON.stringify(job.answer));
+  assert.deepEqual(job.cap.settled, [null]);
+  near(job.cap.paid.spentUsd(), 0.9, "90 units at $0.01");
+  await job.later(300);
+  assert.deepEqual((await charges(job.store)).map((c) => c.data.usd), [0.9]);
 });
 
 test("a result read still in progress (a 202, or a queue status envelope) is no result: no $0, and the later result's units book it once", async () => {
@@ -404,9 +455,18 @@ test("run read: a result's stated cost is the line's, and collecting again books
   assert.equal(run.posts, 1);
 });
 
-test("run read: a stated $0 stays $0 whatever its result states", async (t) => {
+test("run read: a $0 submit header is no price, so the result's stated cost is the line's", async (t) => {
   const run = await falRun(t, { submit: { [FAL_COST_HEADER]: "0" }, result: { usage: { cost: 0.2 } }, collects: 1 });
-  assert.equal(run.lines.length, 1);
+  assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
+  near(run.lines[0].usd, 0.2, "its line");
+  near(run.usage.total.usd, 0.2, "the run's total");
+  assert.equal(run.posts, 1);
+});
+
+test("run read: a $0 submit header and a result with no price evidence end with the line known at $0", async (t) => {
+  const run = await falRun(t, { submit: { [FAL_COST_HEADER]: "0" } });
+  assert.equal(run.lines.length, 1, JSON.stringify(run.usage?.lines));
   assert.equal(run.lines[0].usd, 0);
+  assert.equal(run.lines[0].absorbed, undefined);
   assert.equal(run.usage.total.usd, 0);
 });
