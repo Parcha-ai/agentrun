@@ -2,7 +2,7 @@ import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
-import { RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
+import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -973,7 +973,9 @@ export async function refuseReplayedOpenRun(runs: Pick<Store["runs"], "launch">,
 
 /** The egress run `runId`'s launch holds: undefined when it holds none, or when the run has no launch kept. A launch that
  *  cannot be read just now, or is kept but does not read as one (a damaged row, or one written by a later server), is never
- *  taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its message. */
+ *  taken for one without egress: it is a retryable 503 (`unavailable`), `unreadable` its message. So is one whose `egress`
+ *  is there but is no value this server reads (egressUnread): readLaunchBody would read it as none, and every check on it
+ *  would pass. */
 export async function heldEgressOf(runs: Pick<Store["runs"], "launch">, runId: string, unreadable: string): Promise<RunEgress | undefined> {
   let kept: { body: unknown };
   try {
@@ -983,7 +985,7 @@ export async function heldEgressOf(runs: Pick<Store["runs"], "launch">, runId: s
     throw new ApiError("unavailable", unreadable);
   }
   const launch = readLaunchBody(kept.body);
-  if (!launch) throw new ApiError("unavailable", unreadable);
+  if (!launch || egressUnread(kept.body)) throw new ApiError("unavailable", unreadable);
   return launch.egress;
 }
 

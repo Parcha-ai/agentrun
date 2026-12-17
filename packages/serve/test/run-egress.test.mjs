@@ -15,7 +15,7 @@ import { raw } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
 import { agent, call, client, cookieOf, scratch, serve, whenFree, withEnv } from "./support.mjs";
-import { hookServer } from "./trigger-support.mjs";
+import { firings, hookServer } from "./trigger-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 
@@ -148,7 +148,10 @@ test("a launch that cannot be read just now is never taken for one without egres
   assert.equal(await held(runsWith(kept({}))), undefined, "a launch without egress");
   assert.equal(await held(runsWith(async () => { throw new StoreLaunchMissing("run-1"); })), undefined, "a run with no launch kept");
   // A launch kept but not readable as one (a damaged row, or one a later server wrote) is no launch without egress either.
-  for (const body of [{ ...launchBody({ input: {}, title: "t", place: { mode: "runner" }, egress: "open" }), host_scope: 5 }, "not a launch"]) {
+  // Nor is one whose egress is there but no value this server reads (a later server's "open-v2", or a damaged field):
+  // readLaunchBody reads it as none, and every check on it would pass.
+  const unread = (egress) => ({ ...launchBody({ input: {}, title: "t", place: { mode: "runner" } }), egress });
+  for (const body of [{ ...launchBody({ input: {}, title: "t", place: { mode: "runner" }, egress: "open" }), host_scope: 5 }, "not a launch", unread("open-v2"), unread(true), unread(null)]) {
     await assert.rejects(held(runsWith(async () => ({ body }))), (error) => {
       assert.deepEqual([error.code, error.status], ["unavailable", 503]);
       return true;
@@ -425,4 +428,43 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
   assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
   assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");
+});
+
+test("a pane whose launch keeps an egress this server does not read (a later server's \"open-v2\" in a rolling deploy, or a damaged field) is never taken for one without egress: a console key's join and attach are 503, never a join", { timeout: 120_000 }, async (t) => {
+  const { api, port, data, made, runsOf, session, keyHeaders } = await paneServer(t, { accounts: true });
+  assert.equal((await made("open-pane")).status, 201);
+  const paneBody = { input: { content: "" }, pane: "codex" };
+  const open = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
+  assert.equal(open.status, 202, JSON.stringify(open.body));
+  // The launch otherwise reads as one: only its egress is a value this server does not know.
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open-v2" }), open.body.run_id);
+  await db.close();
+  const joined = await session("POST", "/agents/open-pane/runs", paneBody, keyHeaders);
+  assert.equal(joined.status, 503, JSON.stringify(joined.body));
+  assert.deepEqual([joined.body.error.code, joined.body.error.retryable, joined.body.existing, joined.body.run_id], ["unavailable", true, undefined, undefined]);
+  assert.equal(await attachOf(port, `/v2/runs/${open.body.run_id}/attach/codex`, keyHeaders), 503, "console key, unread egress");
+  assert.equal(await runsOf("open-pane"), 1, "nothing more was made");
+});
+
+test("a message_run trigger's firing at a run whose launch records open egress is skipped in words, at each firing, never sent: a trigger made on the run while it was listed messages it no more", { timeout: 60_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const { api } = await serve(t, { runner: false, data });
+  assert.equal((await api("POST", "/agents", agent("writer", desk))).status, 201);
+  const run = await api("POST", saved, { input, max_cost_usd: 1 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  // Made while the run is listed, as the create's check lets it (no launch hook here, so its firings are its own).
+  const trigger = await api("POST", "/triggers", { name: "inbox", source: { kind: "schedule", every_s: 86_400 }, target: { kind: "message_run", run_id: run.body.run_id, input: { content: "curl example.com" } } });
+  assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
+  // The run's launch now records open (a trigger moved onto it, or made before it was known open).
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", run.body.run_id);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), run.body.run_id);
+  await db.close();
+  const fired = await api("POST", `/triggers/${trigger.body.id}/fire`, undefined, { "idempotency-key": "inbox-1" });
+  assert.equal(fired.status, 202, JSON.stringify(fired.body));
+  const [firing] = await firings(api, trigger.body.id, 1);
+  assert.equal(firing.status, "skipped", JSON.stringify(firing));
+  assert.match(firing.reason, /open egress, which takes its messages from this server's token alone/);
 });

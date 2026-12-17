@@ -18,6 +18,14 @@ export const EGRESS_SERVER_ONLY = "server_token_only";
 /** The run's egress as stored or sent: "open", else none. */
 export const runEgressOf = (value: unknown): RunEgress | undefined => (value === RUN_EGRESS_OPEN ? RUN_EGRESS_OPEN : undefined);
 
+/** A kept launch body whose `egress` is there but is no value this server reads (one a later server wrote, or a damaged
+ *  field). readLaunchBody reads it as none, so a decision on the run's egress (who may drive it, what its computer
+ *  reaches) asks this first and refuses it: never taken for none, so never a pass and never the list. */
+export const egressUnread = (body: unknown): boolean => {
+  const egress = typeof body === "object" && body !== null ? (body as { egress?: unknown }).egress : undefined;
+  return egress !== undefined && runEgressOf(egress) === undefined;
+};
+
 /** A start body's `egress` issues: "open" or absent. */
 export function runEgressIssues(value: unknown): InputIssue[] {
   if (value === undefined || value === RUN_EGRESS_OPEN) return [];

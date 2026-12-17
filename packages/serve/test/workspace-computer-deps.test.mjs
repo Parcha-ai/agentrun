@@ -327,9 +327,18 @@ test("a launch with egress open makes the claim's computer open where its provid
   const closed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none"] }, ENV, { egress: "open" });
   assert.equal(closed.record.created[0].network, "none", "a provider that makes none alone keeps none");
   await closed.answer.release();
-  const plain = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress: "closed" });
-  assert.deepEqual(plain.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "anything but open is the list");
+  const plain = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] });
+  assert.deepEqual(plain.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "without it, the list");
   await plain.answer.release();
+  // An egress there that this server does not read (a later server's "open-v2", or a damaged field) makes no computer:
+  // never the list in its place, which is not what the run asked, nor a pass as one without egress.
+  for (const egress of ["open-v2", "closed", true, null]) {
+    await assert.rejects(placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.match(error.message, /names an egress this server does not read, so no computer is made for it/);
+      return true;
+    }, JSON.stringify(egress));
+  }
   // Archil's own descriptor (none, open and a list): open with the field, the server's list without it.
   const spec = computerSpecOf({});
   const archil = PROVIDERS.find((one) => one.id === "archil");

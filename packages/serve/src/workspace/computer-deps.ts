@@ -40,7 +40,7 @@ import { computerProviderFactories, computerProviderMakers, type ProviderLoad, p
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork } from "../computer-network.js";
-import { RUN_EGRESS_OPEN } from "../run-egress.js";
+import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -365,7 +365,11 @@ export const claimComputer = async (
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
-  const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
+  const kept = (await store.runs.launch(launch.runId)).body;
+  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
+  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
+  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
+  const body = readLaunchBody(kept);
   const boxAllow = body?.boxAllow;
   // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
   const egress = body?.egress ? { egress: body.egress } : {};
