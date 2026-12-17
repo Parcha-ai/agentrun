@@ -149,31 +149,28 @@ export function unpricedPaidCalls(entries: readonly EntryLike[], pendingReports?
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(paid?.conversation ?? Number.NaN);
   const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
-  const calls = new Map<string, Record<string, unknown>>();
+  const calls = new Set<string>();
+  const keyed = new Set<string>();
   const booked = new Map<string, Record<string, unknown>>();
   for (const e of entries) {
     if (Number(e.conversationId) !== paidConv || typeof (e.data as { turn?: unknown } | undefined)?.turn !== "number") continue;
     const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.kind === RUNNER_RECORDS.request && d.tool !== COMPUTE_TOOL && d.tool !== "browser" && d.on_model_key !== true) {
-      calls.set(turnOf(e), d);
+    // A keyed tool step has its own finality guard (hasUnsettledTools).
+    // Its key is already durable on runner.pending before the first turn.
+    if (pendingReports && (e.kind === "runner.pending" || e.kind === RUNNER_RECORDS.turn)) {
+      const key = (d.awaitingCharge as { key?: unknown } | undefined)?.key;
+      if (typeof key === "string" && key.startsWith("tool-booking:")) keyed.add(turnOf(e));
     }
+    if (e.kind === RUNNER_RECORDS.request && d.tool !== COMPUTE_TOOL && d.tool !== "browser" && d.on_model_key !== true) calls.add(turnOf(e));
     // Its first booking, as every reader of the session reads it (a second one of the same turn counts nothing).
     else if (e.kind === RUNNER_RECORDS.turn && !booked.has(turnOf(e))) booked.set(turnOf(e), d);
   }
   const out = new Set<string>();
-  for (const [call, request] of calls) {
+  for (const call of calls) {
     const d = booked.get(call);
     if (d === undefined) out.add(call);
     else if (d.givenBack !== true && d.unsent !== true && turnCostOf(d).usd === null) out.add(call);
-    // Keep unresolved provider reports visible across every refresh. Keyed
-    // decisions have their own finality check in hasUnsettledTools.
-    if (pendingReports && out.has(call)) {
-      const key = (d?.awaitingCharge as { key?: unknown } | undefined)?.key;
-      if (typeof key === "string" && key.startsWith("tool-booking:")) continue;
-      if (key || request.pending || request.reported || (!d && request.paid && !request.hold && !request.reserve)) {
-        pendingReports.add(call);
-      }
-    }
+    if (pendingReports && out.has(call) && !keyed.has(call)) pendingReports.add(call);
   }
   return out;
 }
