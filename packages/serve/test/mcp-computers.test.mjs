@@ -256,7 +256,10 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   assert.equal(unknown.structuredContent.error.code, "input_invalid", "a method the protocol does not have is the route's 422");
 
   const listed = (await mcp.tool("computers_list", {})).structuredContent;
-  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state]), [[got.id, "faux-desktop", "desktop", "waiting"]], JSON.stringify(listed));
+  assert.deepEqual(listed.computers.map((one) => [one.id, one.provider, one.kind, one.state, one.gpu, one.size_text]), [
+    [got.id, "faux-desktop", "desktop", "waiting", null, null],
+    [first.run_id, "faux-dial", "desktop", "ended", null, null],
+  ], JSON.stringify(listed));
   assert.equal(typeof listed.computers[0].until, "string");
 
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
@@ -264,7 +267,7 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   const ended = (await server.api("GET", `/runs/${got.id}`)).body;
   assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
   const listedEnded = (await mcp.tool("computers_list", {})).structuredContent.computers;
-  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
+  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0], ["ended", "start_failed", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { concurrentIndex } from "./concurrent-index.js";
 import type { AppliedRow, Migration } from "./migrate.js";
 import { alterTable, breakingIn, statements } from "./migration-lint.js";
 
@@ -46,6 +47,8 @@ function expansion(m: Migration, checks: readonly Check[]): boolean {
   if (/^\s*--\s*contract:/im.test(m.sql)) return false;
   if ((m.sql.match(/^\s*--\s*rollback:/gim)?.length ?? 0) !== (reviewed ? 1 : 0)) return false;
   if (m.check !== undefined && (!reviewed || !nullPreflight(m.check))) return false;
+  // Only the runner's exact non-unique form. The ledger insert follows catalog verification.
+  if (concurrentIndex(m)) return true;
   const sql = statements(m.sql);
   return sql.length > 0 && sql.every(statement => {
     if (breakingIn(statement).length) return false;

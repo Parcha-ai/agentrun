@@ -26,7 +26,7 @@ function fakeComputer({ refuse } = {}) {
   return {
     calls,
     state,
-    received: () => untar(Buffer.concat(sent)),
+    received: () => untar(Buffer.concat(sent), { mtime: true }),
     client: {
       call: async (method, params) => {
         calls.push(method);
@@ -70,6 +70,10 @@ test("files_hash is over names, kinds, permission bits and bytes: not the archiv
 function hardLinkTar() {
   const tar = tarOf([file("hard", "")]);
   tar[156] = "1".charCodeAt(0);
+  return checked(tar);
+}
+
+function checked(tar) {
   tar.fill(" ", 148, 156);
   const sum = tar.subarray(0, 512).reduce((total, byte) => total + byte, 0);
   tar.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "latin1");
@@ -96,7 +100,14 @@ test("ignore: a pattern with no / matches any one part, one with a / the path fr
   assert.deepEqual([pushed.files, pushed.bytes], [2, "print('hi')\n".length + "#!/bin/sh\n".length]);
 });
 
-test("a push sends the archive through tar.push, its entries' modes and bytes kept and their times zeroed; the same files again answer unchanged with nothing sent, unless force; other files push again", async () => {
+test("an entry with no mtime takes the push time, distinct from an explicit epoch", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_750_000_000_321 });
+  const archive = tarOf([file("absent", "a"), file("zero", "b", 0o644, 0)]);
+  const { tar } = pushOf(checked(archive.fill(0, 136, 148)), []);
+  assert.deepEqual(untar(tar, { mtime: true }).map((one) => one.mtime), [1_750_000_000, 0]);
+});
+
+test("a push sends the archive through tar.push, keeping modes, bytes and modification times; the same files again answer unchanged with nothing sent, unless force; other files push again", async () => {
   const walks = memoryWalks();
   const computer = fakeComputer();
   const body = gzipSync(tarOf(TREE));
@@ -104,7 +115,7 @@ test("a push sends the archive through tar.push, its entries' modes and bytes ke
   assert.deepEqual({ ...first, files_hash: undefined }, { id: "run-1", to: "/home/user/app", files_hash: undefined, files: 2, bytes: 22, unchanged: false, entries: 4 });
   assert.deepEqual(computer.calls, ["tar.push.begin", "tar.push.write", "tar.push.end"]);
   const got = computer.received();
-  assert.deepEqual(got.map((one) => [one.name, one.type, one.mode, one.mtime ?? 0]).sort(), [["app", "dir", 0o755, 0], ["app/link", "symlink", 0o777, 0], ["app/main.py", "file", 0o644, 0], ["app/run.sh", "file", 0o755, 0]]);
+  assert.deepEqual(got.map((one) => [one.name, one.type, one.mode, one.mtime]).sort(), [["app", "dir", 0o755, 1_700_000_000], ["app/link", "symlink", 0o777, 0], ["app/main.py", "file", 0o644, 1_700_000_000], ["app/run.sh", "file", 0o755, 1_700_000_000]]);
   assert.equal(Buffer.from(got.find((one) => one.name === "app/main.py").body).toString(), "print('hi')\n");
 
   const again = await pushAnswer(computer.client, walks, "run-1", tarOf([...TREE].reverse()), query({ to: "/home/user/app", ignore: ["node_modules", "*.pyc"] }));

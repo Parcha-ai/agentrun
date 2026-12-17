@@ -2416,6 +2416,52 @@ for (const [seconds, booked] of [[5, 0.65], [30, null]]) {
   });
 }
 
+// ---- Seedance, named or "auto": held at its widest frame, an estimate either way, since its tokens follow the frame fal
+// renders. 2.0 fast at 720p for 15 s: 425.25 thousand tokens at $0.0112 ($4.7628). 2.5 /us/ image-to-video named 10 s at
+// 720p and 1:1: 283.5 thousand tokens at $0.0214 ($6.0669). The run's cap counts it, a lost claim cuts it at it, and a
+// later answer lowers it once to a stated cost, $0 included. Nothing raises it.
+const seedancePricing = (unitPrice) => (args) => asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: unitPrice, unit: "1000 tokens", currency: "USD" }], next_cursor: null, has_more: false });
+const seedanceEntry = (endpoint_id, id, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id, result: { video: { url: `https://v3.fal.media/${id}.mp4` } }, ...extra });
+const SEEDANCE_JOBS = [
+  ["2.0 fast, duration \"15\"", { endpoint_id: "bytedance/seedance-2.0/fast/text-to-video", input: { prompt: "a fox", duration: "15" } }, 0.0112, 4.7628, 0.4],
+  ["2.0 fast, duration \"auto\"", { endpoint_id: "bytedance/seedance-2.0/fast/text-to-video", input: { prompt: "a fox", duration: "auto" } }, 0.0112, 4.7628, 0.4],
+  ["2.5 /us/ image-to-video, 10 s at 720p and 1:1", { endpoint_id: "bytedance/seedance-2.5/us/image-to-video", input: { prompt: "a fox", image_url: "https://v3.fal.media/files/a.png", duration: 10, resolution: "720p", aspect_ratio: "1:1" } }, 0.0214, 6.0669, 1.86364],
+];
+
+for (const [what, job, unitPrice, hold, bill] of SEEDANCE_JOBS) {
+  test(`Seedance ${what}: its estimate past the run's cap is refused before it is submitted`, async (t) => {
+    const run = await setup(t, { capUsd: 4, pricing: seedancePricing(unitPrice) });
+    const result = await run.call("submit_job", job);
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), new RegExp(`^spend_cap_reached: .*could cost up to \\$${String(hold).replace(".", "\\.")} `));
+    assert.equal(run.received("submit_job"), 0, "fal never received the job");
+    near(run.spent(), 0, "nothing booked");
+  });
+  for (const cost of [null, 0, bill, 9]) {
+    const final = cost === null || cost > hold ? hold : cost;
+    test(`Seedance ${what}, lost claim after submit_job: charged its estimate against the cap; a later answer ${cost === null ? "with no cost keeps it" : cost > hold ? `above it ($${cost}) keeps it` : `lowers it once to its stated $${cost}`}`, async (t) => {
+      const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: seedancePricing(unitPrice), run: () => submittedReply("sd-1", job.endpoint_id) });
+      await first.call("submit_job", job);
+      near(first.admits[0].holdUsd, hold, "held at its estimate");
+      assert.equal(first.admits[0].pendingEstimate, undefined, "an estimate: a cut books it at its hold");
+      const second = await first.call("submit_job", job);
+      assert.equal(second.isError, true, "the cap counts its estimate: a second one passes $8");
+      assert.match(textOf(second), /^spend_cap_reached: /);
+      assert.equal(first.received("submit_job"), 1, "fal received the first job alone");
+      const run = await reclaim(t, first, () => waitedReply(seedanceEntry(job.endpoint_id, "sd-1", cost === null ? {} : { result: { usage: { cost } } })));
+      await run.call("wait_for_jobs", { request_ids: ["sd-1"] });
+      await run.call("wait_for_jobs", { request_ids: ["sd-1"] });
+      const rows = await run.records();
+      const turn = rows.find((r) => r.kind === "runner.turn").data;
+      near(turn.usd, hold, "cut on the lost claim: its estimate");
+      assert.equal(turn.awaitingCharge.ceilingUsd, turn.usd, "its receipt lowers it only");
+      assert.deepEqual(rows.filter((r) => r.kind === "runner.charge").map((r) => r.data.usd), final === hold ? [] : [cost], "one correction at most, never a raise");
+      near(run.spent(), final, "the final debit");
+      near((await batchUsage(run)).usd, final, "its usage line: the final debit, billed once");
+    });
+  }
+}
+
 test("lost claim after submit_jobs of jobs left to the model: each is charged its estimate, then lowered once to a stated cost", async (t) => {
   const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: ltxPricing, run: submittedBatch });
   await first.call("submit_jobs", { requests: [LTX_AUTO, LTX_AUTO] });

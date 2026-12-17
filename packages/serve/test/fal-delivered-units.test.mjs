@@ -141,21 +141,24 @@ for (const route of ["gateway", "direct"]) {
   });
 }
 
-test("an operator's flat hold below the gateway's charge: lowered from the charge, its units read only once fal states what it billed", async () => {
+test("an operator's flat price below fal's quote: held at the quote, lowered from the charge at the rate its receipt names, fal's price read once before admission", async () => {
   const { answer, paid, charges, calls, pricing } = await falRun({ operator: 0.003, billed: "16" });
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  near(answer.usd, 0.048, "lowered from the $2.292 charge, never from the $0.003 hold");
+  near(answer.usd, 0.048, "lowered from the $2.292 charge, never from the $0.003 flat price");
   near(paid.spentUsd(), 0.048, "the run's spend");
   const [charge] = await charges();
-  near(charge.data.overHoldUsd, 0.045, "past its hold, said against the hold");
-  const read = calls.findIndex((c) => c.url === pricing);
-  assert.ok(read > calls.findIndex((c) => c.method === "POST"), "fal's quote is read after the submit, never before admission");
+  assert.equal(charge.data.overHoldUsd, undefined, "held at the $2.292 quote, so never past its hold");
+  const reads = calls.flatMap((c, n) => (c.url === pricing ? [n] : []));
+  assert.equal(reads.length, 1, "fal's quote is read once");
+  assert.ok(reads[0] < calls.findIndex((c) => c.method === "POST"), "before admission");
   const plain = await falRun({ operator: 0.003 });
   near(plain.paid.spentUsd(), CHARGE, "no units: the charge");
-  assert.ok(!plain.calls.some((c) => c.url.includes(FAL_PRICING_PATH)), "and no read of fal's price, as before");
+  assert.equal(plain.calls.filter((c) => c.url.includes(FAL_PRICING_PATH)).length, 1, "fal's price read once, before admission");
 });
 
-test("an operator-priced job whose units quote fails or runs past its bound keeps its charge, and the job is answered", { timeout: FAL_UNITS_QUOTE_MS + 10_000 }, async () => {
+// A quote that runs past its bound before admission is read once more as the result states its units (collect's lazy
+// read), within the same bound: two bounds at most.
+test("an operator-priced job whose units quote fails or runs past its bound keeps its charge, and the job is answered", { timeout: 2 * FAL_UNITS_QUOTE_MS + 10_000 }, async () => {
   const failed = await falRun({ operator: 0.003, billed: "16", price: json({ error: { message: "upstream down" } }, 500) });
   assert.equal(failed.answer.ok, true, JSON.stringify(failed.answer));
   near(failed.paid.spentUsd(), CHARGE, "a failed read: the charge");
@@ -166,7 +169,7 @@ test("an operator-priced job whose units quote fails or runs past its bound keep
   assert.equal(slow.answer.ok, true, JSON.stringify(slow.answer));
   assert.equal(slow.answer.files.length, 0);
   near(slow.paid.spentUsd(), CHARGE, "a read past its bound: the charge");
-  assert.ok(took < FAL_UNITS_QUOTE_MS + 2_000, `answered within the bound: ${took} ms`);
+  assert.ok(took < 2 * FAL_UNITS_QUOTE_MS + 2_000, `answered within its two bounds, before admission and at collect: ${took} ms`);
   assert.equal((await slow.charges()).length + (await failed.charges()).length, 0);
 });
 
