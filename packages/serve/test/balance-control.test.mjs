@@ -510,6 +510,13 @@ test("a certified follow-up waits for funding without restarting the completed t
   assert.equal((await api("GET", path)).body.pause_id, undefined);
   const take = () => store.claim(id, "next", { leaseMs: 30000 });
   assert.equal(await take(), null);
+  const { publishModelCost } = await import("./turn-evidence.mjs");
+  await publishModelCost(store, id, null);
+  const unknown = await follow();
+  assert.equal(unknown.status, 409);
+  assert.equal(unknown.body.error.details.reason, "fal_cost_unknown");
+  assert.equal(unknown.body.error.retryable, false);
+  await publishModelCost(store, id, 100);
   const accepted = await follow();
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
   assert.deepEqual((await follow()).body, accepted.body);

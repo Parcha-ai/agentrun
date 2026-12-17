@@ -60,9 +60,14 @@ for (const proven of [true, false]) test("an expired claim, missing proof and st
   // A provider release establishes the interval end. Only the meter can
   // establish which part of its lifetime the claim held before it expired.
   const start = wall;
-  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start);
+  const prices = [
+    { resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.0001 },
+    { resource: "memory", gpuType: null, perSecond: 1.5, rate: 0.00002 },
+    { resource: "gpu", gpuType: "fast", perSecond: 1, rate: 0.002384 },
+  ];
+  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start, undefined, prices);
   wall += 1000;
-  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start, wall);
+  if (proven) await server.computerIntervals.custody(claim, "sample", "gpu", start, wall, prices);
   const journal = server.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
     { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.browser_session_open",
