@@ -425,9 +425,14 @@ const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, seale
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
 type ComputerIntervalRecord = { run_id: string; provider: string; provider_id: string; kind: string | null; gpu_type: string | null; gpu_count: number | string | null; cpus: number | string | null; memory_mb: number | string | null; disk_gb: number | string | null; started_at: number | string; kept: number | string; ended_at: number | string | null; booked_ms: number | string };
 const orNull = (value: number | string | null): number | null => (value === null ? null : Number(value));
-type RunAttemptRecord = { run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cause: string | null; cut: string | null; runner: string; from_state: string; journal_from: number | string; claimed_at: number | string };
+// A command taken by this exact drain distinguishes a funding interruption from an ordinary shutdown.
+const fundingDrain = (d: Dialect, run: string, epoch: string) => `EXISTS (SELECT 1 FROM commands c
+  WHERE c.run_id = ${run} AND c.kind IN ('balance_pause','resource_release') AND c.taken_at IS NOT NULL
+  AND c.refused IS NULL AND CAST(${d.jsonText(readableJson(d, "c.body"), ["drain_epoch"])} AS TEXT) = CAST(${epoch} AS TEXT))`;
+type RunAttemptRecord = { funding_drain: boolean | number; run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cause: string | null; cut: string | null; runner: string; from_state: string; journal_from: number | string; claimed_at: number | string };
 const attemptOf = (r: RunAttemptRecord): RunAttemptRow => ({
   runId: r.run_id, epoch: Number(r.epoch), turn: Number(r.turn), attempt: Number(r.attempt), cause: r.cause as AttemptCause | null, cut: r.cut as RunAttemptRow["cut"],
+  ...(r.funding_drain && { fundingDrain: true as const }),
   runner: r.runner, from: r.from_state as RunState, journalFrom: Number(r.journal_from), claimedAt: Number(r.claimed_at),
 });
 
@@ -3281,6 +3286,8 @@ class SqliteStore implements Store, LeaseStore {
         }),
     };
 
+    const attemptSql = `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at,
+      cut = 'drain' AND ${fundingDrain(d, "a.run_id", "a.epoch")} AS funding_drain FROM run_attempts a`;
     this.runAttempts = {
       lapsed: async (runId, epoch) => {
         await db.transaction(async (tx) => {
@@ -3293,12 +3300,12 @@ class SqliteStore implements Store, LeaseStore {
         });
       },
       forRun: async (runId) =>
-        (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+        (await db.all<RunAttemptRecord>(`${attemptSql} WHERE run_id = ? ORDER BY epoch`, runId)).map(attemptOf),
       forRuns: async (runIds) => {
         const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
         if (runIds.length === 0) return out;
         const rows = await db.all<RunAttemptRecord>(
-          `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
+          `${attemptSql} WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
           ...runIds,
         );
         for (const row of rows.map(attemptOf)) out.get(row.runId)?.push(row);
@@ -3775,7 +3782,9 @@ class SqliteStore implements Store, LeaseStore {
       const prev = before.get(claim.runId);
       // The claim taken over is the latest row's only at epoch - 1 (lost: no release moved it) or epoch - 2 (released, cut).
       const replaced = prev !== undefined && Number(prev.epoch) === claim.epoch - (claim.lost ? 1 : 2) ? prev : undefined;
-      const redone = claim.from === "running" && replaced !== undefined && (claim.lost || replaced.cut !== null) ? replaced : undefined;
+      const resumedDrain = claim.from === "parked" && replaced?.cut === "drain" &&
+        await tx.get(`SELECT 1 WHERE ${fundingDrain(tx.dialect, "?", "?")}`, claim.runId, String(replaced.epoch));
+      const redone = (claim.from === "running" || resumedDrain) && replaced !== undefined && (claim.lost || replaced.cut !== null) ? replaced : undefined;
       const turn = prev === undefined ? 1 : Number(prev.turn) + (redone ? 0 : 1);
       const attempt = redone ? Number(redone.attempt) + 1 : 1;
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
@@ -3916,7 +3925,7 @@ class SqliteStore implements Store, LeaseStore {
       if (final && isFinalRunState(final.state) && final.runner === null) return;
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
-      if (await parkBalance(tx, claim.runId, this.#now(), state === "parked" || final?.state === "parked")) {
+      if (await parkBalance(tx, claim.runId, this.#now(), state === "parked" || final?.state === "parked", cut === "drain" ? claim.epoch : undefined)) {
         // Keep the attempt cut. A funded retry redoes the interrupted request
         // on this same turn, so the first copy is infrastructure usage.
         state = "parked";

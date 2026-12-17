@@ -7093,7 +7093,7 @@ export type GetRunUsageResponse = {
     basis: "reported" | "estimate" | "unpriced";
     attempt: number | null;
     billable: boolean;
-    absorbed?: "create_race" | "cut_unpriced";
+    absorbed?: "create_race" | "cut_unpriced" | "funding_drain";
     held_usd?: number | null;
     on_model_key?: true;
     usd: number | null;

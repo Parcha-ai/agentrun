@@ -260,12 +260,16 @@ const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATIO
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
 
-for (const phase of ["spec", "start", "ready-pause", "ready-release", "uninterrupted"]) test("workflow funding during " + phase, async t => {
+for (const phase of ["spec", "start", "ready-pause", "ready-release", "request-pause", "request-release", "request-person", "uninterrupted"]) test("workflow funding during " + phase, async t => {
   let interrupted = false;
+  const { runUsageOverStore, usageJournalSample } = await import("../dist/run-usage.js");
   const { pauseForBalance, fundedResume } = await import("../dist/balance.js");
   const { turnScope } = await import("../dist/store/mutation-receipt.js");
   const origin = scriptedOrigin();
   const stopped = Promise.withResolvers(), reached = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const inFlight = phase.startsWith("request-");
+  if (inFlight) origin.hold("first.1");
+  const arrived = inFlight && origin.arrived("first.1");
   const gate = () => { reached.resolve(); return proceed.promise; };
   const options = { workflowsOf(host) {
     const extension = createWorkflowExtension(host);
@@ -283,7 +287,7 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "uninterru
         throw new SessionFenced(WORKFLOW_SESSION);
       } };
     }
-    if (phase === "spec" || phase === "uninterrupted") await gate();
+    if (inFlight || phase === "spec" || phase === "uninterrupted") await gate();
     return build(...args);
   }, stopped);
   const runId = "run-1", turnId = "first";
@@ -300,16 +304,26 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "uninterru
       const usage = server.usageSnapshots;
       assert.equal(await (source.endsWith("_time") ? usage.recordTimeSample(sample) : usage.recordSource(sample)), "stored");
     }
+    if (arrived) { proceed.resolve(); await arrived; }
+    if (phase === "request-person") {
+      await sendCommand(server, runId, { kind: "stop", body: {} });
+      assert.equal((await rowWhen(server, endedRow, "the person's stop lands")).state, "stopped");
+      const usage = await runUsageOverStore(server, runId);
+      assert.deepEqual(usage.lines.map(l => [l.requests, l.billable, l.stopped_requests]), [[1, true, 1]]);
+      assert.equal(usage.infra_usd, 0);
+      return;
+    }
     if (phase !== "uninterrupted") {
-      const release = phase === "ready-release";
+      const release = phase.endsWith("-release");
       const pause = release ? await server.command(runId, { kind: "resource_release",
         body: { turn_id: turnId, release_id: "local:deadline", resources: [], startedAt: Date.now() } })
         : await pauseForBalance(server, host, { runId, turnId, stopId: "wait" });
       await stopped.promise;
       proceed.resolve();
-      await rowWhen(server, pausedRow, "park before sending");
-      assert.deepEqual(Object.values(origin.counts), [0, 0, 0]);
-      if (phase === "spec" || phase.startsWith("ready-")) {
+      await rowWhen(server, pausedRow, "park before sending anything more");
+      assert.deepEqual(Object.values(origin.counts), [inFlight ? 1 : 0, 0, 0]);
+      if (inFlight) origin.release("first.1");
+      else if (phase === "spec" || phase.startsWith("ready-")) {
         const root = await server.readJournal(runId).scanConversations({}, 1, undefined, BACKGROUND_CONTEXT);
         assert.deepEqual(root.items, []);
       } else assert.deepEqual(await bookedTurns(server), []);
@@ -325,9 +339,22 @@ for (const phase of ["spec", "start", "ready-pause", "ready-release", "uninterru
   } finally { proceed.resolve(); }
   const end = await rowWhen(server, endedRow, "the funded workflow finishes");
   assert.equal(end.state, "ended", end.summary);
-  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
-  assert.equal(eight(end.costUsd), 0.003);
-  assert.deepEqual(await bookedTurns(server), [1, 2, 3]);
+  assert.deepEqual(origin.counts, { "first.1": inFlight ? 2 : 1, "first.2": 1, "second.1": 1 });
+  assert.deepEqual(await bookedTurns(server), inFlight ? [1, 2, 3, 4] : [1, 2, 3]);
+  assert.equal(eight(end.costUsd), inFlight ? 0.1054 : 0.003);
+  if (inFlight) {
+    const { billableUsdOf, paidPartsOverStore } = await import("../dist/store-view.js");
+    const { ratedTurn } = await import("../dist/turn-budget.js");
+    assert.deepEqual((await server.runAttempts.forRun(runId)).map(a => [a.turn, a.attempt, a.cut]), [[1, 1, "drain"], [1, 2, null]]);
+    const usage = await runUsageOverStore(server, runId);
+    assert.deepEqual(usage.lines.map(l => [l.attempt, l.requests, l.billable, l.usd]), [[1, 1, false, 0.1024], [2, 3, true, 0.003]]);
+    assert.equal(usage.lines[0].absorbed, "funding_drain");
+    assert.equal(usage.infra_usd, 0.1024);
+    assert.equal(billableUsdOf(end.costUsd, (await paidPartsOverStore(server, runId)).absorbed_usd), 0.003);
+    const sample = await usageJournalSample(server, runId);
+    assert.equal(sample.complete, true);
+    assert.equal(ratedTurn({ ...sample, turnId, unmatched: [] }).runMicros, 105400);
+  }
 });
 
 test("a workflow setup failure without a stop still fails the run", async t => {

@@ -18,7 +18,7 @@ export type Resource = {
 };
 type Start = { startedAt: number; processId: string; tick: number };
 export type ReleaseRecord = Start & {
-  turn_id: string; release_id: string; pause_id?: string; resources: Resource[]; finished?: boolean;
+  turn_id: string; release_id: string; pause_id?: string; resources: Resource[]; finished?: boolean; drain_epoch?: number;
 };
 export type BalancePause = ReleaseRecord & {
   pause_id: string; stop_id: string; revision: number; prior: string;
@@ -113,11 +113,12 @@ export async function captureFinalReleases(tx: Tx, runId: string) {
 
 /** The runner relinquishes its claim in this transaction. A concurrent
  * budget or question park still needs its own answer after funding. */
-export async function parkBalance(tx: Tx, runId: string, at: number, parked: boolean) {
+export async function parkBalance(tx: Tx, runId: string, at: number, parked: boolean, drainEpoch?: number) {
   const rows = await tx.all<Row>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL
     AND refused IS NULL AND ${unfinished(tx.dialect)}`, runId);
   for (const row of rows) {
     const pause: BalancePause | ReleaseRecord = JSON.parse(row.body);
+    if (drainEpoch !== undefined) pause.drain_epoch = drainEpoch;
     if (parked && "stop_id" in pause) pause.prior = "parked";
     await capture(tx, runId, pause);
     pause.finished = pause.resources.every(r => r.closedAt !== undefined);

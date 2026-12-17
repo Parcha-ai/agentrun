@@ -11,3 +11,5 @@ Control revisions must increase within a turn. Numbering across turns is unconst
 After a runner crash, funding clears only the balance stop. A separate wait for input or budget remains in effect.
 
 After provider release, a funded resume returns 503 with `Retry-After: 1` until usage covers the released resources. Retry with the same key. The TypeScript client preserves the idempotency key and request options when a workflow pause or resume includes an explicit empty body.
+
+A model request interrupted by a funding stop and retried on the same turn has `absorbed: "funding_drain"` on the interrupted usage line. Its cost still counts toward the cap. Only the retry is billed.

@@ -7494,9 +7494,10 @@
                           "absorbed": {
                             "enum": [
                               "create_race",
-                              "cut_unpriced"
+                              "cut_unpriced",
+                              "funding_drain"
                             ],
-                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.",
+                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. `funding_drain` on `tokens` marks a request interrupted by a funding stop and retried on the same turn. Absent on every other line.",
                             "x-agentrun-serve": "runusage/7"
                           },
                           "not_metered_calls": {
@@ -7740,9 +7741,10 @@
                           "absorbed": {
                             "enum": [
                               "create_race",
-                              "cut_unpriced"
+                              "cut_unpriced",
+                              "funding_drain"
                             ],
-                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. Absent on every other line.",
+                            "description": "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). `cut_unpriced` (`runusage/12`), on `tools`: the paid tool calls the run ended with no figure for, by who charges for them: cut or still out when its claim was lost or the run ended, or settled with none (the provider said no cost). The provider may have billed them and nothing says what, so `usd` is null, and they are billed to no one, never at their hold. A charge the provider states later (a receipt's amendment) moves its call back to its charger's own line. `funding_drain` on `tokens` marks a request interrupted by a funding stop and retried on the same turn. Absent on every other line.",
                             "x-agentrun-serve": "runusage/7"
                           },
                           "held_usd": {

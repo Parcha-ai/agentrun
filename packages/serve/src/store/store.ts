@@ -103,6 +103,7 @@ export interface RunAttemptRow {
   /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); null while it holds the
    *  run, and when it ended the turn (an answer, a park, the run's end) or died without a word. */
   readonly cut: Exclude<AttemptCause, "crash"> | null;
+  readonly fundingDrain?: true;
   readonly runner: string;
   readonly from: RunState;
   readonly journalFrom: number;

@@ -222,6 +222,7 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
         interrupted ? 1000000 : 2000000);
     }
     const attempts = await store.runAttempts.forRun(runId);
+    if (mode === "drain without features") assert.equal(usage.lines.some(l => l.absorbed), false);
     if (crash) {
       assert.equal(next.from, "running");
       assert.equal(next.selfCloses, 0);
@@ -232,6 +233,15 @@ for (const mode of ["drain with balance pause", "pause between requests", "drain
       ? [[1, 1, "drain"], [1, 2, null]] : [[1, 1, null], [2, 1, null]]);
   });
 }
+
+test("an independent park with a release and no drain starts a fresh turn", async t => {
+  const { store } = await setup(t);
+  const claim = await store.claim(id, "first", { leaseMs: 30000 });
+  await store.command(id, { kind: "resource_release", body: { release_id: "deadline", resources: [] } });
+  await store.release(claim, { state: "parked" });
+  await store.command(id, { kind: "resume", body: {} });
+  assert.equal((await store.claim(id, "next", { leaseMs: 30000 })).turn, 2);
+});
 
 test("funding clears only the balance park, leaving independent budget and session intact", async t => {
   const { api, store, pause, resume } = await setup(t);

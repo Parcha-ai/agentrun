@@ -11047,7 +11047,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
-    absorbed: Literal["create_race", "cut_unpriced"]
+    absorbed: Literal["create_race", "cut_unpriced", "funding_drain"]
     held_usd: float | None
     on_model_key: Literal[True]
     so_far_usd: float
