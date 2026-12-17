@@ -16,23 +16,25 @@
 #
 # AGENTRUN_DEV_SERVICES_DIR (default $HOME/.agentrun-dev-services) holds pg/ (the cluster), valkey/, run/ (the socket,
 # the pid file and the port Valkey listens on) and the logs. AGENTRUN_DEV_PG_PORT (5432) and AGENTRUN_DEV_REDIS_PORT
-# (6379) move the ports. A port another server already answers on is refused, never shared, and stop ends only the
-# servers this folder started. A pid file is trusted only while its pid is a process of the right name whose working
-# folder is this folder's (each server changes into its own data folder): a computer that kept its home across a
-# restart counts pids from 1 again, so the pid a stale file names may be anyone's. A stale file is removed, its pid
-# never signalled. start and stop hold run/lock while they run, so two of them on one folder take turns: neither
-# decides a server is down while the other starts it. The cluster's superuser is postgres and it trusts every local connection: it listens on
-# 127.0.0.1 and a socket in run/ alone, and a box's programs reach no network but their own loopback. Valkey keeps
-# nothing on disk.
+# (6379) move the ports, and AGENTRUN_DEV_STOP_SECONDS (60) how long stop waits for each server to end. A port another
+# server already answers on is refused, never shared, and stop ends only the servers this folder started. A pid file is
+# trusted only while its pid is a process of the right name whose working folder is this folder's (each server changes
+# into its own data folder): a computer that kept its home across a restart counts pids from 1 again, so the pid a stale
+# file names may be anyone's. A stale file is removed, its pid never signalled. start and stop hold run/lock while they
+# run, so two of them on one folder take turns: neither decides a server is down while the other starts it. The
+# cluster's superuser is postgres and it trusts every local connection: it listens on 127.0.0.1 and a socket in run/
+# alone, and a box's programs reach no network but their own loopback. Valkey keeps nothing on disk.
 set -eu
 
 PG_BIN=/usr/lib/postgresql/17/bin
 dir=${AGENTRUN_DEV_SERVICES_DIR:-${HOME:?HOME is not set}/.agentrun-dev-services}
 pg_port=${AGENTRUN_DEV_PG_PORT:-5432}
 redis_port=${AGENTRUN_DEV_REDIS_PORT:-6379}
+stop_seconds=${AGENTRUN_DEV_STOP_SECONDS:-60}
 
 say() { echo "agentrun-dev-services: $*" >&2; }
 case "$pg_port:$redis_port" in *[!0-9:]* | :* | *:) say "AGENTRUN_DEV_PG_PORT and AGENTRUN_DEV_REDIS_PORT are port numbers"; exit 2 ;; esac
+case "$stop_seconds" in "" | *[!0-9]*) say "AGENTRUN_DEV_STOP_SECONDS is a number of seconds"; exit 2 ;; esac
 case "$dir" in *"'"* | *" "*) say "AGENTRUN_DEV_SERVICES_DIR has a space or a quote: name a plain folder"; exit 2 ;; esac
 
 # Whether anything answers on the port, within 2 s: a listener that never answers is not waited on.
@@ -55,12 +57,15 @@ valkey_pid() { owned "$dir/run/valkey.pid" valkey-server "$(real valkey)"; }
 # script gave Valkey.
 pg_ours_port() { sed -n 4p "$dir/pg/postmaster.pid" 2>/dev/null; }
 valkey_ours_port() { cat "$dir/run/valkey.port" 2>/dev/null; }
-# A pid file whose pid is not this folder's server is stale: removed, with the socket lock files that name the same
-# pid, so neither a start nor a stop acts on it.
+# A pid file whose pid is not this folder's server is stale: removed, with the socket and its lock file for the port
+# that cluster had, so neither a start nor a stop acts on it. Other ports' sockets in run/ are left alone.
+forget_pg_port() { rm -f "$dir/run/.s.PGSQL.$1" "$dir/run/.s.PGSQL.$1.lock"; }
 forget_pg() {
 	[ -e "$dir/pg/postmaster.pid" ] || return 0
 	say "removing a stale postmaster.pid: its pid is not this folder's postgres"
-	rm -f "$dir/pg/postmaster.pid" "$dir/run/.s.PGSQL."*
+	port=$(pg_ours_port)
+	case "$port" in "" | *[!0-9]*) ;; *) forget_pg_port "$port" ;; esac
+	rm -f "$dir/pg/postmaster.pid"
 }
 forget_valkey() { rm -f "$dir/run/valkey.pid" "$dir/run/valkey.port"; }
 
@@ -112,29 +117,35 @@ start() {
 		say "another server answers on 127.0.0.1:$redis_port: set AGENTRUN_DEV_REDIS_PORT to a free port"
 		exit 1
 	fi
-	# A failed start stops what this call started, so it leaves no port held and nothing half up.
+	# A start that fails anywhere from here on, by an exit of its own or one set -e makes, stops what it started, so it
+	# leaves no port held and nothing half up.
 	undo() {
 		[ "$pg_start" = 0 ] || stop_pg || true
 		[ "$valkey_start" = 0 ] || stop_valkey || true
 	}
+	started=0
+	trap '[ "$started" = 1 ] || undo' EXIT
 	if [ "$pg_start" = 1 ]; then
 		forget_pg
+		# Nothing answers on the port and no cluster of this folder's runs, so a lock file for it is stale too.
+		forget_pg_port "$pg_port"
 		if [ ! -f "$dir/pg/PG_VERSION" ]; then
 			"$PG_BIN/initdb" -D "$dir/pg" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >"$dir/initdb.log" 2>&1 ||
 				{ say "initdb failed; its log:"; cat "$dir/initdb.log" >&2; exit 1; }
 		fi
 		"$PG_BIN/pg_ctl" -D "$dir/pg" -l "$dir/postgres.log" -w -t 60 -o "-c listen_addresses=127.0.0.1 -p $pg_port -k '$dir/run'" start >/dev/null 9>&- ||
-			{ say "postgres did not start; the end of its log:"; tail -n 20 "$dir/postgres.log" >&2; exit 1; }
+			{ say "postgres did not start; the end of its log:"; tail -n 20 "$dir/postgres.log" >&2 || true; exit 1; }
 	fi
 	if [ "$valkey_start" = 1 ]; then
 		forget_valkey
 		echo "$redis_port" >"$dir/run/valkey.port"
 		valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$dir/valkey" --daemonize yes --pidfile "$dir/run/valkey.pid" \
-			--logfile "$dir/valkey.log" --save '' --appendonly no 9>&- || { say "valkey did not start; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
+			--logfile "$dir/valkey.log" --save '' --appendonly no 9>&- || { say "valkey did not start; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2 || true; exit 1; }
 	fi
 	ready redis "$redis_port" 10 && valkey_pid >/dev/null ||
-		{ say "valkey does not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2; undo; exit 1; }
-	ready pg "$pg_port" 30 || { say "postgres does not answer on 127.0.0.1:$pg_port within 30 s"; undo; exit 1; }
+		{ say "valkey does not answer on 127.0.0.1:$redis_port within 10 s; the end of its log:"; tail -n 20 "$dir/valkey.log" >&2 || true; exit 1; }
+	ready pg "$pg_port" 30 || { say "postgres does not answer on 127.0.0.1:$pg_port within 30 s"; exit 1; }
+	started=1
 	envs
 }
 
@@ -143,13 +154,12 @@ running() {
 	state=$(sed -n 's/^.*) \(.\).*$/\1/p' "/proc/$1/stat" 2>/dev/null)
 	[ -n "$state" ] && [ "$state" != Z ]
 }
-# End a pid with a signal and wait, up to 60 s, until it is gone.
+# End a pid with a signal and wait, up to AGENTRUN_DEV_STOP_SECONDS (60), until it is gone.
 end() {
 	kill -s "$2" "$1" 2>/dev/null || return 0
-	i=0
+	deadline=$(($(date +%s) + stop_seconds))
 	while running "$1"; do
-		i=$((i + 1))
-		[ "$i" -le 600 ] || { say "$3 ($1) did not end within 60 s of $2"; return 1; }
+		[ "$(date +%s)" -lt "$deadline" ] || { say "$3 ($1) did not end within $stop_seconds s of $2"; return 1; }
 		sleep 0.1
 	done
 }
@@ -157,9 +167,13 @@ end() {
 stop_pg() { if pid=$(pg_pid); then end "$pid" INT postgres; else forget_pg; fi; }
 stop_valkey() { if pid=$(valkey_pid); then end "$pid" TERM valkey; fi && forget_valkey; }
 
+# Both are stopped even when the first fails; stop exits 1 when either did not end, and says which.
 stop() {
 	lock
-	stop_pg && stop_valkey
+	code=0
+	stop_pg || code=1
+	stop_valkey || code=1
+	return "$code"
 }
 
 status() {

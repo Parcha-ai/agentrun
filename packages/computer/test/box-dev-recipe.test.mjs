@@ -121,7 +121,9 @@ test("agentrun-dev-services is POSIX shell that serves 127.0.0.1 alone, from the
   assert.match(SERVICES, /-k '\$dir\/run'" start >\/dev\/null 9>&- \|\|/, "postgres never holds the lock");
   assert.match(SERVICES, /--save '' --appendonly no 9>&- \|\|/, "nor valkey");
   assert.match(start, /\tundo\(\) \{\n\t\t\[ "\$pg_start" = 0 \] \|\| stop_pg \|\| true\n\t\t\[ "\$valkey_start" = 0 \] \|\| stop_valkey \|\| true\n\t\}/, "a failed start stops each server it started");
-  assert.match(start, /ready pg "\$pg_port" 30 \|\| \{ say "postgres does not answer on 127\.0\.0\.1:\$pg_port within 30 s"; undo; exit 1; \}/, "including when postgres never answers");
+  const trap = start.indexOf(`\n\ttrap '[ "$started" = 1 ] || undo' EXIT\n`);
+  assert.ok(trap > 0 && trap < start.indexOf("forget_pg"), "any exit after a server may have started undoes it, set -e's included");
+  assert.match(start, /\tstarted=1\n\tenvs\n$/, "and a start that got to the end keeps what it started");
   assert.match(start, /\n\tfi\n\tready redis "\$redis_port" 10 && valkey_pid >\/dev\/null \|\|\n/, "a valkey this call reused is waited on as one it started, outside the branch that starts one");
   const home = mkdtempSync(join(tmpdir(), "box-dev-services-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -198,6 +200,8 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
   // G: postmaster.pid names a pid a sleep now holds.
   const sleeper = await decoy(t, bin, "sleep", elsewhere);
   postmaster(sleeper, 5432);
+  // The stale cluster's socket and lock (port 5432), beside another instance's on 5440, which stay.
+  for (const name of [".s.PGSQL.5432", ".s.PGSQL.5432.lock", ".s.PGSQL.5440", ".s.PGSQL.5440.lock"]) writeFileSync(join(dir, "run", name), "");
   let status = run(["status"]);
   assert.equal(status.status, 1);
   assert.deepEqual(status.stdout.split("\n"), ["postgres: down", "valkey: down", ""], "neither is reported up");
@@ -207,6 +211,7 @@ test("stop and status act on this folder's servers alone: a stale pid file whose
   assert.ok(alive(otherValkey), "E: the other valkey-server lives");
   assert.ok(alive(sleeper), "G: the sleep lives");
   assert.ok(!existsSync(join(dir, "pg/postmaster.pid")) && !existsSync(join(dir, "run/valkey.pid")), "the stale files are removed");
+  assert.deepEqual([".s.PGSQL.5432", ".s.PGSQL.5432.lock", ".s.PGSQL.5440", ".s.PGSQL.5440.lock"].map((name) => existsSync(join(dir, "run", name))), [false, false, true, true], "with the stale cluster's socket and lock alone");
 
   // G: postmaster.pid names a pid another postgres now holds, one working in another cluster's folder.
   const otherPostgres = await decoy(t, bin, "postgres", elsewhere);
@@ -268,6 +273,31 @@ test("op is a shim, never the 1Password CLI: its first call downloads the pinned
   else assert.match(ran.stderr, /the download reads sha256 [0-9a-f]{64}, not the pinned [0-9a-f]{64}, so it was removed and nothing runs/);
   assert.equal(spawnSync("sh", ["-c", `ls -A "${home}" | grep -v '^curl$' | grep -v '^unzip$' | grep -v '^\\.local$' || true`], { encoding: "utf8" }).stdout, "", "no download is left behind");
   assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
+});
+
+test("stop stops valkey even when postgres does not end, exits 1, and names the one that did not", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "box-dev-stop-both-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, ".agentrun-dev-services");
+  for (const sub of ["pg", "run", "valkey"]) mkdirSync(join(dir, sub), { recursive: true });
+  writeFileSync(join(dir, "pg/PG_VERSION"), "17\n");
+  const ownPostgres = await decoy(t, join(home, "bin"), "postgres", join(dir, "pg"));
+  const ownValkey = await decoy(t, join(home, "bin"), "valkey-server", join(dir, "valkey"));
+  writeFileSync(join(dir, "pg/postmaster.pid"), `${ownPostgres}\n${join(dir, "pg")}\n1765000000\n5432\n`);
+  writeFileSync(join(dir, "run/valkey.pid"), `${ownValkey}\n`);
+  writeFileSync(join(dir, "run/valkey.port"), "6379\n");
+  // A postmaster that cannot end: stopped, so the INT waits until AGENTRUN_DEV_STOP_SECONDS runs out.
+  process.kill(ownPostgres, "SIGSTOP");
+  const stop = await new Promise((done) => {
+    const child = spawn("sh", [fileURLToPath(dev("agentrun-dev-services")), "stop"], { env: { PATH: process.env.PATH, HOME: home, AGENTRUN_DEV_STOP_SECONDS: "1" } });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("close", (status) => done({ status, stderr }));
+  });
+  assert.equal(stop.status, 1, stop.stderr);
+  assert.match(stop.stderr, new RegExp(`postgres \\(${ownPostgres}\\) did not end within 1 s of INT`));
+  assert.ok(await gone(ownValkey), "valkey is stopped all the same");
+  assert.ok(alive(ownPostgres), "the stopped postmaster is still there, for the caller to see");
 });
 
 test("op downloads nothing while its pins read TODO-pin: no unpinned fallback, not one request", (t) => {

@@ -21,8 +21,10 @@ const SKIP = !LIVE ? "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker"
 	: process.arch !== "x64" ? "the box image is published for amd64 alone"
 	: false;
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+/** This checkout's helper, over the image's: the same file in an image built here, and the source's in one given. */
+const SERVICES = fileURLToPath(new URL("../../box/dev/agentrun-dev-services", import.meta.url));
 /** A computer's tool: uid 2510, PATH and HOME alone, with an init that reaps the daemons the helper starts. */
-const asTool = (image, script) => docker("run", "--rm", "--init", "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", image, "sh", "-ec", script);
+const asTool = (image, script) => docker("run", "--rm", "--init", "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--volume", `${SERVICES}:/usr/local/bin/agentrun-dev-services:ro`, image, "sh", "-ec", script);
 
 describe("the dev box image on real Docker", { skip: SKIP }, () => {
 	const image = GIVEN ?? `agentrun-box-dev-test:${devRecipeHash()}`;
@@ -117,6 +119,19 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			timeout 20 agentrun-dev-services start >/dev/null && echo third-start
 			agentrun-dev-services stop`);
 		assert.deepEqual(out.trim().split("\n"), ["a=0", "b=0", "postmasters=1", "third-start"]);
+	});
+
+	it("rolls a failed start back whatever failed, and leaves other ports' sockets in its run folder", () => {
+		const out = asTool(image, `
+			s=$HOME/.agentrun-dev-services
+			mkdir -p "$s/run" && : > "$s/run/.s.PGSQL.5440" && : > "$s/run/.s.PGSQL.5440.lock"
+			agentrun-dev-services start >/dev/null && agentrun-dev-services stop
+			ls -A "$s/run" | grep PGSQL | sort
+			# A valkey.log that is a folder: valkey cannot start, and reading its log fails too.
+			rm -f "$s/valkey.log" && mkdir "$s/valkey.log"
+			if agentrun-dev-services start >/dev/null 2>&1; then echo started; else echo refused; fi
+			echo "postmasters=$(pgrep -c -f '^/usr/lib/postgresql/17/bin/postgres -D' || true)"`);
+		assert.deepEqual(out.trim().split("\n"), [".s.PGSQL.5440", ".s.PGSQL.5440.lock", "refused", "postmasters=0"]);
 	});
 
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
