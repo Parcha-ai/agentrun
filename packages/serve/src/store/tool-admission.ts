@@ -487,6 +487,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
+    // A call can have several generations. Only the exact decision and
+    // ordinal that booked a step can supply its meter on a later claim.
+    async mcpMeters(runId: string) {
+      const rows = await db.all<{ event: string; candidate: string }>(`SELECT o.event, d.candidate
+        FROM tool_outcomes o JOIN tool_decisions d ON d.run_id = o.run_id AND d.turn_id = o.turn_id
+        JOIN tool_intents i ON i.run_id = o.run_id AND i.turn_id = o.turn_id AND i.call_id = o.call_id AND i.group_id = d.group_id
+        WHERE o.run_id = ? AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+        ORDER BY o.sequence`, runId);
+      const meters = new Map<string, { quote: number | null; actual: number; uncertain: boolean }>();
+      for (const row of rows) {
+        const e: Receipt = JSON.parse(row.event);
+        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
+        const c: Candidate = JSON.parse(row.candidate);
+        if (c.decision_id !== e.decision_id) continue;
+        const items = itemsOf(c);
+        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
+          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+        if (index >= 0) meters.set(c.decision_id + ":" + index, {
+          quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+        });
+      }
+      return meters;
+    },
+
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.

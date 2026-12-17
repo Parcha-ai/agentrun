@@ -68,6 +68,15 @@ export interface RunnerLedger {
 
 const micro = (usd: number): number => Math.round(usd * 1e6);
 
+function measuredCharge(step: Open, providerMicros: number) {
+  const rate = step.rate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) return undefined;
+  const rated = Math.round(providerMicros * rate);
+  // Keep the admitted floor. The rate cannot reconstruct sponsorship,
+  // so this cap bound can exceed the payer's share on an overage.
+  return Number.isSafeInteger(rated) ? Math.max(providerMicros > 0 ? 1 : 0, rated, step.usd) : undefined;
+}
+
 /** A refusal shaped as the run's cap refuses a step for room (paid-calls.ts reads `code`, `forGood` and `figures`). */
 class CapRefusal extends Error {
   readonly code = SPEND_CAP_REACHED;
@@ -90,12 +99,13 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
   let stored: unknown;
   let loading: Promise<Row> | undefined;
+  let unpricedMeter = false;
   /** The refs the runner booked on this claim: a second step of one books nothing new. */
   const refs = new Set<string>();
   /** Every change runs in turn, so a check and the hold it takes have nothing between them. */
@@ -139,7 +149,18 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     // A keyed dispatch may still prove nonexecution. Keep it counted and
     // addressable across a reclaim until that exact generation is retired.
     const open: Record<string, Open> = {};
+    const meters = Object.values(was?.open ?? {}).some(step => step.admittedUsd !== undefined)
+      ? await store.toolAdmissions?.mcpMeters(claim.runId) : undefined;
     for (const [id, step] of Object.entries(was?.open ?? {})) {
+      // A crash can leave durable provider evidence ahead of the local
+      // settlement. Fold it exactly once, before checking the next hold.
+      const meter = meters?.get(id);
+      if (step.admittedUsd !== undefined && meter) {
+        const charge = meter.uncertain ? undefined : meter.quote === null || meter.actual > meter.quote
+          ? measuredCharge(step, meter.actual) : step.usd;
+        if (charge !== undefined) { settled += charge; continue; }
+        unpricedMeter = true;
+      }
       if (step.admittedUsd !== undefined) { open[id] = step; continue; }
       if (step.hold) continue;
       settled += step.usd;
@@ -182,6 +203,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     // child's request. A floor or sponsored split cannot be reconstructed from a rate.
     const bookedMicros = ratedMicros ?? micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
     if (!owed) {
+      if (unpricedMeter) throw new Error("A recorded MCP meter is unpriced.");
       const cap = await capNow();
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
@@ -381,10 +403,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     measuredToolMicros(id, providerMicros) {
       const step = row?.open[id];
       if (step?.admittedUsd === undefined) return undefined;
-      const rated = Math.round(providerMicros * (step.rate ?? 1));
-      // Keep the admitted floor. The rate cannot reconstruct sponsorship,
-      // so this cap bound can exceed the payer's share on an overage.
-      return Number.isSafeInteger(rated) && rated > 0 ? Math.max(rated, step.usd) : undefined;
+      const charge = measuredCharge(step, providerMicros);
+      if (charge === undefined) unpricedMeter = true;
+      return charge;
     },
     async releaseUnusedTool(id) {
       const current = row ?? await load();
