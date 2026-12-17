@@ -18,7 +18,7 @@ import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall, takeCodexSlot } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, runsAsOwnUser, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -108,7 +108,7 @@ test("two runners on one data directory never run two runs on one slot at once, 
   held.push([three, again]);
 });
 
-test("Codex slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
+test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
   const dir = scratchDir(t, "codex-slot");
   const helper = join(dir, "helper");
   const log = join(dir, "calls");
@@ -119,11 +119,11 @@ if [ -f "${fail}" ] && [ "$(cat "${fail}")" = "$1" ]; then exit 1; fi
 `, { mode: 0o755 });
   const slots = new Slots(3, 2, dir);
   const isolation = { kind: "uid", helper, first: 3, slots: 2 };
-  const take = () => takeCodexSlot(isolation, slots, () => {});
+  const take = () => takePaneSlot(isolation, slots, () => {});
   const busy = await slots.take();
   t.after(() => slots.give(busy));
   const pane = await take();
-  assert.equal(await takeCodexSlot(isolation, new Slots(3, 2, dir), () => {}), undefined);
+  assert.equal(await takePaneSlot(isolation, new Slots(3, 2, dir), () => {}), undefined);
   writeFileSync(fail, "own");
   await assert.rejects(pane.prepare(), /home could not be given/);
   await Promise.all([pane.release(), pane.release()]);
@@ -132,6 +132,7 @@ if [ -f "${fail}" ] && [ "$(cat "${fail}")" = "$1" ]; then exit 1; fi
   const next = await take();
   assert.notEqual(next.root, pane.root);
   writeFileSync(fail, "reap");
+  await assert.rejects(next.stopProcesses(), /could not stop/);
   await next.release();
   assert.deepEqual(slots.retired, [4]);
   assert.equal(await take(), undefined);
@@ -203,6 +204,23 @@ const helperOf = (t, code, said = "") => {
   chmodSync(file, 0o755);
   return file;
 };
+
+test("the image requires its account helper by default, while a local install and explicit same-user runs can start without it", async (t) => {
+  const missing = join(scratchDir(t, "none-"), "agentrun-runas");
+  const image = { AGENTRUN_IN_IMAGE: "1" };
+  const log = () => {};
+  for (const env of [image, { ...image, AGENTRUN_RUN_USER: "" }]) {
+    await assert.rejects(runIsolationOf(env, 1, log, missing), (error) => error instanceof RunIsolationRefused && error.message.includes(missing));
+    assert.equal(runsAsOwnUser(env, missing), false);
+  }
+  for (const env of [{}, { ...image, AGENTRUN_RUN_USER: "same" }]) {
+    assert.equal(runsAsOwnUser(env, missing), true);
+    assert.equal((await runIsolationOf(env, 1, log, missing)).kind, "process");
+  }
+  const helper = helperOf(t, 0);
+  assert.equal(runsAsOwnUser(image, helper), false);
+  assert.equal((await runIsolationOf(image, 1, log, helper)).kind, "uid");
+});
 
 test("a host gives uid isolation when the helper can switch, process isolation when it has none or is told same, and refuses in words naming the setting otherwise", async (t) => {
   const lines = [];

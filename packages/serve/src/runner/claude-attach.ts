@@ -24,7 +24,8 @@
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, under claude-agent's policy
 // with the tools above, and the one beta its terminal UI adds), admitted and booked by the pane's booking (`hooks`):
 // Claude Code holds no provider credential, only the proxy's key.
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_CLI } from "../attach-clis.js";
@@ -168,11 +169,14 @@ const CLAUDE_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
 /** What the pane's jail lets Claude Code reach: its install, the system's programs and libraries, node, the shell
  *  prefix's program (claudeBinOf) and its script's folder (pane-sh.js); its home and its working directory to write; the
  *  pane's MCP server's port. */
-export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
+export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp" | "paneSlot">): PtyPaneJailed {
+  // On Debian bash reads this file before starting the shell bridge.
+  const shellRead = opts.paneSlot ? [] : [dirname(PANE_SH)];
+  if (opts.paneSlot && lstatSync("/etc/bash.bashrc", { throwIfNoEntry: false })?.isFile()) shellRead.push("/etc/bash.bashrc");
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
-    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
+    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), ...shellRead, claudeBinOf(opts.dir)],
     // Bun, under it, aborts at its start without its own /proc/self/maps (glibc's stack bounds), statm and cgroup.
     proc: "Claude Code reads its own /proc/self at its start",
     write: [opts.home, opts.cwd],
@@ -272,7 +276,10 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
   if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The shell prefix's folder ${bin} is beneath one the CLI may write.`);
   await mkdir(bin, { recursive: true, mode: 0o755 });
   const prefix = join(bin, "pane-sh");
-  await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
+  // As for agy, a standalone module needs no access to parent package manifests.
+  const bridgeModule = opts.paneSlot ? join(bin, "pane-sh.mjs") : PANE_SH;
+  if (opts.paneSlot) await copyFile(PANE_SH, bridgeModule);
+  await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(bridgeModule)} "$@"\n`, { mode: 0o755 });
   const link = linkScript(opts.cwd);
   const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
   return startPtyPane({
@@ -303,6 +310,8 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         SHELL: "/bin/bash",
         // The sandbox's /tmp too: Claude Code writes a command's working directory to a file of its TMPDIR, in the command.
         TMPDIR: "/tmp",
+        // Claude's own scratch files stay in its writable home. Commands still use the sandbox's /tmp.
+        ...(opts.paneSlot ? { CLAUDE_CODE_TMPDIR: opts.home } : {}),
         ANTHROPIC_BASE_URL: proxy.url,
         ANTHROPIC_AUTH_TOKEN: proxy.key,
         ANTHROPIC_MODEL: opts.route.model,

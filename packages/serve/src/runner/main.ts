@@ -415,6 +415,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
+      usageEnv: env,
       createLoop,
       // The environment its runs are given, whose key-metered switch its closes read (runner.ts RunnerOptions.env).
       env: typeof parts === "function" ? env : parts.env,
