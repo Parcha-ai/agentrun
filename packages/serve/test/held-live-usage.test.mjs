@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answered, scratch, serve, withEnv } from "./support.mjs";
-import { claimSeam, heldServer, letGoSeen, tableNow } from "./computers-held-fixture.mjs";
+import { heldSupport, liveUsageReady } from "./held-usage-ready.mjs";
+const { answered, scratch, serve, withEnv } = await heldSupport();
+const { claimSeam, heldServer, letGoSeen, tableNow } = await import("./computers-held-fixture.mjs");
 
 const path = "/computers/held";
 const key = { "idempotency-key": "desktop-request" };
@@ -12,7 +13,18 @@ const request = { ...plain, host_scope, features };
 const live = id => "/runs/" + id + "/usage/live";
 const enable = (t, on = true) => withEnv(t, { AGENTRUN_LIVE_USAGE_V1: on ? "1" : "0" }, ["AGENTRUN_LIVE_USAGE_V1"]);
 
+test("switch on without readiness neither advertises nor accepts held live usage", async t => {
+  enable(t);
+  const { api } = await serve(t, { runner: false, mcpRouteTable: tableNow() });
+  const caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(Object.hasOwn(caps.body.features, "live_usage_v1"), false);
+  await answered(api("POST", path, { ...request, wait: false }, key), 422);
+  const legacy = await answered(api("POST", path, { ...plain, wait: false }, key), 202);
+  assert.equal(legacy.headers.get("idempotent-replayed"), null);
+});
+
 test("only the host can negotiate a keyed held start, with both fields and no supplied identity", async t => {
+  liveUsageReady(t);
   enable(t);
   const { server: { api }, seam } = await heldServer(t);
   await answered(api("POST", path, request, { ...key, "agentrun-caller": "reader" }), 403);
@@ -32,6 +44,7 @@ test("only the host can negotiate a keyed held start, with both fields and no su
 });
 
 test("switch off keeps strict held fields and a legacy start has no live read", async t => {
+  liveUsageReady(t);
   enable(t, false);
   const { server: { api } } = await heldServer(t);
   await answered(api("POST", path, request, key), 422);
@@ -41,6 +54,7 @@ test("switch off keeps strict held fields and a legacy start has no live read", 
 });
 
 test("a held binding survives capacity fallback and replay, with only nonparticipants certified", async t => {
+  liveUsageReady(t);
   enable(t);
   const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
   const { server: { api, store } } = await heldServer(t, { seam });
@@ -114,8 +128,11 @@ test("a held binding survives capacity fallback and replay, with only nonpartici
 });
 
 test("a queued held computer has a turn before any claim, including across simultaneous retries", async t => {
+  liveUsageReady(t);
   enable(t);
   const { api, store } = await serve(t, { runner: false, mcpRouteTable: tableNow() });
+  const caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(caps.body.features.live_usage_v1, true);
   const start = () => answered(api("POST", path, { ...request, wait: false }, key), 202);
   const [one, two] = await Promise.all([start(), start()]);
   const id = one.body.id;

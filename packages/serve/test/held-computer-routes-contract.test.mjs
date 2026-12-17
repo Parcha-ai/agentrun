@@ -6,6 +6,7 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { join } from "node:path";
 import { format } from "node:util";
+import { heldSupport, liveUsageReady } from "./held-usage-ready.mjs";
 
 const moduleOf = (source) => "data:text/javascript," + encodeURIComponent(source);
 const shared = moduleOf("export const fixture = {}");
@@ -34,7 +35,7 @@ const hooks = registerHooks({
     return { shortCircuit: true, url };
   },
 });
-const { serve, scratch, withEnv, answered } = await import("./support.mjs");
+const { serve, scratch, withEnv, answered } = await heldSupport();
 const { claimSeam, tableNow } = await import("./computers-held-fixture.mjs");
 const { Webhooks } = await import("../dist/webhooks.js");
 hooks.deregister();
@@ -323,6 +324,7 @@ async function afterCapacity(t, body, damage) {
 for (const on of [false, true]) {
   for (const damage of ["missing", "older"]) {
     test(`legacy held fallback and keyed replay with ${damage} launch data, live usage ${on ? "on" : "off"}`, { timeout: 120_000 }, async t => {
+      liveUsageReady(t);
       enable(t, on);
       const { id, api, seam } = await afterCapacity(t, plain, damage);
       await answered(api("GET", path + "/" + id), 202);
@@ -338,6 +340,7 @@ for (const on of [false, true]) {
 }
 
 test("a negotiated launch missing its scope cannot replay or fall back without its binding", { timeout: 120_000 }, async t => {
+  liveUsageReady(t);
   enable(t);
   const { id, api, seam } = await afterCapacity(t, request, "scope");
   await answered(api("GET", path + "/" + id), 500);

@@ -3931,7 +3931,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
-    heldLiveUsage: runSwitches.live_usage_v1 ? byHost : undefined,
+    heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
