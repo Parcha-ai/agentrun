@@ -26,13 +26,15 @@ export function jevCeilingError(retryable = false) {
 type Usage = CostWords & { calls: number; billable: boolean; bookings?: { id: string; usd: number }[] };
 type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
 
+export const jevAllowanceKey = (runId: string) => `runner-jev.${runId}`;
+
 export async function operatorDecisions(store: Pick<Store, "settings">, runId: string) {
-  const row = await store.settings?.get(`runner-jev.${runId}`) as Row | undefined;
+  const row = await store.settings?.get(jevAllowanceKey(runId)) as Row | undefined;
   return row?.decisions;
 }
 
 export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void) {
-  const key = `runner-jev.${claim.runId}`;
+  const key = jevAllowanceKey(claim.runId);
   const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
   // Only this claim's live calls can return room. Unknown outcomes and a lost claim keep their holds.
