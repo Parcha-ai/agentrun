@@ -1264,6 +1264,7 @@ __all__ = [
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateMcpGrantsItem",
     "RunCreateMediaProgram",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
@@ -10597,6 +10598,7 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
+    mcp_grants: list[RunCreateMcpGrantsItem]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -10672,6 +10674,14 @@ class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
 
 class RunCreateToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+class _RunCreateMcpGrantsItemRequired(TypedDict):
+    server: str
+
+
+class RunCreateMcpGrantsItem(_RunCreateMcpGrantsItemRequired, total=False):
+    tools: list[str]
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -11301,6 +11311,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     github_operator: bool
     operator_system: bool
+    run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
     caller_run_id: bool

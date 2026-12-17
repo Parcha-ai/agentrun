@@ -742,6 +742,7 @@ export interface components {
     tool_quota_check?: boolean;
     github_operator?: boolean;
     operator_system?: boolean;
+    run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
     caller_run_id?: boolean;
@@ -1501,6 +1502,10 @@ export interface components {
       permission: "deny";
     }>;
     pane?: "codex" | "pi" | "claude" | "agy";
+    mcp_grants?: {
+      server: string;
+      tools?: string[];
+    }[];
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
