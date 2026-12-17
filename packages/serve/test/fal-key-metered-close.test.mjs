@@ -196,7 +196,12 @@ async function readRun(server, row, calls) {
   const ends = entries.filter((e) => e.kind === "agentrun.end");
   const mark = ends.sort((a, b) => Number(a.id) - Number(b.id)).at(-1)?.data?.keyMetered;
   const paidTurns = entries.filter((e) => e.kind === "runner.request" && e.data?.tool === "fal").map((e) => `${e.conversationId}:${e.data.turn}`);
-  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
+  // The run's timeline as its view serves it: ended once it rests in a final state (store-view.ts timelineOptions).
+  const ended = ["ended", "failed", "stopped"].includes(row.state);
+  const rows = await runTimeline(server, "run-1", ctx, { settled: ended, ended });
+  const worded = await runTimeline(server, "run-1", ctx, { settled: ended, ended, costWords: false });
+  const timeline = { ...rows.findLast((r) => r.kind === "usage"), unworded: worded.findLast((r) => r.kind === "usage") };
+  return { server, row, stored: row.costUsd, mark, paidTurns, view, usage, lines, timeline, runRead: { usd: all?.usd ?? null, tools_usd, absorbed_usd, billable_usd: billableUsdOf(all?.usd, absorbed_usd) }, posts: calls.filter((c) => c.method === "POST").length };
 }
 /** A closed run's figures, every reader agreeing: its stored cost, its view, its usage total and its run read. */
 function agreed(run, usd, what) {
@@ -214,6 +219,28 @@ function agreed(run, usd, what) {
   near(run.runRead.billable_usd, usd, `${what}: billable`);
 }
 
+/** The run's timeline usage row: `keyed` calls its final end marked are still unresolved, its cost unknown beside the
+ *  known subtotal `known`, each said unresolved on the run's key, never a known $0 or free; with none marked, `unpriced`
+ *  charges not priced (0: a known cost). Its numbers are the same with its cost words suppressed, which say none. */
+function timelineSays(run, { known, keyed = 0, unpriced = 0 }, what) {
+  const { usage, summary, unworded } = run.timeline;
+  const unknown = keyed + unpriced;
+  if (unknown === 0) {
+    near(usage.usd, known, `${what}: the timeline's cost`);
+    assert.doesNotMatch(summary, /not priced|unresolved/, `${what}: ${summary}`);
+  } else {
+    assert.equal(usage.usd, null, `${what}: the timeline's cost is unknown while a call is unresolved: ${JSON.stringify(usage)}`);
+    near(usage.so_far_usd, known, `${what}: its known subtotal`);
+    assert.equal(usage.unpriced, unknown, `${what}: ${JSON.stringify(usage)}`);
+    const said = `${unpriced ? `${unpriced} not priced, ` : ""}${keyed ? `${keyed} unresolved on the run's key` : ""}`.replace(/, $/, "");
+    assert.ok(summary.includes(said), `${what}: "${said}" in ${summary}`);
+    if (!keyed) assert.doesNotMatch(summary, /unresolved on the run's key/, `${what}: ${summary}`);
+  }
+  assert.doesNotMatch(summary, /free/i, `${what}: ${summary}`);
+  assert.deepEqual(unworded.usage, usage, `${what}: the same figures with its cost words suppressed`);
+  assert.doesNotMatch(unworded.summary ?? "", /not priced|unresolved|\$/, `${what}: no cost words: ${unworded.summary}`);
+}
+
 for (const [what, submit, price] of [["a priced job's lost answer (503)", "lost-503", 0.35], ["an unpriced job's lost answer (thrown)", "lost-thrown", undefined], ["a priced job's lost answer (thrown, no request id)", "lost-thrown", 0.35]]) {
   test(`switch on: ${what} on the model key is marked at its close and adds $0 to the run's tool debit; every reader agrees`, async (t) => {
     const run = await falRun(t, { submits: [submit], price });
@@ -225,6 +252,7 @@ for (const [what, submit, price] of [["a priced job's lost answer (503)", "lost-
     assert.equal(line.key_metered_unknown_calls, 1, "one call with no known cost, metered by the key");
     assert.equal(line.usd, 0, "it adds $0 to the tool debit");
     agreed(run, 2 * REQUEST_USD, "its model's two requests, and $0 for the job");
+    timelineSays(run, { known: 2 * REQUEST_USD, keyed: 1 }, "marked only");
     assert.equal(run.runRead.tools_usd, 0, "never in tools_usd: the key's");
     assert.equal(run.runRead.absorbed_usd, 0);
   });
@@ -236,6 +264,7 @@ test("switch off (the default): the same lost answer closes unmarked and its run
   assert.equal(run.lines[0].key_metered_unknown_calls, undefined);
   assert.equal(run.lines[0].usd, null);
   agreed(run, null, "unknown");
+  timelineSays(run, { known: 2 * REQUEST_USD, unpriced: 1 }, "unmarked: not priced, never unresolved on the key");
 });
 
 test("switch on: a mixed line keeps its known dollars beside the marked call", async (t) => {
@@ -246,6 +275,7 @@ test("switch on: a mixed line keeps its known dollars beside the marked call", a
   near(run.lines[0].usd, 0.42, "the known subtotal");
   assert.equal(run.lines[0].key_metered_unknown_calls, 1);
   agreed(run, 3 * REQUEST_USD + 0.42, "3 model requests and the stated job");
+  timelineSays(run, { known: 3 * REQUEST_USD + 0.42, keyed: 1 }, "mixed: the known subtotal beside the unresolved call");
 });
 
 test("control, switch on: a job whose charge the gateway states is booked at it; nothing is marked", async (t) => {
@@ -263,6 +293,7 @@ for (const on of [false, true]) test(`control, switch ${on ? "on" : "off"}: an u
   near(run.lines[0].usd, 0.3, "its line, at the result's cost");
   assert.equal(run.lines[0].key_metered_unknown_calls, undefined);
   agreed(run, 2 * REQUEST_USD + 0.3, "known by its amendment");
+  timelineSays(run, { known: 2 * REQUEST_USD + 0.3 }, "a fold that resolves it once: known, nothing unresolved");
 });
 
 for (const on of [false, true]) test(`control, switch ${on ? "on" : "off"}: a job still running when its parked run is stopped by a person (no final close: unmarked, unknown on every read), collected by a follow-up whose result states its cost, is amended once`, async (t) => {
@@ -402,6 +433,8 @@ test("park, switch on: parked at the cap with the lost job held, it reads unknow
   assert.equal(run.view.cost.usd, null, "parked: unknown, its hold kept");
   assert.equal(run.usage.total, null, "no usage of a run not closed");
   assert.equal(run.mark, undefined, "a park is no close");
+  assert.doesNotMatch(run.timeline.summary, /unresolved on the run's key/, `parked: no mark read: ${run.timeline.summary}`);
+  assert.equal(run.timeline.usage.usd, null, "parked: the timeline's cost is unknown");
   const cancelled = await run.command("cancel");
   assert.equal(cancelled.row.state, "stopped");
   assert.deepEqual(cancelled.mark, { rule: KEY_METERED_RULE, turns: cancelled.paidTurns });
@@ -507,7 +540,7 @@ test("rule: the switch off marks nothing new, and keeps what an earlier end mark
 /** A claude-agent run (a CLI run: its cost is its booking's) whose journal books one model request at $0.01 and one
  *  built-in fal job on the model gateway with its answer lost, ended with `mark` on its end (or none). `ended`: its row
  *  ended, else left running under its claim, as a follow-up reopened it before its first request. Returns every reader. */
-async function seededCli(t, { mark, ended = true, pane }) {
+async function seededCli(t, { mark, ended = true, pane, stated = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fal-key-cli-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -522,7 +555,7 @@ async function seededCli(t, { mark, ended = true, pane }) {
   const HARNESS = await journal.mintId();
   const TOOLS = await journal.mintId();
   const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, ...(data ? { data } : {}) } });
-  const usd = mark ? 0.01 : null;
+  const usd = mark ? 0.01 + (stated ? 0.42 : 0) : null;
   const writes = [
     { type: "conversation", value: { id: ROOT } }, { type: "conversation", value: { id: HARNESS } }, { type: "conversation", value: { id: TOOLS } },
     await entry(ROOT, "agentrun.session.key", { key: "harness", conversation: HARNESS }),
@@ -532,29 +565,37 @@ async function seededCli(t, { mark, ended = true, pane }) {
     await entry(HARNESS, "runner.turn", { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" }),
     await entry(TOOLS, "runner.request", { turn: 1, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal", on_model_key: true }),
     await entry(TOOLS, "runner.turn", { turn: 1, usd: null }),
+    ...(stated ? [
+      await entry(TOOLS, "runner.request", { turn: 2, model: `paid:fal ${FAL_MODEL}`, paid: true, tool: "fal", on_model_key: true }),
+      await entry(TOOLS, "runner.turn", { turn: 2, usd: 0.42, bookedUsd: 0.42 }),
+    ] : []),
     await entry(ROOT, "agentrun.message", { role: "model", text: "Done." }),
     await entry(ROOT, "agentrun.end", { state: "ended", summary: "done", costUsd: usd, ...(mark ? { keyMetered: { rule: KEY_METERED_RULE, turns: [`${TOOLS}:1`] } } : {}) }),
   ];
   await commitWrites(journal, writes, ctx);
   if (ended) await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd: usd, endedAt: Date.now() });
   const view = await viewOverStore(store, "run-1", DEPS);
-  const rows = await runTimeline(store, "run-1", ctx, { settled: true, ended });
-  return { view, timeline: rows.findLast((row) => row.kind === "usage")?.usage };
+  const rows = await runTimeline(store, "run-1", ctx, { settled: ended, ended });
+  const worded = await runTimeline(store, "run-1", ctx, { settled: ended, ended, costWords: false });
+  const row = rows.findLast((each) => each.kind === "usage");
+  return { view, timeline: { ...row, unworded: worded.findLast((each) => each.kind === "usage") } };
 }
 
-test("a CLI run closed marked: its view and its timeline's usage row read the job at $0; closed unmarked, both unknown", async (t) => {
-  const marked = await seededCli(t, { mark: true });
-  near(marked.view.cost.usd, 0.01, "the view");
-  near(marked.timeline?.usd, 0.01, "the timeline's usage row");
-  const unmarked = await seededCli(t, { mark: false });
+for (const [what, stated, known] of [["marked only", false, 0.01], ["mixed: a stated job beside the marked one", true, 0.43]]) test(`a CLI run closed marked, ${what}: its view reads the job at $0 by its mark; its timeline keeps it unresolved on the run's key beside the known subtotal; closed unmarked, both unknown`, async (t) => {
+  const marked = await seededCli(t, { mark: true, stated });
+  near(marked.view.cost.usd, known, "the view");
+  timelineSays(marked, { known, keyed: 1 }, "the booked timeline, marked");
+  const unmarked = await seededCli(t, { mark: false, stated });
   assert.equal(unmarked.view.cost.usd, null, "the view");
-  assert.equal(unmarked.timeline?.usd, null, "the timeline's usage row");
+  timelineSays(unmarked, { known, unpriced: 1 }, "the booked timeline, unmarked");
 });
 
 test("a pane a follow-up reopened, before its first request: read all along, its newest end's mark is not read while it runs; the job holds", async (t) => {
   const live = await seededCli(t, { mark: true, ended: false, pane: "claude" });
   assert.equal(live.view.cost.usd, null, `the view: ${JSON.stringify(live.view.cost)}`);
   near(live.view.cost.so_far_usd, 0.01, "what is known so far");
+  timelineSays(live, { known: 0.01, unpriced: 1 }, "live: its timeline reads no mark");
   const ended = await seededCli(t, { mark: true, pane: "claude" });
   near(ended.view.cost.usd, 0.01, "once it rests, by its mark");
+  timelineSays(ended, { known: 0.01, keyed: 1 }, "once it rests: unresolved on the run's key");
 });

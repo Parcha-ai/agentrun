@@ -314,7 +314,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
+  const priced = keyMeteredWords(booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options), entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
@@ -448,6 +448,25 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
+/** An ended run's `rows` whose final end marked paid calls key-metered (metrics.ts keyMeteredOf): its usage row keeps them
+ *  unresolved, its cost unknown beside the known subtotal (`so_far_usd`), each counted in `unpriced`, as every unknown
+ *  charge is; its words say how many are still unresolved on the run's key, never a known $0 and never free. The count is
+ *  the paid calls the mark reads at $0 in the run's booking (bookedSpend's keyMetered), so a call an amendment priced
+ *  since counts no more. Its words are its own only where the row says them (TimelineOptions.costWords).
+ *  A live, parked or unmarked run's rows are as rendered. */
+function keyMeteredWords(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
+  const marked = options.ended === true ? keyMeteredOf(entries) : undefined;
+  if (!marked) return [...rows];
+  const keyed = bookedSpend(entries, "paid", { keyMetered: marked }).keyMetered ?? 0;
+  const at = rows.findLastIndex((row) => row.kind === "usage");
+  const row = rows[at];
+  const unpriced = row?.usage?.unpriced;
+  if (keyed <= 0 || !row?.usage || row.usage.usd !== null || unpriced === undefined || unpriced < keyed) return [...rows];
+  const said = `${unpriced === keyed ? "" : `${unpriced - keyed} not priced, `}${keyed} unresolved on the run's key`;
+  const summary = options.costWords === false ? row.summary : (row.summary ?? "").replace(`${unpriced} not priced`, said);
+  return rows.map((each, i) => (i === at ? { ...row, summary } : each));
+}
+
 /** A CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
  *  session of the run but its decisions'): its model requests and its paid tool calls, their sum (unknown while one's cost is, with what is known so far,
  *  costsofar/1), in the renderer's words (`Cost` once ended, else `Cost so far`). The renderer's own row is replaced in
@@ -458,8 +477,9 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
 function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
-  // An ended run's by what its final end marked (metrics.ts keyMeteredOf).
-  const paid = bookedSpend(entries, "paid", { keyMetered: options.ended === true ? keyMeteredOf(entries) : undefined });
+  // Its paid calls as booked: a call its final end marked (keyMeteredOf) is still unresolved here, and keyMeteredWords
+  // names it so, as a pi run's row does; the timeline never reads it as a known $0.
+  const paid = bookedSpend(entries, "paid");
   const at = rows.findIndex((row) => row.kind === "usage");
   const kept = rows.filter((row) => row.kind !== "usage");
   const unbooked = !model.requests && isCliRecord(entries) && cliModelWorked(entries);
