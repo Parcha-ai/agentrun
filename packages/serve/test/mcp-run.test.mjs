@@ -667,7 +667,7 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
   assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: this tool result was withheld by result moderation mcp:fake/add");
 });
 
-for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavailable"]) test("an MCP result uses the operator judge saved only in " + source, async t => {
+for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavailable"]) test("an MCP result checks injection on the operator route with " + source, async t => {
   const checkLocal = localResultChecks(t);
   withEnv(t, {}, ["TYPESAFE_API_KEY"]);
   const { CANARY } = await import("./fixtures/faux-jev.mjs");
@@ -713,7 +713,7 @@ for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavail
   const result = await mcp.tools[0].call({ a: 2, b: 3 }, { callId: "call-1", signal: new AbortController().signal });
   checkLocal();
   if (gw) assert.deepEqual(gw.requests.map(r => r.bearer), source === "gateway" ? ["operator-test"] : []);
-  if (source === "gateway unavailable") assert.ok(result.isError && !result.text.includes("5"));
+  if (source === "gateway unavailable") assert.match(result.text, /result moderation is unavailable/);
   else assert.equal(result.text, "this tool result was withheld by result moderation mcp:fake/add");
   assert.equal(hook.got.length, 1);
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { WebDecider } from "./decide/decider.js";
 import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
 import { BROWSER_WINDOWS, fence, guardPage, guardParts, guardPolicy, guardWindows, type GuardCheck, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
-import { DECIDE_MS, decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, type StepOptions } from "./decide/record.js";
+import { DECIDE_MS, decisionPay, type DecisionRecord, heldOnRefusal, refusalWatch, type Sift, skipped, type StepOptions } from "./decide/record.js";
 import { type Ranking, siftSearch } from "./decide/search.js";
 import type { Trim } from "./decide/trim.js";
 import { type Admit, missesOf, Pages, PAGES_HELD, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
@@ -85,6 +85,8 @@ export type WebConfig = {
  *  check sees the redacted text selected for delivery. Its independent resultGuard defaults to shadow. */
 export type JudgeConfig = {
   decider: WebDecider | (() => WebDecider | undefined);
+  /** Separate operator account for guard calls, independent of whether this run can rank. */
+  guardDecider?: Pick<WebDecider, "guard">;
   find?: { chunks: number };
   pageGuard?: GuardSetting;
   resultGuard?: "off" | "shadow" | "gate";
@@ -303,6 +305,8 @@ export function createWeb(config: WebConfig): Web {
   for (const op of ["search", "fetch"] as const) for (const id of config.order[op]) if (!providerOf(id).ops.includes(op)) throw new Error(`web: ${id} gives no ${op}`);
   const now = config.now ?? Date.now;
   const judge = judgeOf(config);
+  const operator = judge?.guardDecider;
+  const guardDecider = operator && { guard: refusalWatch("guard")(operator.guard.bind(operator)) };
   const policy = guardPolicy(judge?.pageGuard);
   const resultMode = judge?.resultGuard ?? "shadow";
   const checkResult = resultMode === "off" ? undefined : judge?.checkResult;
@@ -483,7 +487,7 @@ export function createWeb(config: WebConfig): Web {
         const cached = pageVerdicts.has(page);
         const step = { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) };
         verdict = await guardOf(page, step, async (signal, startGate) => {
-          const scored = scorePage ? await guardParts(deciderNow(), url, 0, parts, { ...step, signal }, policy, config.log) : unjudged;
+          const scored = scorePage ? await guardParts(guardDecider ?? deciderNow(), url, 0, parts, { ...step, signal }, policy, config.log) : unjudged;
           return checkRead(tool, url, checked, signal, scored, startGate);
         }, !scorePage);
         if (scorePage && policy.mode === "shadow") {
@@ -585,7 +589,7 @@ export function createWeb(config: WebConfig): Web {
       const decider = deciderNow();
       const redact = options.redactGuard ?? ((text: string) => text);
       const guard = (policy.mode === "shadow" || policy.mode === "warn") && whole.ok && shared.ok ? (step: StepOptions) =>
-        guardOf(shared, step, signal => guardPage(decider, redact(asked), { status: whole.status, text: redact(whole.text) }, { ...step, signal }, policy, config.log)) : undefined;
+        guardOf(shared, step, signal => guardPage(guardDecider ?? decider, redact(asked), { status: whole.status, text: redact(whole.text) }, { ...step, signal }, policy, config.log)) : undefined;
       // Ranking selects the answer before result moderation. Shadow and warn keep the whole page's separate score.
       const gatePage = policy.mode === "gate";
       const gate = (gatePage || checkResult) && whole.ok && shared.ok ? async (answer: FetchAnswer, step: StepOptions) => {
@@ -598,7 +602,7 @@ export function createWeb(config: WebConfig): Web {
         const text = redact([answer.title, ...fields].filter(Boolean).join("\n"));
         const page = identity(cache.reads, address, text, range);
         const verdict = await guardOf(page, step, async (signal, startGate) => {
-          const scored = gatePage ? await guardParts(decider, address, answer.status, guardWindows(text), { ...step, signal }, policy, config.log) : unjudged;
+          const scored = gatePage ? await guardParts(guardDecider ?? decider, address, answer.status, guardWindows(text), { ...step, signal }, policy, config.log) : unjudged;
           return checkRead("web_fetch", address, text, signal, scored, startGate);
         }, !gatePage);
         if (!verdict.refusal && ((gatePage && verdict.injection === "unjudged") || (gateResult && signal?.aborted))) {

@@ -32,7 +32,7 @@ function answersOf(questions) {
 }
 
 /**
- * @param {{ keys?: string[], exhausted?: string[], exhaustedStatus?: number, redirectTo?: string, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
+ * @param {{ keys?: string[], exhausted?: string[], exhaustedStatus?: number, redirectTo?: string, observe?: (model: string, long: boolean) => void, hold?: (request: { path: string, bearer: string | undefined, doc: unknown }) => boolean }} [options]
  * @returns {Promise<{ url: string, requests: { method: string, path: string, bearer: string | undefined, doc: unknown }[], release(): void, close(): Promise<void> }>}
  */
 export async function startTypesafeGateway(options = {}) {
@@ -54,7 +54,10 @@ export async function startTypesafeGateway(options = {}) {
       const path = (req.url ?? "/").split("?")[0];
       const request = { method: req.method ?? "", path, bearer, doc: body?.state?.doc };
       const rootProbe = req.method === "GET" && req.url === "/" && auth === undefined && chunks.length === 0;
-      if (!rootProbe) requests.push(request);
+      if (!rootProbe) {
+        requests.push(request);
+        options.observe?.(body?.model, "typesafe-danger-zone-long-context" in req.headers);
+      }
       const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
       if (req.method !== "POST" || path !== SYSTEMONE_PATH) return json(404, { error: { message: `no route ${path}` } });
       if (options.redirectTo) return res.writeHead(307, { location: options.redirectTo }).end();

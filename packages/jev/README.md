@@ -51,6 +51,27 @@ This prints `{ type: 'noul', noul: 0.95 }`. The answer is **scripted**; it does 
 
 ## Call Jev
 
+For a LiteLLM gateway with a TypeSafe pass-through, give the adapter the gateway's TypeSafe base and
+a virtual key scoped to that endpoint. Set the key in the process that runs the adapter.
+
+```js
+import { createJevRunner } from '@parcha/agentrun-jev';
+
+const runJudge = createJevRunner({
+  provider: 'typesafe',
+  baseURL: 'https://gateway.example/typesafe',
+  apiKey: process.env.JEV_GATEWAY_KEY ?? "",
+  longContext: false,
+});
+```
+
+The SDK posts to `/typesafe/v1/systemone`. The gateway owns the upstream credential.
+For the research, candidate ranking and live support examples, pass these same options at the
+`createJevRunner` call in `examples/research-runtime.mjs`, `examples/run-rank-candidates.mjs`
+or `examples/support-answer-live.mjs`. Keep the examples' existing limits and callbacks.
+
+### Direct TypeSafe
+
 A live call needs a key. Set it, then run the sample below as `live-jev.mjs` (`node live-jev.mjs`). The samples that follow are written in TypeScript; run them with a TypeScript runner such as `npx tsx`, or drop the `type` imports and annotations to run them as `.mjs`.
 
 ```sh

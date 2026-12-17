@@ -107,6 +107,7 @@ import { type Claim, type Command, type CommandOutcome, type HeldState, type Loo
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
 import { WEB_LOCATION_CHARS } from "../web-result.js";
+import { hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -2482,6 +2483,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
+            jev: hostedJev(claimed),
             ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it

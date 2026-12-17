@@ -9,6 +9,7 @@ import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
+import { childJev, type HostedJev } from "../jev-operator.js";
 import { runEnv } from "./run-env.js";
 import { harnessLogTo } from "../harness-log-sink.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
@@ -33,6 +34,7 @@ export interface ChildInit {
   readonly where?: unknown;
   readonly mcpLoopback?: true;
   readonly resultCheck?: true;
+  readonly jev?: HostedJev;
   readonly mcpOwn?: readonly string[];
   readonly githubApi?: string;
   readonly githubWeb?: string;
@@ -209,7 +211,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
   // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.
   harnessLogTo((line) => void channel.tryPost("runner", "log", [line]));
   return {
-    env: runEnv(process.env),
+    env: childJev(runEnv(process.env), init.jev),
     data: init.data,
     journal: () => journal,
     store: store as AdapterSpecDeps["store"],

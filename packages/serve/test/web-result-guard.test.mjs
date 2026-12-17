@@ -571,3 +571,22 @@ for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use
   }
   assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test"));
 });
+
+test("hosted guards withhold on refusal or missing operator without falling through to the ranker", async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const key of ["operator-test", undefined, "revoked"]) {
+    const env = withJevRunKey({ ...await claimed("gate", undefined, "0.75"), AGENTRUN_JEV_ROUTE: "run_gateway",
+      AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: key,
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname }, () => "run-test");
+    const before = gw.requests.length;
+    for (const read of [fetchPage, browserPage]) {
+      const answer = await read(env);
+      assert.ok(answer.page.withheld);
+      assert.doesNotMatch(answer.message, /Plain notes/);
+    }
+    assert.deepEqual(gw.requests.slice(before).map(r => r.bearer), key === "revoked" ? [key] : key ? [key, key] : []);
+  }
+});

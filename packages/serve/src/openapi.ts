@@ -5972,13 +5972,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Capabilities: {
     result_guard: {
-      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "unavailable"] } }),
+      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "operator_gateway", "unavailable"] } }),
       description: "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
       "x-agentrun-serve": "resultguard/1",
     },
     page_guard: {
-      ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "unavailable"] } }),
-      description: "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
+      ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "operator_gateway", "unavailable"] } }),
+      description: "Configured page guard mode and operator route. Direct uses the operator’s TypeSafe key. operator_gateway uses the operator’s model gateway account. No probe is sent.",
       "x-agentrun-serve": "pageguard/1",
     },
     // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client

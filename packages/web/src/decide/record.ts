@@ -104,12 +104,11 @@ export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>
  *  refused too, so heldOnRefusal holds the decider after one. An outage is not among them. */
 const KEY_REFUSALS = new Set(["auth", "payment_required"]);
 
-/** `decider`, held once it refuses its key or its account (KEY_REFUSALS): every later step asks it nothing and fails
- *  as `held`, unsent and so unbilled, its sift saying "not run (held)". One per Web: serve's is the run's. */
-export function heldOnRefusal(decider: WebDecider): WebDecider {
+/** One refusal state per account in a Web. */
+export function refusalWatch(id: string) {
   let refused: string | undefined;
-  const watched = <A extends unknown[], R>(ask: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
-    if (refused) throw Object.assign(new DecideError("held", `${decider.id} is held: it refused this Web earlier (${refused})`), { unsent: true });
+  return <A extends unknown[], R>(ask: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    if (refused) throw Object.assign(new DecideError("held", `${id} is held: it refused this Web earlier (${refused})`), { unsent: true });
     try {
       return await ask(...args);
     } catch (error) {
@@ -117,6 +116,12 @@ export function heldOnRefusal(decider: WebDecider): WebDecider {
       throw error;
     }
   };
+}
+
+/** `decider`, held once it refuses its key or its account (KEY_REFUSALS): every later step asks it nothing and fails
+ *  as `held`, unsent and so unbilled, its sift saying "not run (held)". One per Web: serve's is the run's. */
+export function heldOnRefusal(decider: WebDecider): WebDecider {
+  const watched = refusalWatch(decider.id);
   // Each step the decider has, watched (a decider made for one step may lack the others).
   return { ...decider, id: decider.id, ...(decider.sift ? { sift: watched(decider.sift.bind(decider)) } : {}), ...(decider.judge ? { judge: watched(decider.judge.bind(decider)) } : {}), ...(decider.guard ? { guard: watched(decider.guard.bind(decider)) } : {}) };
 }

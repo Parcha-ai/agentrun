@@ -60609,6 +60609,7 @@
                 "enum": [
                   "off",
                   "direct",
+                  "operator_gateway",
                   "unavailable"
                 ]
               }
@@ -60635,11 +60636,12 @@
               "route": {
                 "enum": [
                   "direct",
+                  "operator_gateway",
                   "unavailable"
                 ]
               }
             },
-            "description": "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
+            "description": "Configured page guard mode and operator route. Direct uses the operator’s TypeSafe key. operator_gateway uses the operator’s model gateway account. No probe is sent.",
             "x-agentrun-serve": "pageguard/1"
           },
           "hosted": {

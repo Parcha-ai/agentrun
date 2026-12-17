@@ -22,7 +22,7 @@ export type ConnectorResultAnswer = {
 };
 export type ResultGuardDeps = {
   mode: ResultGuardMode; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
-  decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
+  decider?: Pick<WebDecider, "guard">; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
   action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;

@@ -948,7 +948,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     backend: "local",
     contract: CONTRACT,
     page_guard: pageGuardStatus(env),
-    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "unavailable" },
+    result_guard: { mode: "off", injection: "off" } as { mode: "off" | "shadow" | "gate"; injection: "off" | "direct" | "operator_gateway" | "unavailable" },
     server: { name: "@parcha/agentrun-serve", version: VERSION, platform: process.platform },
     /** What runs a run here (the contract's `runtimes`, informational): this server's runners, over its one store. */
     runtimes: ["runner"],
@@ -5010,7 +5010,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
-    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: caps.result_guard.injection === "direct" ? "yes" : "no",
+    mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",
     hook: options.launchHook ? "configured" : "absent",
   });
   if (!options.launchHook && env.AGENTRUN_RESULT_GUARD?.trim() === "gate") {

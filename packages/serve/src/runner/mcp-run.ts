@@ -31,7 +31,8 @@ import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
-import { fetchOptions, jevWebOf } from "../web-run.js";
+import { hostedJev } from "../jev-operator.js";
+import { fetchOptions, hostedGuard, jevWebOf } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import type { SaveSlots } from "../web-save.js";
 import { dialAt, mcpServerAt, type OAuthNetwork, publicMcpServerAt, systemNetwork } from "../mcp-oauth.js";
@@ -204,6 +205,9 @@ async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGate
   const run = await options.store.runs.get(runId);
   if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
   const { agentId, labels } = run;
+  if (hostedJev(env)) {
+    return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
+  }
   let judgeEnv = env;
   if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
     const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined);

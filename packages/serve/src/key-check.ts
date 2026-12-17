@@ -8,6 +8,7 @@
 // Never a paid request: each call below cites the provider's pages that show it is not billed. No outcome holds the
 // key: the provider's first sentence is quoted only when it holds no KEY_PIECE characters of the key in a row.
 import { httpsBase } from "@parcha/agentrun-computer";
+import { hostedJev } from "./jev-operator.js";
 import { typesafeBase } from "./decisions.js";
 import { MONID_API } from "./monid.js";
 import { ANTHROPIC_ORIGIN, gatewayBase } from "./provider.js";
@@ -96,6 +97,7 @@ function quoted(text: string, key: string): string {
 export async function checkKey(row: { id: string; label: string }, key: string, env: NodeJS.ProcessEnv, fetcher: typeof fetch | undefined | null, ms = CHECK_MS, stop?: AbortSignal, name = "this key"): Promise<CheckOutcome> {
   const at = new Date().toISOString();
   const notChecked = (reason: string): KeyCheck => ({ state: "not_checked", reason, at });
+  if (row.id === "typesafe" && hostedJev(env)) return notChecked("Jev uses the configured model gateway. A direct TypeSafe key is unused.");
   if (Object.hasOwn(NOT_CHECKED, row.id)) return notChecked(NOT_CHECKED[row.id]);
   const check = Object.hasOwn(KEY_CHECKS, row.id) ? KEY_CHECKS[row.id] : undefined;
   if (!check) return notChecked(`${row.label} has no call that costs nothing to check a key with`);

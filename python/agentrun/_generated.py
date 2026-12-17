@@ -11468,12 +11468,12 @@ Usd: TypeAlias = "float"
 
 class CapabilitiesResultGuard(TypedDict):
     mode: Literal["off", "shadow", "gate"]
-    injection: Literal["off", "direct", "unavailable"]
+    injection: Literal["off", "direct", "operator_gateway", "unavailable"]
 
 
 class CapabilitiesPageGuard(TypedDict):
     mode: Literal["off", "warn", "shadow", "gate"]
-    route: Literal["direct", "unavailable"]
+    route: Literal["direct", "operator_gateway", "unavailable"]
 
 
 class CapabilitiesSignIn(TypedDict):
