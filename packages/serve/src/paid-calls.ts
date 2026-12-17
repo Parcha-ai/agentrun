@@ -364,7 +364,8 @@ export async function recoverToolBooking(options: { journal: ToolAdmissions; pai
       ((e.outcome === "metered" && e.actual_provider_micros != null) || e.outcome === "not_charged" ||
         (item.route === "gateway" && e.outcome === "accepted")));
     if (!receipt) continue;
-    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0 : receipt.actual_provider_micros! / 1e6;
+    const amount = item.route === "gateway" || receipt.outcome === "not_charged" ? 0
+      : (receipt.web_settled_micros ?? receipt.actual_provider_micros!) / 1e6;
     const amended = await paid.amend(toolReceiptKey(c.decision_id + ":" + i), () => amount);
     // A remembered Monid acceptance replaces the original pending key.
     // Only the provider id confirmed on this exact generation can name it.

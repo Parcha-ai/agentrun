@@ -353,10 +353,24 @@ export function webPay(env: NodeJS.ProcessEnv, proxy: boolean): Pay {
             await tools.journal.record(observation(c, "uncertain"));
             return { kind: "held" as const, usd: fee.usd };
           }
-          if (billed) await booking.settle(call_id, Math.round(settledUsd(sent, fee.usd) * 1e6));
-          else await booking.release();
-          await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),
-            actual_provider_micros: actual, billable: billed });
+          const local = Math.round(settledUsd(sent, fee.usd) * 1e6);
+          // The cap covers both the provider bill and the web price. Preserve
+          // the admitted rating inside the quote, including sponsorship.
+          const basis = Math.max(actual, local);
+          const correct = billed && (provider_micros === null || basis > provider_micros);
+          const rated = correct ? booking.measuredMicros(call_id, basis) : undefined;
+          if (!Number.isSafeInteger(local) || (correct && rated === undefined)) {
+            await tools.journal.record({ ...observation(c, "uncertain"), actual_provider_micros: actual });
+            return { kind: "held" as const, usd: fee.usd };
+          }
+          try {
+            if (billed) await booking.settle(call_id, local, rated);
+            else await booking.release();
+          } finally {
+            await tools.journal.record({ ...observation(c, billed ? "metered" : "not_charged"),
+              actual_provider_micros: actual, billable: billed,
+              ...(local !== actual && { web_settled_micros: local }) });
+          }
           return settledCharge(sent, fee.usd);
         }, async () => { throw new PaidRefused("Web call already dispatched."); });
     } catch (error) {

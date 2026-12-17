@@ -236,7 +236,8 @@ async function attemptOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "to
     if (failures.has(event.call_id) || rejected?.has(event.call_id)) continue;
     if (callIds === "mcp" ? !event.call_id.startsWith("mcp-") : callIds && !callIds.includes(event.call_id)) continue;
     try {
-      const ack = await host.toolOutcome(event, signal);
+      const { web_settled_micros: _local, ...receipt } = event;
+      const ack = await host.toolOutcome(receipt, signal);
       if (ack?.call_id !== event.call_id || ack.sequence !== event.sequence) {
         throw Object.assign(new Error("tool outcome acknowledgment mismatch"), { retryable: false });
       }

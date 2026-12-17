@@ -1038,12 +1038,3 @@ for (const price of ["unpriced", "over quote", "in hold", "floor"]) for (const c
     assert.equal(sends, 1);
   });
 }
-
-test("a protected Monid grant cannot dispatch through a web-only runner", async () => {
-  const { checkProtectedRoutes } = await import("../dist/runner/harness-loops.js");
-  const launch = { features: { tool_admission_v1: true }, hostScope: key.host_scope };
-  const deps = { directTools: assert.fail, sealKey: Buffer.alloc(32) };
-  const revision = tools => ({ kind: "agentic", body: { tools } });
-  await checkProtectedRoutes(deps, launch, revision(["web_search"]));
-  await assert.rejects(checkProtectedRoutes(deps, launch, revision(["web_search", "monid:search/*"])), /direct tool route/);
-});

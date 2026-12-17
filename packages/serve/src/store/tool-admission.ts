@@ -72,6 +72,10 @@ export interface Observation extends ToolKey {
   billable?: boolean;
 }
 export type Receipt = Observation & { sequence: number };
+// Keep a web settlement that differs from the provider bill in the same
+// transaction as its receipt. Only the provider amount goes to the host.
+type LocalPrice = { web_settled_micros?: number };
+type SavedReceipt = Receipt & LocalPrice;
 /** Local transaction reads only. Includes committed stops, even before the runner parks. */
 export type ReadTurnLimits = (tx: Tx, runId: string) => Promise<{
   turnId: string;
@@ -140,13 +144,14 @@ async function setState(tx: Tx, c: Candidate, state: Row["state"]) {
     state, ...key(c), c.decision_id);
 }
 
-async function append(tx: Tx, observation: Observation): Promise<Receipt> {
+async function append(tx: Tx, observation: Observation & LocalPrice): Promise<SavedReceipt> {
   const { sequence, host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id,
     outcome, batch_id, reason, provider_request_id, actual_provider_micros, credit_provider_micros, billable } = observation;
   requireThat(["unsent", "accepted", "uncertain", "not_charged", "metered", "credited"].includes(outcome)
     && (reason === undefined || validId(reason)) && (provider_request_id === undefined || validId(provider_request_id))
     && (billable === undefined || typeof billable === "boolean") && (credit_provider_micros === undefined || amount(credit_provider_micros)));
-  const event: Observation = {
+  const event: Observation & LocalPrice = {
+    ...(observation.web_settled_micros === undefined ? {} : { web_settled_micros: observation.web_settled_micros }),
     host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id, outcome,
     ...(batch_id === undefined ? {} : { batch_id }), ...(reason === undefined ? {} : { reason }),
     ...(provider_request_id === undefined ? {} : { provider_request_id }),
@@ -318,7 +323,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           AND d.state IN ('closed','dispatching','accepted','uncertain')
         ORDER BY o.sequence`, runId, ...page);
       for (const row of rows) {
-        const e: Receipt = JSON.parse(row.event);
+        const e: SavedReceipt = JSON.parse(row.event);
         const c: Candidate = JSON.parse(row.candidate);
         if (c.decision_id !== e.decision_id) continue;
         const items = itemsOf(c);
@@ -335,7 +340,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const actual = e.actual_provider_micros;
         if (actual == null || (!free && e.outcome !== "metered" && e.outcome !== "uncertain")) continue;
         meters.set(c.decision_id + ":" + index, {
-          candidate: c, quote: item.provider_micros, actual, free, uncertain: e.outcome === "uncertain",
+          candidate: c, quote: item.provider_micros, free,
+          actual: Math.max(actual, e.web_settled_micros ?? actual), uncertain: e.outcome === "uncertain",
         });
       }
     }
@@ -560,7 +566,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
-    record(event: Observation, proxyEpoch?: number) {
+    record(event: Observation & LocalPrice, proxyEpoch?: number) {
       return locked(event, async (tx) => {
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions
           WHERE run_id = ? AND turn_id = ? AND decision_id = ?`, ...key(event), event.decision_id);
@@ -571,6 +577,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
         requireThat(validId(event.record_id) && (event.actual_provider_micros == null || amount(event.actual_provider_micros)));
         if (event.outcome === "metered") requireThat(event.actual_provider_micros != null, "invalid metered receipt");
+        if (event.web_settled_micros !== undefined) requireThat(item.carrier === "web" && item.route === "direct" &&
+          event.outcome === "metered" && amount(event.web_settled_micros), "invalid web settlement");
         if (event.outcome === "credited") requireThat(amount(event.credit_provider_micros!) && event.credit_provider_micros! > 0);
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
@@ -632,7 +640,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND (acknowledged >= 0 OR acknowledged IN (-2, -4)) ORDER BY sequence`, ...key(r), r.call_id);
-        return rows.map((row): Receipt => JSON.parse(row.event));
+        return rows.map((row): SavedReceipt => JSON.parse(row.event));
       }, true);
     },
 
@@ -724,7 +732,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 AND NOT EXISTS (
             SELECT 1 FROM tool_outcomes denied WHERE denied.run_id = tool_outcomes.run_id AND denied.turn_id = tool_outcomes.turn_id
               AND denied.call_id = tool_outcomes.call_id AND denied.acknowledged <= -2) ORDER BY call_id, sequence`, ...key(r));
-        return rows.map((row): Receipt => JSON.parse(row.event));
+        return rows.map((row): SavedReceipt => JSON.parse(row.event));
       }, true);
     },
 
