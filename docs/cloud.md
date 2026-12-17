@@ -116,7 +116,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 198 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 199 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -141,7 +141,7 @@ Cloud serves 103 of the CLI's 198 API commands. Signed in to Cloud, `agentrun he
 
 Cloud answers these 501 `unsupported_here`, saying whether only a server of your own answers it or Cloud does not offer it yet; a server of your own serves them.
 
-- `agents`: bind-source-tool, connect-native, disconnect-native, discover-native, forget-sign-in, get-learning-loop, get-native, get-source-sync, list-learning-audits, list-learning-promotions, move-source-agent, resolve-source-sync, review-source-project, set-source-sync, verify-native
+- `agents`: bind-source-tool, connect-native, disconnect-native, discover-native, forget-sign-in, get-learning-loop, get-native, get-source-sync, list-learning-audits, list-learning-promotions, move-source-agent, panes, resolve-source-sync, review-source-project, set-source-sync, verify-native
 - `capabilities`: get-capacity, get-live
 - `cli-learning`: complete, enroll, events, get, list, revoke, start
 - `connectors`: complete-remote-command, enroll-remote-connector, grant-source-sync, import-remote-history, import-remote-target, list-remote-connectors, poll-remote-connector, publish-source-sync, register-remote-connector, remote-command-events, revoke-remote-connector, source-sync-failure

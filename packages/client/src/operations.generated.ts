@@ -1255,6 +1255,7 @@ export type RunCreateInline = {
     permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
 };
 
 export type ExternalRef = {
@@ -1390,6 +1391,7 @@ export type RunCreate = {
     permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
+  pane_name?: string;
   mcp_grants?: Array<{
     server: string;
     tools?: Array<string>;
@@ -2689,6 +2691,19 @@ export type GetAgentPackageResponse = {
       reason: string;
     }>;
   };
+};
+
+/** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+export type ListAgentPanesResponse = {
+  panes: Array<{
+    name: string;
+    run_id: string;
+    cli: string | null;
+    state: string;
+    stopping: boolean;
+    folder: string;
+  }>;
+  max_panes: number | null;
 };
 
 /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
@@ -9533,6 +9548,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAgentPanes: {"method":"GET","path":"/agents/{agent_id}/panes","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/restore","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9816,6 +9832,8 @@ export function resources(call: Call) {
       moveSourceAgent: (agentId: string, body: MoveSourceAgentBody, options?: RequestOptions): Promise<MoveSourceAgentResponse> => call("moveSourceAgent", [agentId], body, undefined, options),
       /** The agent's current revision as a template package (GET /agents/{agent_id}/package). */
       package: (agentId: string, options?: RequestOptions): Promise<GetAgentPackageResponse> => call("getAgentPackage", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: the agent's panes that have not ended (GET /agents/{agent_id}/panes). */
+      panes: (agentId: string, options?: RequestOptions): Promise<ListAgentPanesResponse> => call("listAgentPanes", [agentId], undefined, undefined, options),
       /** Use an explicitly reviewed source snapshot while retaining the prior managed revision in history (POST /agents/{agent_id}/source/resolve). */
       resolveSourceSync: (agentId: string, body: ResolveSourceSyncBody, options?: RequestOptions): Promise<ResolveSourceSyncResponse> => call("resolveSourceSync", [agentId], body, undefined, options),
       /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */

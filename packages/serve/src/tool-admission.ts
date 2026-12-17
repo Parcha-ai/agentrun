@@ -245,6 +245,9 @@ async function attemptOutcomes(journal: ToolAdmissions, host: Pick<ToolHost, "to
       // conflict on a real receipt remains terminal.
       if (event.outcome === "unsent" && error instanceof Error && "status" in error && error.status === 409 &&
           await journal.rejectRetirement(event)) continue;
+      if (error instanceof Error && "status" in error && typeof error.status === "number" && permanentDeliveryFailure(error)) {
+        await journal.parkOutcome(event, error.status);
+      }
       failures.set(event.call_id, error);
     }
   }

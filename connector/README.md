@@ -65,7 +65,7 @@ projects or harness subscriptions you want. This polling mode runs the existing 
 the externally supervised Collector instead; `daemon stop` does not stop that Collector.
 
 Receivers advertise token support per harness. `agentrun connect` automatically reads reported usage for the
-approved coding-agent sessions, projects or harnesses (Claude Code, Codex, pi, OpenCode, Goose, Cursor, Antigravity,
+approved coding-agent sessions, projects or harnesses (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity,
 and Copilot), including native sessions that finish between polls. This works with ordinary local session recording.
 It requires no Collector, hooks or harness restart.
 

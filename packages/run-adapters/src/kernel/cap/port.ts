@@ -27,6 +27,8 @@ export interface TurnBudget {
   readonly heldUsd: number;
   readonly earlierUsd: number;
   readonly earlierHeldUsd: number;
+  /** Last contiguous booking and its cumulative rated micros in the pinned journal. */
+  readonly journalThrough?: Readonly<Record<string, { through: number; rated: number }>>;
   /** Only exposures from the active logical turn, by journal request identity. */
   readonly heldByFlight?: Readonly<Record<string, number>>;
 }
@@ -210,12 +212,21 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
     let heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
     if (turn && spentUsd !== null && heldUsd !== null) {
-      // The journal can be ahead of the cut. Conversely, the cut includes
-      // sources outside this booking. Never add two views of the same cost.
-      // The prior amount comes from attributed lines, including corrections.
-      const journal = guard ? Math.max(0, spentUsd - turn.earlierUsd) : spentUsd;
+      // Earlier spend can include unrelated charges. Only the same session's
+      // contiguous prefix proves overlap. This leaves later requests and
+      // increases in that prefix fully charged until the next observation.
+      const proof = turn.journalThrough;
+      const prefixes = new Map<string, number>();
+      if (proof && request.journal) for (const { key, turn: n, usd, by } of request.journal) {
+        if (!Object.hasOwn(proof, key) || absorbed(by)) continue;
+        const { through, rated } = proof[key]!;
+        if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(rated) || rated < 0) throw new Error("Invalid journal prefix.");
+        if (n > 0 && n <= through) prefixes.set(key, (prefixes.get(key) ?? 0) + usd);
+      }
+      let included = 0;
+      for (const [key, current] of prefixes) included += Math.min(current, proof![key]!.rated / 1e6);
       const measured = turn.spentUsd + (guard ? 0 : turn.earlierUsd);
-      spentUsd = Math.max(journal, measured);
+      spentUsd = measured + Math.max(0, spentUsd - included);
       // Equal figures do not prove two holds identify the same request.
       heldUsd += Math.max(0, turn.heldUsd - overlap) + (guard ? 0 : turn.earlierHeldUsd);
       // A missing price alone need not stop a model. It cannot restore room

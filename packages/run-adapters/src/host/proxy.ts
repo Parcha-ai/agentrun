@@ -2606,6 +2606,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       });
     } catch (error) {
       const words = String((error as Error)?.message ?? error).slice(0, 300);
+      if (error instanceof Error && error.name === "UsageCutUnavailable") {
+        res.setHeader("Retry-After", "1");
+        return refuse(res, 503, "Usage is stale. Retry after a fresh reading.", req);
+      }
       // The turn's own request refused for the cap, on a policy that answers that in its client's words: answered so.
       if (answering && host === undefined && capRefusal(error) && policy.capRefusalAnswer) {
         let answer: { contentType: string; body: string } | undefined;
