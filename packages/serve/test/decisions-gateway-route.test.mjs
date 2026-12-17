@@ -82,8 +82,9 @@ async function gatewayFor(t, options) {
  *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
  *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
  *  model key is opened only where its model is real. Each run's row once all end. */
-async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated }) {
+async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, triple }) {
   const workflow = structuredClone(FLOW);
+  if (triple) for (const as of ["second", "third"]) workflow.root.steps.push({ ...workflow.root.steps[0], as, label: as });
   if (model !== undefined) workflow.root.steps[0].model = model;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -588,4 +589,18 @@ test("an operator ranking refusal returns no unsifted hits", async t => {
   assert.equal(gw.requests.length, 1);
   assert.match(found.error, /ranking/i);
   assert.equal(found.results, undefined);
+});
+
+for (const absorbed of ["", "typesafe"]) test(`three workflow decisions still appear once in usage (absorbed=${absorbed})`, async t => {
+  const gw = await gatewayFor(t, { cost: 0.01 });
+  const env = { PATH: process.env.PATH, AGENTRUN_ABSORBED_PROVIDERS: absorbed, ...hosted(gw), TYPESAFE_BASE_URL: undefined };
+  const { store, rows } = await workflowRuns(t, { gw, env, isolated: [], triple: true, runs: [{ id: "run-1", doc: "sample", cap: 1 }] });
+  assert.equal(rows["run-1"].state, "ended", rows["run-1"].summary);
+  assert.equal(gw.requests.length, 3);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const usage = await runUsageOverStore(store, "run-1");
+  assert.equal(usage.total.usd, 0.03, JSON.stringify(usage.lines));
+  assert.equal(usage.lines.length, 1);
+  const [line] = usage.lines;
+  assert.deepEqual([line.charged_by, line.requests, line.usd, line.billable], ["typesafe", 3, 0.03, !absorbed]);
 });

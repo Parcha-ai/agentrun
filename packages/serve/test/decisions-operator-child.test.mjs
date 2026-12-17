@@ -6,7 +6,10 @@ import { storeOn } from "./store-helpers.mjs";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { launchBody } from "../dist/run-launch.js";
-import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
 
@@ -27,13 +30,14 @@ async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absor
   const lines = [];
   const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
     AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
-  const start = async exercise => {
+  const start = async (exercise, prepare) => {
     const claim = await store.claim("run", "runner", { leaseMs: 180_000 });
     if (turnRoom !== undefined) {
       const cut = await evidence(store, "run", 5);
       await store.usageSnapshots.recordTimeSample({ runId: "run", turnId: "one", source: "compute_time", claimEpoch: claim.epoch,
         revision: 6, complete: true, observedThrough: cut.observedThrough, lines: [cpu("one", 1_000_000_000 - turnRoom)] });
     }
+    await prepare?.(store, claim);
     const child = `
       import { Socket } from "node:net";
       import { Channel } from ${moduleAt("runner/run-channel")};
@@ -63,7 +67,7 @@ async function fixture(t, { ceiling, turnRoom, route = "operator_gateway", absor
     await store.release(claim);
     return end.evidence;
   };
-  return { gw, start, lines, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
+  return { gw, start, lines, store, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
@@ -263,4 +267,55 @@ test("the Jev hold prices every image reference in values including instructions
     const bytes = Buffer.byteLength(JSON.stringify({ state, questions }));
     assert.equal(jevHoldUsd({ state, questions, images: { "@img": {} } }), (bytes + uses * DECISION_IMAGE_TOKENS) * JEV_INPUT_USD);
   }
+});
+
+test("a direct decision fits neither past settled model costs nor past the in-flight hold beside them", async t => {
+  const f = await fixture(t);
+  const result = await f.start(({ decide, outcome }) => outcome(decide()), async (store, claim) => {
+    const journal = store.journal(claim);
+    const entry = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } });
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
+      await entry("runner.request", { turn: 1, model: "reader", heldUsd: 0.7 }),
+      await entry("runner.turn", { turn: 1, usd: 0.6, bookedUsd: 0.6, rule: "answered" }),
+      await entry("runner.request", { turn: 2, model: "reader", heldUsd: 0.4 }),
+    ], BACKGROUND_CONTEXT);
+  });
+  assert.notEqual(result, "ok");
+  assert.match(result.message, /cap|budget/i);
+  assert.equal(f.gw.requests.length, 0);
+  assert.equal(await f.customer(), 0);
+  assert.equal((await f.operator()).spent, 0);
+});
+
+test("a reported overrun debits the operator, logs both amounts and follows ordinary paid settlement", async t => {
+  const f = await fixture(t, { ceiling: "0.0001", gateway: { inputTokens: 10000 } });
+  const results = await f.start(async ({ decide, outcome }) => [await outcome(decide()), await outcome(decide())]);
+  assert.equal(results[0], "ok");
+  assert.equal(results[1].code, "payment_required");
+  assert.equal(f.gw.requests.length, 1);
+  assert.equal((await f.operator()).spent, 420);
+  const control = await fixture(t);
+  const claim = await control.store.claim("run", "runner");
+  const ledger = runnerLedger(control.store, claim, 1);
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: "one", name: "paid", chargedBy: "typesafe", holdUsd: hold / 1e6, basis: "test" });
+  await paid.settle("one", 0.00042, {});
+  assert.equal(await ledger.spentUsd(), 0.00042);
+  assert.equal(await f.customer(), await control.customer());
+  assert.ok(f.lines.some(line => line.includes("level=error event=operator_jev_hold_exceeded") &&
+    line.includes(`hold_micros=${hold} reported_micros=420`)), JSON.stringify(f.lines));
+});
+
+for (const absorbed of [false, true]) test(`three direct decisions have one usage line, guards have none (absorbed=${absorbed})`, async t => {
+  const f = await fixture(t, { absorbed, gateway: { cost: 0.01 } });
+  await f.start(async ({ decide, page }) => { await decide(); await page("bounded"); });
+  await f.start(async ({ decide }) => { await decide(); await decide(); });
+  await f.store.runs.update(await f.store.claim("run", "runner"), { state: "ended" });
+  const usage = await runUsageOverStore(f.store, "run");
+  assert.equal(usage.total.usd, 0.03);
+  assert.equal(usage.lines.length, 1);
+  const [line] = usage.lines;
+  assert.deepEqual([line.charged_by, line.quantity, line.usd, line.billable], ["typesafe", 3, 0.03, !absorbed]);
+  assert.equal(await f.customer(), absorbed ? 0 : 30000);
+  assert.equal((await f.operator()).spent, 40000);
 });
