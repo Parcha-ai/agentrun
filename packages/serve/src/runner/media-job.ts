@@ -245,6 +245,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     // Only a refusal of the call's own input, or the gateway's answer that fal does not serve the model, is the program's;
     // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
+      if (answer.gate) throw new MediaProblem({ kind: "submission", gate: answer.gate });
       throw budget ?? (refusedForEmptyPrompt(answer) ? new MediaProblem({ kind: "prompt_empty" })
         : refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
         : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
