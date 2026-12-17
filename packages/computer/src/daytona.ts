@@ -1079,7 +1079,12 @@ export class DaytonaProvider extends HostedProvider {
 			}
 		};
 		this.available = (ctx) => readAvailability(ctx, async (signal) => {
-			const id = await ownerFor(signal);
+			const id = await ownerFor(signal).catch((error: unknown) => {
+				// A late joiner can inherit an almost-spent request budget. Retry that timeout once,
+				// sharing the next lookup too, without extending this caller's original deadline.
+				if (!(error instanceof Error && error.name === "TimeoutError") || signal.aborted || Date.now() >= ctx.deadline) throw error;
+				return ownerFor(signal);
+			});
 			const data = await get(`/organizations/${id}/gpu-capacity`, signal, "GPU capacity check failed");
 			return gpuCapacity(data, snapshot, arch, via);
 		});

@@ -198,6 +198,48 @@ for (const stop of ["abort", "deadline"]) {
 	});
 }
 
+test("Daytona retries an expired shared lookup once for late callers with time left", async (t) => {
+	clock(t);
+	const lookups = [];
+	let reads = 0;
+	const provider = daytona({ apiKey, timeouts: { requestMs: 100 }, fetch: async (url, { signal }) => {
+		if (url.endsWith("/api-keys/current")) {
+			lookups.push(signal);
+			return lookups.length === 1 ? new Promise(() => {}) : Response.json({ organizationId: "own" });
+		}
+		assert.ok(url.endsWith("/organizations/own/gpu-capacity"));
+		reads++;
+		return Response.json({ observedAt: stamp, capacity: [capacity("H100", box(1, 1))] });
+	} });
+	const ask = (ms) => provider.available({ signal: new AbortController().signal, deadline: Date.now() + ms });
+	const first = assert.rejects(ask(100), { name: "TimeoutError" });
+	t.mock.timers.tick(95);
+	const late = Promise.all([ask(200), ask(300)]);
+	assert.equal(lookups.length, 1);
+	t.mock.timers.tick(5);
+	await first;
+	const rows = await late;
+	assert.deepEqual(lookups.map((s) => s.aborted), [true, false]);
+	for (const [row] of rows) assert.deepEqual(row.gpu, { type: "H100", count: 1 });
+	assert.equal(reads, 2);
+});
+
+test("Daytona stops after one retry even when the caller has time for more", async (t) => {
+	clock(t);
+	let lookups = 0;
+	const provider = daytona({ apiKey, timeouts: { requestMs: 100 }, fetch: async () => {
+		lookups++;
+		return new Promise(() => {});
+	} });
+	const reading = assert.rejects(provider.available({ ...ctx, deadline: Date.now() + 500 }), { name: "TimeoutError" });
+	for (let i = 0; i < 3; i++) {
+		t.mock.timers.tick(100);
+		await new Promise(setImmediate);
+	}
+	assert.equal(lookups, 2);
+	await reading;
+});
+
 test("Daytona times out a stalled organization lookup on its own budget and retries it", async (t) => {
 	clock(t);
 	let lookups = 0, stalled;
@@ -211,7 +253,7 @@ test("Daytona times out a stalled organization lookup on its own budget and retr
 		}
 		return Response.json({ observedAt: stamp, capacity: [] });
 	} });
-	const reading = provider.available({ ...ctx, deadline: Date.now() + 200 });
+	const reading = provider.available({ ...ctx, deadline: Date.now() + 100 });
 	t.mock.timers.tick(100);
 	assert.equal(stalled.aborted, true);
 	await assert.rejects(reading, { name: "TimeoutError" });
