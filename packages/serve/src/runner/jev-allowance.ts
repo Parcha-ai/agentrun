@@ -22,13 +22,19 @@ export function jevCeilingError() {
   return Object.assign(new Error("The operator Jev spending ceiling for this run has been reached."), { code: "operator_jev_ceiling", retryable: false, unsent: true });
 }
 
-type Row = { write: string; epoch: number; spent: number; reported?: true };
+type Usage = { calls: number; usd: number; billable: boolean };
+type Row = { write: string; epoch: number; spent: number; reported?: true; decisions?: Record<number, Usage> };
+
+export async function operatorDecisions(store: Pick<Store, "settings">, runId: string) {
+  const row = await store.settings?.get(`runner-jev.${runId}`) as Row | undefined;
+  return row?.decisions;
+}
 
 export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: NodeJS.ProcessEnv, log: (line: string) => void) {
   const key = `runner-jev.${claim.runId}`;
   const limit = jevOperatorLimit(env);
   let queue = Promise.resolve();
-  const change = (delta: number, reserve: boolean) => {
+  const change = (delta: number, reserve: boolean, decision?: { usd: number; billable: boolean }) => {
     const turn = queue.then(async () => {
       const prior = await store.settings.get(key) as Row | undefined;
       if (prior !== undefined && (!Number.isSafeInteger(prior.spent) || prior.spent < 0 || !(prior.epoch <= claim.epoch))) {
@@ -36,7 +42,13 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
       }
       const spent = prior?.spent ?? 0;
       const refused = reserve && spent + delta > limit;
-      const next: Row = { write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
+      const next: Row = { ...prior, write: randomUUID(), epoch: claim.epoch, spent: refused ? spent : spent + delta };
+      // Keep exact provider dollars beside the rounded safety ceiling, grouped by the claim that spent them.
+      if (decision) {
+        const prev = prior?.decisions?.[claim.epoch];
+        next.decisions = { ...prior?.decisions, [claim.epoch]: { billable: decision.billable,
+          calls: (prev?.calls ?? 0) + 1, usd: (prev?.usd ?? 0) + decision.usd } };
+      }
       if (refused || prior?.reported) next.reported = true;
       if (!Number.isSafeInteger(next.spent) || next.spent < 0) throw new Error("Invalid operator Jev spend");
       const written = prior === undefined
@@ -55,8 +67,11 @@ export function jevAllowance(store: Pick<Store, "settings">, claim: Claim, env: 
     const hold = micros(usd);
     if (!Number.isSafeInteger(hold) || hold <= 0) throw new Error("Invalid operator Jev hold");
     await change(hold, true);
-    return async (actual: number | null) => {
-      if (actual !== null && Number.isFinite(actual) && actual >= 0) await change(micros(actual) - hold, false);
+    return async (actual: number | null, billable?: boolean) => {
+      if (actual === null || !Number.isFinite(actual) || actual < 0) return;
+      const reported = micros(actual);
+      if (reported > hold) log(`level=error event=operator_jev_hold_exceeded run_id=${claim.runId} hold_micros=${hold} reported_micros=${reported}`);
+      await change(reported - hold, false, billable !== undefined && actual > 0 ? { usd: actual, billable } : undefined);
     };
   };
 }

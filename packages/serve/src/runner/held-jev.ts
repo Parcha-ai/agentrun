@@ -50,7 +50,7 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       try {
         if (admitted) await booking?.settle(id, actual, actual === 0 ? { givenBack: true } : {});
       } finally {
-        await settle(actual);
+        await settle(actual, guard ? undefined : !!paid);
       }
     }
   }

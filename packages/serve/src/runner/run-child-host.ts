@@ -55,6 +55,9 @@ import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
+import { absorbedProviders } from "../absorbed.js";
+import { journalEntries } from "./journal-reader.js";
+import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
 import { decodedArguments, unshapedFields } from "./unshaped-input.js";
@@ -983,7 +986,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const binding = hostedJev(claimed);
   const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits),
     launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined,
-    binding?.provider ? launch.limits : undefined);
+    binding?.provider ? launch.limits : undefined, binding?.provider ? async () => {
+      const journal = deps.store.readJournal(claim.runId);
+      try {
+        const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
+        return besideHostSpend(entries as never, absorbedProviders(deps.env), rateOfLimits(launch.limits));
+      } finally {
+        await journal.close(BACKGROUND_CONTEXT);
+      }
+    } : undefined);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;

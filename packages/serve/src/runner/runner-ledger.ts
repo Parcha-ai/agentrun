@@ -162,7 +162,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: () => Promise<number | null>): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
@@ -307,7 +307,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             : Math.min(run.micros, sample?.run ?? measured);
         }
         const settledCredit = Math.min(included + covered, own, measured);
-        const settled = measured + own - settledCredit;
+        // The turn cut already includes the journal. For ordinary capped runs read it under the
+        // same lock as admission, since a direct Jev decision has no child-side cap check.
+        const beside = !turn && request.tag === "operator_jev" && childSpend ? await childSpend() : 0;
+        if (beside === null) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the run has unpriced work.`);
+        const settled = measured + own - settledCredit + micro(beside);
         // A reclaim can keep a hold open after the journal billed that booking.
         // Credit only the part already in this cap's spend, leaving the hold releasable.
         let openCredit = 0;
@@ -489,9 +493,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           // The runner's own admission first, at the price the runner knows: never at what the process answers, and
           // never waiting on the process to hold or record it.
           // Step names can repeat across claims. Mint the correlation here,
-          // before either side books the charge, only for protected runs.
+          // before either side books the charge, for protected runs and for the operator cap read.
           // The host also admits operator decisions without a child booking. Keep their id on the same open row.
-          const booking = turnBudget && (child || request.tag === "operator_jev") && !request.owed ? { ...request, ledgerId: randomUUID() } : request;
+          const booking = ((turnBudget && (child || request.tag === "operator_jev")) || (childSpend && child)) && !request.owed ? { ...request, ledgerId: randomUUID() } : request;
           // Only the runner's computer meter books owed work without a child.
           // Its advance reservation stays a hold until it is given back.
           const end = turnBudget && !child && request.owed && !request.hold

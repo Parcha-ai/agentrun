@@ -44,6 +44,7 @@ import { isUsageFinal, type LedgerCharge, type UsageCutLine, type UsageSourceSam
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
+import { operatorDecisions } from "./runner/jev-allowance.js";
 import { chargeMismatches, journalBookings, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
@@ -840,6 +841,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   if (run.importedFrom || launch?.native || launch?.sdk) return;
   const records = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
   await usageReports(store, runId, records.entries);
+  await operatorDecisions(store, runId);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
   if (store.computerIntervals) await store.computerIntervals.forRun(runId);
@@ -909,6 +911,48 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
   });
 }
 
+/** The host settles every operator decision. An ordinary workflow also records its tokens and a
+ *  ranking records a paid call. Keep those details and supply only the missing calls from the
+ *  same attempt's host total. This presentation join never credits a hold on the admission ledger. */
+function includeOperatorDecisions(booked: ReturnType<typeof usageLinesOf>, decisions: Awaited<ReturnType<typeof operatorDecisions>>,
+  attempts: readonly RunAttemptRow[], boundaries?: readonly UsageTurnBoundary[]) {
+  if (!decisions) return;
+  const groups = new Map<string, AttemptTag & { calls: number; usd: number }>();
+  for (const [epoch, cost] of Object.entries(decisions)) {
+    const attempt = attempts.find(row => row.epoch === Number(epoch))?.attempt ?? null;
+    const turnId = boundaries?.findLast(boundary => boundary.afterEpoch < Number(epoch))?.turnId;
+    const key = JSON.stringify([turnId, attempt, cost.billable]);
+    const group = groups.get(key) ?? { attempt, ...(turnId && { turnId }), billable: cost.billable, calls: 0, usd: 0 };
+    group.calls += cost.calls;
+    group.usd += cost.usd;
+    groups.set(key, group);
+  }
+  for (const { calls, usd, ...tag } of groups.values()) {
+    let missing = calls, balance = usd;
+    let tools: RunUsageLine | undefined;
+    for (const line of booked.lines) {
+      if (line.attempt !== tag.attempt || (line as AttemptTag).turnId !== tag.turnId || line.absorbed) continue;
+      if (line.meter === "tokens" && line.provider === "jev") line.charged_by = "typesafe";
+      else if (line.meter === "tools" && line.charged_by === "typesafe") tools = line;
+      else continue;
+      line.billable &&= tag.billable;
+      missing -= line.requests ?? line.quantity ?? 0;
+      balance -= usageParts(line)?.known ?? 0;
+    }
+    const extra = Math.round(balance * 1e12) / 1e12;
+    if (extra <= 0) continue;
+    const part = usageParts({ usd: extra });
+    booked.total = costWordsOf([usageParts(booked.total), part]);
+    if (tools) {
+      tools.quantity = (tools.quantity ?? 0) + Math.max(0, missing);
+      Object.assign(tools, costWordsOf([usageParts(tools), part]));
+    } else {
+      booked.lines.push({ ...tag, meter: "tools", model: null, provider: "typesafe", charged_by: "typesafe",
+        quantity: Math.max(0, missing), unit: "call", basis: "reported", usd: extra });
+    }
+  }
+}
+
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
 async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[]): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
@@ -931,6 +975,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
   const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges });
+  includeOperatorDecisions(booked, await operatorDecisions(snapshot, runId), attempts, boundaries);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
