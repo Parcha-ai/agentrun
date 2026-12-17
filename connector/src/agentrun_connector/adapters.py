@@ -1,10 +1,13 @@
 """Read-only harness boundaries; raw harness output stays inside this module."""
 
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import selectors
 import re
+import stat
 import subprocess
 import time
 from typing import Literal
@@ -35,9 +38,43 @@ class Candidate(BaseModel):
     project_name: str | None = None
     project_path: str | None = None
     session_role: Literal["root", "delegated", "unknown"] = "unknown"
+    updated_at: float | None = None
 
     def public(self):
-        return self.model_dump(exclude={"native_id", "usage_path", "model", "display_name", "project_name", "project_path", "session_role"})
+        return self.model_dump(exclude={"native_id", "usage_path", "model", "display_name", "project_name", "project_path", "session_role", "updated_at"})
+
+
+def _parse_timestamp(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return float(value) / 1000.0 if value > 1e12 else float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            ts = dt.timestamp()
+            return ts if math.isfinite(ts) and ts > 0 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def _row_updated_at(row, usage_path):
+    best = None
+    for key in ("updatedAt", "updated_at", "updatedAtMs", "createdAt", "created_at", "createdAtMs"):
+        ts = _parse_timestamp(row.get(key))
+        if ts is not None and (best is None or ts > best):
+            best = ts
+    if isinstance(usage_path, str) and usage_path and not usage_path.endswith(".db"):
+        try:
+            info = os.stat(usage_path, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and (best is None or info.st_mtime > best):
+                best = info.st_mtime
+        except OSError:
+            pass
+    return best
 
 
 def command_json(command):
@@ -267,13 +304,15 @@ def candidates(state, harness, rows, *, selections=None, diagnostic=None):
             activity = raw_act if raw_act in {"unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"} else "idle"
         display_name, project_name = native_labels(row, harness, identity, cwd)
         title_prefix = HARNESS_NAMES.get(harness, harness.title())
+        usage_path = row.get("path") if isinstance(row.get("path"), str) else None
         candidates.append(Candidate(id=identity, harness=harness, project_id=project,
                                     project_label=re.sub(r"[^\w .-]", "", Path(cwd).name)[:80] or "Project",
                                     label=title_prefix + " " + re.sub(r"[^A-Za-z0-9_-]", "", native)[:8],
                                     native_id=native, activity=activity, display_name=display_name, project_name=project_name,
                                     project_path=cwd, session_role=session_role(harness, row),
-                                    usage_path=row.get("path") if isinstance(row.get("path"), str) else None,
-                                    model=row.get("model") if isinstance(row.get("model"), str) else None))
+                                    usage_path=usage_path,
+                                    model=row.get("model") if isinstance(row.get("model"), str) else None,
+                                    updated_at=_row_updated_at(row, usage_path)))
     return candidates
 
 

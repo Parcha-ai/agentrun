@@ -235,6 +235,66 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             self.assertIn("Newer repo instructions.", bundle["instructions"], cid)
             self.assertEqual([s["name"] for s in bundle["skills"]], ["new-skill"], cid)
 
+    def test_early_capture_setup_loaded_codex_sessions_prefer_newer_recency_over_sorted_id_order(self):
+        older_proj = _write_project(
+            self.root,
+            "older-alpha",
+            instruction_file="AGENTS.md",
+            instruction_text="Older alpha instructions.",
+            skill_name="alpha-skill",
+        )
+        newer_proj = _write_project(
+            self.root,
+            "newer-zeta",
+            instruction_file="AGENTS.md",
+            instruction_text="Newer zeta instructions.",
+            skill_name="zeta-skill",
+        )
+        now = time.time()
+        # Native ID order ("aaa-older" < "zzz-newer") disagrees with rollout file mtimes.
+        _write_codex_session(self.codex_home, "aaa-older", older_proj, mtime=now - 600)
+        _write_codex_session(self.codex_home, "zzz-newer", newer_proj, mtime=now - 5)
+
+        selections = [{
+            "source_id": "src-codex",
+            "harness": "codex",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+        }]
+        state, queue = self._connected_state("state-codex-loaded-mtime", selections)
+        loaded_in_sorted_id_order = [
+            {"id": "aaa-older", "cwd": str(older_proj), "status": {"type": "idle"}},
+            {"id": "zzz-newer", "cwd": str(newer_proj), "status": {"type": "idle"}},
+        ]
+        cmds = [{"command_id": "cmd-codex-mtime", "lease_id": "l-1", "kind": "capture_setup", "harness": "codex", "external_session_id": None}]
+        with mock.patch("agentrun_connector.adapters.codex_rows", return_value=[dict(row) for row in loaded_in_sorted_id_order]):
+            _, completions = self._run_commands(state, queue, cmds)
+
+        done = completions["cmd-codex-mtime"]
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["setup_bundle"]["project_name"], "newer-zeta")
+        self.assertIn("Newer zeta instructions.", done["setup_bundle"]["instructions"])
+        self.assertEqual([s["name"] for s in done["setup_bundle"]["skills"]], ["zeta-skill"])
+
+        # Same guarantee when loaded sessions carry updatedAt metadata without rollout files on disk.
+        state2, queue2 = self._connected_state("state-codex-loaded-ts", selections)
+        loaded_with_timestamps = [
+            {"id": "aaa-mem-old", "cwd": str(older_proj), "updatedAt": int(now - 600), "status": {"type": "idle"}},
+            {"id": "zzz-mem-new", "cwd": str(newer_proj), "updatedAt": int(now - 5), "status": {"type": "idle"}},
+        ]
+        cmds2 = [{"command_id": "cmd-codex-ts", "lease_id": "l-2", "kind": "capture_setup", "harness": "codex", "external_session_id": None}]
+        with (
+            mock.patch("agentrun_connector.adapters.codex_rows", return_value=[dict(row) for row in loaded_with_timestamps]),
+            mock.patch("agentrun_connector.adapters.native_rows", side_effect=lambda _h, _s, live: list(live)),
+        ):
+            _, completions2 = self._run_commands(state2, queue2, cmds2)
+
+        done2 = completions2["cmd-codex-ts"]
+        self.assertEqual(done2["status"], "completed")
+        self.assertEqual(done2["setup_bundle"]["project_name"], "newer-zeta")
+        self.assertEqual([s["name"] for s in done2["setup_bundle"]["skills"]], ["zeta-skill"])
+
     def test_early_capture_setup_subscribe_project_only_reads_subscribed_project(self):
         allowed_proj = _write_project(
             self.root,

@@ -9,6 +9,7 @@ import selectors
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -322,11 +323,30 @@ def deliver_details(state, queue, epoch, sessions, stopping):
     return "pending" if pending else "delivered"
 
 
+def _candidate_recency_key(index, candidate, now):
+    ts = getattr(candidate, "updated_at", None)
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        ts = None
+    usage_path = getattr(candidate, "usage_path", None)
+    if ts is None and isinstance(usage_path, str) and usage_path and not usage_path.endswith(".db"):
+        try:
+            info = os.stat(usage_path, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                ts = info.st_mtime
+        except OSError:
+            pass
+    if ts is None:
+        ts = now if getattr(candidate, "activity", None) in ("working", "waiting_input") else -1.0
+    return (float(ts), -index)
+
+
 def _session_locations_from_candidates(candidates):
     locations = {}
-    # Harness adapters return candidates newest-first; store oldest-to-newest so reversed()
-    # resolves the most recent session first and the 512-entry cap evicts the oldest entries.
-    for candidate in reversed(candidates):
+    now = time.time()
+    # Order oldest-to-newest by actual session recency (falling back to adapter order) so
+    # reversed() resolves the most recent session first and the 512-entry cap evicts oldest.
+    ordered = sorted(enumerate(candidates), key=lambda item: _candidate_recency_key(item[0], item[1], now))
+    for _, candidate in ordered:
         native_id = getattr(candidate, "native_id", None)
         project_path = getattr(candidate, "project_path", None)
         usage_path = getattr(candidate, "usage_path", None)
