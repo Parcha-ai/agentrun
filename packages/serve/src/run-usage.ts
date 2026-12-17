@@ -788,11 +788,13 @@ export function holdsAbsorbed(entries: readonly EntryLike[], ended = false): boo
 /** `entries` less the paid-tools session's requests and bookings that usageLinesOf puts on an `absorbed` line: a browser
  *  charge under an unheld tag, and, of an ended run (`ended`), each paid call with no figure (unpricedPaidCalls); so
  *  bookedSpend over them counts every paid charge but those. */
-export function withoutAbsorbed(entries: readonly EntryLike[], ended = false): EntryLike[] {
+export function withoutAbsorbed(entries: readonly EntryLike[], ended = false, pendingReports?: Set<string>): EntryLike[] {
   const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
   const paidConv = Number(paid?.conversation ?? Number.NaN);
   const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
-  const absorbed = ended ? unpricedPaidCalls(entries) : new Set<string>();
+  const absorbed = ended ? unpricedPaidCalls(entries, pendingReports) : new Set<string>();
+  // Live reports are still owed a price. Keep them in the caller's spend.
+  if (pendingReports) for (const call of pendingReports) absorbed.delete(call);
   for (const e of entries) {
     const d = (e.data ?? {}) as { tool?: unknown; tag?: unknown };
     if (e.kind === RUNNER_RECORDS.request && Number(e.conversationId) === paidConv && d.tool === "browser" && unheldBrowserTag(d.tag)) absorbed.add(turnOf(e));
@@ -821,10 +823,10 @@ export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
  *  (`cost.billable_usd` is `usd` less this): the sum of its `absorbed` lines' `usd` as GET /runs/{run_id}/usage serves
  *  them (usageLinesOf, the one line rule, over its claims' `attempts`), 0 with none, null when one of them has no known
  *  figure (a `cut_unpriced` line's never has one: an ended run's, `ended`). */
-export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false): number | null {
+export function absorbedUsdOf(entries: readonly EntryLike[], attempts: readonly RunAttemptRow[], ended = false, launch?: Pick<RunLaunch, "model" | "features">): number | null {
   if (!holdsAbsorbed(entries, ended)) return 0;
   let sum = 0;
-  for (const line of usageLinesOf(entries, undefined, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
+  for (const line of usageLinesOf(entries, launch, new Map(), { rows: [], at: 0 }, attempts, entries, { ended }).lines) {
     if (!line.absorbed) continue;
     if (line.usd === null) return null;
     sum += line.usd;

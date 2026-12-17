@@ -1468,20 +1468,30 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // A run stopped before any loop started still has its one start line, ahead of its end.
       await announceStart(claim);
-      // An unstarted claim (including an expired learning child) has no tool
-      // receipts. Only read a launch when the root names a paid session.
-      const tools = await newestRootEntryOf(store.journal(claim), [KINDS.sessionKey], BACKGROUND_CONTEXT,
-        entry => (entry.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
-      const launch = tools && await store.runs.launch?.(claim.runId).catch(error => {
-        if (!(error instanceof StoreLaunchMissing)) throw error;
-        return undefined;
-      });
-      const receipts = drainReportsFor(readLaunchBody(launch?.body)?.features);
-      if (receipts) await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
-      // Only overdue learning runs also cut model requests. An ordinary
-      // stop reads the resulting cost without cutting the other sessions.
-      const cost = booked || receipts ? await bookedOf(claim, booked) : undefined;
-      if (await endStopped(claim, stop, () => (only.landed = true), cost)) await releaseStopped(claim, stop);
+      const landed = () => (only.landed = true);
+      let cost: EndCost | undefined;
+      try {
+        // An unstarted claim (including an expired learning child) has no tool
+        // receipts. Only read a launch when the root names a paid session.
+        const tools = await newestRootEntryOf(store.journal(claim), [KINDS.sessionKey], BACKGROUND_CONTEXT,
+          entry => (entry.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
+        const launch = tools && await store.runs.launch?.(claim.runId).catch(error => {
+          if (!(error instanceof StoreLaunchMissing)) throw error;
+          return undefined;
+        });
+        const receipts = drainReportsFor(readLaunchBody(launch?.body)?.features);
+        if (receipts) await bookToolReceipts(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+        // Only overdue learning runs also cut model requests. An ordinary
+        // stop reads the resulting cost without cutting the other sessions.
+        cost = booked || receipts ? await bookedOf(claim, booked) : undefined;
+      } catch (error) {
+        if (isFenced(error)) throw error;
+        // An unreadable receipt is a refused end. Count it on the same
+        // stop row so a bad journal cannot defeat the bounded fallback.
+        await endRefused(claim, stop, new EndNotWithdrawn(claim.runId, error), landed);
+        return;
+      }
+      if (await endStopped(claim, stop, landed, cost)) await releaseStopped(claim, stop);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "end (fenced)" : "end", message: message(error) });
     } finally {

@@ -121,6 +121,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions" | "reportSignal"> & {
   keyOf?(limits: RunLimits): number;
 };
 import { FalDelivery, FAL_DELIVERY } from "./fal-delivery.js";
+import { queuedReport } from "./end-reports.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
@@ -497,7 +498,7 @@ export type AdapterRun = PiRun & {
 /** What the adapter loop hands a run's tool host: the run's decisions, paid calls and proxied models, on its one cap. */
 export interface RunLedger {
   readonly decisions: RunDecisions;
-  readonly paid: RunTools;
+  readonly paid: RunTools & Pick<PaidBooking, "queuedAmend">;
   /** The session's proxied models for a request the host sends beside the harness's own, under `label` (portModels on
    *  the session's port), read at each request: a spec may take them at its build, before the session opens; a request
    *  made while no port is up (no session, or a harness with none) finds no model. `tier`: the run's model of that tier
@@ -1721,6 +1722,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const claimMcp = spec.mcp;
         mcp.bind(claimMcp);
         specNow = spec;
+        if (spec.runCap?.drainReports) ledger.paid.queuedAmend = queuedReport(reports, amend);
         modelPass.spec = spec;
         opening.publishSpec();
         // The run's cap can judge from here: a paid step that waited on the spec goes on.
@@ -1766,16 +1768,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // nothing.
         const holds = new Map<string, number>();
         let overran = false;
+        const checkAmend = async (amount: number | undefined) => {
+          if (amount !== undefined) {
+            const over = await overCap({ settled: true });
+            if (over) await stopRunWith(ledger.pause)(over);
+          }
+          return amount;
+        };
         const paidUnder: PaidBooking = {
           rememberCharge: async (id, receipt) => paid.rememberCharge?.(id, receipt),
-          amend: async (key, price) => {
-            const amount = await paid.amend?.(key, price);
-            if (amount !== undefined) {
-              const over = await overCap({ settled: true });
-              if (over) await stopRunWith(ledger.pause)(over);
-            }
-            return amount;
-          },
+          amend: async (key, price) => checkAmend(await paid.amend?.(key, price)),
+          ...(paid.queuedAmend && { queuedAmend: async (key, ready) => checkAmend(await paid.queuedAmend!(key, ready)) }),
           admit: async (request) => {
             const admitted = await paid.admit({ ...request, under: spec.session.key });
             if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, request.holdUsd);

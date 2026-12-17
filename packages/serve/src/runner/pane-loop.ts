@@ -1,4 +1,4 @@
-import { drainReportsFor } from "./end-reports.js";
+import { drainReportsFor, queuedReport } from "./end-reports.js";
 import { turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
@@ -814,12 +814,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               toolsOpen = undefined;
               throw error;
             }));
+            const amend: NonNullable<PaidBooking["amend"]> = async (key, price) => (await openTools()).amend?.(key, price);
             panePaid = {
+              ...(reports && { queuedAmend: queuedReport(reports, amend) }),
               rememberCharge: async (id, receipt) => (await openTools()).rememberCharge?.(id, receipt),
-              amend: (key, price) => {
-                const collect = async () => (await openTools()).amend?.(key, price);
-                return reports ? reports.collect(collect) : collect();
-              },
+              amend: (key, price) => reports ? reports.collect(() => amend(key, price)) : amend(key, price),
               admit: async (request) => {
                 // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
                 // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
