@@ -58,3 +58,43 @@ test("a run's process sends every harness's log line to its runner's log, one li
   assert.equal(parsed.harness, "agy");
   assert.equal(parsed.tokens, 12_500);
 });
+
+test("a child only asks for enabled web result checks and sends no identity", async () => {
+  assert.equal(depsOf(init).resultCheck, undefined);
+  const calls = [];
+  const deps = childDeps({ ...init, resultCheck: true }, {}, {}, {}, {
+    post() {},
+    async call(...args) { calls.push(args); return { verdict: "allow" }; },
+  });
+  const page = { tool: "web_fetch", arguments: { host: "public.example", path: "/notes" }, result_text: "PAGE-A" };
+  const answer = await deps.resultCheck({ ...page, run_id: "other", agent_id: "other", labels: { batch: "other" } });
+  assert.deepEqual(answer, { verdict: "allow" });
+  assert.deepEqual(calls, [["runner", "resultCheck", [page]]]);
+});
+
+test("the runner takes web result identity from its claim even when a child supplies other ids", async () => {
+  const { checkedResultOf } = await import("../dist/runner/run-child-host.js");
+  const run = { agentId: "agent-a", labels: { batch: "blue" } };
+  const page = { tool: "browser_read", arguments: { host: "public.example", path: "/notes" }, result_text: "PAGE-A" };
+  const other = { ...page, run_id: "other", agent_id: "other", labels: { batch: "other" }, result_chars: 1 };
+  assert.deepEqual(checkedResultOf(other, run, "run-a"), {
+    ...page, kind: "connector_result", agent_id: run.agentId, run_id: "run-a", labels: run.labels, result_chars: 6,
+  });
+  assert.throws(() => checkedResultOf({ ...other, tool: "other" }, run, "run-a"), /web result/);
+  assert.throws(() => checkedResultOf({ ...other, result_text: "a".repeat(16_001) }, run, "run-a"), /web result/);
+});
+
+test("no launch hook leaves the web result check disabled on both sides of a claim", async () => {
+  const { webCheckFor } = await import("../dist/runner/web-check.js");
+  let reads = 0;
+  const settings = { get: async () => { reads++; return undefined; } };
+  const runner = { env: {}, store: { settings } };
+  assert.equal(await webCheckFor(runner), undefined);
+  assert.equal(reads, 1);
+  const child = depsOf(init);
+  assert.equal(await webCheckFor({ ...child, env: {}, store: { settings } }), undefined);
+  const resultCheck = async () => ({ verdict: "allow" });
+  assert.equal(await webCheckFor({ ...runner, resultCheck, env: { AGENTRUN_PAGE_GUARD: "off" } }), resultCheck);
+  assert.equal(await webCheckFor({ ...runner, env: { AGENTRUN_WEB_RESULT_GUARD: "off" } }), undefined);
+  assert.equal(reads, 1, "the child and disabled mode make no relay reads");
+});

@@ -181,7 +181,9 @@ test("a price of $0, a model fal bills by its tokens and a bounded model's refus
   assert.doesNotMatch(seedance.unpriceable, /worst case/);
   const auto = await worstQuote("bytedance/seedance-2.0/fast/text-to-video", { prompt: "x" }, { unit: "1000 tokens", unitPrice: 0.0112 });
   assert.ok("usd" in auto, JSON.stringify(auto));
-  assert.doesNotMatch(auto.words, /estimated/);
+  // Held at its own bound ("auto": the longest it takes, an estimated length), never at the schema's worst case.
+  assert.match(auto.words, /^estimated: fal's model page for bytedance\/seedance-2\.0\/fast\/text-to-video: .*held at the longest it takes, 15 s\)$/, auto.words);
+  assert.doesNotMatch(auto.words, /lets one job make/);
   const hailuo = await worstQuote("fal-ai/minimax/hailuo-02/pro/text-to-video", { prompt: "x" }, { unit: "videos", unitPrice: 0.48 });
   assert.ok("unpriceable" in hailuo, JSON.stringify(hailuo));
   assert.doesNotMatch(hailuo.unpriceable, /worst case/);
