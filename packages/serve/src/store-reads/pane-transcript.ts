@@ -70,13 +70,16 @@ export function codexThreadOf(text: string): { id?: string; parent?: string; pat
  *  session_meta names a parent thread, nested under that thread's spawn_agent call whose answer names it (V2: its
  *  `task_name` is the child's agent_path; V1: the child's thread id). Claude Code: a file under <session>/subagents/,
  *  nested under the Agent (or Task) call whose result names its agent id (`agentId: <id>`, the file's agent-<id>.jsonl),
- *  else the answered one whose prompt is the child's first message. Each found call has its result, which is what nests
+ *  else the answered one whose prompt is the child's first message. Each found call has its result, not an error, which is what nests
  *  the child (timeline.ts adopt); a child with no such call yet (its call not answered, or none names it) has no
- *  `callId` and is left out of the timeline, as every sub-agent's file was before, never shown as the person's words. */
+ *  `callId` and is left out of the timeline, as every sub-agent's file was before, never shown as the person's words. So
+ *  is one whose call failed. */
 export function paneChildren(cli: string, files: readonly PaneFile[]): Map<number, ChildLink> {
   const out = new Map<number, ChildLink>();
   const calls = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "assistant" ? turn.calls : []));
-  const results = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "toolResult" ? [turn] : []));
+  // Only a call that succeeded starts a nested child: the timeline adopts a child under a result that is no error
+  // (timeline.ts adopt), so a child linked to a failed one would show at the top. A failed spawn's child stays hidden.
+  const results = (i: number) => (files[i]?.session?.turns ?? []).flatMap((turn) => (turn.role === "toolResult" && !turn.isError ? [turn] : []));
   const taken = new Set<string>();
   const link = (child: number, parent: number | undefined, callId: string | undefined) => {
     if (callId) taken.add(`${parent}:${callId}`);

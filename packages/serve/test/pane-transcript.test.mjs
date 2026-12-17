@@ -156,6 +156,23 @@ test("a Claude Code sub-agent no answered call names is left out, never shown as
   assert.equal(rows.some((row) => row.kind === "subagent_started"), false);
 });
 
+test("a Claude Code sub-agent whose Agent call failed is left out: the timeline nests a child only under a result that is no error", async (t) => {
+  const prompt = "Count the files in /workspace.";
+  const failed = (text) => lines([
+    claudeUser("u1", 1, "Count the files"),
+    claudeAnswer("a1", 2, "m1", { type: "tool_use", id: "toolu_agent", name: "Agent", input: { prompt } }),
+    claudeUser("u2", 9, [{ type: "tool_result", tool_use_id: "toolu_agent", is_error: true, content: text }]),
+  ]);
+  const sub = lines([{ ...claudeUser("c1", 3, prompt), isSidechain: true }, { ...claudeAnswer("c2", 4, "m2", { type: "text", text: "Partial." }), isSidechain: true }]);
+  // Named by its agent id, and by its prompt alone.
+  for (const text of ["Agent failed. agentId: a1", "Agent failed."]) {
+    const rows = await (await paneTimeline(t, "claude", [rollout(3, "-workspace/s1.jsonl", failed(text)), rollout(4, "-workspace/s1/subagents/agent-a1.jsonl", sub)]))();
+    assert.equal(rows.filter((row) => row.kind === "user_message").length, 1, `${text}: the child's prompt is not shown as a message`);
+    assert.equal(rows.some((row) => (row.text ?? "").includes("Partial.")), false, `${text}: nor its partial answer`);
+    assert.equal(new Set(rows.map((row) => row.conversation_id)).size, 1, `${text}: no conversation of the child's`);
+  }
+});
+
 test("a Codex pane's child thread is nested under the parent's spawn_agent call, found by its session_meta's parent link and task path", async (t) => {
   const parent = lines([
     { type: "session_meta", timestamp: at(0), payload: { id: "thread-1", cwd: "/workspace", model_provider: "openai" } },
