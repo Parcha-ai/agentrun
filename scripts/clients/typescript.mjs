@@ -127,7 +127,7 @@ export function clientText(ops, map, commandOf) {
   const decls = [];
   const table = [];
   const groups = new Map();
-  let optionsSecond = false;
+  let optionsSecond = false, optionalBody = false;
   for (const { op, group, name } of methodsOf(ops, map, commandOf)) {
     const id = op.operationId;
     const P = pascal(id);
@@ -179,14 +179,15 @@ export function clientText(ops, map, commandOf) {
       throw new Error(`${id} is x-agentrun-options-second, which takes no download, optional parameters alone and none named as an option (${OPTION_KEYS.join(', ')})`);
     }
     if (late) optionsSecond = true;
+    if (late && op.body) optionalBody = true;
     // Keep both shipped signatures while allowing an optional JSON body before the parameters.
     const method = late && op.body
       ? [
           `      /** ${doc(op.summary)} (${route}). Omit the body for ordinary workflow control. */`,
           `      ${key(name)}: (${pathParams.map(p => `${argName(p)}: string`).join(', ')}, ...args: [params?: ${P}Params | RequestOptions, options?: RequestOptions] | [body: ${P}Body, params?: ${P}Params, options?: RequestOptions]): Promise<${result}> => {`,
           `        const [first, second, third] = args;`,
-          `        if (args.length === 3 || (second && Object.keys(second).some(k => ${JSON.stringify(names)}.includes(k))) ||`,
-          `            (first && Object.keys(first).some(k => ${JSON.stringify(bodyFields)}.includes(k)))) {`,
+          `        if (args.length === 3 || hasAny(second, ${JSON.stringify(names)}) ||`,
+          `            (!hasAny(first, ${JSON.stringify([...OPTION_KEYS, ...names])}) && hasAny(first, ${JSON.stringify(bodyFields)}))) {`,
           `          return call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], first, second, third);`,
           `        }`,
           `        return call(${JSON.stringify(id)}, [${pathParams.map(argName).join(', ')}], undefined, ...paramsOrOptions(first as ${P}Params | RequestOptions | undefined, second as RequestOptions | undefined, ${JSON.stringify(names)}));`,
@@ -223,11 +224,19 @@ export function clientText(ops, map, commandOf) {
     '/** Each operation as the runtime sends it, by operationId. */',
     `export const OPERATIONS: Readonly<Record<string, Operation>> = {\n${table.join('\n')}\n};`,
     '',
+    ...(optionalBody ? [
+      'function hasAny(value: unknown, names: readonly string[]): boolean {',
+      '  return typeof value === "object" && value !== null && names.some(name => name in value);',
+      '}',
+      '',
+    ] : []),
     ...(optionsSecond ? [
       '/** The second argument of an operation that took (path parameters, options) before it had parameters: its options when it',
       ' *  names none of `names` and no options follow it, else its parameters. */',
       'function paramsOrOptions<P extends object>(params: P | RequestOptions | undefined, options: RequestOptions | undefined, names: readonly string[]): [P | undefined, RequestOptions | undefined] {',
-      '  if (options !== undefined || params === undefined || Object.keys(params).some((name) => names.includes(name))) return [params as P | undefined, options];',
+      optionalBody
+        ? '  if (options !== undefined || params === undefined || hasAny(params, names)) return [params as P | undefined, options];'
+        : '  if (options !== undefined || params === undefined || Object.keys(params).some((name) => names.includes(name))) return [params as P | undefined, options];',
       '  return [undefined, params as RequestOptions];',
       '}',
       '',

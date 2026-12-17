@@ -165,3 +165,26 @@ test('an optional body preserves both previous call forms and explicit empty bod
   assert.deepEqual(updateThing('a', {}, params, options), [{}, params, options]);
   assert.deepEqual(updateThing('a', { label: 'blue' }), [{ label: 'blue' }, undefined, undefined]);
 });
+
+test('body calls and legacy calls both keep a parameter supplied by a getter', async () => {
+  const params = new class { get ['Idempotency-Key']() { return 'once'; } }();
+  const update = await optionalMethod();
+  assert.equal(update('a', {}, params)[1]?.['Idempotency-Key'], 'once');
+  assert.equal(update('a', params)[1]?.['Idempotency-Key'], 'once');
+  assert.deepEqual(update('a', {}, params, { timeoutMs: 200 }), [{}, params, { timeoutMs: 200 }]);
+});
+
+test('a body field on extended options or parameters does not change the legacy call', async () => {
+  const update = await optionalMethod();
+  const body = { stop_id: 'stop' };
+  const options = { ...body, timeoutMs: 200 }, params = { ...body, 'Idempotency-Key': 'once' };
+  assert.deepEqual(update('a', options), [undefined, undefined, options]);
+  assert.deepEqual(update('a', params), [undefined, params, undefined]);
+  assert.deepEqual(update('a', body), [body, undefined, undefined]);
+});
+
+async function optionalMethod() {
+  const code = optionalClient({ oneOf: [object({}), object({ stop_id: { type: 'string' } })] });
+  const { resources } = await import(`data:text/javascript,${encodeURIComponent(stripTypeScriptTypes(code))}`);
+  return resources((operation, path, ...args) => args).things.updateThing;
+}
