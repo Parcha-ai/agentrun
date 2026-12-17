@@ -141,11 +141,13 @@ test("op is a shim, never the 1Password CLI: its first call downloads the pinned
   const home = mkdtempSync(join(tmpdir(), "box-dev-op-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   writeFileSync(join(home, "curl"), '#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\nprintf "not the CLI" > "$out"\n', { mode: 0o755 });
+  writeFileSync(join(home, "unzip"), "#!/bin/sh\necho unzip ran >&2\nexit 99\n", { mode: 0o755 });
   const ran = spawnSync("sh", [fileURLToPath(dev("op")), "--version"], { encoding: "utf8", env: { PATH: `${home}:${process.env.PATH}`, HOME: home, TMPDIR: home } });
   assert.equal(ran.status, 1, ran.stderr);
+  assert.doesNotMatch(ran.stderr, /unzip ran/, "nothing unpacked");
   if (pinned("OP_VERSION") === "TODO-pin" || sums.includes("TODO-pin")) assert.match(ran.stderr, /not pinned in this image yet, so nothing is downloaded/);
   else assert.match(ran.stderr, /the download reads sha256 [0-9a-f]{64}, not the pinned [0-9a-f]{64}, so it was removed and nothing runs/);
-  assert.equal(spawnSync("sh", ["-c", `ls -A "${home}" | grep -v '^curl$' | grep -v '^\\.local$' || true`], { encoding: "utf8" }).stdout, "", "no download is left behind");
+  assert.equal(spawnSync("sh", ["-c", `ls -A "${home}" | grep -v '^curl$' | grep -v '^unzip$' | grep -v '^\\.local$' || true`], { encoding: "utf8" }).stdout, "", "no download is left behind");
   assert.equal(spawnSync("sh", ["-c", `find "${home}" -name op -type f`], { encoding: "utf8" }).stdout, "", "and no op is installed");
 });
 
@@ -174,5 +176,7 @@ test("licenses.json lists each pinned tool at install-dev.sh's version", () => {
   assert.equal(version("uv"), pin("UV_VERSION"));
   assert.equal(version("pnpm"), pin("PNPM_VERSION"));
   for (const name of ["PostgreSQL", "pgvector", "Valkey"]) assert.ok(version(name), name);
+  const op = /^OP_VERSION=(\S+)$/m.exec(read("op"))?.[1];
+  assert.ok(version("1Password CLI (op)").startsWith(`${op} `), "the op shim's pinned version, never in the image");
   for (const tool of tools) assert.ok(tool.license && tool.source, tool.name);
 });

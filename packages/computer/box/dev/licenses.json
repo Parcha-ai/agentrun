@@ -84,7 +84,7 @@
     },
     {
       "name": "1Password CLI (op)",
-      "version": "not in the image",
+      "version": "2.43.0 (downloaded on first use, not in the image)",
       "license": "proprietary (1Password's terms)",
       "source": "https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256)",
       "where": "$HOME/.local/share/agentrun-op",

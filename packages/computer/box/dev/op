@@ -8,10 +8,12 @@
 # signing in is op's own business, with whatever the run gives it.
 set -eu
 
-# The release, pinned for each architecture. A sum that reads TODO-pin stops the first call, saying so.
-OP_VERSION=TODO-pin
-OP_SHA256_AMD64=TODO-pin
-OP_SHA256_ARM64=TODO-pin
+# The release, pinned for each architecture: the sums of 1Password's zips, whose op is signed by its code-signing key
+# (primary fingerprint 3FEF 9748 469A DBE1 5DA7 CA80 AC2D 6274 2012 EA22). A sum that reads TODO-pin stops the first
+# call, saying so. There is no other download: a mismatch runs nothing.
+OP_VERSION=2.43.0
+OP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
+OP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
 
 say() { echo "op (agentrun dev image): $*" >&2; }
 

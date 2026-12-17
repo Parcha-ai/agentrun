@@ -832,7 +832,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public
+          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-release box-dev chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380
@@ -1187,14 +1187,11 @@ jobs:
   # built FROM the box image the box job published for this tag, and published the same way, once per recipe, as
   # ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash> (box/recipe.mjs devRecipeHash, which covers the box recipe's
   # hash) and tagged with the release, for linux/amd64. An agent whose setting names image "dev" starts from it on a
-  # provider that offers it (Archil). No environment and no secret: it waits for box, which the approval covered.
+  # provider that offers it (Archil). No environment and no secret: it waits for box, which the approval covered. No group
+  # of its own: it starts after box, whose group orders the releases, and a recipe already published is only tagged.
   box-dev:
     needs: [box]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
-    concurrency:
-      group: box-dev-beta-release
-      cancel-in-progress: false
-      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

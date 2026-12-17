@@ -3,7 +3,8 @@
 // a computer's tools use it: as agentrun-tool (uid 2510), with only PATH and HOME=/tmp, no root. It starts Postgres and
 // Valkey with agentrun-dev-services, then reads, writes and stops them. It also compiles C and Go, runs bun, uv, pnpm
 // and both Nodes, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
-// A build takes a few minutes; the image it tags is removed after.
+// A build takes a few minutes, so it runs only with AGENTRUN_BOX_DEV_LIVE=1 too (or AGENTRUN_BOX_DEV_IMAGE), and only on
+// amd64, the one platform the box image is published for. The image it tags is removed after.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -14,11 +15,15 @@ import { devRecipeHash } from "../../box/recipe.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const GIVEN = process.env.AGENTRUN_BOX_DEV_IMAGE;
+const SKIP = !LIVE ? "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker"
+	: GIVEN === undefined && process.env.AGENTRUN_BOX_DEV_LIVE !== "1" ? "set AGENTRUN_BOX_DEV_LIVE=1 to build the dev box image, or AGENTRUN_BOX_DEV_IMAGE to name one built"
+	: process.arch !== "x64" ? "the box image is published for amd64 alone"
+	: false;
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
 /** A computer's tool: uid 2510, PATH and HOME alone, with an init that reaps the daemons the helper starts. */
 const asTool = (image, script) => docker("run", "--rm", "--init", "--user", "2510:2510", "--env", "HOME=/tmp", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", image, "sh", "-ec", script);
 
-describe("the dev box image on real Docker", { skip: LIVE ? false : "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker" }, () => {
+describe("the dev box image on real Docker", { skip: SKIP }, () => {
 	const image = GIVEN ?? `agentrun-box-dev-test:${devRecipeHash()}`;
 
 	before(() => {
