@@ -30,7 +30,8 @@ async function launch(store, runId) {
 }
 
 test("a host scope belongs to one saved run and survives a restart and a guarded follow-up", async (t) => {
-  withEnv(t, { AGENTRUN_TURN_BUDGET_V1: "1" }, names);
+  // Any switch stores references. The turn switch also holds a host-scoped start to its readiness (run-feature-ready.test.mjs).
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1" }, names);
   const first = await serve(t);
   await answered(first.api("POST", "/agents", agent("summary")), 201);
   const body = { input, host_scope: scope };

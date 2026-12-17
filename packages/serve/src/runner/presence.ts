@@ -293,6 +293,18 @@ export function knowsRunToolDenies(version: string | null, server: string = RUNN
   return knowsSince(RUN_TOOL_DENIES_FLOOR, version, server);
 }
 
+/** The first release whose runners hold a run to its turn budget (turnbudget/1): its runner reads the launch's
+ *  `turn_budget_v1` pin and holds each step to the turn's guard and the run's cap (turn-limits.ts, adapter-run-spec.ts,
+ *  cli-run-spec.ts, media-loop.ts, run-child-host.ts). A runner before it reads the launch without the pin and holds a
+ *  step to the run's cap alone, or to none. The first release tag that carries all of it: v0.1.0-beta.989. A later
+ *  change to what a runner holds a turn to moves the floor to the release that carries it. */
+export const TURN_BUDGET_FLOOR = "0.1.0-beta.989";
+
+/** Whether a runner whose row says `version` holds a run to its turn budget (TURN_BUDGET_FLOOR), by knowsLearn's rule. */
+export function knowsTurnBudget(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(TURN_BUDGET_FLOOR, version, server);
+}
+
 /** Refuses a start that carries `tool_settings` (a run's own denies) while a runner that does not know them
  *  (knowsRunToolDenies) is there, by refuseLearnWhileEarlierRunner's rule: such a runner could claim the run and run the
  *  tools its start denied. 503 `unavailable`, retryable: nothing is written. Read at the start alone, as for

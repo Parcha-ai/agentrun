@@ -638,6 +638,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  them in the old order, with the old words. */
 export interface StartDeps {
   readonly runFeatures?: RunLaunch["features"];
+  /** On a server whose turn switch is on, the features a host-scoped start pins, read at the start (run-feature-ready.ts
+   *  scopedRunFeatures): a turn budget with live usage, or 503 and nothing started. Absent with the switch off. */
+  scopedRunFeatures?(): Promise<NonNullable<RunLaunch["features"]>>;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1332,7 +1335,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (undeclared.length) throw invalid(undeclared);
   // The run's own cap, else the agent's default: the caller chose its own.
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
-  const protectedTurn = !!hostScope && deps.runFeatures?.turn_budget_v1 === true;
+  // A host-scoped start on a server whose turn switch is on is held to a turn budget or not started: its host always
+  // sends the run's own key, so a start without one is the host's fault and starts nothing either.
+  const scopedStart = !!hostScope && !heldUsage && deps.scopedRunFeatures !== undefined;
+  if (scopedStart && !ownModelKey) throw invalid([{ field: "model_key", reason: "missing", message: "A host-scoped start on this server is held to a turn budget: send the run's own model_key." }]);
+  const runFeatures = scopedStart ? await deps.scopedRunFeatures!() : deps.runFeatures;
+  const protectedTurn = !!hostScope && runFeatures?.turn_budget_v1 === true;
   if (native && protectedTurn) throw new ApiError("agent_not_runnable", "Native connections cannot enforce turn budgets.");
   const cap = protectedTurn ? turnLaunchCap(body, rbody.maxCostUsd) : capOfBody(body) ?? rbody.maxCostUsd;
   if (mediaProgram) {
@@ -1467,7 +1475,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(hostScope ? { hostScope, initialTurnId: randomUUID() } : {}),
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
-      : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
+      : hostScope && runFeatures && Object.keys(runFeatures).length ? { features: runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),

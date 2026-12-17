@@ -1,0 +1,212 @@
+// Turn budgets are offered only when they can be kept. With AGENTRUN_TURN_BUDGET_V1 on, a host-scoped start is held to
+// its turn budget or not started: live usage on, the operator's usage adapters running, and every live runner a release
+// that holds a turn budget (TURN_BUDGET_FLOOR), else 503 and nothing is made. A ready start pins live_usage_v1 and
+// turn_budget_v1 together, readiness is read again at each start and each capabilities read, and with the switch off
+// nothing here is consulted. No key, no network.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agent, answered, serve, withEnv } from "./support.mjs";
+
+const { scopedRunFeatures, turnBudgetUnready, TURN_FEATURES } = await import("../dist/run-feature-ready.js");
+const { knowsTurnBudget, TURN_BUDGET_FLOOR } = await import("../dist/runner/presence.js");
+const { prepareLaunch } = await import("../dist/runs-over-store.js");
+const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+
+const SERVER = "0.1.0-beta.83";
+const row = (runner, version, refused = null) => ({ runner, incarnation: runner + "-1", refused, host: null, port: null, seenAt: Date.now(), version, slots: 1 });
+const runnersOf = (rows) => ({ live: async () => rows });
+const ON = { live_usage_v1: true, turn_budget_v1: true };
+const ready = (rows, extra = {}) => ({ coverage: true, switches: ON, runners: runnersOf(rows), build: SERVER, ...extra });
+const notReady = { code: "unavailable" };
+
+test("the floor is the first release whose runners hold a turn budget, by the release rule", () => {
+  assert.equal(TURN_BUDGET_FLOOR, "0.1.0-beta.989");
+  assert.equal(knowsTurnBudget("0.1.0-beta.989", SERVER), true);
+  assert.equal(knowsTurnBudget("0.1.0-beta.1012", SERVER), true);
+  assert.equal(knowsTurnBudget("0.1.0-beta.988", SERVER), false);
+  assert.equal(knowsTurnBudget(null, SERVER), false);
+  assert.equal(knowsTurnBudget("0.1.0-beta.83", SERVER), false, "main's package version says the last release, not the floor");
+});
+
+test("R1: with the turn switch off there is no scoped check at all", () => {
+  assert.equal(scopedRunFeatures({ ...ready([row("a", TURN_BUDGET_FLOOR)]), switches: { live_usage_v1: true, turn_budget_v1: false } }), undefined);
+});
+
+test("R2: ready pins live usage and the turn budget together", async () => {
+  const features = scopedRunFeatures(ready([row("a", TURN_BUDGET_FLOOR)]));
+  assert.deepEqual(await features(), ON);
+  assert.deepEqual(TURN_FEATURES, ON);
+});
+
+test("R3: no usage adapters, or live usage off, is not ready: 503, retryable", async () => {
+  const runners = [row("a", TURN_BUDGET_FLOOR)];
+  for (const extra of [{ coverage: false }, { switches: { live_usage_v1: false, turn_budget_v1: true } }]) {
+    const features = scopedRunFeatures(ready(runners, extra));
+    await assert.rejects(features(), (error) => error.code === "unavailable" && error.extra?.details?.reason === "turn_budget_not_ready");
+  }
+  assert.match(await turnBudgetUnready(ready(runners, { coverage: false })), /usage adapters/);
+  assert.match(await turnBudgetUnready(ready(runners, { switches: { live_usage_v1: false, turn_budget_v1: true } })), /AGENTRUN_LIVE_USAGE_V1/);
+});
+
+test("R4: a live runner of an earlier release is not ready, and is named", async () => {
+  const why = await turnBudgetUnready(ready([row("new", TURN_BUDGET_FLOOR), row("old", "0.1.0-beta.988")]));
+  assert.match(why, /old at 0\.1\.0-beta\.988/);
+  assert.doesNotMatch(why, /new at/);
+  await assert.rejects(scopedRunFeatures(ready([row("old", "0.1.0-beta.988")]))(), notReady);
+});
+
+test("R4b: two runners on different builds, both past the floor, are ready", async () => {
+  assert.equal(await turnBudgetUnready(ready([row("a", TURN_BUDGET_FLOOR), row("b", "0.1.0-beta.1012")])), undefined);
+});
+
+test("the runner beside the server, at the server's own build, holds what its server knows", async () => {
+  const beside = row("beside", SERVER);
+  assert.equal(await turnBudgetUnready(ready([beside], { beside: () => ({ runner: "beside", incarnation: "beside-1" }) })), undefined);
+  assert.match(await turnBudgetUnready(ready([beside])), /beside at 0\.1\.0-beta\.83/);
+  assert.match(await turnBudgetUnready(ready([row("other", SERVER)], { beside: () => ({ runner: "beside", incarnation: "beside-1" }) })), /other at/);
+});
+
+test("R5: no runner that claims is not ready", async () => {
+  assert.match(await turnBudgetUnready(ready([])), /[Nn]o runner/);
+  assert.match(await turnBudgetUnready(ready([row("a", TURN_BUDGET_FLOOR, "draining")])), /[Nn]o runner/);
+});
+
+test("R8 (unit): readiness is read at each call, never kept", async () => {
+  const rows = [row("a", TURN_BUDGET_FLOOR)];
+  let reads = 0;
+  const features = scopedRunFeatures({ ...ready(rows), runners: { live: async (ms) => { reads++; assert.equal(ms, RUNNER_STALE_MS); return rows; } } });
+  assert.deepEqual(await features(), ON);
+  rows.push(row("old", "0.1.0-beta.900"));
+  await assert.rejects(features(), notReady);
+  assert.equal(reads, 2);
+});
+
+/** prepareLaunch with the server's deps reduced to what a start reads here (turn-limits.test.mjs). */
+function prepare(body, { scoped, ownModelKey = true, media = false } = {}) {
+  const revision = { id: "r", agentId: "a", kind: "agentic", body: { instructions: "Read.", harness: "pi", tools: ["fal"], skills: {} } };
+  const entry = { agent: { id: "a", name: "Reader", currentRevision: "r" }, revision, version: 1 };
+  const calls = { scoped: 0 };
+  const deps = {
+    runFeatures: {},
+    ...(scoped ? { scopedRunFeatures: async () => { calls.scoped++; return scoped(); } } : {}),
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
+    inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
+    runnable: async () => undefined, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }),
+    serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
+    mediaReady: async () => true,
+  };
+  const media_program = media ? { version: 1, language: "javascript", code: "return 42" } : undefined;
+  const launched = prepareLaunch(deps, entry, { input: { content: "Start." }, ...(media_program ? { media_program } : {}), ...body }, ownModelKey ? { ownModelKey } : {});
+  return { launched, calls };
+}
+const scope = { source: "sample", kind: "session", id: "one", version: "1" };
+
+test("R2 (launch): a ready host-scoped start with a run key is pinned and protected", async () => {
+  const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON });
+  const { launch } = await launched;
+  assert.deepEqual(launch.features, ON);
+  assert.equal(calls.scoped, 1);
+});
+
+test("R3 (launch): not ready refuses the start with 503 before anything is made", async () => {
+  const unready = async () => { throw Object.assign(new Error("not ready"), { code: "unavailable" }); };
+  const { launched } = prepare({ host_scope: scope }, { scoped: unready });
+  await assert.rejects(launched, notReady);
+});
+
+test("R6: a host-scoped start with no run key is refused at model_key, before readiness is read", async () => {
+  const { launched, calls } = prepare({ host_scope: scope }, { scoped: async () => ON, ownModelKey: false });
+  await assert.rejects(launched, (error) => error.code === "input_invalid" && JSON.stringify(error.details ?? error).includes("model_key"));
+  assert.equal(calls.scoped, 0);
+});
+
+test("R10: switch on but no host scope is an ordinary start: readiness is never read", async () => {
+  const { launched, calls } = prepare({ max_cost_usd: 5 }, { scoped: async () => ON, ownModelKey: false });
+  const { launch } = await launched;
+  assert.equal(Object.hasOwn(launch, "features"), false);
+  assert.equal(calls.scoped, 0);
+});
+
+test("R1 (launch): without the scoped check a host-scoped start is as on main: no features", async () => {
+  const { launched } = prepare({ host_scope: scope, max_cost_usd: 5 }, { ownModelKey: false });
+  const { launch } = await launched;
+  assert.deepEqual(launch.hostScope, scope);
+  assert.equal(Object.hasOwn(launch, "features"), false);
+});
+
+test("R7: a ready host-scoped media program with a run key and no cap starts under the guard; not ready, 503", async () => {
+  const { launch } = await prepare({ host_scope: scope }, { scoped: async () => ON, media: true }).launched;
+  assert.deepEqual(launch.features, ON);
+  assert.equal(launch.maxCostUsd, undefined, "the guard is not stored as the run's cap");
+  const unready = async () => { throw Object.assign(new Error("not ready"), { code: "unavailable" }); };
+  await assert.rejects(prepare({ host_scope: scope }, { scoped: unready, media: true }).launched, notReady);
+});
+
+/** A live runner row at `version`, put directly (no runner process): a test's server runs none. */
+async function runnerSays(store, version, name = "remote") {
+  await store.runners.put({ runner: name, incarnation: name + "-1", refused: null, version, slots: 1 });
+}
+const adapters = { tools: () => {}, gateway: () => {}, usageChanged: async () => {} };
+/** A run key goes to the model gateway: an address nothing calls here, as no runner runs. */
+const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "claude-sonnet-5-5", AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: ["not-a-secret", "server"].join("-") };
+const GATEWAY_AGENT = agent("summary", { model: "agent-model/claude-sonnet-5-5" });
+const SWITCHES = ["AGENTRUN_LIVE_USAGE_V1", "AGENTRUN_TURN_BUDGET_V1", "AGENTRUN_TOOL_ADMISSION_V1", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE"];
+const input = { content: "Summarize." };
+const hostScope = { source: "example", kind: "session", id: "scope-0042", version: "01" };
+
+test("R2/R8/R9 (server): capabilities and starts read readiness live; a started run keeps its pins", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1", ...GATEWAY }, SWITCHES);
+  const { api, store } = await serve(t, { runner: false, faux: undefined, usageAdapters: adapters });
+  await answered(api("POST", "/agents", GATEWAY_AGENT), 201);
+  const start = (key, fields = {}) => api("POST", "/agents/summary/runs", { input, host_scope: hostScope, model_key: "not-a-secret-run", ...fields }, { "idempotency-key": key });
+
+  // R5 at the server: no runner yet.
+  let caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(Object.hasOwn(caps.body.features, "turn_budget_v1"), false);
+  assert.equal(Object.hasOwn(caps.body.features, "live_usage_v1"), false);
+  const refused = await answered(start("none"), 503);
+  assert.equal(refused.body.error.details?.reason, "turn_budget_not_ready");
+  assert.equal((await store.runs.list({ agentId: "summary" })).length, 0, "nothing was made");
+
+  // R2: a runner past the floor.
+  await runnerSays(store, TURN_BUDGET_FLOOR);
+  caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(caps.body.features.turn_budget_v1, true);
+  assert.equal(caps.body.features.live_usage_v1, true);
+  // The refused start kept nothing under its key: the same key starts the run now.
+  const started = await answered(start("none"), 202);
+  const id = started.body.run_id;
+  const { body } = await store.runs.launch(id);
+  assert.deepEqual(body.features, ON);
+  assert.equal(body.max_cost_usd, undefined, "the guard is not a stored cap");
+
+  // R6 at the server: the run key is missing.
+  // The server holds a key of its own, so only the scoped rule refuses this start.
+  const nokey = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope }, { "idempotency-key": "nokey" }), 422);
+  assert.equal(nokey.body.error.code, "input_invalid");
+  assert.match(JSON.stringify(nokey.body.error), /model_key/);
+
+  // R8: an earlier runner comes up; the next read and the next start see it.
+  await runnerSays(store, "0.1.0-beta.900", "old");
+  caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(Object.hasOwn(caps.body.features, "turn_budget_v1"), false);
+  await answered(start("later"), 503);
+
+  // R9: the run started protected keeps its pins.
+  assert.deepEqual((await store.runs.launch(id)).body.features, ON);
+
+  // R10 at the server: no host scope, an ordinary start.
+  const plain = await answered(api("POST", "/agents/summary/runs", { input }, { "idempotency-key": "plain" }), 202);
+  assert.equal(Object.hasOwn((await store.runs.launch(plain.body.run_id)).body, "features"), false);
+});
+
+test("R3 (server): the turn switch on without usage adapters refuses every host-scoped start", async (t) => {
+  withEnv(t, { AGENTRUN_LIVE_USAGE_V1: "1", AGENTRUN_TURN_BUDGET_V1: "1", ...GATEWAY }, SWITCHES);
+  const { api, store } = await serve(t, { runner: false, faux: undefined });
+  await answered(api("POST", "/agents", GATEWAY_AGENT), 201);
+  await runnerSays(store, TURN_BUDGET_FLOOR);
+  const refused = await answered(api("POST", "/agents/summary/runs", { input, host_scope: hostScope, model_key: "not-a-secret-run" }, { "idempotency-key": "k" }), 503);
+  assert.match(refused.body.error.message, /usage adapters/);
+  const caps = await answered(api("GET", "/capabilities"), 200);
+  assert.equal(Object.hasOwn(caps.body.features, "turn_budget_v1"), false);
+});

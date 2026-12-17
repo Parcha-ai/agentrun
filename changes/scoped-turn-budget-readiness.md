@@ -1,0 +1,14 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+`turn_budget_v1` now works on a server that can actually hold a turn budget. Until now the turn and live-usage settings alone enabled nothing.
+
+With `AGENTRUN_TURN_BUDGET_V1` on, the server reads readiness at each capabilities read and each start with `host_scope`. It is ready when all of these hold:
+
+- live usage is on (`AGENTRUN_LIVE_USAGE_V1`);
+- the operator's usage adapters are running;
+- at least one runner claims runs;
+- every live runner is 0.1.0-beta.989 or later, or is the runner in the server's own process.
+
+A ready host-scoped start, media included, pins `live_usage_v1` and `turn_budget_v1`. A host-scoped start returns 422 at `model_key` when it has no run key, and 503 `unavailable` (`turn_budget_not_ready`) while the server isn't ready; in both cases nothing starts. `GET /v2/capabilities` reports both features only while the server is ready. With the setting off, nothing changes.
