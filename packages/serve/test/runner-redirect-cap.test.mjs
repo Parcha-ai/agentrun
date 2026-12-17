@@ -13,6 +13,10 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
+import { runCostOf } from "../dist/runner/metrics.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+import { LIGHT_JOURNAL } from "../dist/store-reads/journal.js";
+import { billableUsdOf, paidPartsOverStore } from "../dist/store-view.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const digest = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
@@ -240,4 +244,55 @@ for (const [what, price] of [["priced by the runner", () => 1.5], ["the runner h
   assert.match(got.thrown ?? "", /is no longer the run's, so nothing was written|written by another claim/, JSON.stringify(got));
   assert.deepEqual(logs, [], "no mismatch or redirect line");
   assert.deepEqual(await store.settings.get(runnerLedgerKey(runId)), before, "nothing written");
+});
+
+// An estimated job's source (its receipt names a unit bound) is the exception to the refusal: its report is its stated
+// cost, only lowering its estimate within its limits, so the runner commits it as its own report wherever the child
+// acknowledges it, as before redirects were refused. The child's report on the other receipt is undone in usage. A
+// source with no unit bound redirected the same way is still refused, both sides keeping it at its hold. The child's
+// report on the other receipt at the runner's own amount is recorded too, so usage still undoes it there.
+for (const [estimated, child] of [[true, 0.9], [true, 0.4], [false, 0.9]]) test(`a fal job cut at its estimate${estimated ? "" : ", its receipt naming no unit bound,"} whose own report lands on another receipt (the child's report there ${child}): ${estimated ? "committed at its report, as its own" : "refused, kept at its hold"}`, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  const sessions = memorySessionStore();
+  const open = async () => runCap({ sessions, capUsd: () => 20, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const logs = [];
+  const first = runnerLedger(store, claim, 40, (line) => logs.push(line)).over(await open());
+  await first.admit({ id: C, name: "render", basis: "estimate", holdUsd: 2, chargedBy: "other", reported: true });
+  await first.settle(C, null, { awaitingCharge: { key: C } });
+  await first.admit({ id: A, name: "fal lightricks/ltx-2.5/text-to-video/fast", basis: "estimate", holdUsd: 2.6, chargedBy: "fal", pending: true });
+  await first.rememberCharge(A, { key: A, ceilingUsd: 2.6, limitUsd: 2.6, ...(estimated ? { unitLimit: 260 } : {}) });
+  // The claim is lost: the next one's cap cuts the pending job at its hold, with its receipt.
+  const paid = await open();
+  const ledger = runnerLedger(store, claim, 40, (line) => logs.push(line));
+  await ledger.over({ ...paid, amend: (_, price) => paid.amend(C, async (...read) => { await price(...read); return child; }) }).amend(A, () => 0.4);
+  const records = await sessions.read(TOOL_SESSION);
+  const row = await store.settings.get(runnerLedgerKey(runId));
+  assert.deepEqual(row.mismatches.map(({ intended, observed, usd }) => ({ intended, observed, usd })), [{ intended: digest(A), observed: digest(C), usd: 0.4 }]);
+  assert.equal(row.mismatches[0].report !== undefined, estimated && child !== 0.4, "the child's report on the other receipt, at another amount, is recorded to undo");
+  near(await ledger.spentUsd(), estimated ? 2 + 0.4 : 2 + 2.6, "the runner's ledger");
+  near(paid.spentUsd(), estimated ? 2.6 + child : 2 + 2.6, "the run's cap: what the kernel was told");
+  assert.equal(logs.filter((line) => line.includes("event=charge_redirected")).length, 0);
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const writes = [1, conversation].map((id) => ({ type: "conversation", value: { id } }));
+  for (const one of [{ kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } }, ...records]) {
+    const conversationId = one.kind === "agentrun.session.key" ? 1 : conversation;
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, ...one } });
+  }
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lines } = await runUsageOverStore(store, runId);
+  near(lines.find((line) => line.charged_by === "fal").usd, 0.4, "the usage line: the job at the runner's report");
+  assert.equal(lines.find((line) => line.charged_by === "other").usd, null, "the other receipt stays unknown");
+  const cost = runCostOf((await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT)).entries);
+  const usd = cost.atMost > 0 ? null : cost.usd;
+  const { absorbed_usd } = await paidPartsOverStore(store, runId);
+  if (estimated) {
+    near(usd, 2.6 + child, "cost.usd: the journal's booking, settled");
+    near(billableUsdOf(usd, absorbed_usd), 2.6 + child, "cost.billable_usd: settled, never null");
+  } else {
+    assert.equal(usd, null, "cost.usd: the source still held, its charge unknown");
+  }
 });

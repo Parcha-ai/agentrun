@@ -301,7 +301,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               // The runner prices the source for the record usage reads (reportedTools: the source's line at this amount,
               // the other receipt's as it stands), commits nothing, and throws, so the child's ledger writes nothing on the
               // other receipt: the run's cap and this ledger both keep the source at its hold, its receipt still awaiting.
-              if (matched !== key) {
+              // An estimated job's source (its receipt names a unit bound) is the exception: its report is its stated cost,
+              // only lowering its estimate within its limits, so it is committed as its own report, wherever it lands.
+              if (matched !== key && held.unitLimit === undefined) {
                 const known = (row ?? at).mismatches?.find((m) => m.intended === digest(key) && m.observed === digest(matched!));
                 const amount = known?.usd ?? held.reported ?? await price(held.unitUsd, undefined, held.ceilingUsd, held.ceilingUsd === undefined ? undefined : evidenceOf(held), limitsOf(held));
                 const usable = live && amount !== undefined && Number.isFinite(amount) && amount >= 0 && (held.ceilingUsd === undefined || amount < held.ceilingUsd);
@@ -353,8 +355,11 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
             }
             if (usd === undefined || accepted === undefined || !row?.awaiting) return;
             const observed = digest(matched ?? key);
-            const mismatch = usd !== accepted
-              ? { intended: digest(key), observed, usd }
+            // An estimated job's own report committed on another receipt (the redirect exception above) is recorded as
+            // well, with the child's report on that receipt, so usage undoes it there.
+            const mismatch = usd !== accepted || matched !== key
+              ? { intended: digest(key), observed, usd,
+                ...(matched !== key && usd !== accepted ? { report: reportDigest(observed, accepted) } : {}) }
               : undefined;
             const { [key]: _done, ...awaiting } = row.awaiting;
             const next = { ...row, awaiting, ...(mismatch ? { mismatches: [...(row.mismatches ?? []), mismatch] } : {}) };
