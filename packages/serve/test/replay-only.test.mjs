@@ -294,9 +294,11 @@ test("a key's run in the store is its workspace's: with no answer kept, another 
   const path = `/agents/${w1Agent.body.agent_id}/runs`;
   const created = await w1First("POST", path, { input: { content: "Hello." } }, key);
   assert.equal(created.status, 202, JSON.stringify(created.body));
-  // POST /runs is not served in a workspace, the read as the create: its gate is the create's.
+  // POST /runs is served in a workspace too, but a key's slot is its create route's: this key started its run on the
+  // agent's route, so the inline route's read in the same workspace holds no run under it.
   const inlineRead = await w1First("POST", "/runs", {}, { ...key, ...READ });
-  assert.deepEqual([inlineRead.status, inlineRead.body.error?.code], [403, "forbidden"], JSON.stringify(inlineRead.body));
+  assert.deepEqual([inlineRead.status, inlineRead.body.error?.code], [404, "not_found"], JSON.stringify(inlineRead.body));
+  assert.ok(!JSON.stringify(inlineRead.body).includes(created.body.run_id), JSON.stringify(inlineRead.body));
   await first.close();
   assert.equal(existsSync(join(data, ".idempotency.json")), false, "no key was saved");
   await rm(partial, { recursive: true });

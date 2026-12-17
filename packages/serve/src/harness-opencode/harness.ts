@@ -462,10 +462,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       return phase?.kind === "aborting" ? phase.done : Promise.resolve();
     };
 
+    // The host's interrupt stopped this drive's turn (OpenCode ended it, so the drive is not halted): its end goes straight
+    // to close(), which stops the calls still running and lets one go at HOST_CALL_STOP_MS, as a halted drive's does.
+    let interrupted = false;
     control?.({
       async interrupt(ms) {
         const turn = turns.current();
         if (!turn || turn.phase.kind === "ended") return false;
+        interrupted = true;
         await abort(turn, { status: "interrupted" }, ms);
         return true;
       },
@@ -845,8 +849,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       signal.removeEventListener("abort", stopChild);
       if (server) await closeChild(server);
       // The host's tool calls still running settle before the drive ends, as codex's do: the next drive reads their real
-      // outcome, and no retry runs beside them. Not on a stop, which aborts them (close() waits for those briefly).
-      if (!ctx.signal.aborted) await mcp.settle(ctx.deadline !== undefined ? Math.max(0, ctx.deadline - Date.now()) : CALLS_SETTLE_MS);
+      // outcome, and no retry runs beside them. Not on a stop or an interrupt, which close() aborts and waits for, at most
+      // HOST_CALL_STOP_MS: OpenCode ended the turn, so nothing of it waits on them.
+      if (!ctx.signal.aborted && !interrupted) await mcp.settle(ctx.deadline !== undefined ? Math.max(0, ctx.deadline - Date.now()) : CALLS_SETTLE_MS);
       await mcp.close().catch(() => {});
       await proxy.close().catch(() => {});
       // The config held the drive's keys: it goes with the drive.

@@ -37,7 +37,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import { heldRedactor, keepText } from "./redact.js";
@@ -67,7 +67,9 @@ export type CodexAttachModel = {
 export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
 
 export type CodexAttachOptions = {
+  readonly serverFacts: PaneCommon["serverFacts"];
   readonly claim: PaneCommon["claim"];
+  readonly paneSlot?: PaneCommon["paneSlot"];
   readonly runId: string;
   /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. `lost`
    *  is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the next
@@ -700,7 +702,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
     await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
-    stops.push(() => rm(environmentFile, { force: true }));
+    if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(
       environmentFile,
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, `auth_bearer_token = ${toml(bridgeToken)}`, "initialize_timeout_sec = 120", ""].join("\n"),
@@ -708,21 +710,27 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     );
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    if (!opts.paneSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
     // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
     // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
     // logged as pane_isolation): it reads its own install, writes its home and its working folder (its temp folder in
-    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Where it doesn't, without it.
+    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Only an owner-only server may fall back.
     const bind = opts.live?.bind ?? "127.0.0.1";
     const tmp = join(opts.dir, "tmp");
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
-    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
-    const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
+    const account = await opts.paneSlot?.prepare();
+    const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const files = await paneIsolation(jail, probe);
+    await checkPaneFiles(files, opts.serverFacts);
+    const isolation = await holdNetwork(files, jail, probe);
+    // The network probe can take time. Check again before starting app-server.
+    await checkPaneFiles(isolation, opts.serverFacts);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
+      ...(account ? { account } : {}),
       program: binary,
       args: ["app-server", "--listen", "stdio://"],
       cwd: opts.dir,
@@ -739,11 +747,28 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // A signal to the jail kills the whole pane at once (pane.go reapPane), so it comes only if that end doesn't: SIGTERM
     // after STOP_DRAIN_MS, SIGKILL STOP_KILL_MS after that.
     stops.push(async () => {
-      if (app.exitCode !== null || app.signalCode !== null) return;
-      const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
+      if (app.pid === undefined || app.exitCode !== null || app.signalCode !== null) return;
+      let finish!: () => void;
+      const gone = new Promise<void>((resolve) => { finish = resolve; });
+      app.once("exit", finish);
       app.stdin?.end();
-      const term = setTimeout(() => app.kill("SIGTERM"), STOP_DRAIN_MS);
-      const late = setTimeout(() => app.kill("SIGKILL"), STOP_DRAIN_MS + STOP_KILL_MS);
+      // Only the slot's own user can signal a dedicated app-server. The slot waits for
+      // an outstanding kill before the account goes back to the pool.
+      const term = setTimeout(() => {
+        if (account) void account.kill();
+        else app.kill("SIGTERM");
+      }, STOP_DRAIN_MS);
+      const late = setTimeout(() => {
+        if (!account) return void app.kill("SIGKILL");
+        // If the helper failed, leave the final reap and retirement to the claim.
+        // A live process must not keep the runner waiting on its pipes or exit event.
+        log?.("codex-attach: app-server still running after stop, handing off to slot cleanup");
+        app.stdin?.destroy();
+        app.stdout?.destroy();
+        app.stderr?.destroy();
+        app.unref();
+        finish();
+      }, STOP_DRAIN_MS + STOP_KILL_MS);
       await gone;
       clearTimeout(term);
       clearTimeout(late);
@@ -751,7 +776,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.
     let tail = "";
     app.stderr!.on("data", (d: Buffer) => (tail = (tail + d.toString()).slice(-4000)));
-    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
+    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, wellFormed: codex.wellFormed, ...(log ? { log } : {}) });
     stops.push(async () => upstream.close());
     // An end before the answer: its output's end comes before its exit, so the reason waits for the exit (and the last of
     // its stderr) a moment, and is the jail's refusal when it was one (its probe held, and the start did not).

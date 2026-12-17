@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -239,10 +239,12 @@ bad arguments or a run the store does not hold.
 
 \`agentrun-serve workspace-backfill FILE\` puts agents made before an API-only server's backend sent the AgentRun-Workspace
 header in a workspace: FILE is JSON, {"<agent id>": "<workspace>"}. An agent with none is set; one in another workspace is
-refused and kept as it is. It writes nothing without --apply, and prints what it would do. The store is the server's
-(AGENTRUN_STORE_URL's Postgres, else SQLite in --data), the server running or not; on SQLite it adds the workspace
-columns first when no server of this build has opened the store yet. Exit 0 when every agent is set or already there, 1
-when any is refused or missing, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
+refused and kept as it is; one the server owns (the shared agent behind its own starts) is never written, and is named
+when a workspace already holds it. It
+writes nothing without --apply, and prints what it would do. The store is the server's (AGENTRUN_STORE_URL's Postgres,
+else SQLite in --data), the server running or not; on SQLite it adds the workspace columns first when no server of this
+build has opened the store yet. Exit 0 when every agent is set or already there, 1 when any is refused, missing or
+skipped, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
 Postgres, below migration 0037), which it never migrates: start a server of this build once.
 
 \`agentrun-serve eval-template DIR\` runs a template package's eval cases (all, or each --case) as real runs of its agent
@@ -463,14 +465,17 @@ if (process.argv[2] === "check-harness") {
 // it holds as one JSON line and 0, or each problem and 1. Nothing in the package runs.
 if (process.argv[2] === "validate-template") {
   const { checkWorkflowPackage, PackageError, readPackage } = await import("./templates.js");
-  const { positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
+  const { harnessModulesEnv, harnessRecipesEnv, tableIds } = await import("./harness-table.js");
+  const { values, positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
   if (positionals.length !== 1) {
     console.error(`agentrun-serve validate-template takes one folder.\n\n${USAGE}`);
     process.exit(2);
   }
   try {
     const dir = resolve(positionals[0]!);
-    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir), dir);
+    const data = resolve(values.data ?? defaultData());
+    const harnesses = tableIds({ ...process.env, ...harnessModulesEnv(harnessModulesOf(undefined, process.env), data), ...harnessRecipesEnv(harnessRecipesOf(undefined, process.env), data) });
+    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir, { harnesses }), dir);
     console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals, ...(workflowFile ? { workflow: workflowFile } : {}) }));
     process.exit(0);
   } catch (error) {
@@ -730,6 +735,8 @@ if (process.argv[2] === "eval-template") {
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
     pageGuardFrom(process.env);
+    resultGuardFrom(process.env);
+    webResultGuardFrom(process.env);
     apiOnlyMcpOrigins = apiOnly ? apiOnlyMcpOriginsFrom(process.env[API_ONLY_MCP_ORIGINS_ENV]) : [];
     workspaceMcpPublicHttps = apiOnly && switchFrom(WORKSPACE_MCP_PUBLIC_HTTPS_ENV);
   } catch (error) {

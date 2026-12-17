@@ -409,6 +409,11 @@ export function codeMode(deps: CodeModeDeps) {
   const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
+    /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
+     *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
+    withHost(): boolean {
+      return awaited !== undefined || nestedLive > 0;
+    },
     /** Whether `callId` is a nested call of a script that has ended: Codex has answered its exec or the `wait` on its cell, so
      *  nothing reads the call's answer. The harness asks it as the call's turn in the session's one tool slot comes, and runs
      *  no such call: a script the model ended while hundreds of its calls queued would otherwise run them all, one at a

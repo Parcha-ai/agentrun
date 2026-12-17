@@ -64,6 +64,54 @@ function readRecord(value: unknown): AgentComputerRecord | undefined {
   return row as AgentComputerRecord;
 }
 
+type AgentEvidence = {
+  hold: string | null;
+  // why contains unredacted provider words: redact before any reader shows it
+  record: string | null;
+};
+
+function instant(value: unknown): value is string {
+  if (typeof value !== "string" || !value.endsWith("Z")) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace(/(:\d\d)Z$/, "$1.000Z");
+}
+
+function readHold(value: unknown): HoldRow | undefined {
+  const row = value as Partial<HoldRow> | null;
+  if (!row || row.v !== 1 || !instant(row.at) || typeof row.run !== "string" || !row.run ||
+      (row.run.startsWith(DELETER) && (row.run === DELETER || !row.until)) ||
+      typeof row.id !== "string" || !row.id || (row.until !== undefined && !instant(row.until)) ||
+      (row.epoch !== undefined && !Number.isSafeInteger(row.epoch)) ||
+      (row.started !== undefined && !Number.isSafeInteger(row.started)) ||
+      Object.keys(row).some(k => !["v", "run", "epoch", "started", "id", "at", "until"].includes(k))) return undefined;
+  return row as HoldRow;
+}
+
+// The hold describes intent. A simultaneous machine record can belong to an earlier
+// take, so keep both exact settings without attributing that machine to the holder.
+export function agentLease(hold: string | null, record: string | null) {
+  if (hold === null && record === null) return undefined;
+  const imported: AgentEvidence = { hold, record };
+  let owner, machine;
+  try {
+    owner = hold === null ? undefined : readHold(JSON.parse(hold));
+    machine = record === null ? undefined : readRecord(JSON.parse(record));
+  } catch { return undefined; }
+  if (hold !== null && !owner) return undefined;
+  if (record !== null && (!machine || !machine.id || !machine.provider || !instant(machine.at) ||
+      [machine.run, machine.image, machine.why].some(v => v !== undefined && typeof v !== "string") ||
+      [machine.cpus, machine.memory_mb].some(v => v !== undefined && !Number.isFinite(v)) ||
+      Object.keys(machine).some(k => !["v", "provider", "image", "cpus", "memory_mb", "id", "name", "state", "run", "at", "why"].includes(k)))) return undefined;
+  const deadlineMs = owner?.until ? Date.parse(owner.until) : null;
+  if (owner) {
+    const state = owner.run.startsWith(DELETER) ? "deleting" : deadlineMs === null ? "held" : "releasing";
+    return { state, deadlineMs, record: { imported } };
+  }
+  if (machine?.state === "deleting") return { state: "deleting", deadlineMs, record: { imported } };
+  const detach = machine?.state === "detached" ? "detached" : "uncertain";
+  return { state: "unheld", deadlineMs, record: { imported, detach } };
+}
+
 type Computer = AgentComputerSize & { readonly provider: string; readonly image?: string | undefined; readonly id: string; readonly name: string };
 
 /** The record of `computer` in `state` now: held by `run`, or detached or deleting with none. */

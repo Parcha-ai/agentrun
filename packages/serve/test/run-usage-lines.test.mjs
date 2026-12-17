@@ -262,11 +262,20 @@ test("a run at work says so with no lines and no end; an unknown run is undefine
   assert.equal(await runUsageOverStore(snapshotStore(undefined).store, "run_nope"), undefined);
 });
 
-test("not_booked: an imported run and an SDK run, whose figure is their harness's, never split into lines", async () => {
+test("not_booked: an imported run, an SDK run and a native run, whose figure is their harness's, never split into lines", async () => {
   const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  // A native binding the launch reader keeps (native/binding.ts nativeBindingOf); one it rejects would read as no launch.
+  const native = { runtime: "claude-code", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  const nativeLaunch = { place: { mode: "runner" }, native };
+  assert.equal(readLaunchBody(nativeLaunch)?.native?.runtime, "claude-code", "the binding is read back, so the case below is a native run");
+  // Its record is a CLI harness's with the model's answer and no request booked: what a managed CLI run past its proxy
+  // reads as lines (below). A native run's figure is its own CLI's, so it reads not_booked all the same.
+  const cliPastProxy = [...keys(), e(5, "agentrun.message", { role: "model", content: [{ type: "text", text: "Done." }] })];
   const cases = [
     snapshotStore(ended({ importedFrom: { harness: "claude-code", session: "s" } })),
     snapshotStore(ended(), { launch: { place: { mode: "runner" }, sdk: { runtime: "claude-agent-sdk", instructions: "" } } }),
+    snapshotStore(ended(), { entries: cliPastProxy, launch: nativeLaunch }),
   ];
   for (const { store } of cases) {
     const read = await runUsageOverStore(store, "run_1");
@@ -742,4 +751,20 @@ test("a browser charge whose record sits in an end-of-run range the read leaves 
   assert.deepEqual(again.map((one) => [one.attempt, one.quantity]), [[1, 600]], JSON.stringify(again));
   // Read over the job alone, as before: the dollars stay, the seconds are unknown.
   assert.equal(usageLinesOf(job, undefined, new Map(), { rows: [], at: 0 }, attempts).lines.find((one) => one.meter === "browser_time").quantity, null);
+});
+
+test("the same attempt number on two logical turns keeps two cumulative groups", () => {
+  const entries = keys();
+  const a = reported(7, 1, "example/model", 0.03, usage(1, 1, 0, 0));
+  const b = reported(7, 2, "example/model", 0.02, usage(1, 1, 0, 0));
+  entries.push(...a, ...b);
+  const attempts = [a, b].map(([first], i) => ({
+    turn: i + 1, attempt: 1, epoch: 1 + i * 2, journalFrom: Number(first.id), claimedAt: i, from: "queued",
+  }));
+  const boundaries = [{ turnId: "first", afterEpoch: 0 }, { turnId: "second", afterEpoch: 1 }];
+  const live = usageLinesOf(entries, undefined, undefined, undefined, attempts, entries, { boundaries });
+  assert.deepEqual(live.lines.map(l => [l.turnId, l.attempt, l.usd]), [["first", 1, 0.03], ["second", 1, 0.02]]);
+  const ordinary = usageLinesOf(entries, undefined, undefined, undefined, attempts);
+  assert.equal(ordinary.lines.length, 1);
+  assert.equal(Object.hasOwn(ordinary.lines[0], "turnId"), false);
 });

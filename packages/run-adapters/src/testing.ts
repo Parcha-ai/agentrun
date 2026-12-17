@@ -101,7 +101,11 @@ export type FauxAction =
   | { cutBooked: true; usd?: number | null }
   /** The model answers with this text through a route that never reaches the session's port (a CLI sending past its
    *  model proxy): its text shows, and nothing is admitted or booked. */
-  | { unbooked: string };
+  | { unbooked: string }
+  /** The harness refuses the turn itself before any request (a CLI's input over the window it allows its model): the turn
+   *  ends failed in these words, nothing admitted or booked and no text said, as a CLI's adapter keeps the CLI's own error
+   *  out of what the model said. */
+  | { refuseLocally: string };
 
 /** `note`: a note its host had for the request (ModelPort.note, the spend cap's wrap-up), as a real adapter's model proxy
  *  would add it to the body: filed with its text, for a test to see. */
@@ -264,6 +268,7 @@ export function fauxAdapter(options: FauxOptions): FauxAdapter {
             if (!action) return await end("completed");
             if ("hang" in action) return await hang(signal);
             if ("halt" in action) { turnSignal!.abort(new Error(action.halt)); return await hang(signal); }
+            if ("refuseLocally" in action) return await end("failed", action.refuseLocally);
             if ("unbooked" in action) {
               // Its place kept in a record of its own (no faux.request: no model request was booked), so a session opened
               // again goes on past it, never answers it twice.

@@ -98,7 +98,7 @@ describe("NodeForm, generated from the schema", () => {
         kinds.add(String(node.node));
         if (node.node === "route" && node.valuePath !== undefined) byValue = true;
         const host = mount(doc, path);
-        expect(shownFields(host), `${path} (${String(node.node)})`).toEqual(editableFields(node));
+        expect(shownFields(host).sort(), `${path} (${String(node.node)})`).toEqual([...editableFields(node)].sort());
         for (const slot of CHILD_SLOTS) expect(host.querySelector(`[data-field="${slot}"]`), `${path} ${slot}`).toBeNull();
         const required = requiredFields(node);
         for (const name of editableFields(node)) {
@@ -118,7 +118,7 @@ describe("NodeForm, generated from the schema", () => {
     const labelOf = (host: Element, name: string) => fieldOf(host, name).querySelector("label, [id$='-label']")?.firstChild?.textContent ?? null;
     const judge = mount(allKinds, "/root/steps/4");
     expect(labelOf(judge, "timeoutMs")).toBe("Timeout (ms)");
-    expect(labelOf(judge, "state")).toBe("State");
+    expect(labelOf(judge, "state")).toBe("Reads from earlier steps");
     drop(judge);
     const map = mount(allKinds, "/root/steps/10");
     expect(labelOf(map, "itemsPath")).toBe("Items path");
@@ -127,7 +127,7 @@ describe("NodeForm, generated from the schema", () => {
     expect(labelOf(mount(allKinds, "/root/steps/1"), "sopSection")).toBe("SOP section");
     drop(document.querySelector("[data-node-form]")!.parentElement!);
     const shown = mount(allKinds, "/root/steps/4", { readOnly: true });
-    expect(fieldOf(shown, "out").querySelector("dt")?.firstChild?.textContent).toBe("Out");
+    expect(fieldOf(shown, "out").querySelector("dt")?.firstChild?.textContent).toBe("Result format");
   });
   it("gives each field the input its schema type calls for", () => {
     const agent = nodeFields(at(allKinds, "/root/steps/1"));
@@ -220,6 +220,14 @@ describe("NodeForm, its edits", () => {
     const expected = setField(allKinds, "/root/steps/4", "metadata", { owner: "{facts}", more: "{notes.summary}" });
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
   });
+  it("edits Runs after one path per line without storing the textarea as a string", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    const field = textControl(host, "requires");
+    await type(field, "topic\n\nnotes.summary");
+    await leave(field);
+    expect(at(onDoc.mock.calls[0]![0], "/root/steps/1").requires).toEqual(["topic", "notes.summary"]);
+  });
   it("leaves an untouched field alone when the focus leaves it", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/1", { onDoc });
@@ -281,7 +289,7 @@ describe("NodeForm, its edits", () => {
     expect(field.hasAttribute("data-locked")).toBe(true);
     expect(control.disabled).toBe(true);
     expect(control.placeholder).toBe("draft");
-    expect(field.textContent).toContain("Writes under its label: rename the label to rename its key.");
+    expect(field.textContent).toContain("Change the step name to rename this result.");
     await type(control, "drafted");
     await leave(control);
     await enter(control);
@@ -319,7 +327,7 @@ describe("NodeForm, its edits", () => {
     expect(field.hasAttribute("data-locked")).toBe(true);
     expect(field.querySelector("input")!.disabled).toBe(true);
     expect(field.querySelector("input")!.placeholder).toBe("tally");
-    expect(field.textContent).toContain("Writes under its label: rename the label to rename its key.");
+    expect(field.textContent).toContain("Change the step name to rename this result.");
     await type(field.querySelector("input")!, "counted");
     await leave(field.querySelector("input")!);
     expect(onDoc).not.toHaveBeenCalled();
@@ -823,7 +831,7 @@ describe("NodeForm, a node's schema among its workflow's", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/1", { onDoc });
     expect(fieldOf(host, "out").getAttribute("data-choice")).toBe("one");
-    const out = picker(fieldOf(host, "out"), "Out")!;
+    const out = picker(fieldOf(host, "out"), "Result format")!;
     expect(out.getAttribute("data-value")).toBe("Notes");
     expect((await optionsOf(out)).map((option) => option.value)).toEqual(OWN);
     await pick(out, "Any");
@@ -831,16 +839,16 @@ describe("NodeForm, a node's schema among its workflow's", () => {
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
   });
   it("lets an out a node may leave out be Not set", async () => {
-    const out = picker(fieldOf(mount(allKinds, "/root/steps/9/branches/0"), "out"), "Out")!;
+    const out = picker(fieldOf(mount(allKinds, "/root/steps/9/branches/0"), "out"), "Result format")!;
     expect((await optionsOf(out)).map((option) => option.value)).toEqual(["", ...OWN]);
   });
   it("offers a node inside a child workflow its child's schemas, and the workflow node its own workflow's", async () => {
     const child = insert(allKinds, "/root/steps/10/body/workflow/root", "steps", 1, { node: "agent", label: "inner", instructions: "Look at {id}.", out: "ChildIn" }).doc;
     const inner = mount(child, "/root/steps/10/body/workflow/root/steps/1");
-    expect((await optionsOf(picker(fieldOf(inner, "out"), "Out")!)).map((option) => option.value)).toEqual(["Any", "ChildIn"]);
+    expect((await optionsOf(picker(fieldOf(inner, "out"), "Result format")!)).map((option) => option.value)).toEqual(["Any", "ChildIn"]);
     drop(inner);
     const node = mount(child, "/root/steps/10/body");
-    expect((await optionsOf(picker(fieldOf(node, "out"), "Out")!)).map((option) => option.value)).toEqual(OWN);
+    expect((await optionsOf(picker(fieldOf(node, "out"), "Result format")!)).map((option) => option.value)).toEqual(OWN);
   });
   it("keeps the out a text field in a workflow with no schemas", () => {
     const bare = { ...allKinds, schemas: {} } as WorkflowDocument;
@@ -850,7 +858,7 @@ describe("NodeForm, a node's schema among its workflow's", () => {
   });
   it("keeps an out that names no schema of the workflow, picked", async () => {
     const doc = setField(allKinds, "/root/steps/1", "out", "Gone").doc;
-    const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "Out")!;
+    const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "Result format")!;
     expect(out.getAttribute("data-value")).toBe("Gone");
     const options = await optionsOf(out);
     expect(options.map((option) => option.value)).toEqual([...OWN, "Gone"]);
@@ -1667,7 +1675,7 @@ describe("the workflow views' own picker", () => {
 
 describe("NodeForm, a node's state", () => {
   const CHECK = "/root/steps/1";
-  const keysOf = (host: Element) => [...fieldOf(host, "state").querySelectorAll<HTMLInputElement>("input[aria-label^='state key ']")].map((input) => input.value);
+  const keysOf = (host: Element) => [...fieldOf(host, "state").querySelectorAll<HTMLInputElement>("input[aria-label^='input name ']")].map((input) => input.value);
   const valueOf = (host: Element, key: string) => picker(fieldOf(host, "state"), `${key} value`);
   const typedOf = (host: Element, key: string) => labelled(host, `${key} value, typed`) as HTMLTextAreaElement | null;
   const stateOf = (doc: WorkflowDocument, path: string) => at(doc, path).state as Record<string, unknown>;
@@ -1762,7 +1770,7 @@ describe("NodeForm, a node's state", () => {
   it("renames a key in its place, refuses one the state has, and adds and removes keys", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(keyed, CHECK, { onDoc });
-    const key = (name: string) => labelled(host, `state key ${name}`) as HTMLInputElement;
+    const key = (name: string) => labelled(host, `input name ${name}`) as HTMLInputElement;
     // Enter on a rename keeps the keyboard on the key, in its place, with its value.
     await act(async () => key("whole").focus());
     await type(key("whole"), "all");
@@ -1789,23 +1797,23 @@ describe("NodeForm, a node's state", () => {
     expect(keysOf(host)).toEqual(["text", "quote"]);
     expect(document.activeElement).toBe(key("text"));
     // A key added takes the name of that key where one is set, else is empty until a value is picked; Enter goes to it.
-    await press(buttonNamed(host, "Add a key"));
-    await act(async () => labelled(host, "new state key")!.focus());
-    await type(labelled(host, "new state key") as HTMLInputElement, "topic");
-    await enter(labelled(host, "new state key")!);
+    await press(buttonNamed(host, "Add an input"));
+    await act(async () => labelled(host, "new input name")!.focus());
+    await type(labelled(host, "new input name") as HTMLInputElement, "topic");
+    await enter(labelled(host, "new input name")!);
     expect(stateOf(onDoc.mock.calls.at(-1)![0], CHECK)).toEqual({ text: "{draft.summary}", quote: "About {state.draft.summary}.", topic: "{topic}" });
     expect(document.activeElement).toBe(valueOf(host, "topic"));
-    await press(buttonNamed(host, "Add a key"));
-    await type(labelled(host, "new state key") as HTMLInputElement, "q");
-    await enter(labelled(host, "new state key")!);
+    await press(buttonNamed(host, "Add an input"));
+    await type(labelled(host, "new input name") as HTMLInputElement, "q");
+    await enter(labelled(host, "new input name")!);
     expect(stateOf(onDoc.mock.calls.at(-1)![0], CHECK).q).toBe("");
     expect(valueOf(host, "q")!.getAttribute("data-value")).toBe("");
     // A name freed by a rename and added again gets a row of its own.
     await type(key("q"), "r");
     await leave(key("q"));
-    await press(buttonNamed(host, "Add a key"));
-    await type(labelled(host, "new state key") as HTMLInputElement, "q");
-    await enter(labelled(host, "new state key")!);
+    await press(buttonNamed(host, "Add an input"));
+    await type(labelled(host, "new input name") as HTMLInputElement, "q");
+    await enter(labelled(host, "new input name")!);
     expect(keysOf(host)).toEqual(["text", "quote", "topic", "r", "q"]);
     // Each removal is one edit, and the last leaves the state empty: it gives the node nothing, never the whole state.
     for (const name of ["text", "quote", "topic", "r", "q"]) await press(labelled(host, `Remove ${name}`));
@@ -1817,15 +1825,15 @@ describe("NodeForm, a node's state", () => {
     const said = () => fieldOf(agent, "state").querySelector("[data-state-note]")?.textContent;
     await press(labelled(agent, "Remove a"));
     expect([stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1"), said()]).toEqual([{}, "Reads nothing."]);
-    await press(buttonNamed(agent, "Read the whole workflow state"));
-    expect([stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1"), said(), buttonNamed(agent, "Read the whole workflow state")]).toEqual([undefined, "Reads the whole workflow state.", null]);
-    await press(buttonNamed(agent, "Add a key"));
-    await act(async () => labelled(agent, "new state key")!.focus());
-    await type(labelled(agent, "new state key") as HTMLInputElement, "topic");
-    await enter(labelled(agent, "new state key")!);
+    await press(buttonNamed(agent, "Use all available inputs"));
+    expect([stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1"), said(), buttonNamed(agent, "Use all available inputs")]).toEqual([undefined, "Uses all workflow inputs and earlier results.", null]);
+    await press(buttonNamed(agent, "Add an input"));
+    await act(async () => labelled(agent, "new input name")!.focus());
+    await type(labelled(agent, "new input name") as HTMLInputElement, "topic");
+    await enter(labelled(agent, "new input name")!);
     expect(stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1")).toEqual({ topic: "{topic}" });
     drop(agent);
-    expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Read the whole workflow state")).toBeNull();
+    expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Use all available inputs")).toBeNull();
   });
   it("offers a map body's item and its place, and writes the name picked as its placeholder", async () => {
     // What the server's check makes of these documents (an import of the validator would pull typebox into the console)

@@ -2,13 +2,15 @@
 // the template eval's in-process server (template-eval.ts), which would otherwise leave every run it starts queued.
 import { tmpdir } from "node:os";
 import { maxRunsOf } from "../host.js";
-import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine, runnerLine } from "../line-out.js";
+import { outputsWritten } from "./output-lines.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
 import { paneSectionSources } from "./pane-instructions.js";
 
-/** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). */
-const runnerLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
+/** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). `run`: the run
+ *  a line is of, its record in the run's trace (runnerLine). */
+const runnerLog = (line: string, run?: string): void => runnerLine(line, run);
 
 /** How long a busy run may finish its turn when the server stops, unless --drain-timeout says (cli.ts). */
 export const DRAIN_TIMEOUT = "30s";
@@ -177,7 +179,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -221,6 +223,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
         await claimInstallsStopped();
       }, () => stopRenewing(), store);
       seal.release();
+      // A run's output still being read is written first, within LINES_FLUSH_MS (output-lines.ts outputsWritten).
+      await outputsWritten(LINES_FLUSH_MS);
       // Its last lines out before its caller goes on (or exits): within LINES_FLUSH_MS, the rest on the process's exit.
       await flushLines(LINES_FLUSH_MS);
     },

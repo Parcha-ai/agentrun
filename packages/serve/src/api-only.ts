@@ -96,17 +96,17 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
-  "createRun", "createInlineRun", "getComputerDaemon",
+  "createRun", "createInlineRun", "createMediaRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
+  "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
-  "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
+  "importTemplate", "applyTemplate", "getAgent", "listRevisions", "listAgentPanes", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools", "quoteFalJob", "listFalModels",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
@@ -336,6 +336,9 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
  *  origins (apiOnlyMcpPreview).
  *
+ *  An inline start (createInlineRun) names its agent by its external reference. The first run makes both rows in
+ *  the workspace. A reference already held outside it reads as a missing agent (routes/run-create.ts).
+ *
  *  A workspace's held computers (HELD_COMPUTER_ROUTES) are its own: each is a run it started (computers-held.ts, called
  *  in process under its workspace), so a computer's routes read another workspace's as one no computer has, its list
  *  holds its own alone, and its named volumes are keyed and mounted as its own (volume-owner.ts; the claim's
@@ -348,14 +351,14 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
   "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
-  "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
+  "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
-  "createRun", "sendMessage", "stopRun", "cancelRun",
-  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
+  "createRun", "createInlineRun", "createMediaRun", "sendMessage", "stopRun", "cancelRun",
+  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "getLiveRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",

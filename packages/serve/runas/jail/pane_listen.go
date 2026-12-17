@@ -1,6 +1,6 @@
 //go:build linux
 
-// A network-only pane's listening sockets (`agentrun-jail pane --network-only --listen N`): for a CLI that won't start
+// A pane's listening sockets (`agentrun-jail pane --listen N`): for a CLI that won't start
 // without listening on loopback (agy's language server binds 127.0.0.1 port 0, listens, and reads its port back), and
 // that nothing connects to while it runs.
 //
@@ -21,7 +21,7 @@
 // setsockopt() refuses a TCP-MD5 or TCP-AO key (taking the listener's off would open it) and SO_REUSEPORT.
 //
 // The gate checks the host makes such a listener (CONFIG_TCP_MD5SIG); where it can't, it refuses with why, nothing
-// runs, and the caller runs the CLI as it would have without the jail.
+// runs, and the caller receives a setup error.
 package main
 
 import (

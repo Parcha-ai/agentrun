@@ -1,5 +1,5 @@
 // Load shedding (load-shed.ts): a server that falls behind refuses reads before it starts them, 503 `unavailable` with
-// Retry-After, so a run's start, a message, a stop, a cancel and the health checks still answer. A read is refused while
+// Retry-After (429 `rate_limited` for a caller past its own bound), so a run's start, a message, a stop, a cancel and the health checks still answer. A read is refused while
 // the loop is behind (its watch's 99th percentile over 5 s), while the server has its reads in flight, or while the read's
 // caller (a workspace, a person, an API key) has its own; the host's light list of working runs has a lane of its own.
 import assert from "node:assert/strict";
@@ -329,19 +329,19 @@ async function heldServer(t, shed, more = {}) {
 
 const answer = async (response) => ({ status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.json().catch(() => null) });
 
-test("a read past its person's bound is 503 unavailable with Retry-After, nothing read; another person's read and a write go on", { timeout: 60_000 }, async (t) => {
+test("a read past its person's bound is 429 rate_limited with Retry-After, nothing read; another person's read and a write go on", { timeout: 60_000 }, async (t) => {
   const { server, as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 });
   const first = as("user:alice")("GET", "/runs/run-held");
   await new Promise((resolve) => setTimeout(resolve, 200));
   const refused = await answer(await as("user:alice")("GET", "/runs/run-other"));
-  assert.equal(refused.status, 503);
+  assert.equal(refused.status, 429);
   assert.equal(refused.retryAfter, "1");
-  assert.equal(refused.body.error.code, "unavailable");
+  assert.equal(refused.body.error.code, "rate_limited");
   assert.equal(refused.body.error.retryable, true);
   assert.equal(refused.body.error.retry_after_ms, 1_000);
   assert.equal(refused.body.error.details.reason, "caller_busy");
   assert.equal((await as("user:bob")("GET", "/runs/run-other")).status, 404, "another person's read is served");
-  assert.notEqual((await as("user:alice")("POST", "/runs/run-other/cancel")).status, 503, "a write is never refused");
+  assert.ok(![429, 503].includes((await as("user:alice")("POST", "/runs/run-other/cancel")).status), "a write is never refused");
   release();
   assert.equal((await first).status, 404);
   assert.equal((await as("user:alice")("GET", "/runs/run-other")).status, 404, "its place freed once the first was answered");
@@ -355,7 +355,7 @@ test("a refused read's log line says its lane was a person's, with its bound, an
   await new Promise((resolve) => setTimeout(resolve, 200));
   const refused = await as("user:alice")("GET", "/runs/run-other");
   const body = await refused.text();
-  assert.equal(refused.status, 503);
+  assert.equal(refused.status, 429);
   release();
   await first;
   const shedLines = lines.filter((line) => line.includes("event=read_shed"));
@@ -373,7 +373,7 @@ test("a read sent with a server token for no one is refused in the host lane at 
   const held = Array.from({ length: DEFAULT_SHED.hostReads }, () => as()("GET", "/runs/run-held"));
   await new Promise((resolve) => setTimeout(resolve, 300));
   const refused = await as()("GET", "/runs/run-other");
-  assert.equal(refused.status, 503);
+  assert.equal(refused.status, 429);
   assert.equal((await refused.json()).error.details.reason, "caller_busy");
   release();
   await Promise.all(held);
@@ -384,7 +384,7 @@ test("a read sent with a server token for no one is refused in the host lane at 
   assert.ok(!shedLines[0].includes(server.token), "no token");
 });
 
-test("a log that throws on the refusal line changes nothing in the answer: the same 503, body and Retry-After", { timeout: 60_000 }, async (t) => {
+test("a log that throws on the refusal line changes nothing in the answer: the same 429, body and Retry-After", { timeout: 60_000 }, async (t) => {
   const refusedWith = async (log) => {
     const { as, reached, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 }, { log });
     const first = as("user:alice")("GET", "/runs/run-held");
@@ -403,7 +403,7 @@ test("a log that throws on the refusal line changes nothing in the answer: the s
   });
   const quiet = await refusedWith(() => undefined);
   assert.equal(thrown, 1, "the sink was told, and threw");
-  assert.equal(throwing.status, 503);
+  assert.equal(throwing.status, 429);
   assert.equal(throwing.retryAfter, "1");
   assert.equal(throwing.body.error.details.reason, "caller_busy");
   assert.deepEqual(throwing, quiet);

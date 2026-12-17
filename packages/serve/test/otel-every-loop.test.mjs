@@ -10,6 +10,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { deserialize, serialize } from "node:v8";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
+import { CONTENT_FILTERED } from "@parcha/agentrun-kernel";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { nativeFixture } from "./native-fixtures/setup.mjs";
@@ -29,6 +30,7 @@ const { flushTraces, genAiTracing, postedTracing, traceIdOf, tracePosts } = awai
 const { agentOfRun } = await import("../dist/otel/genai.js");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
+const { errorOfRow } = await import("../dist/run-failure.js");
 
 const ON = { OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" };
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 1_000, pollMs: 20, commandPollMs: 30 };
@@ -322,6 +324,29 @@ test("sdk: a backend job that failed or was cancelled ends its chat span in erro
   }
 });
 
+test("sdk: a backend job the provider's content filter stopped ends the run's span moderated, as its run read serves it; any other failure keeps sdk_failed, its run read run_failed", { timeout: 60_000 }, async (t) => {
+  const runtime = "claude-agent-sdk", server = await serve(t, { runner: false });
+  for (const [name, error, span, served] of [["filtered", CONTENT_FILTERED, "moderated", "moderated"], ["named", `${runtime}: ${CONTENT_FILTERED}`, "moderated", "moderated"], ["other", "the backend's job failed", "sdk_failed", "run_failed"]]) {
+    const agentId = `sdk-moderated-${name}`;
+    assert.equal((await server.api("POST", "/agents", { definition: { id: agentId, name: "Backend", instructions: SDK_INSTRUCTIONS, sdk: { runtime }, learning: false, tools: [] } })).status, 201);
+    const started = await server.api("POST", `/agents/${agentId}/sdk-runs`, { runtime, input: SDK_INPUT, instructions: SDK_INSTRUCTIONS, model: "backend-model" }, { "Idempotency-Key": agentId });
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    const runId = started.body.run_id, sdk = client(server.baseUrl, started.body.token);
+    assert.equal((await sdk("POST", `/sdk-runs/${runId}/complete`, { status: "failed", answer: "", error, usage: { cost_usd: 0.25, input_tokens: 20, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0 } })).status, 200);
+    const claim = await server.store.claim(runId, agentId, { leaseMs: 60_000 });
+    assert.ok(claim);
+    const launch = (await server.store.runs.launch(runId)).body;
+    const { exporter, tracing } = memoryTracing();
+    const loop = createSdkLoop(launch, { store: server.store, data: server.data, env: {}, sealKey: Buffer.alloc(32, 7), tracing }, async () => assert.fail("no ask"))({
+      redact: heldRedactor(secretRedactor([HELD])), journal: () => server.store.journal(claim), flush: () => server.store.flush(), signal: new AbortController().signal,
+    });
+    assert.equal((await loop.start(claim)).state, "failed", name);
+    const [run] = byOperation(await claimSpans(exporter, `the ${name} SDK run`), "invoke_agent");
+    assert.deepEqual([run.status.code, run.attributes["error.type"]], [2, span], name);
+    assert.equal((await server.api("GET", `/runs/${runId}`)).body.error?.code, served, name);
+  }
+});
+
 // ---- The native loop ----------------------------------------------------------------------------------------------------
 
 const SESSION = "22222222-2222-4222-8222-222222222222";
@@ -425,4 +450,59 @@ test("off by default: a whole workflow run with no OTEL_* set loads no @opentele
   assert.equal(said.state, "ended", `the run ended: ${said.summary}`);
   assert.deepEqual(said.loaded, [], "no @opentelemetry module was loaded");
   assert.doesNotMatch(`${child.stdout}\n${child.stderr}`, /\[otel\]/, "off, nothing says anything of tracing");
+});
+
+// ---- A content-filter stop on the native and workflow loops ------------------------------------------------------------
+
+test("native: a turn its CLI failed ends the run's span native_failed and its run read run_failed: the loop ends in its own words, never the provider's, so there is no content-filter stop for its span to tell apart", { timeout: 60_000 }, async (t) => {
+  const f = await nativeFixture(t);
+  const failedTurn = [claudeTurn[0], { type: "result", subtype: "error_during_execution", is_error: true, session_id: SESSION, result: CONTENT_FILTERED, usage: { input_tokens: 7, output_tokens: 4 }, total_cost_usd: 0.25 }];
+  withEnv(t, { ...Object.fromEntries(["PATH", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NATIVE_TEST_LOG"].map((key) => [key, f.env[key]])), NATIVE_TEST_EVENTS: JSON.stringify(failedTurn) });
+  const { api, data } = await serve(t, { runner: false });
+  const connected = await api("POST", "/native/connect", { project: f.project, runtime: "claude-code" });
+  assert.equal(connected.status, 200, JSON.stringify(connected.body));
+  const agent = connected.body.agent.agent_id;
+  assert.equal((await api("PUT", `/agents/${agent}/definition`, { definition: { instructions: "", learning: false } })).status, 200);
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  const { exporter, tracing } = memoryTracing();
+  const dispatch = createDispatchLoop({ launchOf: (run) => store.runs.launch(run), resolve: (_name, launch) => createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32), serverFacts: SELF_HOST_FACTS, tracing }) });
+  const runner = startRunner({ store, name: "native-filtered", ...TIMING, createLoop: dispatch });
+  t.after(async () => {
+    await runner.close();
+    await store.close();
+  });
+  const start = await api("POST", `/agents/${agent}/runs`, { input: { content: NATIVE_TASK } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  await follow(api, start.body.run_id, ["failed"]);
+  const [run] = byOperation(await claimSpans(exporter, "the failed native run"), "invoke_agent");
+  const read = (await api("GET", `/runs/${start.body.run_id}`)).body;
+  assert.deepEqual([run.status.code, run.attributes["error.type"], read.error?.code], [2, "native_failed", "run_failed"], read.error?.message);
+  assert.ok(!read.error?.message.includes(CONTENT_FILTERED), "the CLI's words are not the run's");
+});
+
+test("workflow: a model node the provider refused ends the run's span workflow-failed and its row run_failed: the node's end says only that the model did not answer, so there is no content-filter stop for its span to tell apart", { timeout: 60_000 }, async (t) => {
+  const { exporter, tracing } = memoryTracing();
+  const { store: server, file } = await storeOn(t);
+  const { store } = await storeOn(t, { file, role: "runner" });
+  const lookOnly = { ...lookThenSay, root: { node: "chain", steps: [lookThenSay.root.steps[0]] } };
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: lookOnly } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" } } });
+  // The Messages API's refusal with no explanation: pi-ai ends the request in its content-filter words.
+  const refusing = async (_url, init = {}) => {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    const events = [
+      { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 0 } } },
+      { type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null }, usage: { output_tokens: 0 } },
+      { type: "message_stop" },
+    ];
+    return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const providerOf = () => ({ modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"m"}`, policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: () => 0, capModel: PRICED, fetch: refusing });
+  const env = { [FAUX_ENV]: "1", [FAUX_PARALLEL_ENV]: FAUX_PARALLEL, PARALLEL_API_KEY: `not-a-secret-${"p"}` };
+  const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf, env }), { tracing }), name: "runner-refused", ...TIMING });
+  t.after(() => runner.close());
+  const [run] = byOperation(await claimSpans(exporter, "the refused workflow run"), "invoke_agent");
+  const row = await server.runs.get("run-1");
+  assert.equal(row.state, "failed");
+  assert.deepEqual([run.status.code, run.attributes["error.type"], errorOfRow(row.summary).code], [2, "workflow-failed", "run_failed"], row.summary);
 });

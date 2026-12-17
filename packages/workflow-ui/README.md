@@ -36,6 +36,27 @@ reaches its own server its own way:
 - `ReadRunFile`: a run file's bytes as a Blob, for an image the views draw from an object URL.
 - `GraphActions`: pause and resume.
 
+## Labels and legends
+
+`WorkflowEditor`, `NodeForm`, `WorkflowGraph`, `GraphLegend`, `RunGraphView`, `GraphUnavailable` and `NodeDrawer` accept
+an optional `labels` prop. The exported `workflowLabels` contains the English defaults. Supply any subset, or use
+`Required<WorkflowLabels>` to check a complete translation. Keep named slots such as `{count}` in translated templates.
+Document values, identifiers, model responses and diagnostics from the DSL and host are displayed as supplied.
+
+```tsx
+import { WorkflowEditor, type WorkflowLabels } from "@parcha/agentrun-workflow-ui";
+
+const labels: WorkflowLabels = { label: "Step name", advanced: "Advanced settings", done: "Complete" };
+
+export function Editor({ text, onText }) {
+  return <div className="agentrun-wf"><WorkflowEditor labels={labels} text={text} onText={onText} /></div>;
+}
+```
+
+When rendering a separate `GraphLegend`, pass it the same `graph` and `marks` as `WorkflowGraph`. Without a graph it
+renders nothing. The key lists colours only when more than one appears. Set `run` to show the statuses of visible
+steps independently of the colour key. The editor and run view do this automatically.
+
 ## Styles
 
 `@parcha/agentrun-workflow-ui/styles.css` holds:

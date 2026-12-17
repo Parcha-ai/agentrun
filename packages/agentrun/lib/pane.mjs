@@ -7,6 +7,8 @@ import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename } from "node:path";
+import { fundsLine } from "./follow.mjs";
+import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
@@ -106,7 +108,9 @@ export async function call(cli, target, io, method, path, value, { signal } = {}
     ...cli.clientOf(target, io),
     refused: (response, bytes) => {
       const answer = parsed(bytes);
-      said = { status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
+      // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
+      const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
+      said = { ...error, status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
       return 1;
     },
   };
@@ -176,7 +180,10 @@ export async function startPane({ cli, target, io, say, agent, body, missing }) 
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;
-    const next = missing && made.refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+    // A workspace out of credits (402 insufficient_credits): where to add funds, from the refusal.
+    const funds = fundsLine(made.refused, consoleOf(target.base));
+    const extra = missing && made.refused.code === "not_found" ? missing : funds;
+    const next = extra ? `${/[.!?]$/.test(words) ? "" : "."} ${extra}` : "";
     throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
   }
   const runId = made.answer?.run_id;

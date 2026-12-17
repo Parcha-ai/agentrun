@@ -586,7 +586,7 @@ function LearnedWorkflow({ name, text }: { name: string; text: string }) {
       <div className="overflow-auto border bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-4">
         <WorkflowGraph graph={graph} marks={marks} label={`The workflow ${name}, as a graph`} minScale={0.55} maxScale={1} />
       </div>
-      <GraphLegend />
+      <GraphLegend graph={graph} marks={marks} />
       <details>
         <summary className="caps cursor-pointer text-label text-muted-foreground hover:text-foreground">workflow.json</summary>
         <div className="mt-2">{json}</div>

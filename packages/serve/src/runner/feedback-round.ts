@@ -175,7 +175,9 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents" | "
   const kept: KeptEnd = { ...row, ...(end?.stop !== undefined ? { stop: end.stop } : {}), ...(end?.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}) };
   const feedback = { round, correct: grade.correct, kept };
   try {
-    const steer = await store.runs.reopen(grade.run, { kind: "steer", body: { text: words, feedback } }, { endedAt: kept.endedAt });
+    const steer = await store.runs.reopen(grade.run, { kind: "steer", body: { text: words, feedback } }, {
+      endedAt: kept.endedAt, feedbackEpoch: run.epoch,
+    });
     return { round, command: steer.id };
   } catch (error) {
     if (error instanceof RunFinal) return null;

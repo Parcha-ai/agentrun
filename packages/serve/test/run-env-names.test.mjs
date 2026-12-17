@@ -183,6 +183,7 @@ for (const [file, names] of COMPUTED_READS) {
 
 /** Variables the code a run's process loads reads by name that no run's process is started with, each with why. */
 const NOT_FOR_RUN = {
+  GIT_CONFIG_COUNT: "a shell command's own git config count, read from the environment the command is about to be handed (runner/operator-github.ts githubCommandEnv appends after it), never from the run's process's",
   AGENTRUN_SECRETS_FD: "where a run's keys come from: childEnv sets it for the run, never from the runner's",
   AGENTRUN_SECRETS_LEN: "how long a run's keys are: childEnv sets it for the run, never from the runner's",
   AGENTRUN_CODE_MODE_HOST_JAIL: "the jail Codex's code-mode host wrapper runs its host under: the Codex adapter sets it for Codex's app-server alone (host-jail.ts), from AGENTRUN_SCRIPT_JAIL, never from the runner's",
@@ -224,6 +225,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_STORE_MIGRATION_BACKOFF_MS: "as AGENTRUN_STORE_MIGRATION_LOCK_MS",
   AGENTRUN_MIGRATE: "whether the server migrates its Postgres store at its start (migrate.ts migrateMode), read where a store is opened: a run's process opens none",
   AGENTRUN_EXPERIMENTAL_CODEX_TUI: "the server opt-in to a terminal attach, read by attach-clis.ts",
+  AGENTRUN_PANES_PER_AGENT: "how many of an agent's panes may be live at once, read by the server at its start and at a pane's start (pane-names.ts), never by a run's process",
   AGENTRUN_SERVE_HARNESS_RECIPES: "the host's recipe file list, read at bootstrap before a run starts",
   AGENTRUN_SERVE_HARNESS_MODULES: "the host's module file list, read at bootstrap before a run starts",
   AGENTRUN_OTLP_LOGS_ENDPOINT: "the runner's second collector address, withheld by RUNNER_ONLY",

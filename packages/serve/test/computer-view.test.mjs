@@ -35,11 +35,11 @@ test("none's session is read for the computer's own kind", async () => {
   assert.deepEqual(asked, ["desktop"]);
 });
 
-test("a parked run's desktop or phone kept at its park says nothing while kept; past its time ended in the timeout's words; its end begun before its time, not kept, with no reason and no time to come; a sandbox's row or none says nothing", () => {
+test("a parked run's desktop or phone kept at its park says nothing while kept; past its time ended at its time, naming no length; its end begun before its time, not kept, with no reason and no time to come; a sandbox's row or none says nothing", () => {
   const until = Date.parse("2026-11-15T12:10:00.000Z");
   const row = { provider: "e2b", kind: "desktop", id: "c1", name: "c1", epoch: 3, until };
   assert.equal(lapsedOf("desktop", row, until - 1), undefined, "kept: the run's timeline says until when");
-  const lapsed = { at: "2026-11-15T12:10:00.000Z", why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." };
+  const lapsed = { at: "2026-11-15T12:10:00.000Z", why: "The time to keep the desktop has expired. A new one starts when the run goes on." };
   assert.deepEqual(lapsedOf("desktop", row, until), lapsed);
   // Ending or ended before its time: a claim that could not reach it gave its row back so, or a park that kept nothing
   // marked it so (another runner's, still there). Its 10 minutes did not pass, and nothing happens at its `until`: not
@@ -50,14 +50,24 @@ test("a parked run's desktop or phone kept at its park says nothing while kept; 
   assert.deepEqual(lapsedOf("desktop", { ...row, ended: true }, early), unkept, "ended before its time: the same");
   assert.ok(Date.parse(lapsedOf("desktop", { ...row, ending: true }, early).at) <= early, "never a time still to come");
   // Once its time has passed, ending or ended reads as lapsed, at its time.
-  assert.deepEqual(lapsedOf("desktop", { ...row, ending: true }, until), lapsed, "ending past its time: the timeout's words");
+  assert.deepEqual(lapsedOf("desktop", { ...row, ending: true }, until), lapsed, "ending past its time: expired, at its time");
   assert.deepEqual(lapsedOf("desktop", { ...row, ended: true }, until + 60_000), lapsed, "ended past its time: the same");
   assert.equal(lapsedOf("desktop", undefined, until), undefined);
   assert.equal(lapsedOf("desktop", { ...row, kind: "sandbox" }, until), undefined, "a sandbox's row: no screen to say it of");
 });
 
+test("a row kept 2 s (a delivery's wait): nothing just before its until, at its until expired with no length named", () => {
+  const until = Date.parse("2026-11-15T12:00:02.000Z");
+  const row = { provider: "e2b", kind: "desktop", id: "c2", name: "c2", epoch: 1, until };
+  assert.equal(lapsedOf("desktop", row, until - 1), undefined, "1 ms before its until: still kept");
+  const at = lapsedOf("desktop", row, until);
+  assert.deepEqual(at, { at: "2026-11-15T12:00:02.000Z", why: "The time to keep the desktop has expired. A new one starts when the run goes on." });
+  assert.doesNotMatch(at.why, /minute|second|\d/, "the row can't say how long it was kept");
+  assert.equal(lapsedOf("phone", { ...row, kind: "phone" }, until).why, "The time to keep the phone has expired. A new one starts when the run goes on.", "the actual kind");
+});
+
 test("computerView reads a parked desktop's lapse as ended; a browser's is its own", async () => {
-  const ended = { at: "2026-11-15T12:10:00.000Z", why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." };
+  const ended = { at: "2026-11-15T12:10:00.000Z", why: "The time to keep the desktop has expired. A new one starts when the run goes on." };
   assert.deepEqual(await computerView({ viewer: async () => undefined, computer: () => ({ kind: "desktop" }), session: () => "closed", lapsed: async () => ended }), { state: "none", kind: "desktop", hold: "agent", session: "closed", ended });
   assert.deepEqual(await computerView({ viewer: async () => undefined, computer: () => ({ kind: "desktop" }), session: opening, lapsed: async () => undefined }), { state: "none", kind: "desktop", hold: "agent", session: "opening" });
   let asked = 0;

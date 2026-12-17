@@ -1,3 +1,4 @@
+import { format, workflowLabels } from "../labels";
 // What a node's property form shows, and how each of its fields is written. The fields come from the DSL's edits
 // (`editableFields`, `requiredFields`), so the form offers exactly what `setField` writes and never a child slot; the
 // input each one gets comes from the workflow's JSON Schema, so a field the schema adds or retypes changes the form with
@@ -141,22 +142,22 @@ export function draftOf(input: FieldInput, value: unknown): string {
 
 /** What a field's typed text writes: the value (undefined for an empty field, which removes it), or why the text is not
  *  one the schema takes, said of the field by `label`, the words it is labelled with. */
-export function readDraft(label: string, input: FieldInput, text: string): { ok: true; value: unknown } | { ok: false; message: string } {
+export function readDraft(label: string, input: FieldInput, text: string, words = workflowLabels): { ok: true; value: unknown } | { ok: false; message: string } {
   if (text.trim() === "" && input.kind !== "text") return { ok: true, value: undefined };
   switch (input.kind) {
     case "number": {
       const value = Number(text);
-      if (!Number.isFinite(value)) return { ok: false, message: `${label} takes a number.` };
-      if (input.integer && !Number.isInteger(value)) return { ok: false, message: `${label} takes a whole number.` };
-      if (input.min !== undefined && value < input.min) return { ok: false, message: `${label} takes a number of at least ${input.min}.` };
-      if (input.above !== undefined && value <= input.above) return { ok: false, message: `${label} takes a number above ${input.above}.` };
+      if (!Number.isFinite(value)) return { ok: false, message: format(words.numberError, { name: label }) };
+      if (input.integer && !Number.isInteger(value)) return { ok: false, message: format(words.integerError, { name: label }) };
+      if (input.min !== undefined && value < input.min) return { ok: false, message: format(words.minError, { name: label, min: input.min }) };
+      if (input.above !== undefined && value <= input.above) return { ok: false, message: format(words.aboveError, { name: label, min: input.above }) };
       return { ok: true, value };
     }
     case "json": {
       let value: unknown;
-      try { value = JSON.parse(text); } catch (error) { return { ok: false, message: `Not JSON: ${error instanceof Error ? error.message : String(error)}` }; }
-      if (input.takes === "object" && !isObject(value)) return { ok: false, message: `${label} takes a JSON object.` };
-      if (input.takes === "array" && !Array.isArray(value)) return { ok: false, message: `${label} takes a JSON array.` };
+      try { value = JSON.parse(text); } catch (error) { return { ok: false, message: format(words.invalidJson, { error: error instanceof Error ? error.message : String(error) }) }; }
+      if (input.takes === "object" && !isObject(value)) return { ok: false, message: format(words.objectError, { name: label }) };
+      if (input.takes === "array" && !Array.isArray(value)) return { ok: false, message: format(words.arrayError, { name: label }) };
       return { ok: true, value };
     }
     default: return { ok: true, value: text === "" ? undefined : text };

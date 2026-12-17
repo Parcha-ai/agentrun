@@ -6,6 +6,14 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
+import { codexBinary, verifyCodexBinary, wellFormed } from "@parcha/agentrun-harness-codex";
+
+/** The pinned Codex, for the one test that runs it. Without it that test skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a
+ *  missing one fails. */
+const codexFound = codexBinary();
+const codexVerified = verifyCodexBinary(codexFound ? { path: codexFound } : undefined);
+const codexPath = codexVerified instanceof Error ? undefined : codexVerified.path;
+const codexSkip = codexVerified instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" ? codexVerified.message : false;
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 async function settle() {
@@ -17,18 +25,19 @@ function app(t, opts = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
   const got = [];
+  const raw = [];
   let partial = "";
   input.setEncoding("utf8");
   input.on("data", (chunk) => {
     const lines = (partial + chunk).split("\n");
     partial = lines.pop();
-    for (const line of lines) got.push(JSON.parse(line));
+    for (const line of lines) raw.push(line), got.push(JSON.parse(line));
   });
   const lines = [];
-  const upstream = startUpstream({ input, output, version: "0.172.0", log: (line) => lines.push(line), ...opts });
+  const upstream = startUpstream({ input, output, version: "0.172.0", log: (line) => lines.push(line), wellFormed, ...opts });
   t.after(() => upstream.close());
   const say = (message) => output.write(`${JSON.stringify(message)}\n`);
-  return { upstream, got, say, lines, input, output };
+  return { upstream, got, raw, say, lines, input, output };
 }
 
 /** A TUI on the connection: what it was sent (`got`), and whether it was told app-server ended. */
@@ -383,4 +392,94 @@ test("stdout: a line over the limit is dropped wherever the pipe splits it, its 
   await settle();
   assert.deepEqual(one.got.map((m) => m.method), ["skills/changed"], "the long lines never reach a TUI");
   assert.equal(a.lines.filter((line) => /longer than 1000/.test(line)).length, 2);
+});
+
+// Text cut by UTF-16 index through an emoji holds half a character. JSON.stringify writes that half as a `\udXXX` escape,
+// and app-server's reader refuses a line with one: it drops the whole message and says nothing, so a request sent that way
+// is never answered. Everything the connection writes is made well formed first: the half becomes U+FFFD.
+const HIGH = "\ud83d";
+const EMOJI = "\u{1F600}";
+const CUT = `${"x".repeat(9)}${EMOJI}`.slice(0, 10);
+/** A real `\udXXX` escape: one after an even run of backslashes (after an odd run, it is text spelling one). */
+const loneEscape = /(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i;
+
+test("well formed: a TUI's request, its answer to app-server's request, and a notification reach app-server with no half character; whole ones go as they are", { timeout: 10_000 }, async (t) => {
+  const a = await ready(t);
+  const one = tui(a.upstream);
+  await start(a, one, "th-1");
+  one.send({ id: 5, method: "turn/start", params: { threadId: "th-1", input: [{ type: "text", text: CUT }, { type: "text", text: `ok ${EMOJI}` }], [`k${HIGH}`]: 1 } });
+  a.say(approval("ap-1", "th-1"));
+  await settle();
+  one.send({ id: "ap-1", result: { decision: "decline", reason: CUT } });
+  one.send({ method: "initialized" });
+  one.send({ method: "turn/note", params: { text: `\\${HIGH} and \\\\ud83d` } });
+  await settle();
+  for (const line of a.raw) assert.equal(loneEscape.test(line), false, `a half character went to app-server: ${line.slice(0, 200)}`);
+  const turn = sent(a, "turn/start")[0].params;
+  assert.equal(turn.input[0].text, `${"x".repeat(9)}�`, "the prompt's half character is U+FFFD");
+  assert.equal(turn.input[1].text, `ok ${EMOJI}`, "a whole emoji goes as it is");
+  assert.deepEqual(Object.keys(turn).sort(), ["input", "k�", "threadId"], "a key too");
+  assert.equal(answers(a, "ap-1")[0].result.reason, `${"x".repeat(9)}�`, "the answer to app-server's request");
+  assert.equal(sent(a, "turn/note")[0].params.text, "\\� and \\\\ud83d", "a backslash before a half is kept; text spelling an escape is text");
+});
+
+test("well formed: a cancel, rewritten to name its request as app-server knows it, reaches app-server with no half character, an open request's or none's", { timeout: 10_000 }, async (t) => {
+  const a = await ready(t);
+  const one = tui(a.upstream);
+  one.send({ id: 7, method: "thread/search", params: { query: "x" } });
+  await settle();
+  const [mine] = sent(a, "thread/search").map((m) => m.id);
+  one.send({ id: 8, method: "thread/search/cancel", params: { requestId: 7, reason: CUT } });
+  one.send({ id: 9, method: "thread/sample/cancel", params: { requestId: 99, reason: CUT } });
+  await settle();
+  for (const line of a.raw) assert.equal(loneEscape.test(line), false, `a half character went to app-server: ${line.slice(0, 200)}`);
+  const [search] = sent(a, "thread/search/cancel");
+  assert.equal(search.params.requestId, mine, "the cancel names the open search, as app-server knows it");
+  assert.equal(search.params.reason, `${"x".repeat(9)}�`, "its half character is U+FFFD");
+  const [none] = sent(a, "thread/sample/cancel");
+  assert.notEqual(none.params.requestId, mine, "a cancel naming no open request cancels nothing");
+  assert.equal(none.params.reason, `${"x".repeat(9)}�`, "and goes well formed too");
+});
+
+test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 60_000, skip: codexSkip }, async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { RECORD_CHARS, userShellRecord } = await import("../dist/runner/codex-front.js");
+  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // No turn runs, so the provider is never called: nothing listens on its port.
+  writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
+  const app = spawn(codexPath, ["app-server"], { env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" }, stdio: ["pipe", "pipe", "pipe"] });
+  const stderr = [];
+  app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
+  t.after(() => app.kill("SIGKILL"));
+  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });
+  t.after(() => upstream.close());
+  await upstream.ready;
+  const got = new Map();
+  const client = upstream.attach({ message: (message) => message.id !== undefined && !message.method && got.set(message.id, message), ended: () => undefined });
+  const answer = async (id, ms = 8_000) => {
+    for (const until = Date.now() + ms; Date.now() < until; ) {
+      if (got.has(id)) return got.get(id);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return undefined;
+  };
+  client.send({ id: 1, method: "thread/start", params: { cwd: home } });
+  const threadId = (await answer(1, 20_000))?.result?.thread?.id;
+  assert.ok(threadId, `app-server started a thread: ${stderr.join("").slice(-400)}`);
+  const inject = (id, text) => client.send({ id, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
+
+  const record = userShellRecord("cat notes.md", 0, 12, `${"a".repeat(RECORD_CHARS - 1)}${EMOJI} and more`);
+  assert.equal(record.isWellFormed(), true, "the record keeps whole characters");
+  assert.match(record, /\[\.\.\. 11 more characters not kept\]/, "the emoji is left out whole, and counted");
+  inject(2, record);
+  assert.ok(await answer(2), `app-server answered the record: ${stderr.join("").slice(-400)}`);
+  inject(3, `half ${HIGH} of an emoji`);
+  assert.ok(await answer(3), `app-server answered a request holding half a character: ${stderr.join("").slice(-400)}`);
+  inject(4, `whole ${EMOJI}`);
+  assert.ok(await answer(4), "control: a whole emoji");
+  assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
 });

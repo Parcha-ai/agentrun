@@ -270,6 +270,8 @@ function sessionsVendor(timeout) {
       capabilities: () => ({ kind: "browser", lifetime: "vendor", maxLifetimeMs: 259_200_000, browser: { timeout } }),
       check: () => [],
       list: async () => ({ ok: true, value: [] }),
+      attach: async ({ id }) => ({ ok: true, value: { id, name: id } }),
+      connect: async () => ({ ok: true, value: { cdp: { url: "wss://browser.test/active" }, close: async () => {} } }),
       create: async (spec) => (asked.push(spec.lifetimeMs), { ok: true, value: { id: `s${++made}`, name: `s${made}` } }),
       release: async (ref, how) => (deleted.push(`${ref.id}:${how}`), { ok: true, value: undefined }),
     },
@@ -415,4 +417,117 @@ test("a run's end after a later claim deletes the sessions of every claim up to 
   seed("sess-c3", "run-c", 3, scope);
   await endOn(store)({ runId: "run-c", epoch: 2, startedAt: scope.startedAt });
   assert.deepEqual(released().sort(), ["sess-c1", "sess-c2"], "the end of the run's second claim deletes the sessions of its first two claims, not a later one's");
+});
+
+test("a failed close can be retried and confirmed from another handle without reopening the browser", async () => {
+  const { provider } = sessionsVendor("wall-clock");
+  let attempts = 0;
+  let active = true;
+  provider.release = async () => {
+    if (++attempts === 1) return { ok: false, error: { code: "unreachable", message: "retry later" } };
+    if (attempts === 3) active = false;
+    return { ok: true, value: undefined };
+  };
+  provider.attach = async () => active ? { ok: true, value: {} } : { ok: false, error: { code: "gone", message: "ended" } };
+  provider.sessionUsage = async () => ({ ok: true, value: { proxyBytes: 12 } });
+  const plane = planeBrowsersOn({}, {}, CLAIM, { provider: async () => provider });
+  const first = await plane.open("kernel");
+  const id = await first.open("current", 60);
+  const second = await plane.open("kernel");
+  assert.equal(await second.url(id), "wss://browser.test/active");
+  await assert.rejects(first.close(id), /retry later/);
+  await assert.rejects(second.url(id), /no session of this run/);
+  assert.equal(await second.running(id), true);
+  await second.close(id);
+  assert.equal(await first.running(id), true, "the vendor accepted the delete but is still running");
+  await first.close(id);
+  assert.equal(await second.running(id), false);
+  assert.equal(attempts, 3);
+  assert.deepEqual(await second.usage(id), { proxyBytes: 12 });
+  await plane.release();
+  assert.equal(attempts, 3);
+});
+
+test("a replacement claim can bill a session its sweep ended without connecting to it", async () => {
+  const { provider, deleted } = sessionsVendor("wall-clock");
+  const claim = { ...CLAIM, epoch: 2 };
+  const labels = runLabels(claim.runId, 1, claim.server, claim.startedAt);
+  provider.list = async () => ({ ok: true, value: deleted.length ? [] : [{ ref: { id: "old" }, labels, state: "running" }] });
+  provider.sessionUsage = async () => ({ ok: true, value: { proxyBytes: 42 } });
+  const plane = planeBrowsersOn({}, {}, claim, { provider: async () => provider });
+  const browser = await plane.open("kernel");
+  assert.deepEqual(deleted, ["old:delete"]);
+  assert.deepEqual(await browser.usage("old"), { proxyBytes: 42 });
+  assert.equal(await browser.running("old"), false);
+  await assert.rejects(browser.url("old"), /no session of this run/);
+  await plane.release();
+  assert.deepEqual(deleted, ["old:delete"]);
+});
+
+test("two providers can return the same session id and still close independently", async () => {
+  const kernel = sessionsVendor("wall-clock");
+  const base = sessionsVendor("wall-clock");
+  const plane = planeBrowsersOn({}, {}, CLAIM, { provider: async (vendor) => (vendor === "kernel" ? kernel : base).provider });
+  const [first, second] = await Promise.all([plane.open("kernel"), plane.open("browserbase")]);
+  const id = await first.open("one", 60);
+  assert.equal(await second.open("two", 60), id);
+  await first.close(id);
+  assert.deepEqual(kernel.deleted, [`${id}:delete`]);
+  assert.deepEqual(base.deleted, []);
+  await plane.release();
+  assert.deepEqual(kernel.deleted, [`${id}:delete`]);
+  assert.deepEqual(base.deleted, [`${id}:delete`]);
+});
+
+test("closing a browser from a second handle discards a pending download listing", async () => {
+  const { provider } = sessionsVendor("wall-clock");
+  const capabilities = provider.capabilities();
+  capabilities.browser.downloads = { path: "/downloads" };
+  provider.capabilities = () => capabilities;
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  provider.downloads = {
+    async list() {
+      started.resolve();
+      await finish.promise;
+      return { ok: true, value: [] };
+    },
+  };
+  const plane = planeBrowsersOn({}, {}, CLAIM, { provider: async () => provider });
+  const [first, second] = await Promise.all([plane.open("browserbase"), plane.open("browserbase")]);
+  const id = await first.open("one", 60);
+  const listing = first.downloads.list(id);
+  await started.promise;
+  await second.close(id);
+  finish.resolve();
+  await assert.rejects(listing, /no session of this run/);
+  await plane.release();
+});
+
+test("a browser outside a claim recovers a lost create reply by tag and cleans up once", async () => {
+  const { openPlaneBrowser } = await import("../dist/browser-computer.js");
+  const { provider, deleted } = sessionsVendor("wall-clock");
+  let saved;
+  provider.create = async ({ labels }) => {
+    saved = labels;
+    return { ok: false, error: { code: "unreachable", message: "reply lost" } };
+  };
+  provider.list = async () => ({ ok: true, value: [
+    { ref: { id: "mine" }, labels: saved },
+    { ref: { id: "other" }, labels: { "agentrun.session": "other" } },
+    { ref: { id: "claimed" }, labels: { ...saved, ...runLabels(CLAIM.runId, CLAIM.epoch, CLAIM.server, CLAIM.startedAt) } },
+  ] });
+  const browser = await openPlaneBrowser(provider, undefined);
+  await assert.rejects(browser.open("pending", 60), /reply lost/);
+  assert.equal(await browser.running("mine"), false, "an id alone does not recover a session");
+  assert.deepEqual(await browser.find("pending"), ["mine"]);
+  assert.equal(await browser.running("mine"), true);
+  const savedTags = new Set();
+  const restarted = await openPlaneBrowser(provider, undefined, { savedTags });
+  assert.deepEqual(await restarted.find("pending"), []);
+  savedTags.add("pending");
+  assert.deepEqual(await restarted.find("pending"), ["mine"]);
+  assert.deepEqual(await restarted.find("other"), []);
+  await restarted.close("mine");
+  assert.deepEqual(deleted, ["mine:delete"]);
 });

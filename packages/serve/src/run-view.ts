@@ -9,7 +9,8 @@
 import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
-import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
+import { overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
@@ -112,11 +113,6 @@ export function freeOf(rows: readonly TimelineEvent[], usd: number | null): { fr
   return usd === 0 && usageOf(rows)?.usage?.free === true ? { free: true } : undefined;
 }
 
-/** An amount in an over-cap row's or failure's words, to the cent ($0.38020940000000003 is $0.38; $1 is $1), as money
- *  says it; `centsUp` to the cent above, for what a run went over by, so it never reads $0 or under. */
-export const cents = (usd: number): string => money(Math.round(usd * 100) / 100);
-export const centsUp = (usd: number): string => money(Math.ceil(usd * 100 - 1e-9) / 100);
-
 /** The row that says a run's booked spend passed its cap, and by how much, after its usage row: a request's cost is
  *  booked once it answers, never clipped. Each request is held at its worst case, so only a cost its admission never
  *  priced passes the cap: one carrying a native web search is held at an allowance, not a bound, and a provider may bill
@@ -131,9 +127,10 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { co
   // (usageParts) the spend. Past the cap by its exact part: spent, said so; by its holds alone: at most, never "spent".
   const parts = usageParts(rows[at]!.usage);
   const spent = parts?.known ?? usd;
-  // In cents: what it went over by rounded up.
+  // At the cap's decimals (cents for a cap of whole cents, the kernel's overCapFigures): what it went over by rounded up.
+  const [exact, most] = [overCapFigures(spent, cap), overCapFigures(usd, cap)];
   const summary = !costWords ? (spent > cap + FIT_TOLERANCE ? "Over the run's cap" : "Possibly over the run's cap")
-    : spent > cap + FIT_TOLERANCE ? `Spent ${cents(spent)}, ${centsUp(spent - cap)} over the run's cap of ${cents(cap)}` : `At most ${cents(usd)} spent, at most ${centsUp(usd - cap)} over the run's cap of ${cents(cap)}`;
+    : spent > cap + FIT_TOLERANCE ? `Spent ${exact.spent}, ${exact.over} over the run's cap of ${exact.cap}` : `At most ${most.spent} spent, at most ${most.over} over the run's cap of ${most.cap}`;
   const over: TimelineEvent = { ...usage, id: `${usage.id}:over_cap`, kind: "phase", summary, text: null };
   return [...rows.slice(0, at + 1), over, ...rows.slice(at + 1)];
 }
@@ -290,7 +287,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
 
 /** An `agentrun.budget` entry's data: the pending budget the kernel cap parked the run with (parkOf), and the cap's words
  *  as the run row's summary says them. */
-type BudgetEntry = { pending: { kind: "budget"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance }; words: string; node?: string | null };
+type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance }; words: string; node?: string | null };
 /** On a run with allowances, what the refused step could draw (the kernel's PendingAllowance). */
 export type BudgetAllowance = { provider: string | null; allowance_left_usd: number | null; pool_left_usd: number };
 
@@ -374,14 +371,16 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   const p = mark.pending;
   const cap = run.meta.max_cost_usd ?? p.cap_usd;
   const held = p.held_usd ?? 0;
+  const ceiling = p.ceiling ?? Infinity;
+  const offer = p.limit !== "guard" && cap < ceiling && (p.least_cap_usd ?? 0) <= ceiling;
   const figures = p.spent_usd !== undefined && p.needs_usd !== undefined
-    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), suggested_cap_usd: suggestedCap(cap, p.spent_usd + held, p.needs_usd) }
+    ? { spent_usd: micro(p.spent_usd), held_usd: micro(held), needs_usd: micro(p.needs_usd), ...(p.least_cap_usd !== undefined ? { least_cap_usd: p.least_cap_usd } : {}), ...(offer ? { suggested_cap_usd: Math.min(ceiling, suggestedCap(cap, p.spent_usd + held, p.needs_usd)) } : {}) }
     : {};
   // On a run with allowances, what the refused step could draw, as the park recorded it; a park written before it was kept
   // has none.
   const allowance = p.allowance ? { allowance: p.allowance } : {};
   // A workflow's pause names the node whose step waits (null when not known); an agentic run's names none.
-  return { kind: "budget", cap_usd: cap, ...figures, ...allowance, said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt, ...(mark.node !== undefined ? { node: mark.node } : {}) };
+  return { kind: "budget", ...(p.limit && { limit: p.limit }), cap_usd: cap, ...figures, ...allowance, said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt, ...(mark.node !== undefined ? { node: mark.node } : {}) };
 }
 
 /** The metadata the status and pending views read from the store projection. */
@@ -542,7 +541,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
 export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
   const last = meaningful(rows);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
@@ -652,11 +651,14 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
   readonly steers: boolean;
   /** The run's cap as it stands now (its launch cap folded with any raise rows), or undefined when it is uncapped. */
   readonly maxCostUsd?: number;
+  /** A pane's current ceiling, if it has one. raiseCap also checks ceilings on raises still waiting for the runner. */
+  readonly paneCeilingUsd?: number;
   /** The budgets that cap is split into, as they stand (RunViewMeta.limits), or undefined for a run started without. */
   readonly limits?: RunLimits;
   /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which
@@ -723,6 +725,8 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
+    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1
+      ? { ambiguousQuestion: true as const } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).
     steers: run.kind !== "agentic" || (builtinHarness(run.harness)?.steer ?? false),

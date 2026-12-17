@@ -132,10 +132,12 @@ test("a route shares the outer read, but a tool's internal read gets its own adm
   assert.ok(seen[0].instance === seen[1].instance);
 });
 
+// Why a read was refused, the wait it names, why in words, and its status and code: the caller's own reads in flight
+// are its doing (429), a server behind or full is not (503).
 const refusals = [
-  ["loop_behind", 10000, "this server is behind on its work"],
-  ["server_busy", 1000, "this server has as many reads under way as it takes"],
-  ["caller_busy", 1000, "this caller has as many reads under way as it takes"],
+  ["loop_behind", 10000, "this server is behind on its work", 503, "unavailable"],
+  ["server_busy", 1000, "this server has as many reads under way as it takes", 503, "unavailable"],
+  ["caller_busy", 1000, "this caller has as many reads under way as it takes", 429, "rate_limited"],
 ];
 
 test("each refusal has the same wire envelope and stops before a run read or release", async (t) => {
@@ -169,15 +171,15 @@ test("each refusal has the same wire envelope and stops before a run read or rel
     const [refused, retryAfterMs] = pending.shift();
     return { refused, retryAfterMs };
   });
-  for (const [reason, ms, why] of refusals) {
+  for (const [reason, ms, why, status, code] of refusals) {
     const reply = await send(runs + "/run-refused", headers);
     clean(reply.text + JSON.stringify(reply.headers));
-    assert.equal(reply.status, 503);
+    assert.equal(reply.status, status);
     assert.equal(reply.headers["retry-after"], String(ms / 1000));
     assert.equal(reply.headers["cache-control"], "no-store");
     const message = why + "; nothing was read: try again in " + ms / 1000 + " s. Starting, messaging, stopping and cancelling a run are still served.";
     assert.equal(reply.text, JSON.stringify({ error: {
-      code: "unavailable", message, retryable: true, request_id: "read-1", retry_after_ms: ms, details: { reason },
+      code, message, retryable: true, request_id: "read-1", retry_after_ms: ms, details: { reason },
     } }));
   }
   const head = await send(runs + "/run-refused", headers, "HEAD");
@@ -249,4 +251,44 @@ test("closing an unanswered read releases only its server's lane and does so onc
     held.destroy();
     resume.resolve();
   }
+});
+
+test("a workspace's fifth read in flight is 429 with Retry-After, another workspace still reads, a full server is 503", async (t) => {
+  const token = randomBytes(32).toString("hex");
+  // Six reads in flight on the server, four of them a caller's.
+  const { send } = await start(t, { apiOnly: true, tokens: [{ id: "grep", token }], shed: { ...DEFAULT_SHED, reads: 6 } });
+  const of = (workspace) => ({ ...bearer(token), "agentrun-workspace": workspace });
+  const seen = admissions(t);
+  assert.equal((await send(caller, of("org:blue"))).status, 200);
+  const shed = seen[0].instance;
+  // Reads under way in a workspace, held in the server's own limiter as an unanswered read holds them.
+  const held = [];
+  const hold = (workspace) => {
+    const verdict = shed.admit({ kind: "caller", key: "workspace " + workspace, source: "workspace" });
+    assert.ok("release" in verdict, workspace);
+    held.push(verdict.release);
+  };
+  t.after(() => held.forEach((release) => release()));
+  for (let n = 0; n < 4; n++) hold("org:blue");
+
+  const fifth = await send(runs + "/run-x", of("org:blue"));
+  assert.equal(fifth.status, 429);
+  assert.equal(fifth.headers["retry-after"], "1");
+  assert.equal(fifth.json.error.code, "rate_limited");
+  assert.equal(fifth.json.error.retryable, true);
+  assert.equal(fifth.json.error.retry_after_ms, 1000);
+  assert.deepEqual(fifth.json.error.details, { reason: "caller_busy" });
+
+  assert.equal((await send(caller, of("org:green"))).status, 200, "another workspace's read is let in");
+
+  hold("org:green");
+  hold("org:green");
+  for (const workspace of ["org:yellow", "org:blue"]) {
+    const full = await send(runs + "/run-x", of(workspace));
+    assert.equal(full.status, 503, workspace);
+    assert.equal(full.headers["retry-after"], "1");
+    assert.equal(full.json.error.code, "unavailable");
+    assert.deepEqual(full.json.error.details, { reason: "server_busy" });
+  }
+  assert.ok(seen.every(({ instance }) => instance === shed), "one limiter");
 });

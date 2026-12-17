@@ -17,14 +17,18 @@ import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
 import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
+import { paneMaxOf } from "../pane-names.js";
+import { agentWorkspaceKey } from "../workspace/paths.js";
 
 interface AgentReadDeps {
   readonly store: AgentsStore & {
     readonly triggers: Pick<Store["triggers"], "list">;
     readonly signIns: Pick<Store["signIns"], "list">;
+    readonly runs: Pick<Store["runs"], "livePanes" | "launch">;
   };
   readonly triggers: Pick<Triggers, "list">;
   readonly registry: Pick<TemplateRegistry, "get">;
+  readonly harnesses?: readonly string[];
   metaPackaged(): ExportInput["servers"];
   packageNow(): number;
   list(options: { archived: boolean }): Promise<AgentEntry[]>;
@@ -42,7 +46,7 @@ interface AgentReadDeps {
 export function agentReadRoutes({
   store, list, settings, getEnv, getCaps, needAgent,
   linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
-  triggers, registry, metaPackaged, packageNow,
+  triggers, registry, harnesses, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
     const { limit, offset } = pageOf(url);
@@ -113,9 +117,31 @@ export function agentReadRoutes({
       triggers: views,
       signIns: await store.signIns.list(id),
       now: packageNow(),
+      ...(harnesses ? { harnesses } : {}),
     });
     return send(res, 200, answer);
   }
 
-  return { listAgents, getAgent, listRevisions, getRevisionSkills, getAgentPackage };
+  /** EXPERIMENTAL (pane-names.ts): the agent's panes that have not ended, newest first, each with its name, run, CLI, state
+   *  and the folder it mounts; and how many may be live at once (null: no maximum). */
+  async function listAgentPanes(res: ServerResponse, id: string) {
+    await needAgent(id);
+    const env = getEnv();
+    const max = paneMaxOf(env);
+    const panes = await Promise.all((await store.runs.livePanes(id)).map(async (one) => {
+      const cli = ((await store.runs.launch(one.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+      return {
+        name: one.name,
+        run_id: one.runId,
+        cli: typeof cli === "string" ? cli : null,
+        state: one.state,
+        stopping: one.stopping,
+        // Every pane of the agent mounts the agent's one workspace folder until panes get their own (NAMED_PANE_FOLDERS).
+        folder: agentWorkspaceKey(id),
+      };
+    }));
+    return send(res, 200, { panes, max_panes: Number.isFinite(max) ? max : null });
+  }
+
+  return { listAgents, getAgent, listRevisions, getRevisionSkills, getAgentPackage, listAgentPanes };
 }

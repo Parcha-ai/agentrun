@@ -18,7 +18,7 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import { type GateAnswer, type GateCall, withdrawnSince } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -111,8 +111,9 @@ const LAST_WORDS_MS = 5_000;
 /** How long an agent past the plan's limit of tool calls has to end its turn after session/cancel before its process is
  *  ended: past the limit, each moment it goes on is spent on the owner's plan. */
 export const LIMIT_STOP_MS = 3_000;
-/** How long a turn's end waits for the calls of ours still running in it to stop, once their signal is aborted. */
-export const CALL_STOP_MS = 5_000;
+/** How long a turn's end waits for the calls of ours still running in it to stop, once their signal is aborted
+ *  (HOST_CALL_STOP_MS: a paid call reads back what it was charged). */
+export const CALL_STOP_MS = HOST_CALL_STOP_MS;
 /** The most of an earlier call's input, and of its result or error, a context note quotes. */
 export const NOTE_INPUT_CHARS = 1_000;
 export const NOTE_RESULT_CHARS = 2_000;

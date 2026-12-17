@@ -16,7 +16,10 @@ export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Rec
 /** The page guard's p(injection) and verdict at the configured threshold, or "unjudged" for a missing score. */
 export type InjectionVerdict = "unjudged" | { verdict: "injection" | "none"; score: number };
 /** What the page guard found, and the one plain line the model reads when it found a wall or an injection. */
-export type PageGuard = { wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true };
+export type PageGuard = {
+  wall: WallVerdict; injection: InjectionVerdict; warning?: string; withheld?: true;
+  refusal?: { withheld: string; retryable?: true };
+};
 
 export type GuardMode = "off" | "shadow" | "warn" | "gate";
 export type GuardSetting = boolean | GuardMode | { mode: GuardMode; threshold?: number };
@@ -86,11 +89,15 @@ export async function guardPage(decider: WebDecider | undefined, url: string, re
   const { injection } = result;
   const { mode } = policy;
   const chars = String(Math.min(read.text.length, GUARD_CHARS));
+  const location = (target: URL | null): Record<string, string> => {
+    return target?.protocol === "http:" || target?.protocol === "https:"
+      ? { url_host: target.host, url_path: target.pathname } : {};
+  };
   if (injection === "unjudged") {
-    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result) });
+    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result), ...(mode === "gate" && location(URL.parse(url))) });
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
-    log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score) });
+    log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score), ...location(target) });
     if (mode === "gate") return { wall: result.wall, injection, withheld: true };
   }
   return result;

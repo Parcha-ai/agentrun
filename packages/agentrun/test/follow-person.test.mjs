@@ -1,25 +1,32 @@
 // `runs timeline --follow` on a terminal: one line per row for a person, the run's own text unable to drive the
 // terminal; piped, the pages as the server sent them. followTimeline runs in this process against a stream it is handed.
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { mock } from "node:test";
 
-import { followTimeline, rowLine } from "../lib/follow.mjs";
+import { followTimeline, rowLine, waitRun } from "../lib/follow.mjs";
 
 const ESC = "\u001b";
 
 /** One server-sent event. */
 const sse = (event, data, id) => `event: ${event}\ndata: ${JSON.stringify(data)}\n${id === undefined ? "" : `id: ${id}\n`}\n`;
 
-/** A client whose every request answers the next of `streams` as an event stream; `out` is what it printed. */
-function clientOf(streams, isTTY) {
+/** A client whose every timeline request answers the next of `streams` as an event stream, and whose read of the run
+ *  (GET /runs/r1) answers `run`, each read counted in `reads`; `out` is what it printed. */
+function clientOf(streams, isTTY, run = { run_id: "r1", status: "working", pending: null }) {
   const out = [];
   const err = [];
   const asked = [];
+  const reads = [];
   return {
     out,
     err,
     asked,
+    reads,
     fetch: async (path, init) => {
+      if (!path.includes("/timeline")) {
+        reads.push(path);
+        return new Response(JSON.stringify(typeof run === "function" ? run() : run), { status: 200, headers: { "content-type": "application/json" } });
+      }
       asked.push(init.headers["last-event-id"]);
       const body = streams.shift();
       assert.ok(body !== undefined, "no request past the streams it was given");
@@ -101,4 +108,129 @@ test("piped, --follow prints each page as the server sent it, one line of JSON e
   const client = clientOf([stream], false);
   assert.equal(await followTimeline(client, "/runs/r1/timeline"), 0);
   assert.deepEqual(client.out.join("").trim().split("\n").map((line) => JSON.parse(line)), pages);
+});
+
+// The hosted server's two pauses a person ends: the workspace out of credits (pending kind balance, which ends by
+// itself once the workspace is funded) and the run's own spend cap (pending kind budget, raised with raise-cap). The
+// open-source server has no balance pause: a run that never pauses so reads no banner.
+const BALANCE = { kind: "balance", workspace_id: "ws_test", said: "The workspace is out of credits.", next_action: { type: "person", url: "https://console.example.com/billing", description: "Add credits to the workspace" } };
+const BUDGET = { kind: "budget", cap_usd: 0.05, spent_usd: 0.05, suggested_cap_usd: 0.2, console_url: "https://console.example.com/runs/r1" };
+const BANNER = "Workspace out of credits — run paused.";
+const count = (text, part) => text.split(part).length - 1;
+
+test("--follow on a run paused for funds says so once, with where to add them, stays attached through a dropped connection, and goes on once the run resumes", async () => {
+  const first = sse("rows", page({ reset: true, rows: [call] }), "1") + sse("rows", page({ status: "input_required", state: "waiting" }), "2");
+  const second =
+    sse("rows", page({ status: "input_required", state: "waiting" }), "3") +
+    sse("rows", page({ status: "working", rows: [said] }), "4") +
+    sse("rows", page({ status: "completed", state: "idle", final: true, rows: [result], cost: { usd: 0.5, basis: "charge" } }), "5") +
+    sse("end", { reason: "terminal" });
+  let paused = true;
+  const client = clientOf([first, second], true, () => (paused ? { run_id: "r1", status: "input_required", pending: BALANCE } : { run_id: "r1", status: "completed", pending: null }));
+  const code = await followTimeline(client, "/runs/r1/timeline?after=0");
+  paused = false;
+  const err = client.err.join("");
+  assert.equal(code, 0, err);
+  assert.deepEqual(client.asked, [undefined, "2"], "the dropped connection resumed after the last event id");
+  assert.equal(count(err, BANNER), 1, `the banner once, not again at the reconnect: ${err}`);
+  assert.match(err, /Add funds: https:\/\/console\.example\.com\/billing \(Add credits to the workspace\)/);
+  assert.match(err, /Run r1 resumes automatically once the workspace is funded/);
+  assert.match(err, /Run r1 resumed\./, "its resume is said");
+  assert.ok(client.out.join("").includes("12:34:56  tool_result  bash  total 0"), "the rows after the pause still print");
+});
+
+test("--follow on a run paused at its spend cap says what it spent of which cap, the suggested cap and the raise-cap command; piped too, the pages unchanged on stdout", async () => {
+  const pages = [page({ status: "input_required", state: "waiting" }), page({ status: "working", rows: [said] }), page({ status: "completed", final: true })];
+  const stream = pages.map((one, i) => sse("rows", one, `${i + 1}`)).join("") + sse("end", { reason: "terminal" });
+  const client = clientOf([stream], false, { run_id: "r1", status: "input_required", pending: BUDGET });
+  assert.equal(await followTimeline(client, "/runs/r1/timeline"), 0);
+  assert.deepEqual(client.out.join("").trim().split("\n").map((line) => JSON.parse(line)), pages);
+  const err = client.err.join("");
+  assert.match(err, /Run r1 is paused at its spend cap: \$0\.05 spent of its \$0\.05 cap\./, err);
+  assert.match(err, /agentrun runs raise-cap r1 --max-cost-usd 0\.2/);
+  assert.match(err, /https:\/\/console\.example\.com\/runs\/r1/);
+  assert.doesNotMatch(err, /out of credits/);
+});
+
+test("a run that waits on a question under --follow reads no pause banner: the open-source server's runs never pause for funds", async () => {
+  const stream = sse("rows", page({ status: "input_required", state: "waiting" }), "1") + sse("rows", page({ status: "completed", final: true }), "2") + sse("end", { reason: "terminal" });
+  const client = clientOf([stream], true, { run_id: "r1", status: "input_required", pending: { kind: "question", question: "Which region?" } });
+  assert.equal(await followTimeline(client, "/runs/r1/timeline"), 0);
+  assert.equal(client.err.join(""), "");
+});
+
+/** Lets the promises and the I/O callbacks in flight run (setImmediate is not mocked). */
+const turns = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+/** Moves the mocked clock `ms` on, 250 ms at a time, letting what each step wakes run; stops early once `done()`. */
+async function advance(ms, done) {
+  for (let at = 0; at < ms && !done(); at += 250) {
+    await turns();
+    mock.timers.tick(250);
+  }
+  await turns();
+}
+
+test("--follow stays attached through a 2-minute pause for funds, kept alive by the stream's keepalives, then streams the rest", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  t.after(() => mock.timers.reset());
+  let push;
+  const body = new ReadableStream({ start: (controller) => (push = (text) => controller.enqueue(new TextEncoder().encode(text))) });
+  const client = clientOf([], true, { run_id: "r1", status: "input_required", pending: BALANCE });
+  client.fetch = async (path, init) => {
+    if (!path.includes("/timeline")) return new Response(JSON.stringify({ run_id: "r1", status: "input_required", pending: BALANCE }), { status: 200, headers: { "content-type": "application/json" } });
+    client.asked.push(init.headers["last-event-id"]);
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  let done = false;
+  const following = followTimeline(client, "/runs/r1/timeline").finally(() => (done = true));
+  push(sse("rows", page({ status: "input_required", state: "waiting" }), "1"));
+  for (let second = 0; second < 120; second += 15) {
+    await advance(15_000, () => done);
+    push(":\n\n");
+  }
+  assert.equal(done, false, `still attached after 2 minutes: ${client.err.join("")}`);
+  assert.deepEqual(client.asked, [undefined], "one connection, never dropped");
+  assert.equal(count(client.err.join(""), BANNER), 1);
+  push(sse("rows", page({ status: "working", rows: [said] }), "2") + sse("rows", page({ status: "completed", final: true }), "3") + sse("end", { reason: "terminal" }));
+  await advance(1_000, () => done);
+  assert.equal(await following, 0);
+  assert.match(client.err.join(""), /Run r1 resumed\./);
+});
+
+test("runs wait on a run paused for funds says so once and keeps waiting through a 2-minute pause, reading the timeline all along, then ends with the run", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  t.after(() => mock.timers.reset());
+  let phase = "paused";
+  const timelineReads = [];
+  const out = [];
+  const err = [];
+  const json = (value) => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+  const client = {
+    io: { stdout: { isTTY: false, write: (text) => (out.push(String(text)), true) }, stderr: { isTTY: false, write: (text) => (err.push(String(text)), true) } },
+    print: (value) => out.push(JSON.stringify(value)),
+    refused: () => assert.fail("nothing is refused here"),
+    unreachable: (error) => error,
+    fetch: async (path) => {
+      if (path.includes("/timeline")) {
+        timelineReads.push(path);
+        if (phase === "paused") return json(page({ status: "input_required", state: "waiting", next_after: 2, unchanged: timelineReads.length > 1, poll_after_ms: 1000 }));
+        return json(page({ status: "completed", state: "idle", final: true, next_after: 3, rows: [said] }));
+      }
+      return json(phase === "paused" ? { run_id: "r1", status: "input_required", pending: BALANCE } : { run_id: "r1", status: "completed", pending: null, result: { final_answer: "42" } });
+    },
+  };
+  let done = false;
+  const waiting = waitRun(client, "r1", undefined).finally(() => (done = true));
+  await advance(120_000, () => done);
+  assert.equal(done, false, `still waiting after 2 minutes paused: ${err.join("")}`);
+  assert.ok(timelineReads.length > 10, `it kept reading the timeline (${timelineReads.length} reads)`);
+  assert.equal(count(err.join(""), BANNER), 1, err.join(""));
+  assert.match(err.join(""), /Add funds: https:\/\/console\.example\.com\/billing/);
+  phase = "funded";
+  await advance(60_000, () => done);
+  assert.equal(await waiting, 0, err.join(""));
+  assert.match(err.join(""), /Run r1 resumed\./);
+  assert.deepEqual(JSON.parse(out.at(-1)).status, "completed");
 });

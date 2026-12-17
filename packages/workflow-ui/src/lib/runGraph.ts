@@ -1,3 +1,4 @@
+import { format, workflowLabels } from "../labels";
 // A workflow run as GET /v2/runs/{id}/graph gives it (the agentrun.v2 contract), and what the graph view draws from it:
 // each node's state, the route branches taken, each map's item cells, a decision's verdict on its card, and, for one
 // selected map item, its body's nodes in that item's states.
@@ -101,24 +102,24 @@ export function headerStatus(status: string, graph: Pick<RunGraph["run"], "pause
 }
 
 /** Every node's meta, from the graph node when it carries it, else from the workflow. */
-export function metaOf(workflow: unknown, graph: WorkflowGraph): Record<string, NodeMeta> {
-  return Object.fromEntries(graph.nodes.map((n) => [n.path, nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>)]));
+export function metaOf(workflow: unknown, graph: WorkflowGraph, words = workflowLabels): Record<string, NodeMeta> {
+  return Object.fromEntries(graph.nodes.map((n) => [n.path, nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>, words)]));
 }
 
 const pct = (p: number) => (p >= 0.995 ? "1.00" : p.toFixed(2));
 
 /** A decision's answer in a few characters, as the timeline says it: the chosen option or branch and its probability,
  *  yes/no with the probability of that answer. Of several answers, the least sure one, named. */
-export function verdictOf(d: Decision): string | undefined {
-  if (d.status === "failed") return "failed";
-  if (d.status === "cancelled") return "interrupted";
+export function verdictOf(d: Decision, words = workflowLabels): string | undefined {
+  if (d.status === "failed") return words.failed.toLowerCase();
+  if (d.status === "cancelled") return words.interrupted;
   const answers = d.answers ?? {};
   const a = d.action as { taken?: string; branch?: string } | null;
   if (d.rule?.kind === "route" && a && typeof a === "object" && (a.taken || a.branch)) {
     const ans = answers.branch;
     const conf = ans && ans.type === "choice" ? ans.confidence : undefined;
     const unsure = (a as { unsure?: boolean }).unsure;
-    return unsure ? `${a.taken} (unsure)` : `${a.taken ?? a.branch}${conf !== undefined ? ` ${pct(conf)}` : ""}`;
+    return unsure ? `${a.taken} (${words.unsure.toLowerCase()})` : `${a.taken ?? a.branch}${conf !== undefined ? ` ${pct(conf)}` : ""}`;
   }
   const ids = Object.keys(answers);
   if (!ids.length) return undefined;
@@ -126,10 +127,10 @@ export function verdictOf(d: Decision): string | undefined {
     const x = answers[id];
     if (x.type === "choice") return `${optionName(d, id, x.choice)} ${pct(x.probabilities[x.choice] ?? x.confidence)}`;
     // The verdict and its own probability, as the timeline says it: "no 0.99" for a P(yes) of 0.01, never "no 0.01".
-    if (x.type === "noul") return `${x.noul >= 0.5 ? "yes" : "no"} ${pct(x.noul >= 0.5 ? x.noul : 1 - x.noul)}`;
+    if (x.type === "noul") return `${x.noul >= 0.5 ? words.yes : words.no} ${pct(x.noul >= 0.5 ? x.noul : 1 - x.noul)}`;
     if (x.type === "score") return `${x.score} ${pct(x.confidence)}`;
-    if (x.type === "refusal") return "refused";
-    return "box";
+    if (x.type === "refusal") return words.refusal;
+    return words.box;
   };
   if (ids.length === 1) return one(ids[0]);
   // Several answers: the least sure one, which is the one a reader checks first.
@@ -190,7 +191,7 @@ export type Selection = { path: string; item?: number | null } | null;
 
 /** The marks the graph draws for a run: states, branches taken, the fired exit, item cells, verdicts, the selection. With
  *  a map item selected, that map's body shows the item's states and verdicts. */
-export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
+export function runMarks(g: RunGraph, selected: Selection, words = workflowLabels): GraphMarks {
   const status: Record<string, string> = {};
   const taken: string[] = [];
   const items: Record<string, ItemMark[]> = {};
@@ -200,7 +201,7 @@ export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
     const s = markOf(n.status);
     if (s) status[path] = s;
     if (n.branch) taken.push(`${path}/branches/${seg(n.branch)}/body`);
-    if (n.items) items[path] = n.items.map((it) => ({ index: it.index, status: markOf(it.status) ?? "pending", label: itemLabel(g, path, it.index), ...itemOutcome(g, path, it) }));
+    if (n.items) items[path] = n.items.map((it) => ({ index: it.index, status: markOf(it.status) ?? "pending", label: itemLabel(g, path, it.index), ...itemOutcome(g, path, it, words) }));
     if (n.status === "escalated" && kindOf.get(path) === "escalate") fired = path;
   }
   // A verdict on a card: the node's one decision outside a map, or the selected item's inside one.
@@ -208,7 +209,7 @@ export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
   const inMap = (p: string) => /\/body(\/|$)/.test(p) && g.graph.nodes.some((n) => n.kind === "map" && p.startsWith(`${n.path}/body`));
   for (const d of g.decisions) {
     if (!d.node || d.item !== null || inMap(d.node)) continue;
-    const v = verdictOf(d);
+    const v = verdictOf(d, words);
     if (v) verdict[d.node] = v;
   }
   if (selected && selected.item != null && kindOf.get(selected.path) === "map") {
@@ -222,7 +223,7 @@ export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
       taken.push(took);
       for (const n of g.graph.nodes) if (n.path.startsWith(prefix) && !(n.path === took || n.path.startsWith(`${took}/`))) status[n.path] = "not-run";
     }
-    for (const d of g.decisions) if (d.node && d.item === selected.item && d.node.startsWith(`${selected.path}/body`)) { const v = verdictOf(d); if (v) verdict[d.node] = v; }
+    for (const d of g.decisions) if (d.node && d.item === selected.item && d.node.startsWith(`${selected.path}/body`)) { const v = verdictOf(d, words); if (v) verdict[d.node] = v; }
   }
   // A paused or cap-parked run's working nodes and items are held: nothing new starts until it resumes. Last, so a
   // selected item's own states are held too.
@@ -233,7 +234,7 @@ export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
   // What each node ran on (a model node's model and tier), for its card's kind line.
   const ran: Record<string, { model: string; tier?: string }> = {};
   for (const [path, n] of Object.entries(g.nodes)) if (n.model) ran[path] = { model: n.model, ...(n.tier ? { tier: n.tier } : {}) };
-  return { status, taken, items, fired, verdict, meta: metaOf(g.workflow, g.graph), selected, ...(Object.keys(ran).length ? { ran } : {}) };
+  return { status, taken, items, fired, verdict, meta: metaOf(g.workflow, g.graph, words), selected, ...(Object.keys(ran).length ? { ran } : {}) };
 }
 
 /** How an outcome reads, for a cell's colour only: words a workflow's branches commonly use. An outcome not listed here
@@ -251,26 +252,26 @@ export const toneOf = (outcome: string | undefined) => {
 
 /** How sure a decision is of what it decided, as a probability: a route's or a choice's confidence, else that of its least
  *  sure yes/no (the probability of the answer it took). With the question it belongs to, for the cell's title. */
-function decidingP(d: Decision): { p: number; note: string; answer: string } | undefined {
+function decidingP(d: Decision, words: typeof workflowLabels): { p: number; note: string; answer: string } | undefined {
   if (d.status !== "answered" || !d.answers) return undefined;
   const a = d.action as { taken?: string } | null;
   const branch = d.answers.branch;
-  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: `${d.kind} confidence`, answer: a.taken };
+  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: format(words.confidenceOf, { name: d.kind }), answer: a.taken };
   let worst: { p: number; note: string; sure: number; answer: string } | undefined;
   for (const [id, x] of Object.entries(d.answers)) {
-    const yes = x.type === "noul" ? (x.noul >= 0.5 ? "yes" : "no") : "";
-    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${yes}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5), answer: yes }
+    const yes = x.type === "noul" ? (x.noul >= 0.5 ? words.yes : words.no) : "";
+    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${yes}, ${words.probability} ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5), answer: yes }
       : x.type === "choice" ? { p: x.probabilities[x.choice] ?? x.confidence, note: `${id}: ${optionName(d, id, x.choice)}, P ${(x.probabilities[x.choice] ?? x.confidence).toFixed(2)}`, sure: x.confidence - 0.5, answer: optionName(d, id, x.choice) }
-      : x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: String(x.score) } : undefined;
+      : x.type === "score" ? { p: x.confidence, note: format(words.confidenceOf, { name: id }), sure: x.confidence - 0.5, answer: String(x.score) } : undefined;
     if (v && (!worst || v.sure < worst.sure)) worst = v;
   }
-  return worst && { p: worst.p, note: `least sure: ${worst.note}`, answer: worst.answer };
+  return worst && { p: worst.p, note: format(words.leastConfident, { name: worst.note }), answer: worst.answer };
 }
 
 /** A map item's outcome: the branch its last route took (the server's per-item branches, else a judged route's own
  *  decision), the probability behind it, and its tone; a failed or held item is bad or warn whatever it decided. With
  *  no outcome, `pAnswer` is the answer the probability is of (a judge's "no"), so it never reads alone. */
-export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMark, "outcome" | "p" | "pNote" | "pAnswer" | "tone"> {
+export function itemOutcome(g: RunGraph, map: string, it: RunItem, words = workflowLabels): Pick<ItemMark, "outcome" | "p" | "pNote" | "pAnswer" | "tone"> {
   const order = bodyOf(g.graph, map);
   const rank = (p: string | null) => (p ? order.indexOf(p) : -1);
   const mine = g.decisions.filter((d) => d.item === it.index && !!d.node?.startsWith(`${map}/body`)).sort((a, b) => rank(a.node) - rank(b.node));
@@ -283,7 +284,7 @@ export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMar
     if (judged) { outcome = (judged.action as { taken: string }).taken; from = judged.node ?? undefined; }
   }
   const deciding = (from && mine.filter((d) => d.node === from).at(-1)) || mine.filter((d) => d.status === "answered").at(-1);
-  const dp = deciding ? decidingP(deciding) : undefined;
+  const dp = deciding ? decidingP(deciding, words) : undefined;
   const tone = it.status === "failed" ? "bad" : it.status === "needs_review" || it.status === "escalated" ? "warn" : toneOf(outcome);
   return { ...(outcome ? { outcome } : {}), ...(dp ? { p: dp.p, pNote: dp.note } : {}), ...(dp && !outcome && dp.answer ? { pAnswer: dp.answer } : {}), ...(tone ? { tone } : {}) };
 }
@@ -302,9 +303,9 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
  *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
  *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected another item's failure), and for
  *  a call that was not cut. */
-export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
+export function stoppedBy(g: RunGraph, e: Effect, words = workflowLabels): string | undefined {
   if (e.status !== "stopped") return undefined;
-  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `item ${index + 1}${label ? ` (${label})` : ""}`; };
+  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `${words.item.toLowerCase()} ${index + 1}${label ? ` (${label})` : ""}`; };
   const mapOf = (node: string | null) => (node ? g.graph.nodes.find((n) => n.kind === "map" && node.startsWith(`${n.path}/body`))?.path : undefined);
   // A map that collects its items' failures (`onItemFailure: "collect"`) runs its other items on: none of its failures
   // stopped anything.
@@ -324,7 +325,7 @@ export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
     .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && mine !== undefined && itemRun(x) === mine); });
   if (!failed) return undefined;
   const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
-  return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
+  return `"${label}"${failed.item !== null ? ` ${format(words.onItem, { number: failed.item + 1 })}` : ""}`;
 }
 
 /** Counts of a map's items by state. */

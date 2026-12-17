@@ -24,10 +24,14 @@ import { HarnessUnavailable, modelOn, providerFor } from "../dist/provider.js";
 import { factsOf } from "../dist/harness-table.js";
 import { startModelProxy, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { installGoose, needsGoose } from "./fixtures/goose-installed.mjs";
+import { answerOffMachine } from "./fixtures/off-machine.mjs";
 
 /** OpenRouter's key in these tests: no real one. */
 const KEY = `not-a-secret-${"openrouter"}`;
 const ONLY = { OPENROUTER_API_KEY: KEY };
+/** The server's read of OpenRouter's model catalogue (a row's proxy sends only the API's model requests to its stand-in):
+ *  answered here as unreachable, never sent. */
+const offMachine = answerOffMachine(["openrouter.ai"]);
 const OWN = `not-a-secret-${"own"}`;
 const STAND_IN = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 /** Every variable that names a model source, unset for a test that sets only its own. */
@@ -500,3 +504,9 @@ for (const modelId of ["deepseek/deepseek-v4-pro", "anthropic/claude-sonnet-5.5"
     assert.equal(usage.inputTokens ?? usage.input, 30, JSON.stringify(usage));
   });
 }
+
+// Last: every fetch above to openrouter.ai that no stand-in took was answered here (answerOffMachine), and none went
+// anywhere else.
+test("no test here leaves this machine", () => {
+  assert.deepEqual(offMachine.refused, [], "every fetch off this machine is one answered here");
+});

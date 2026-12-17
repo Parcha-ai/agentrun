@@ -731,6 +731,14 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const reachability: { available: Set<string>; unknowable: boolean; past: boolean; prior: Set<string> } | null = inputKeys ? { available: new Set(inputKeys), unknowable: false, past: false, prior: new Set() } : null;
   /** Whether a read of `key` here may find it: written before, or by an enclosing loop's earlier pass. */
   const reached = (key: string): boolean => !!reachability && (reachability.available.has(key) || reachability.prior.has(key));
+  /** Every key any node writes, wherever the walk meets it (a map's body, each branch of a route or a parallel). A branch or
+   *  a map never takes a key back out: it names what some run may write, not what every run has. */
+  const written = new Set<string>();
+  /** A node writes `keys`: the state holds them from here on. */
+  const produce = (...keys: string[]): void => {
+    if (!reachability) return;
+    for (const key of keys) { reachability.available.add(key); written.add(key); }
+  };
   const derivedWarnings: string[] = [];
   /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones or `past` a
    *  map or a loop. The checks that never stopped at a map or a loop (an artifact's file, a predicate against a code
@@ -996,7 +1004,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
               ...patches.flatMap((patch) => Object.prototype.hasOwnProperty.call(patch, key) ? [patch[key]] : []),
             ];
             if (values.length) {
-              reachability.available.add(key);
+              produce(key);
               probedSubtrees.set(key, values);
             }
           }
@@ -1028,11 +1036,11 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
             if (v.override !== undefined && (typeof v.override?.below !== "number" || v.override.below <= 0 || v.override.below >= 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): verify.override.below must be in (0, 1)`);
           }
         }
-        if (reachability && node.node === "report") { reachability.available.add("report_markdown"); typedOutputs.delete("report_markdown"); }
+        if (reachability && node.node === "report") { produce("report_markdown"); typedOutputs.delete("report_markdown"); }
         else if (reachability && node.node !== "report") {
           const key = node.as || node.label;
-          reachability.available.add(key); rememberOutput(key, workflow.schemas[node.out]);
-          if (node.verify) { reachability.available.add(`${key}$verify`); typedOutputs.delete(`${key}$verify`); }
+          produce(key); rememberOutput(key, workflow.schemas[node.out]);
+          if (node.verify) { produce(`${key}$verify`); typedOutputs.delete(`${key}$verify`); }
         }
         return;
       case "map":
@@ -1056,7 +1064,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           const before = { available: new Set(reachability.available), unknowable: reachability.unknowable, typed: new Map(typedOutputs) };
           const items = typeof node.itemsPath === "string" ? schemaAt(node.itemsPath) : undefined;
           reachability.past = true;
-          reachability.available.add("item").add("item_index");
+          produce("item", "item_index");
           rememberOutput("item", items?.type === "array" && !items.prefixItems ? items.items : undefined); typedOutputs.delete("item_index");
           walk(node.body, `${path}.body`, `${ptr}/body`);
           const resultPath = typeof node.resultPath === "string" && node.resultPath.trim() ? node.resultPath : undefined;
@@ -1068,8 +1076,8 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           } else if (!reachability.unknowable && !resultPath && bodyAs) result = schemaAt(bodyAs);
           reachability.available = before.available; reachability.unknowable = before.unknowable;
           typedOutputs.clear(); for (const [key, value] of before.typed) typedOutputs.set(key, value);
-          if (node.as) { reachability.available.add(node.as); rememberOutput(node.as, result ? { type: "array", items: result } : undefined); }
-          if (node.onItemFailure === "collect" && typeof node.failedAs === "string") { reachability.available.add(node.failedAs); typedOutputs.delete(node.failedAs); }
+          if (node.as) { produce(node.as); rememberOutput(node.as, result ? { type: "array", items: result } : undefined); }
+          if (node.onItemFailure === "collect" && typeof node.failedAs === "string") { produce(node.failedAs); typedOutputs.delete(node.failedAs); }
         }
         return;
       case "parallel":
@@ -1136,7 +1144,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         checkRequires({ label, requires: node.requires }, path);
         if (reachability && node.as) {
-          reachability.available.add(node.as); reachability.available.add(`${node.as}$answers`);
+          produce(node.as, `${node.as}$answers`);
           // Questions from state, under an out that declares none, have ids only the run knows: the shape is unknown.
           const out = typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] as Record<string, unknown> : undefined;
           const open = node.choicesFrom !== undefined && !(isRecord(out?.properties) && Object.keys(out.properties).length);
@@ -1158,7 +1166,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         if (node.allowNone !== undefined && typeof node.allowNone !== "boolean") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): allowNone must be boolean`);
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability && node.as) { reachability.available.add(node.as); reachability.available.add(`${node.as}$answers`); typedOutputs.delete(node.as); typedOutputs.delete(`${node.as}$answers`); probedSubtrees.set(node.as, [{ index: 0, item: "", none: false, option: "" }]); }
+        if (reachability && node.as) { produce(node.as, `${node.as}$answers`); typedOutputs.delete(node.as); typedOutputs.delete(`${node.as}$answers`); probedSubtrees.set(node.as, [{ index: 0, item: "", none: false, option: "" }]); }
         return;
       }
       case "sift": {
@@ -1182,7 +1190,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           if (k?.gte !== undefined && !(typeof k.gte === "number" && Number.isFinite(k.gte))) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): keep.gte must be a number`);
         }
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability && node.as) { reachability.available.add(node.as); typedOutputs.delete(node.as); probedSubtrees.set(node.as, [{ items: [], values: [], answers: [], kept: [] }]); }
+        if (reachability && node.as) { produce(node.as); typedOutputs.delete(node.as); probedSubtrees.set(node.as, [{ items: [], values: [], answers: [], kept: [] }]); }
         return;
       }
       case "route": {
@@ -1224,7 +1232,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         checkRequires({ label, requires: node.requires }, path);
         // The route writes its choice under `as` (and a judged route its answers under `<as>$answers`) before the branch runs.
         if (typeof node.as === "string" && node.as.trim()) for (const key of byValue ? [node.as] : [node.as, `${node.as}$answers`]) {
-          reachability?.available.add(key); typedOutputs.delete(key); probedSubtrees.delete(key);
+          produce(key); typedOutputs.delete(key); probedSubtrees.delete(key);
         }
         {
           // Each branch starts from the state the route leaves it, never from a sibling's; the state after is what every branch leaves.
@@ -1251,7 +1259,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (typeof node.path !== "string" || !node.path.trim() || node.path.startsWith("/") || node.path.split("/").includes("..")) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path must be a workspace-relative file`);
         else if (reachability && !producedFiles.has(node.path)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`, false);
         checkRequires({ label, requires: node.requires }, path);
-        if (reachability) { reachability.available.add("artifact"); typedOutputs.delete("artifact"); }
+        if (reachability) { produce("artifact"); typedOutputs.delete("artifact"); }
         return;
       }
       case "workflow": {
@@ -1280,7 +1288,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           for (const step of steps) if (step.node === "call" && Array.isArray(step.produces)) for (const file of step.produces) producedFiles.add(String(file));
         }
         if (node.input && typeof node.input === "object") checkInterpolations(node.input, label, path);
-        if (reachability && typeof node.as === "string") { reachability.available.add(node.as); rememberOutput(node.as, workflow.schemas[node.out]); }
+        if (reachability && typeof node.as === "string") { produce(node.as); rememberOutput(node.as, workflow.schemas[node.out]); }
         return;
       }
       case "call": {
@@ -1344,7 +1352,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         checkRequires({ label, requires: node.requires }, path);
         checkInterpolations({ args: node.args, input: node.input, env: node.env }, label, path);
         if (reachability) {
-          reachability.available.add(node.as);
+          produce(node.as);
           rememberOutput(node.as, node.via === "shell" ? SHELL_RESULT_SCHEMA : workflow.schemas[node.out!]);
           if (node.out && (Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined)) probedSubtrees.set(node.as, [shapeFromSchema(workflow.schemas[node.out] as Record<string, unknown>)]);
           else if (node.via === "shell") probedSubtrees.set(node.as, [shapeFromSchema(SHELL_RESULT_SCHEMA)]);
@@ -1355,10 +1363,14 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   };
   walk(workflow?.root, "root", "/root");
   checkTerminalRendering(workflow, routeBodies, pointerKey, fail);
-  if (reachability && !reachability.unknowable && !mayEscalate && workflow?.output?.path) {
+  // An escalation ends a run before its output is read, so a workflow that may escalate is not held to what every path
+  // writes: a route branch that escalates never writes the key its siblings do. Its output path still names an input key
+  // or a key some node writes. A workflow whose nodes write no key at all can only end by escalating (a gate): it stands down.
+  if (reachability && !reachability.unknowable && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
-    if (!reached(head)) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
-    else checkTypedPath(workflow.output.path, "output", "");
+    const produced = mayEscalate ? reached(head) || written.has(head) || !written.size : reached(head);
+    if (!produced) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
+    else if (!mayEscalate) checkTypedPath(workflow.output.path, "output", "");
   }
   // Output-completeness: when the node writing the output path is a probeable code node, its
   // probed shape must carry every REQUIRED key of the output schema. A required field added to

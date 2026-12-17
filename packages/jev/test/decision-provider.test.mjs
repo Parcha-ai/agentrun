@@ -51,9 +51,10 @@ test('a node\'s pinned model is the model Jev is sent; unpinned, the provider\'s
   const ask = { label: 'x', kind: 'judge', state: {}, questions: { holds: { type: 'noul', instructions: 'Does it hold?' } }, decisionId: 'd' };
   const runJudge = judgeFromProviders({ providers: { jev }, default: 'jev' });
   const pinned = await runJudge({ ...ask, model: 'jev-1.14.0' });
-  await runJudge(ask);
-  assert.deepEqual(sent, ['jev-1.14.0', 'jev-latest'], 'the pin reaches the request body');
+  const unpinned = await runJudge(ask);
+  assert.deepEqual(sent, ['jev-1.14.0', 'jev-1.16.0'], 'the pin reaches the request body');
   assert.equal(pinned.model, 'jev-1.14.0');
+  assert.equal(unpinned.model, 'jev-1.16.0');
   assert.equal(jev.capabilities.models ?? null, null);
 });
 

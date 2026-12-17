@@ -46,13 +46,13 @@ test('the OpenRouter key comes from OPENROUTER_API_KEY when apiKey is not given'
   assert.equal(sent[0].authorization, `Bearer ${envRouterKey}`, 'not the TypeSafe key');
 });
 
-test('the default provider is unchanged: TypeSafe, its key and its default model', async () => {
+test('the default provider uses the TypeSafe key and the exact Jev patch', async () => {
   sent.length = 0;
   await withEnv({ OPENROUTER_API_KEY: envRouterKey, TYPESAFE_API_KEY: envTypesafeKey }, () =>
     createJevRunner({ ...quick, fetch: capture({ answers }) })(params));
   assert.equal(sent[0].url, 'https://api.typesafe.ai/v1/systemone');
   assert.equal(sent[0].authorization, `Bearer ${envTypesafeKey}`);
-  assert.equal(sent[0].body.model, 'jev-latest');
+  assert.equal(sent[0].body.model, 'jev-1.16.0');
   assert.doesNotThrow(() => createJevRunner({ ...quick, provider: 'typesafe', apiKey: stockKey, fetch: capture({ answers }) }));
 });
 

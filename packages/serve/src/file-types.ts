@@ -5,7 +5,7 @@ import { extname } from "node:path";
 const TYPES: ReadonlyMap<string, string> = new Map(Object.entries({
   txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8", json: "application/json", jsonl: "application/x-ndjson",
   html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf",
-  mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", glb: "model/gltf-binary",
+  mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", opus: "audio/ogg", flac: "audio/flac", aac: "audio/aac", glb: "model/gltf-binary",
 }));
 /** The known types a file is always a download as: a PDF, and a 3D model (binary glTF), which no page plays. */
 const DOWNLOAD_TYPES: ReadonlySet<string> = new Set(["application/pdf", "model/gltf-binary"]);

@@ -11,7 +11,9 @@
 //                 gen_ai.input.messages       each message the run's model was given in the claim (its input, a
 //                                             follow-up, a steer), as role `user`
 //                 gen_ai.output.messages      each message of the model's text in the claim, as role `assistant`
-//   execute_tool  gen_ai.tool.call.arguments  the call's arguments, as JSON
+//   execute_tool  gen_ai.tool.call.arguments  the call's arguments, as JSON, the text each typing action types into a
+//                                             page in place of its marker (maskTypedText); arguments that are no
+//                                             whole JSON value, their marker alone
 //                 gen_ai.tool.call.result     its result, for a call that succeeded (the conventions' rule)
 // A chat span carries none: a request's body is its harness's wire, which the runner's proxy passes on unread.
 //
@@ -115,6 +117,101 @@ export function capturedValue(text: string, redact: Redact = same): string {
   }
   if (cut) return CUT_MARK;
   return checked(cutBytes(JSON.stringify(cutDeep(value, redact, true))), redact);
+}
+
+/** The actions that type text into a page: a tool call's object naming one of these (its `op`, `action`, `kind`,
+ *  `command` or `type`), in any key order, has typed text in its TYPED_TEXT_KEYS. */
+export const TYPING_OPS: ReadonlySet<string> = new Set(["fill", "type", "type_text", "insert_text", "press_text", "send_keys", "fill_form", "press", "press_key", "select", "select_option"]);
+/** Tools named for typing (`browser_type`, `mcp__browser__fill_form`, `fill`, the name after its last `__` and any
+ *  `browser_` prefix): their TYPED_TEXT_KEYS hold typed text, at the top and in each object of a list (a form's fields). */
+const TYPING_TOOLS: ReadonlySet<string> = new Set([...TYPING_OPS].filter((op) => op !== "press_text"));
+/** An object's typed fields and its action keys, named in any case (`Value`, `OP`). */
+const TYPED_TEXT_KEYS: ReadonlySet<string> = new Set(["value", "values", "text", "keys", "key", "input", "option", "options"]);
+const ACTION_KEYS: ReadonlySet<string> = new Set(["op", "action", "kind", "command", "type"]);
+// A string that types into a page is a program (or a fragment of one) that calls a typing method (`.fill(`, `.fill (`,
+// `.fill.bind(`, `.evaluate(` and `$eval(`, which can set a value directly, `keyboard.down(`), assigns a `value`
+// (`.value =`, `['value'] =`), quotes a typing action, or has an action key naming type, select or press. It is
+// replaced whole, since a program's typed text can sit in a variable, a template or an argument in any order. Plain
+// substring tests and one regular expression whose quantifiers are all bounded, so the cost stays linear in its length.
+const SCRIPT_TYPING_NAMES = ["fill_form", "sendkeys(", "send_keys("];
+const SCRIPT_TYPING_LITERALS = [...TYPING_OPS].filter((op) => !["type", "select", "press"].includes(op)).flatMap((op) => ["'", '"', "`"].map((quote) => `${quote}${op}${quote}`));
+export const SCRIPT_TYPING = new RegExp(
+  [
+    String.raw`\.\s{0,16}(?:fill|type|press|presssequentially|inserttext|selectoption|settext|evaluate|evaluatehandle|evalonselector|\$eval|\$\$eval|sendkeys|send_keys|down)\s{0,16}(?:\(|\.\s{0,16}(?:bind|call|apply)\b)`,
+    String.raw`\.\s{0,16}value\s{0,16}=(?!=)`,
+    String.raw`\[\s{0,8}["'` + "`" + String.raw`]value["'` + "`" + String.raw`]\s{0,8}\]\s{0,16}=(?!=)`,
+    String.raw`\b(?:op|action|kind|command)["']?\s{0,8}[:=]\s{0,8}["'` + "`" + String.raw`](?:type|select|press)["'` + "`" + "]",
+  ].join("|"),
+);
+
+/** What stands in for typed text on a span: a fixed marker and the text's length. */
+export function typedTextMarker(text: unknown): string {
+  return `[typed text, ${typeof text === "string" ? text.length : 0} chars]`;
+}
+
+/** What stands in for a string that types into a page (a code-mode program): a fixed marker and its length. */
+export function typingScriptMarker(text: string): string {
+  return `[script with typed text, ${text.length} chars]`;
+}
+
+/** What stands in for a tool call's arguments that never became whole JSON (a call its stream cut off). */
+export function unparsedArgumentsMarker(text: string): string {
+  return `[unparsed arguments, ${text.length} chars]`;
+}
+
+/** Whether `text` types into a page (SCRIPT_TYPING and the names and literals beside it), in any case. */
+export function typesIntoAPage(text: string): boolean {
+  const lowered = text.toLowerCase();
+  return SCRIPT_TYPING_NAMES.some((name) => lowered.includes(name)) || SCRIPT_TYPING_LITERALS.some((literal) => lowered.includes(literal)) || SCRIPT_TYPING.test(lowered);
+}
+
+type Node = Record<string, unknown>;
+const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && !Array.isArray(value);
+
+function maskFields(node: Node): void {
+  for (const [key, value] of Object.entries(node)) {
+    if (!TYPED_TEXT_KEYS.has(key.toLowerCase())) continue;
+    if (typeof value === "string") node[key] = typedTextMarker(value);
+    else if (Array.isArray(value)) node[key] = typedTextMarker(value.map(String).join(""));
+  }
+}
+
+function maskNode(node: unknown): unknown {
+  if (typeof node === "string") return typesIntoAPage(node) ? typingScriptMarker(node) : node;
+  if (Array.isArray(node)) return node.map(maskNode);
+  if (!isNode(node)) return node;
+  const out: Node = Object.fromEntries(Object.entries(node).map(([key, value]) => [key, maskNode(value)]));
+  if (Object.entries(node).some(([key, value]) => ACTION_KEYS.has(key.toLowerCase()) && typeof value === "string" && TYPING_OPS.has(value.toLowerCase()))) maskFields(out);
+  return out;
+}
+
+/** `value` (a tool call's arguments, read as JSON) with the text of every typing action in place of a marker: the typed
+ *  fields of an object naming a TYPING_OPS action (in any key order) and of a tool named for typing, and the whole of
+ *  any string that types into a page (typesIntoAPage). Text typed into a page (a password, a one-time code, an address)
+ *  is data no secret list holds, so a span keeps where the text went and drops what it was. Everything else is as given. */
+export function maskTypedText(tool: string | undefined, value: unknown): unknown {
+  const masked = maskNode(value);
+  const short = (tool ?? "").split("__").at(-1)!.toLowerCase().replace(/^browser_/, "");
+  if (TYPING_TOOLS.has(short) && isNode(masked)) {
+    maskFields(masked);
+    for (const item of Object.values(masked)) if (Array.isArray(item)) for (const entry of item) if (isNode(entry)) maskFields(entry);
+  }
+  return masked;
+}
+
+/** A tool call's arguments as gen_ai.tool.call.arguments holds them, made only where content is captured: JSON text
+ *  with the text it types into a page masked first (maskTypedText, by its tool's name `tool`), then capturedValue's
+ *  redaction and cut. Arguments that are no whole JSON value (a call its stream cut off, a value past HELD_MAX) are
+ *  their marker alone (unparsedArgumentsMarker), never the fragment. */
+export function capturedArguments(text: string, tool: string | undefined, redact: Redact = same): string {
+  if (text.length >= HELD_MAX) return unparsedArgumentsMarker(text);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return unparsedArgumentsMarker(text);
+  }
+  return checked(cutBytes(JSON.stringify(cutDeep(maskTypedText(tool, value), redact, true))), redact);
 }
 
 /** `texts` (each redacted already) as the conventions' JSON of `shape`, at most CONTENT_MAX bytes: the newest of them

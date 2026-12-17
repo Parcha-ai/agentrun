@@ -43,7 +43,7 @@ const hooks = registerHooks({
 });
 const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
 const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
-const { CODEX_LOG_FILTER, NESTED_SLOTS, hostSaid, stderrSince } = await import(harnessUrl);
+const { CODEX_IDLE_MS, CODEX_LOG_FILTER, NESTED_SLOTS, hostSaid, stderrSince } = await import(harnessUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -789,6 +789,22 @@ describe('live', { concurrency: true }, () => {
       const early = await Promise.race([ending.then(() => 'ended'), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
       assert.equal(early, 'open', "the turn ended before the clock reached the host's allowed silence");
       clock.advance(1);
+      failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
+    });
+
+    // A script out with the host is work out of Codex's hands: Codex's own quiet bound (CODEX_IDLE_MS, on its own clock the
+    // test moves with the host's) leaves it to the host's bound, even with the script's yield past Codex's.
+    test("a script out with the host past Codex's own quiet bound is left to the host's bound: the turn fails naming the host, not Codex", { timeout: 30_000 }, async () => {
+      const clock = manualClock();
+      const idleClock = manualClock();
+      const yieldMs = CODEX_IDLE_MS;
+      const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock, idleClock } });
+      await clock.armed();
+      const both = (ms) => (idleClock.advance(ms), clock.advance(ms));
+      both(yieldMs + HOST_SILENCE_MS - 1);
+      const early = await Promise.race([ending.then((r) => `ended: ${r.error ?? r.status}`), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
+      assert.equal(early, 'open', "the turn ended before the host's allowed silence, on Codex's quiet bound");
+      both(1);
       failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
     });
 

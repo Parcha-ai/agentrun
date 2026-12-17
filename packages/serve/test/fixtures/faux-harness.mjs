@@ -282,6 +282,13 @@ export function script(spec, session = {}) {
   if (page) return [{ call: page[2] ?? "web_fetch", args: { url: page[1] }, usd: 0.001 }, { say: "Fetched.", usd: 0.001 }];
   const query = /Search the web for (.+?) and say what you found\./.exec(text)?.[1];
   if (query) return [{ call: "web_search", args: { query, n: 3 }, usd: 0.001 }, { say: "Searched.", usd: 0.001 }];
+  // The harness refuses the turn itself before any request, in the line's words (a CLI's input over its model's window):
+  // `Refuse locally with: <text>`. `Echo and refuse locally with: <text>` says the words as an answer that booked no request
+  // first, as a CLI's adapter wrote its own error before it kept it out of what the model said.
+  const echoed = /^Echo and refuse locally with: (.*)$/m.exec(text)?.[1];
+  if (echoed) return [{ unbooked: echoed }, { refuseLocally: echoed }];
+  const refused = /^Refuse locally with: (.*)$/m.exec(text)?.[1];
+  if (refused) return [{ refuseLocally: refused }];
   // The turn fails on its first request with the line's text, as a harness passes on a provider's error: `Fail with: <text>`.
   const failWith = /^Fail with: (.*)$/m.exec(text)?.[1];
   if (failWith) return [{ fail: failWith }];
@@ -396,6 +403,9 @@ export function script(spec, session = {}) {
   // does), and the follow-up's turn answers.
   const failedBehind = /Fail a turn held until (\S+), with a follow-up behind it\./.exec(text)?.[1];
   if (failedBehind) return [{ call: "web_fetch", args: { url: `http://public.example/hold?until=${encodeURIComponent(failedBehind)}` }, usd: 0.001 }, { fail: "the faux turn failed" }, { say: "Answer 2.", usd: 0.001 }, { end: true, usd: 0.001 }];
+  // The same, the held turn failing in the line's words and the follow-up's turn failing with none of its own.
+  const wordsBehind = /Fail a turn held until (\S+) with: (.+), then the follow-up's with no words\./.exec(text);
+  if (wordsBehind) return [{ call: "web_fetch", args: { url: `http://public.example/hold?until=${encodeURIComponent(wordsBehind[1])}` }, usd: 0.001 }, { fail: wordsBehind[2] }, { fail: "" }];
   // The same with a cap: an answer under the cap, then a request held until the cancel cuts it, booked then (a lost
   // request: at what the cap held for it, never the $0.002 it says).
   const booked = /Answer, then hold a request the cancel cuts and books \(signal (\S+)\)\./.exec(text)?.[1];

@@ -69,6 +69,8 @@ export function prepareLeaseWrite(serverId: string, expected: ComputerLeaseMatch
   const values = [next.state, next.deadlineMs, JSON.stringify(next.record)];
 
   return async (tx) => {
+    // The comparison and write are a single statement on both databases. A missing row
+    // can only be created explicitly, never by a replacement that lost its target.
     const changed = revision === null
       ? await tx.runCounted(
           `INSERT INTO computer_leases (server_id, subject, owner_id, resource_id, revision, state, deadline_ms, record)
