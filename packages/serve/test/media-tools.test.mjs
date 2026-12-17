@@ -494,3 +494,32 @@ test("restart between replacement and saving its media binding recovers only the
   assert.equal(f.sends.length, 2);
   await assert.rejects(driveMediaJob({ ...f.job, prior: previous }), /decision binding/);
 });
+
+test("a rejected proxy retirement clears only its provisional receipt and requires lookup", async t => {
+  const { flushToolOutcomes } = await import("../dist/tool-admission.js");
+  const f = await fixture(t);
+  f.adapter.dispatchTool = async c => { f.sends.push(c); return [proof(c)]; };
+  f.tools.host.toolOutcome = async () => { throw new Error("offline"); };
+  await assert.rejects(f.run(), /offline/);
+  const { journal, key, host } = f.tools;
+  assert.equal((await journal.pending(key))[0].outcome, "unsent");
+  host.toolOutcome = async () => { throw Object.assign(new Error("conflict"), { status: 409, retryable: false }); };
+  assert.equal(await flushToolOutcomes(journal, host, key, f.job.signal), undefined);
+  assert.deepEqual(await journal.pending(key), []);
+  assert.equal((await journal.lookup(f.sends[0])).state, "uncertain");
+  assert.equal(f.sends.length, 1);
+});
+
+for (const phase of ["dispatch", "lookup"]) {
+  test("permanent outcome rejection is terminal during media " + phase, async t => {
+    const f = await fixture(t);
+    if (phase === "lookup") {
+      await f.run();
+      f.adapter.lookup = async c => [f.event(c, "metered")];
+    }
+    const refused = Object.assign(new Error("invalid receipt"), { status: 422, retryable: false, hook: "toolOutcome" });
+    f.tools.host.toolOutcome = async () => { throw refused; };
+    await assert.rejects(f.run(), error => error === refused);
+    assert.equal(f.sends.length, 1);
+  });
+}

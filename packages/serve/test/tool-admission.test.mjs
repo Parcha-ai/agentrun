@@ -590,6 +590,8 @@ for (const status of [400, 401, 409, 422, 403]) test(`a rejected proof parks on 
     async () => new Response(null, { status }));
   await assert.rejects(deliverToolOutcomes(options.journal, host, call, options.signal), { status, retryable: false, hook: "toolOutcome" });
   assert.deepEqual(await options.journal.pending(call), []);
+  assert.deepEqual(await options.journal.rejectedCalls(call), [call.call_id]);
+  assert.deepEqual(await options.journal.rejectedCalls({ ...call, turn_id: "next" }), []);
   const history = await options.journal.history(call);
   assert.equal(history.length, 1);
   assert.equal(history[0].outcome, "unsent");
@@ -635,6 +637,16 @@ for (const when of ["permission", "send", "success"]) {
     assert.deepEqual(await options.journal.pending(call), when === "success" ? delivered : []);
   });
 }
+
+test("a temporary outage cannot hide another call's permanent receipt failure", async () => {
+  const journal = { pending: async () => ["a", "b"].map(call_id => ({ call_id, sequence: 1 })) };
+  const host = { async toolOutcome(e) {
+    if (e.call_id === "a") throw new Error("offline");
+    return { ...e, sequence: 2 };
+  } };
+  await assert.rejects(deliverToolOutcomes(journal, host, call, new AbortController().signal),
+    { message: "tool outcome acknowledgment mismatch", retryable: false });
+});
 
 test("a delivery failure blocks only later sequences for that call", async () => {
   const events = ["a", "a", "b"].map((call_id, i) => ({ call_id, sequence: i === 1 ? 2 : 1 }));

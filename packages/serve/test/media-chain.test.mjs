@@ -10,6 +10,7 @@ import { prepareLaunch } from "../dist/runs-over-store.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { sealRunLaunch } from "../dist/store/index.js";
 import { keepPresence, mediaRunnersReady } from "../dist/runner/presence.js";
+import { toolHost } from "../dist/tool-host.js";
 import { createMediaLoop } from "../dist/runner/media-loop.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
@@ -251,7 +252,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, limits } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false, admission, mediaOutcomeHost, limits, code = twice } = {}) {
   const { store, dir, clock, file } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -261,14 +262,14 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd, limits,
     ...(admission ? { features: { tool_admission_v1: true }, initialTurnId: "first", hostScope: {
       source: "example", kind: "scope", id: "test", version: "1" } } : {}),
-    mediaProgram: { version: 1, language: "javascript", code: twice },
+    mediaProgram: { version: 1, language: "javascript", code },
   });
   const launch = readLaunchBody(body);
   assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
   assert.deepEqual(body.media_place, { mode: "runner" });
   assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
   assert.equal(readLaunchBody({ ...body, media_program: undefined }), undefined);
-  assert.equal(launch.mediaProgram.code, twice);
+  assert.equal(launch.mediaProgram.code, code);
   assert.equal(readLaunchBody({ ...body, media_program: { ...body.media_program, version: 0 } }), undefined);
   await store.agents.create({ id: agentId, name: "Edit" }, { id: revisionId, kind: "agentic", body: {
     instructions: "Edit.", tools: ["fal"], toolSettings: { fal: { models: [model.id] } },
@@ -313,7 +314,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     controller = new AbortController();
     const first = Promise.withResolvers();
     const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env,
-      ...(admission ? { mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
+      ...(admission ? { mediaOutcomeHost, mediaTools: () => admission(store, claim, launch, clock) } : {}), ...(log ? { log } : {}) })({
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: first.promise, signal: controller.signal,
     });
@@ -330,7 +331,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
     clock.now = end.wakeAt + 1;
   }
-  return { start, release, calls, steps, clock, store, file,
+  return { start, release, calls, steps, clock, store, file, abort: () => controller.abort(),
     reopen: () => store.runs.reopen(id, { kind: "steer", body: { text: "Continue." } }, {
       launchSealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
     }), queue: () => { queued = true; }, complete: () => { queued = false; },
@@ -978,7 +979,8 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
     const inputs = [], sends = [], decisions = [];
     let budgetAvailable = false;
     const limits = status === "raise_limits" ? { timeUsd: 0, otherUsd: 0.1, allowances: [] } : undefined;
-    const f = await durable(t, raising ? 0.1 : 1, { limits, log: value => t.diagnostic(value), async admission(store, claim, launch, clock) {
+    const mediaOutcomeHost = { async toolOutcome(e) { return { call_id: e.call_id, sequence: e.sequence }; } };
+    const f = await durable(t, raising ? 0.1 : 1, { limits, mediaOutcomeHost, log: value => t.diagnostic(value), async admission(store, claim, launch, clock) {
       const cap = capOf(launch.maxCostUsd, await store.commands(claim.runId, 0));
       const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch,
         turn_id: status === "wrong_turn" ? "other" : status === "follow_up" ? "second" : "first" };
@@ -1009,7 +1011,7 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
               rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
               provider_ceiling_micros: ok ? 125000 : 0, reserved_provider_micros: ok ? 125000 : 0 };
           },
-          async toolOutcome(e) { return { call_id: e.call_id, sequence: e.sequence }; },
+          ...mediaOutcomeHost,
         },
       };
     } });
@@ -1095,5 +1097,243 @@ for (const status of ["pending", "empty", "fit", "raise", "raise_limits", "balan
     assert.notEqual(decisions[0].decision_id, decisions[1].decision_id);
     assert.equal(sends.length, 1);
     assert.equal(f.steps.length, 0);
+  });
+}
+
+const receiptHost = respond => toolHost({ url: "https://example.org/tools", secret: "whsec_" + Buffer.alloc(32, 2).toString("base64") },
+  async (_, init) => respond(JSON.parse(init.body).body));
+
+test("protected media refuses setup without a receipt sink before dispatch", async t => {
+  let setups = 0;
+  const logs = [];
+  const f = await durable(t, 1, { admission() { setups++; }, log: line => logs.push(line) });
+  assert.equal((await f.start()).state, "failed");
+  assert.equal(setups, 0);
+  assert.match(logs.join(" "), /receipt sink/);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const scenario of ["503", "cancel", "setup", "crash", "abort", "403", "422", "ack", "408", "425", "429",
+    "cancel-rejected", "mixed-422", "mixed-ack", "mixed-refresh", "mid-cancel", "mid-retry", "mid-rejected",
+    "crash-403", "crash-422", "mixed-crash", "mid-crash"]) {
+  test("final media receipts survive an outage without another collection: " + scenario, async t => {
+    const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+    const sent = [], delivered = [], logs = [];
+    let lookups = 0, failure = 503, setups = 0;
+    const mixed = scenario.startsWith("mixed-");
+    const crashAfterDenial = scenario.startsWith("crash-") || scenario === "mixed-crash";
+    const mid = scenario.startsWith("mid-");
+    let rejections = 0;
+    const { toolOutcome } = receiptHost(e => {
+      if (failure && e.outcome !== "accepted") {
+        if (failure === "abort") f.abort();
+        if (failure === "ack") return Response.json({ call_id: e.call_id, sequence: e.sequence + 1 });
+        if (failure === "mixed" || (scenario === "mixed-refresh" && sent.length === 2)) {
+          if (e.call_id === sent[1].call_id) {
+            rejections++;
+            return scenario !== "mixed-ack" ? new Response(null, { status: 422 })
+              : Response.json({ call_id: e.call_id, sequence: e.sequence + 1 });
+          }
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: failure === "abort" ? 503 : failure });
+      }
+      delivered.push(e);
+      return Response.json({ call_id: e.call_id, sequence: e.sequence });
+    });
+    const f = await durable(t, 1, {
+      code: mixed ? twice : 'return (await media.run({model:"demo/edit",input:{prompt:"one"}})).data.text',
+      log: message => logs.push(message),
+      mediaOutcomeHost: { toolOutcome },
+      admission(store, claim, launch, clock) {
+        if (++setups > 2 && scenario === "setup") throw new Error("Media route unavailable.");
+        const key = { host_scope: launch.hostScope, run_id: claim.runId, claim_epoch: claim.epoch, turn_id: "first" };
+        const until = new Date(clock.now + 60000).toISOString();
+        return {
+          key, journal: store.toolAdmissions, runner: runnerLedger(store, claim, 1), now: () => clock.now, roomRevision: () => 1,
+          read: async () => ({ turnId: "first", stopped: false, complete: true, usageSequence: 1, capRemainingMicros: 1000000, validUntil: until }),
+          adapter: {
+            async preflight(k, model) {
+              return { call_id: k.call_id, carrier: "fal", provider: "fal", operation: model, route: "gateway",
+                input_digest: "a".repeat(64), quote_id: "quote-" + setups, quote_basis: "live", provider_micros: 125000, estimated: false, valid_until: until };
+            },
+            async dispatchTool(c) {
+              const receipt = { ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest,
+                quote_id: c.quote_id, provider_request_id: "provider-0" + (sent.length + 1) };
+              sent.push(receipt);
+              if (mid && sent.length === 1) {
+                const { provider_request_id, ...event } = receipt;
+                return [{ ...event, outcome: "unsent", reason: "stale_quote", billable: false, record_id: "fal:" + c.decision_id + ":unsent" }];
+              }
+              return [{ ...receipt, outcome: "accepted", record_id: "accept" }];
+            },
+            async lookup(c) {
+              if (++lookups % 2) return [];
+              const event = sent.find(s => s.call_id === c.call_id);
+              return [{ ...event, outcome: "metered", record_id: "meter", actual_provider_micros: 125000 },
+                { ...event, outcome: "credited", record_id: "credit", credit_provider_micros: 25000 }];
+            },
+          },
+          host: {
+            async assessTool(c) {
+              return { decision_id: c.decision_id, room_revision: 1, valid_until: until, coverage_status: "fit",
+                rated_cost_micros: 125000, rated_cash_micros: 125000, covered_provider_micros: 0,
+                provider_ceiling_micros: 125000, reserved_provider_micros: 125000 };
+            },
+            toolOutcome,
+          },
+        };
+      },
+    });
+    const history = async () => (await f.entries()).filter(e => e.kind === "agentrun.media" || e.kind === "agentrun.media.wait");
+    const receipts = f.store.toolAdmissions;
+    async function interruptAfterDenial() {
+      // Stop after the terminal reply commits, before the next wait or end.
+      const park = receipts.parkOutcome.bind(receipts);
+      const saved = t.mock.method(receipts, "parkOutcome", async (event, status) => {
+        await park(event, status);
+        f.abort();
+      });
+      const interrupted = await f.start();
+      assert.equal(interrupted.state, "interrupted");
+      assert.equal(saved.mock.callCount(), 1);
+      saved.mock.restore();
+      assert.equal((await f.row()).endedAt, null);
+      f.clock.now += 61000;
+    }
+    if (mid) {
+      failure = 429;
+      for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
+        const park = await f.start(scenario === "mid-cancel" && ms === 10000);
+        assert.equal(park.wakeAt, f.clock.now + ms);
+        assert.equal(sent.length, 1);
+        await f.release(park);
+      }
+      if (scenario === "mid-crash") {
+        failure = 422;
+        await interruptAfterDenial();
+        failure = 0;
+        const resumed = await f.start();
+        assert.equal(resumed.state, "failed");
+        assert.equal(resumed.error.cause, "platform");
+        assert.equal(sent.length, 1);
+        assert.deepEqual(delivered, []);
+        return;
+      }
+      failure = scenario === "mid-rejected" ? 422 : 0;
+      const next = await f.start();
+      if (scenario === "mid-cancel") {
+        assert.equal(next.state, "stopped");
+        assert.deepEqual(delivered.map(e => e.outcome), ["unsent"]);
+        assert.equal(sent.length, 1);
+        return;
+      }
+      assert.equal(next.state, failure ? "failed" : "parked");
+      assert.deepEqual(delivered.map(e => e.outcome), failure ? [] : ["unsent", "accepted"]);
+      assert.equal(sent.length, failure ? 1 : 2);
+      return;
+    }
+    await f.release(await f.start());
+    if (mixed) await f.release(await f.start());
+    if (scenario === "crash") {
+      const flush = f.store.flush.bind(f.store);
+      t.mock.method(f.store, "flush", async () => {
+        await flush();
+        if ((await history()).at(-1)?.data.type === "delivery") f.abort();
+      });
+    }
+    const waiting = await f.start();
+    if (scenario === "crash") {
+      f.store.flush.mock.restore();
+      assert.equal(waiting.state, "interrupted");
+      assert.ok(!(await f.entries()).some(e => e.kind === "agentrun.media.delivery"));
+      f.clock.now += 61000;
+    } else {
+      assert.equal(waiting.wakeAt, f.clock.now + 5000);
+      await f.release(waiting);
+    }
+    assert.equal((await f.row()).endedAt, null);
+    assert.deepEqual((await receipts.pending(sent[0])).map(e => e.record_id),
+      mixed && scenario !== "mixed-refresh" ? ["meter", "credit", "meter", "credit"] : ["meter", "credit"]);
+    const reads = f.calls.slice();
+    const saved = await history();
+    assert.equal(saved.filter(e => e.data.type === "answer").length, mixed && scenario !== "mixed-refresh" ? 2 : 1);
+    assert.equal(saved.at(-1).data.type, "delivery");
+    assert.equal(saved.at(-1).data.turn_id, "first");
+    if (scenario === "503") {
+      assert.equal(lookups, 2, "meter and credit appeared on the final refresh");
+      assert.ok(reads.some(line => line.endsWith("/provider-01")), "the result was already read");
+    }
+    if (scenario === "abort") failure = "abort";
+    if (mixed) failure = "mixed";
+    if (["408", "425", "429"].includes(scenario)) failure = Number(scenario);
+    if (crashAfterDenial) {
+      if (!mixed) failure = Number(scenario.slice("crash-".length));
+      await interruptAfterDenial();
+      assert.deepEqual((await receipts.pending(sent[0])).map(e => e.call_id), mixed ? [sent[0].call_id, sent[0].call_id] : []);
+    }
+    const retry = crashAfterDenial ? undefined : await f.start(scenario === "cancel");
+    assert.equal((await f.row()).endedAt, null);
+    if (scenario === "abort") {
+      assert.equal(retry.state, "interrupted");
+      assert.ok(!logs.some(line => line.includes("media run run-1 failed")));
+      f.clock.now += 61000;
+    } else if (!crashAfterDenial) {
+      assert.equal(retry.state, "parked");
+      if (scenario === "cancel") {
+        const [command] = await f.store.commands("run-1", 0);
+        assert.ok(command.takenAt);
+        assert.equal(command.refused, null);
+        assert.equal((await history()).at(-1).data.type, "cancel");
+      }
+      if (scenario === "503") assert.equal(retry.wakeAt, f.clock.now + 10000);
+      await f.release(retry);
+    }
+    if (scenario === "503") {
+      for (const ms of [20000, 40000, 60000, 60000]) {
+        const park = await f.start();
+        assert.equal(park.wakeAt, f.clock.now + ms);
+        await f.release(park);
+      }
+    }
+    if (mixed) {
+      failure = 0;
+      assert.equal((await f.start()).state, "failed");
+      assert.equal(rejections, 1);
+      assert.deepEqual(delivered.filter(e => e.call_id === sent[0].call_id).map(e => e.outcome), ["accepted", "metered", "credited"]);
+      assert.deepEqual(delivered.filter(e => e.call_id === sent[1].call_id).map(e => e.outcome), ["accepted"]);
+      assert.equal((await receipts.pending(sent[0])).length, scenario === "mixed-ack" ? 2 : 0);
+      assert.deepEqual([sent.length, lookups, setups], [2, 4, 3]);
+      assert.deepEqual(f.calls, reads);
+      return;
+    }
+    const permanent = crashAfterDenial || ["403", "422", "ack", "cancel-rejected"].includes(scenario);
+    failure = scenario === "ack" ? "ack" : ["403", "422"].includes(scenario) ? Number(scenario) : 0;
+    if (scenario === "cancel-rejected") failure = 422;
+    const result = await f.start(scenario === "cancel-rejected");
+    assert.equal(result.state, permanent ? "failed" : scenario === "cancel" ? "stopped" : "ended");
+    const entries = await f.entries();
+    const ends = entries.filter(e => e.kind === "agentrun.end");
+    assert.equal(ends.length, 1);
+    const end = ends[0].data;
+    if (permanent) {
+      assert.equal(result.error.cause, "platform");
+      assert.match(result.error.message, /completed.*receipts/);
+      assert.equal((await receipts.pending(sent[0])).length, scenario === "ack" ? 2 : 0);
+      assert.deepEqual((await receipts.history(sent[0])).map(e => e.record_id), ["accept", "meter", "credit"]);
+    } else {
+      if (scenario === "cancel") assert.equal(end.outcome, "cancelled");
+      else assert.equal(end.output, "two");
+      assert.deepEqual(await f.store.toolAdmissions.pending(sent[0]), []);
+      // The host owns the gateway charge. The local booking closes exactly once at zero.
+      assert.equal(delivered[1].actual_provider_micros - delivered[2].credit_provider_micros, 100000);
+      assert.deepEqual(entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
+      assert.equal(end.costUsd, 0);
+      assert.equal((await f.row()).costUsd, end.costUsd);
+    }
+    assert.deepEqual((await history()).filter(e => e.data.type !== "cancel"), saved);
+    assert.deepEqual(delivered.map(e => e.record_id), permanent ? ["accept"] : ["accept", "meter", "credit"]);
+    assert.deepEqual(f.calls, reads);
+    assert.deepEqual([sent.length, lookups, setups], [1, 2, 2]);
   });
 }
