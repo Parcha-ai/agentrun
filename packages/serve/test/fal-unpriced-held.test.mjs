@@ -38,8 +38,9 @@ const overLines = (t) => {
 
 /** One unpriced job sent on `route` under a cap of `capUsd` (rated by `rateOf`), its first answer naming no units; then
  *  `collect(units, ledger, result)`: a later collection by its request id, fal's result answering `units` billed. `wrap`
- *  stands in for the claim's ledger around the cap's. */
-async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessionStore(), wrap = (paid) => paid } = {}) {
+ *  stands in for the claim's ledger around the cap's. `first.units`: the units fal's result states on its first, completed
+ *  read; `first.pending`: that read finds the job still running, and the call ends with it uncollected. */
+async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessionStore(), wrap = (paid) => paid, first = {} } = {}) {
   forgetGatewayPrices();
   const base = route === "gateway" ? `https://gw-unpriced-held-${(gateways += 1)}.example` : FAL_QUEUE_DIRECT;
   const submit = route === "gateway" ? `${base}/fal-submit` : base;
@@ -48,8 +49,8 @@ async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessio
   const routes = {
     [`GET ${pricing}`]: json({ prices: [{ endpoint_id: MODEL, unit_price: RATE, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
     [`POST ${submit}/${MODEL}`]: json({ request_id: REQ }),
-    [`GET ${results}/status`]: json({ status: "COMPLETED" }),
-    [`GET ${results}`]: json({ text: "x" }),
+    [`GET ${results}/status`]: json({ status: first.pending ? "IN_PROGRESS" : "COMPLETED" }),
+    [`GET ${results}`]: json({ text: "x" }, 200, first.units === undefined ? {} : { "x-fal-billable-units": String(first.units) }),
   };
   const fetch = async (url, init = {}) => {
     const answer = routes[`${init.method ?? "GET"} ${url}`];
@@ -57,10 +58,12 @@ async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessio
   };
   const ledger = async (on = store) => runCap({ sessions: on, capUsd: () => capUsd ?? undefined, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}) }).tools(await on.open(TOOL_SESSION));
   const paid = wrap(await ledger());
-  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}) };
+  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}), ...(first.pending ? { deadlineMs: 0 } : {}) };
   const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
-  assert.equal(answer.ok, true, JSON.stringify(answer));
+  if (first.pending) assert.equal(answer.pending, true, JSON.stringify(answer));
+  else assert.equal(answer.ok, true, JSON.stringify(answer));
   const collect = async (units, on = paid, result = { text: "x" }) => {
+    routes[`GET ${results}/status`] = json({ status: "COMPLETED" });
     routes[`GET ${results}`] = json(result, 200, units === undefined ? {} : { "x-fal-billable-units": String(units) });
     return bookedIn({ call: "collect", paid: on }, () => falJob({ model: MODEL, request_id: REQ }, deps));
   };
@@ -90,15 +93,19 @@ const ROWS = [
   [300.0001, null],
 ];
 
+// fal's queue: the job's first, completed read states no units, and a later collection states them. The model gateway: its
+// first completed read states them (a completed read that states neither units nor a cost is the gateway's to settle), and
+// a later collection replays them.
 for (const route of ["direct", "gateway"]) {
   for (const [units, booked] of ROWS) {
-    test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, held $3: ${units} units later ${booked === null ? "book nothing, absorbed at the hold and logged" : `book $${booked}`}, once, on this claim or after a reload`, async (t) => {
+    const onFirst = route === "gateway";
+    test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, held $3: ${units} units ${onFirst ? "on its first completed read" : "later"} ${booked === null ? "book nothing, absorbed at the hold and logged" : `book $${booked}`}, once, on this claim or after a reload`, async (t) => {
       const lines = overLines(t);
-      const run = await sent({ route });
+      const run = await sent({ route, ...(onFirst ? { first: { units } } : {}) });
       const held = await run.turn();
       assert.equal(held.usd, null, "settled unknown: the hold is no charge");
       assert.deepEqual({ unitUsd: held.awaitingCharge.unitUsd, limitUsd: held.awaitingCharge.limitUsd, unitLimit: held.awaitingCharge.unitLimit, ceilingUsd: held.awaitingCharge.ceilingUsd }, { unitUsd: RATE, limitUsd: 3, unitLimit: undefined, ceilingUsd: undefined }, "its receipt keeps the hold it had, no unit bound, no ceiling");
-      near(run.paid.spentUsd(), 3, "counted at its hold");
+      near(run.paid.spentUsd(), onFirst ? booked ?? 3 : 3, onFirst ? "booked at its first read, or counted at its hold" : "counted at its hold");
       // This claim, then a replay on it, then a reloaded ledger over the same records, then a replay there.
       await run.collect(units);
       await run.collect(units);
@@ -108,7 +115,7 @@ for (const route of ["direct", "gateway"]) {
       assert.deepEqual(await run.charges(), booked === null ? [] : [booked], "booked once at most");
       for (const ledger of [run.paid, again]) near(ledger.spentUsd(), booked ?? 3, "what the run spent");
       assert.equal((await run.turn()).usd, null, "the turn itself stays unknown; the receipt's hold was never its charge");
-      assert.equal(lines.length, booked === null ? 4 : 0, `one line per report above the hold: ${JSON.stringify(lines)}`);
+      assert.equal(lines.length, booked === null ? (onFirst ? 5 : 4) : 0, `one line per report above the hold: ${JSON.stringify(lines)}`);
       if (booked === null) assert.match(lines[0], new RegExp(`event=fal_unpriced_over_hold .*route=${route === "direct" ? "direct" : "gateway"}`));
     });
   }
@@ -217,16 +224,32 @@ test("the cap's admission says a run with no cap holds nothing (uncapped); under
 });
 
 for (const route of ["direct", "gateway"]) {
-  test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, capped with an actual share of $0: its receipt keeps $0, so any billed unit books nothing, on this claim or after a reload`, async (t) => {
+  test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, capped with an actual share of $0: its receipt keeps $0, so any billed unit books nothing${route === "gateway" ? " (its first completed read states one)" : ""}, on this claim or after a reload`, async (t) => {
     const lines = overLines(t);
     // The claim's ledger answers the cap's admission at a $0 hold, as one whose share of the run's room was $0 would.
-    const run = await sent({ route, wrap: (paid) => ({ ...paid, admit: async (request) => ({ ...(await paid.admit(request)), heldUsd: 0 }) }) });
+    const onFirst = route === "gateway";
+    const run = await sent({ route, wrap: (paid) => ({ ...paid, admit: async (request) => ({ ...(await paid.admit(request)), heldUsd: 0 }) }), ...(onFirst ? { first: { units: 1 } } : {}) });
     assert.equal((await run.turn()).awaitingCharge.limitUsd, 0, "a $0 hold, not none");
     await run.collect(1);
     const later = await run.ledger();
     await run.collect(1, later);
     assert.deepEqual(await run.charges(), []);
-    assert.equal(lines.length, 2);
+    assert.equal(lines.length, onFirst ? 3 : 2);
     assert.match(lines[0], /event=fal_unpriced_over_hold/);
+  });
+}
+
+for (const [units, booked] of [[999999, null], [90, 0.9]]) {
+  test(`built-in fal on the model gateway, unpriced, held $3, its first read finding the job still running: ${units} units on a later collection ${booked === null ? "book nothing, absorbed at the hold and logged" : `book $${booked}`}`, async (t) => {
+    const lines = overLines(t);
+    const run = await sent({ route: "gateway", first: { pending: true } });
+    assert.equal((await run.turn()).awaitingCharge.limitUsd, 3, "its receipt keeps the hold it had");
+    near(run.paid.spentUsd(), 3, "counted at its hold, nothing collected");
+    await run.collect(units);
+    const later = await run.ledger();
+    await run.collect(units, later);
+    assert.deepEqual(await run.charges(), booked === null ? [] : [booked]);
+    for (const ledger of [run.paid, later]) near(ledger.spentUsd(), booked ?? 3, "what the run spent");
+    assert.equal(lines.length, booked === null ? 2 : 0);
   });
 }
