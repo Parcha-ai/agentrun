@@ -912,3 +912,56 @@ test("only a protected probe needs an unambiguous no-run estimate", async () => 
   assert.equal(estimateOf(await client.run(args)), 0.04);
   assert.equal(estimateOf(await client.run(args, undefined, assert.fail)), undefined);
 });
+
+for (const mode of ["one micro over", "at bound", "mismatch"]) {
+  test("admitted Monid receipt: " + mode, async t => {
+    const { direct, store, clock } = await fixture(t, true);
+    const log = [], { journal } = direct;
+    direct.runner = runnerLedger(store, claim, 1, line => log.push(line), () => 2);
+    const { candidate: c } = await journal.begin({ ...call, carrier: "monid", provider: "monid", route: "direct" }, read);
+    const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+    await journal.decide(c, decision);
+    const { sessions, paid, close } = await openToolSession(store, claim.runId, claim.epoch);
+    t.after(close);
+    const booking = await bookToolDecision(direct.runner, paid, c, decision);
+    assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
+    await journal.ack(await journal.record(observation(c, "accepted", "job")));
+    await booking.awaiting(c.call_id, { key: "monid:run:job" });
+    const amount = mode === "one micro over" ? 0.192001 : 0.192;
+    let reads = 0;
+    const client = { async lookup(runId) { reads++; return { runId, cost: { value: amount } }; } };
+    const child = mode !== "mismatch" ? paid : { ...paid, async amend(key, price) { await price(undefined, key); return 0.1; } };
+    const replay = receipts(direct, child, client, new AbortController().signal).replay;
+    for (let pass = 1; pass <= (mode === "mismatch" ? 2 : 1); pass++) {
+      await replay(c);
+      assert.equal(reads, pass);
+      if (mode === "mismatch") assert.equal(log.filter(line => line.includes("event=charge_mismatch")).length, pass);
+    }
+    const confirmed = mode === "at bound";
+    assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, confirmed ? 1 : 0);
+    assert.equal(paid.spentUsd(), 0.192);
+    assert.equal(await direct.runner.spentUsd(), paid.spentUsd() * 2);
+    assert.equal((await journal.accepted(key)).length, confirmed ? 0 : 1);
+    assert.equal((await finishUsage(store, clock, claim.epoch, paid.spentUsd())).final, confirmed,
+      "a persistent mismatch stays non-final until operator resolution");
+  });
+}
+
+test("a direct no-charge receipt requires explicit, consistent zero evidence", async t => {
+  const { direct: { journal } } = await fixture(t);
+  const { candidate: c } = await journal.begin({ ...call, route: "direct", carrier: "web" }, read);
+  const decision = { ...response("equality"), call_id: c.call_id, decision_id: c.decision_id };
+  await journal.decide(c, decision);
+  assert.ok((await journal.claim(c, read, () => decision.room_revision)).won);
+  const no = observation(c, "not_charged");
+  const free = { ...no, actual_provider_micros: 0, billable: false };
+  for (const bad of [no, { ...no, billable: false }, { ...free, billable: true },
+    { ...free, actual_provider_micros: 1 }, { ...free, credit_provider_micros: 1 }]) {
+    await assert.rejects(journal.record(bad), /invalid direct receipt/);
+  }
+  const step = c.decision_id + ":0";
+  const meters = () => journal.bookingMeters(c.run_id, [step], "direct");
+  assert.equal((await meters()).size, 0);
+  await journal.record(free);
+  assert.equal((await meters()).get(step).free, true);
+});
