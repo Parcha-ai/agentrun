@@ -39,7 +39,7 @@ import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -57,6 +57,7 @@ import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
+import { decodedArguments, unshapedFields } from "./unshaped-input.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -65,7 +66,7 @@ import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
-import { type ArchilClaim, archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -561,7 +562,7 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
 /** Only the web tool, location and window come from the child. The claim owns the identity. */
 export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
   const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
-  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+  if (!tool || !["web_search", "web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
       typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
   const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
   const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
@@ -905,7 +906,7 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
     stepMarks(claim.runId, log)("claim.archil.settings", at);
     if (settings === undefined) return undefined;
     const minted = stepNow();
-    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
     // The disk's check (made where the run has none); its mount credential is minted at its first use.
     stepMarks(claim.runId, log)("claim.archil", minted);
     return made;
@@ -976,7 +977,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits), launch.features?.turn_budget_v1 ? () => deps.store.runs.turnBudget(claim) : undefined);
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1271,7 +1272,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const pinned = Object.hasOwn((await pinOf()) ?? {}, String(name));
       const checked = !pinned ? {} : await (monidGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log }))({ catalog: String(name), args: dataOnly(input) ?? {}, ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
       if ("refused" in checked) return { json: JSON.stringify({ error: cut(checked.refused) }) };
-      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
+      // Its shapeless fields came as the model wrote them, which is what the approval was checked against: JSON text read
+      // back only now (unshaped-input.ts withUnshapedInput asGiven).
+      const given = dataOnly(input);
+      const fields = pinned ? unshapedFields((await pinOf())![String(name)]!.input) : [];
+      const sent = fields.length ? decodedArguments(isObject(given) ? given : {}, fields) : { args: given };
+      if ("refused" in sent) return { json: JSON.stringify({ error: cut(sent.refused) }) };
+      const answer = await call(String(name), sent.args, { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
       let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
@@ -1357,6 +1364,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     serverKeyless: async () => modelRefused || serverKeyless(keys),
     // The zone alone, from the claim's own launch's trigger: the process never reads a trigger's row.
     runZone: () => runZone(store, launch.inputOrigin),
+    turnBudget: () => store.runs.turnBudget(claim),
     // The keys saved for the claim's own harness alone (harness-keys.ts), whatever the process names: none unless that
     // harness is a plan-billed recipe on this runner's table, and never another harness's. Opened for the recipe file
     // the process loaded (`digest`), never the one this runner's table read at its start: a file swapped for another
@@ -1428,7 +1436,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined)), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1437,7 +1445,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), mountDisk: () => made.disk.id } : {}),
+          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made) } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
@@ -1469,7 +1477,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
-          ...(exposed.keepRow ? { keepRow: () => cleanProject(() => exposed.keepRow!()) } : {}) };
+          ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };
       }
       return got;
     }),
@@ -1480,7 +1488,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
       const ws = mountRefused(await runWorkspace());
       // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
-      return { workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
+      return { ...(made.providerKey ? { region: made.region } : {}), workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
         revoke: () => cleanProject(() => made.revoke()), inherit: () => projectCall(async () => made.inherit()), release: async () => {} };
     }),
     endOfRun: async (input) => {

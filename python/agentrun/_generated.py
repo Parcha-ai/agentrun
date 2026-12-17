@@ -487,12 +487,14 @@ __all__ = [
     "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
+    "GetHeldComputerResponseObject2Gpu",
     "GetHeldComputerResponseObject2Image",
     "GetHeldComputerResponseObject2Limits",
     "GetHeldComputerResponseObject2Network1",
     "GetHeldComputerResponseObject2Network2",
     "GetHeldComputerResponseObject2Network3",
     "GetHeldComputerResponseObject2Network4",
+    "GetHeldComputerResponseObject2Size",
     "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
@@ -885,6 +887,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemGpu",
     "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemNetwork1",
@@ -1514,12 +1517,14 @@ __all__ = [
     "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
     "StartHeldComputerResponseObject1WhySizesTypesItem",
     "StartHeldComputerResponseObject2",
+    "StartHeldComputerResponseObject2Gpu",
     "StartHeldComputerResponseObject2Image",
     "StartHeldComputerResponseObject2Limits",
     "StartHeldComputerResponseObject2Network1",
     "StartHeldComputerResponseObject2Network2",
     "StartHeldComputerResponseObject2Network3",
     "StartHeldComputerResponseObject2Network4",
+    "StartHeldComputerResponseObject2Size",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
     "StartLearnedWorkflowReplayResponse",
@@ -1940,7 +1945,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2477,7 +2482,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -4260,6 +4265,7 @@ class _RunSummaryPending3Required(TypedDict):
 
 
 class RunSummaryPending3(_RunSummaryPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -4804,12 +4810,13 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"] | None
-    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout"] | None
     network: GetHeldComputerResponseObject1Network1 | GetHeldComputerResponseObject1Network2 | GetHeldComputerResponseObject1Network3 | GetHeldComputerResponseObject1Network4
     until: str | None
     image: GetHeldComputerResponseObject1Image | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
+    size_text: str | None
     size_file: str | None
     name: str | None
     limits: GetHeldComputerResponseObject1Limits | None
@@ -4892,6 +4899,9 @@ class GetHeldComputerResponseObject1ProcessesItem(TypedDict):
 
 class GetHeldComputerResponseObject2(TypedDict):
     network: GetHeldComputerResponseObject2Network1 | GetHeldComputerResponseObject2Network2 | GetHeldComputerResponseObject2Network3 | GetHeldComputerResponseObject2Network4
+    gpu: GetHeldComputerResponseObject2Gpu | None
+    size: GetHeldComputerResponseObject2Size | None
+    size_text: str | None
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -4923,6 +4933,22 @@ class GetHeldComputerResponseObject2Network3(TypedDict):
 
 class GetHeldComputerResponseObject2Network4(TypedDict):
     mode: Literal["unknown"]
+
+
+class GetHeldComputerResponseObject2Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _GetHeldComputerResponseObject2SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class GetHeldComputerResponseObject2Size(_GetHeldComputerResponseObject2SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class GetHeldComputerResponseObject2Image(TypedDict):
@@ -4981,10 +5007,12 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"]
-    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost", "start_failed", "start_timeout"] | None
     until: str | None
     image: ListHeldComputersResponseComputersItemImage | None
+    gpu: ListHeldComputersResponseComputersItemGpu | None
     size: ListHeldComputersResponseComputersItemSize | None
+    size_text: str | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
     expires_at: str | None
@@ -5015,6 +5043,11 @@ class ListHeldComputersResponseComputersItemNetwork4(TypedDict):
 class ListHeldComputersResponseComputersItemImage(TypedDict):
     ref: str
     id: str | None
+
+
+class ListHeldComputersResponseComputersItemGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
@@ -5411,6 +5444,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     image: StartHeldComputerResponseObject1Image | None
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
+    size_text: str | None
     size_file: str | None
     name: str | None
     limits: StartHeldComputerResponseObject1Limits | None
@@ -5604,6 +5638,9 @@ class StartHeldComputerResponseObject1TriedItem(_StartHeldComputerResponseObject
 
 class StartHeldComputerResponseObject2(TypedDict):
     network: StartHeldComputerResponseObject2Network1 | StartHeldComputerResponseObject2Network2 | StartHeldComputerResponseObject2Network3 | StartHeldComputerResponseObject2Network4
+    gpu: StartHeldComputerResponseObject2Gpu | None
+    size: StartHeldComputerResponseObject2Size | None
+    size_text: str | None
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
@@ -5635,6 +5672,22 @@ class StartHeldComputerResponseObject2Network3(TypedDict):
 
 class StartHeldComputerResponseObject2Network4(TypedDict):
     mode: Literal["unknown"]
+
+
+class StartHeldComputerResponseObject2Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _StartHeldComputerResponseObject2SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject2Size(_StartHeldComputerResponseObject2SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class StartHeldComputerResponseObject2Image(TypedDict):
@@ -6038,12 +6091,16 @@ class GetWorkspaceDiskResponse(TypedDict):
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
 
 
-class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+class _GetWorkspaceDiskResponseWorkspaceDiskRequired(TypedDict):
     disk_id: str
     pending: bool
     folders: list[str]
     desk: str
     agents: list[GetWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(_GetWorkspaceDiskResponseWorkspaceDiskRequired, total=False):
+    region: str
 
 
 class GetWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
@@ -6076,12 +6133,16 @@ class EnsureWorkspaceDiskResponse(TypedDict):
     created: list[str]
 
 
-class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+class _EnsureWorkspaceDiskResponseWorkspaceDiskRequired(TypedDict):
     disk_id: str
     pending: bool
     folders: list[str]
     desk: str
     agents: list[EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(_EnsureWorkspaceDiskResponseWorkspaceDiskRequired, total=False):
+    region: str
 
 
 class EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
@@ -7799,7 +7860,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -7903,6 +7964,7 @@ class _RunPending3Required(TypedDict):
 
 
 class RunPending3(_RunPending3Required, total=False):
+    limit: Literal["user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -11576,7 +11638,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -11594,7 +11656,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):

@@ -160,6 +160,7 @@ export interface Held {
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
    *  claim's own launch, else the server's. A zone's name, never the trigger's row. */
   runZone(): Promise<string>;
+  turnBudget(): ReturnType<import("../store/store.js").Runs["turnBudget"]>;
   /** The keys saved for the claim's own harness alone (harness-keys.ts openHarnessKeys), by name, opened by the runner:
    *  none unless that harness is a plan-billed recipe, and none unless they are bound to `digest`, the sha256 of the
    *  recipe file the process loaded itself (a file swapped since the runner read its table never takes the first's).
@@ -210,8 +211,9 @@ export interface Held {
   /** The bound writer for this browser binding's ended waits. */
   browserWait(): Promise<BrowserWaitWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
-   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through. */
-  archil(): Promise<{ readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
+   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through.
+   *  Only a runner with regional accounts supplies the disk's region. */
+  archil(): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
   /** The claim's end-of-run step (learning-end.ts learningEndOfRun), run by the runner over its own reads of the claim:
    *  what the run's learning must never keep is every secret the runner holds, which no run's process is given. Its
    *  turns are asked through `input.ask`, the run's own session; `input.keptOf` is read once, for the round the runner

@@ -83,12 +83,18 @@ export type ReadTurnLimits = (tx: Tx, runId: string) => Promise<{
   stopped: boolean;
 }>;
 
-type Saved = { candidate: Candidate; decision?: ToolDecision; state: State; generation: number };
-type Row = { candidate: string; decision: string | null; state: State; generation: number };
-const decode = (row: Row): Saved => ({
-  candidate: JSON.parse(row.candidate), state: row.state, generation: row.generation,
-  ...(row.decision ? { decision: JSON.parse(row.decision) } : {}),
-});
+type Saved = { sourceExpiry: string; retired: boolean; candidate: Candidate; decision?: ToolDecision; state: State; generation: number };
+type Row = { candidate: string; decision: string | null; state: State | "retired" | "denied"; generation: number };
+function decode(row: Row): Saved {
+  if (row.state === "denied") throw Object.assign(new Error("tool host denied assessment"), { status: 403, retryable: false, hook: "assessTool" });
+  // Source validity belongs to the local decision. Keep it off the wire on replay.
+  const { sourceExpiry = new Date(0).toISOString(), ...candidate } = JSON.parse(row.candidate);
+  return {
+    candidate, sourceExpiry, generation: row.generation,
+    retired: row.state === "retired", state: row.state === "retired" ? "unsent" : row.state,
+    ...(row.decision ? { decision: JSON.parse(row.decision) } : {}),
+  };
+}
 const key = ({ run_id, turn_id }: ToolKey) => [run_id, turn_id];
 const group = (r: ToolRequest) => "items" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
 export const itemsOf = (r: ToolRequest): ToolItem[] => "items" in r ? r.items : [r];
@@ -114,7 +120,7 @@ function terms(r: ToolRequest): ToolKey & Group<ToolItem> {
 }
 
 function requireThat(ok: unknown, reason = "call_conflict"): asserts ok {
-  if (!ok) throw new Error(reason);
+  if (!ok) throw Object.assign(new Error(reason), { retryable: false });
 }
 
 async function latest(tx: Tx, r: ToolRequest): Promise<Saved | undefined> {
@@ -129,7 +135,7 @@ async function current(tx: Tx, candidate: Candidate): Promise<Saved> {
   return saved;
 }
 
-async function setState(tx: Tx, c: Candidate, state: State) {
+async function setState(tx: Tx, c: Candidate, state: Row["state"]) {
   await tx.run("UPDATE tool_decisions SET state = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
     state, ...key(c), c.decision_id);
 }
@@ -168,7 +174,7 @@ async function append(tx: Tx, observation: Observation): Promise<Receipt> {
 }
 
 // Only a still-unconsumed decision can be retired locally. Mark every item in one commit.
-async function retire(tx: Tx, c: Candidate, reason: string) {
+async function retire(tx: Tx, c: Candidate, reason: string, state: "unsent" | "retired" = "unsent") {
   const { host_scope, run_id, turn_id, claim_epoch, decision_id } = c;
   const proofs = [];
   for (const { call_id, input_digest, quote_id } of itemsOf(c)) {
@@ -178,7 +184,7 @@ async function retire(tx: Tx, c: Candidate, reason: string) {
       record_id: randomUUID(), outcome: "unsent", reason, billable: false,
     }));
   }
-  await setState(tx, c, "unsent");
+  await setState(tx, c, state);
   return proofs;
 }
 
@@ -212,8 +218,8 @@ export async function dropToolContent(tx: Tx, runId: string, purge: boolean) {
   for (const row of rows) {
     const c: Candidate = JSON.parse(row.candidate);
     const { host_scope, run_id, turn_id, decision_id, claim_epoch } = c;
-    const items = itemsOf(c).map(({ call_id, input_digest, quote_id, provider_micros }) =>
-      ({ call_id, input_digest, quote_id, provider_micros }));
+    const items = itemsOf(c).map(({ call_id, input_digest, quote_id, provider_micros, carrier, route }) =>
+      ({ call_id, input_digest, quote_id, provider_micros, ...(carrier === "fal" && route === "gateway" ? { carrier, route } : {}) }));
     const binding = { host_scope, run_id, turn_id, decision_id, claim_epoch,
       ...("items" in c ? { batch_id: c.batch_id, items } : items[0]) };
     await tx.run("UPDATE tool_decisions SET decision = NULL, candidate = ? WHERE run_id = ? AND turn_id = ? AND decision_id = ?",
@@ -231,7 +237,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (reconcile && !launch) {
         // A tombstone can still receive corrections. Never recreate a launch or a dispatch right.
         const row = await tx.get<Row>("SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? LIMIT 1", ...key(r));
-        requireThat(row && same(decode(row).candidate.host_scope, r.host_scope), "scope");
+        requireThat(row && same(JSON.parse(row.candidate).host_scope, r.host_scope), "scope");
       } else {
         requireThat(body?.host_scope && same(body.host_scope, r.host_scope), "scope");
         requireThat(body.features?.tool_admission_v1 === true, "tool admission disabled");
@@ -240,14 +246,40 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     }, { full: true });
   }
 
-  async function fence(tx: Tx, runId: string, epoch: number) {
+  async function fence(tx: Tx, runId: string, epoch: number, purpose: "admission" | "proxy_retirement" = "admission") {
     const f = claimFence({ runId, epoch }, storeNow(tx.dialect, now));
-    if (!await tx.get(`SELECT 1 FROM runs WHERE ${f.where} AND state = 'running' AND purged_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND refused IS NULL
-        AND (kind = 'cancel' OR (kind = 'stop' AND taken_at IS NULL)))`, ...f.params)) throw new Fenced(runId, epoch);
+    // Cancellation bars new sends. A live claim can still propose retirement
+    // of a dispatched proxy call. Only the host can confirm nonexecution.
+    const stop = purpose === "proxy_retirement" ? "" : `AND NOT EXISTS (SELECT 1 FROM commands WHERE run_id = runs.id AND refused IS NULL
+      AND (kind = 'cancel' OR (kind = 'stop' AND taken_at IS NULL)))`;
+    if (!await tx.get(`SELECT 1 FROM runs WHERE ${f.where} AND state = 'running' AND purged_at IS NULL ${stop}`,
+      ...f.params)) throw new Fenced(runId, epoch);
   }
 
   return {
+    // Resolve an existing intent before asking a pricer or touching live inputs.
+    lookup(r: ToolKey & ({ call_id: string } | { batch_id: string })) {
+      return locked(r, async tx => {
+        const id = "batch_id" in r ? "batch:" + r.batch_id : "call:" + r.call_id;
+        const row = await tx.get<Row>(`SELECT * FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+          ORDER BY generation DESC LIMIT 1`, ...key(r), id);
+        return row && decode(row);
+      }, true);
+    },
+
+    // begin only advances a group after acknowledged non-dispatch with
+    // unchanged identity. A reclaim may finish binding its unanswered successor.
+    unusedReplacement(c: Candidate, previous: string, epoch: number) {
+      return locked(c, async tx => {
+        await fence(tx, c.run_id, epoch);
+        const saved = await current(tx, c);
+        if (c.claim_epoch >= epoch || saved.decision || saved.retired || saved.state !== "unsent") return false;
+        return !!await tx.get(`SELECT 1 FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+          AND generation = ? AND decision_id = ? AND state IN ('unsent', 'retired')`,
+          ...key(c), group(c), saved.generation - 1, previous);
+      });
+    },
+
     begin(r: ToolRequest, read: ReadTurnLimits, replace?: string) {
       return locked(r, async (tx) => {
         const items = itemsOf(r);
@@ -264,19 +296,29 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         }
         const saved = await latest(tx, r);
         await fence(tx, r.run_id, r.claim_epoch);
+        // The ledger may have missed cleanup for any earlier generation.
+        // Read the complete group under the same lock as the replacement.
+        const unusedAllows: string[] = [];
         if (saved) {
+          const rows = await tx.all<{ decision_id: string; decision: string }>(
+            `SELECT decision_id, decision FROM tool_decisions WHERE run_id = ? AND turn_id = ? AND group_id = ?
+              AND state IN ('unsent', 'retired') AND decision IS NOT NULL`, ...key(r), group(r));
+          for (const row of rows) {
+            if (JSON.parse(row.decision).decision === "allow") unusedAllows.push(row.decision_id);
+          }
           requireThat(same(identity(saved.candidate), identity(r)));
           if (!replace || replace !== saved.candidate.decision_id) {
             requireThat(same(terms(saved.candidate), terms(r)));
-            return { ...saved, replayed: true };
+            requireThat(!saved.retired, "decision retired");
+            return { ...saved, replayed: true, unusedAllows };
           }
-          requireThat(saved.state === "unsent" && (saved.decision?.decision === "allow" || saved.decision?.retryable),
+          requireThat(saved.state === "unsent" && (saved.retired || saved.decision),
             "unsent proof required");
           for (const [i, item] of items.entries()) {
             const prior = itemsOf(saved.candidate)[i]!;
             if (item.quote_id === prior.quote_id) requireThat(same(itemTerms(prior), itemTerms(item)));
             requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged = 0`, ...key(r), item.call_id), "proof pending");
+              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged <= 0`, ...key(r), item.call_id), "proof pending");
           }
         } else {
           requireThat(!replace);
@@ -296,15 +338,36 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           ...(cut.guardRemainingMicros === undefined ? {} : { guard_remaining_micros: cut.guardRemainingMicros }),
         };
         const generation = (saved?.generation ?? 0) + 1;
+        const sourceExpiry = cut.validUntil;
         await tx.run(`INSERT INTO tool_decisions (run_id, turn_id, group_id, generation, decision_id, candidate, state)
-          VALUES (?, ?, ?, ?, ?, ?, 'unsent')`, ...key(r), group(r), generation, candidate.decision_id, JSON.stringify(candidate));
-        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, cut };
+          VALUES (?, ?, ?, ?, ?, ?, 'unsent')`, ...key(r), group(r), generation, candidate.decision_id, JSON.stringify({ ...candidate, sourceExpiry }));
+        return { candidate, generation, state: "unsent" as const, replayed: false, decision: undefined, sourceExpiry, unusedAllows };
       });
+    },
+
+    unanswered(r: ToolRequest) {
+      return locked(r, async (tx) => {
+        const saved = await latest(tx, r);
+        requireThat(saved && same(terms(saved.candidate), terms(r)));
+        return !saved.retired && !saved.decision ? saved.candidate : undefined;
+      }, true);
+    },
+
+    // Lost host reply. The durable candidate has no dispatch right. Retire it
+    // under the same lock as decide so even a late registration cannot send.
+    cancelAssessment(r: Candidate) {
+      return locked(r, async (tx) => {
+        const saved = await current(tx, r);
+        if (saved.retired) return;
+        requireThat(!saved.decision, "assessment already answered");
+        await retire(tx, saved.candidate, "cancelled", "retired");
+      }, true);
     },
 
     decide(c: Candidate, decision: ToolDecision) {
       return locked(c, async (tx) => {
         const saved = await current(tx, c);
+        requireThat(!saved.retired, "decision retired");
         if (saved.decision) {
           requireThat(same(saved.decision, decision));
           return;
@@ -318,21 +381,32 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     },
 
     // No host I/O under the lock. The final sender supplies a synchronous revision fence.
-    claim(c: Candidate, read: ReadTurnLimits, roomRevision: () => number) {
+    claim(c: Candidate, read: ReadTurnLimits, roomRevision: () => number, replay?: { epoch: number }) {
       return locked(c, async (tx) => {
         const { state, decision } = await current(tx, c);
         if (state !== "ready" || decision?.decision !== "allow") return { won: false, state } as const;
         const cut = await read(tx, c.run_id);
-        await fence(tx, c.run_id, c.claim_epoch);
+        await fence(tx, c.run_id, replay?.epoch ?? c.claim_epoch);
         const at = now();
         const reason = cut.stopped !== false || cut.turnId !== c.turn_id ? "inactive_turn"
           : cut.complete !== true || cut.usageSequence !== c.usage_sequence || cut.capRemainingMicros !== c.cap_remaining_micros
             || cut.guardRemainingMicros !== c.guard_remaining_micros || roomRevision() !== decision.room_revision ? "revision_changed"
           : ![cut.validUntil, decision.valid_until, ...itemsOf(c).map((i) => i.valid_until)].every((s) => at < Date.parse(s)) ? "expired"
-          : undefined;
+          : replay ? "recovered" : undefined;
         if (reason) return { won: false, state: "unsent", reason, proofs: await retire(tx, c, reason) } as const;
         await setState(tx, c, "dispatching");
         return { won: true, state: "dispatching" } as const;
+      });
+    },
+
+    // A failed owner can surrender only its exact unconsumed generation, even
+    // after losing its lease. Winning dispatch makes this a no-op forever.
+    surrender(c: Candidate, denied = false) {
+      return locked(c, async tx => {
+        const saved = await latest(tx, c);
+        if (!saved || !same(saved.candidate, c)) return;
+        if (denied && !saved.decision && !saved.retired) await setState(tx, c, "denied");
+        else if (saved.state === "ready" && !denied) await retire(tx, c, "owner_failed");
       });
     },
 
@@ -344,12 +418,12 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
-    record(event: Observation) {
+    record(event: Observation, proxyEpoch?: number) {
       return locked(event, async (tx) => {
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions
           WHERE run_id = ? AND turn_id = ? AND decision_id = ?`, ...key(event), event.decision_id);
         requireThat(row);
-        const { candidate: c, state } = decode(row);
+        const { candidate: c, state, retired } = decode(row);
         const item = itemsOf(c).find((i) => i.call_id === event.call_id);
         requireThat(item && item.input_digest === event.input_digest && item.quote_id === event.quote_id
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
@@ -358,11 +432,41 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
         if (prior) return append(tx, event);
-        // Only the trusted final sender may attest non-execution after consuming a claim.
+        requireThat(!retired, "decision retired");
+        const rows = await tx.all<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
+          WHERE run_id = ? AND turn_id = ? AND call_id = ?`, ...key(event), event.call_id);
+        requireThat(event.sequence === undefined || event.sequence === rows.length + 1, "idempotency_mismatch");
+        requireThat(!rows.some(r => r.acknowledged === -1), "retirement pending");
+        const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
+        if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
+          e.provider_request_id === event.provider_request_id), "tool receipt conflict");
+        if (item.carrier === "fal" && item.route === "gateway") {
+          const metered = history.find(e => e.outcome === "metered");
+          if (event.outcome === "metered") requireThat(!metered && event.provider_request_id && event.actual_provider_micros != null
+            && item.provider_micros !== null && event.actual_provider_micros <= item.provider_micros, "invalid metered receipt");
+          if (event.outcome === "credited") requireThat(metered && event.provider_request_id &&
+            history.reduce((n, e) => n + (e.credit_provider_micros ?? 0), event.credit_provider_micros!) <= metered.actual_provider_micros!,
+            "invalid credit receipt");
+        }
         if (event.outcome === "unsent") {
-          await fence(tx, c.run_id, c.claim_epoch);
-          requireThat(!("items" in c) && (state === "ready" || state === "dispatching") && event.reason
-            && event.billable === false, "unsent proof required");
+          const proxy = proxyEpoch !== undefined && item.carrier === "fal" && item.route === "gateway";
+          await fence(tx, c.run_id, proxy ? proxyEpoch : c.claim_epoch,
+            proxy && (state === "dispatching" || state === "uncertain") ? "proxy_retirement" : "admission");
+          requireThat(!("items" in c) && (state === "ready" || state === "dispatching" || (proxy && state === "uncertain"))
+            && event.reason && event.billable === false, "unsent proof required");
+          if (proxy) {
+            requireThat(event.record_id === `fal:${c.decision_id}:unsent` && !event.provider_request_id
+              && event.actual_provider_micros == null && event.credit_provider_micros == null
+              && (state === "dispatching" && proxyEpoch === c.claim_epoch ||
+                ["fal_refused", "decision_retired", "unavailable", "gateway_refused"].includes(event.reason)), "invalid proxy proof");
+            // -1 is a proposed retirement. Reserve its sequence until the host
+            // atomically confirms no send exists. It is not a receipt yet.
+            const proposal = await append(tx, event);
+            await setState(tx, c, "uncertain");
+            await tx.run(`UPDATE tool_outcomes SET acknowledged = -1
+              WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...key(c), event.call_id, proposal.sequence);
+            return proposal;
+          }
           await setState(tx, c, "unsent");
         } else {
           requireThat(state !== "ready" && state !== "unsent", "dispatch missing");
@@ -378,7 +482,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     history(r: ToolKey & { call_id: string }) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? ORDER BY sequence`, ...key(r), r.call_id);
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND acknowledged >= 0 ORDER BY sequence`, ...key(r), r.call_id);
         return rows.map((row): Receipt => JSON.parse(row.event));
       }, true);
     },
@@ -386,19 +490,30 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     pending(r: ToolKey) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND acknowledged = 0 ORDER BY call_id, sequence`, ...key(r));
+          WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 ORDER BY call_id, sequence`, ...key(r));
         return rows.map((row): Receipt => JSON.parse(row.event));
+      }, true);
+    },
+
+    // A definitive 409 means the host never committed this proposal. No
+    // later sequence can exist while the proposal occupies the next slot.
+    rejectRetirement(event: Receipt) {
+      return locked(event, async tx => {
+        return await tx.runCounted(`DELETE FROM tool_outcomes WHERE run_id = ? AND turn_id = ? AND call_id = ?
+          AND sequence = ? AND record_id = ? AND acknowledged = -1`, ...key(event), event.call_id, event.sequence, event.record_id) === 1;
       }, true);
     },
 
     ack(event: Receipt) {
       return locked(event, async (tx) => {
         const args = [...key(event), event.call_id, event.sequence];
-        const row = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
+        const row = await tx.get<{ event: string; acknowledged: number }>(`SELECT event, acknowledged FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...args);
         requireThat(row && same(JSON.parse(row.event), event), "idempotency_mismatch");
         requireThat(!await tx.get(`SELECT 1 FROM tool_outcomes
-          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence < ? AND acknowledged = 0`, ...args), "gap");
+          WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence < ? AND acknowledged <= 0`, ...args), "gap");
+        if (row.acknowledged === -1) await tx.run(`UPDATE tool_decisions SET state = 'unsent'
+          WHERE run_id = ? AND turn_id = ? AND decision_id = ? AND state = 'uncertain'`, ...key(event), event.decision_id);
         await tx.run(`UPDATE tool_outcomes SET acknowledged = 1
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND sequence = ?`, ...args);
       }, true);

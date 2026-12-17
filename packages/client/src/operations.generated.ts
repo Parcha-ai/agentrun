@@ -186,7 +186,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -575,6 +575,7 @@ export type RunSummary = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -933,7 +934,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -995,6 +996,7 @@ export type Run = {
     destructive?: true;
   } | {
     kind: "budget";
+    limit?: "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -1603,7 +1605,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1615,7 +1617,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil" | "tensorlake";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -3157,7 +3159,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
   network: {
     mode: "allow";
     managed_by: "server";
@@ -3187,6 +3189,7 @@ export type GetHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3226,6 +3229,18 @@ export type GetHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
@@ -3301,11 +3316,15 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | "start_failed" | "start_timeout" | null;
     until: string | null;
     image: {
       ref: string;
       id: string | null;
+    } | null;
+    gpu: {
+      type: string;
+      count: number;
     } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3314,6 +3333,7 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    size_text: string | null;
     name: string | null;
     limits: {
       max_seconds: number;
@@ -3628,6 +3648,7 @@ export type StartHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_text: string | null;
   size_file: string | null;
   name: string | null;
   limits: {
@@ -3738,6 +3759,18 @@ export type StartHeldComputerResponse = {
   } | {
     mode: "unknown";
   };
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_text: string | null;
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
@@ -4056,6 +4089,7 @@ export type GetWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
 };
 
@@ -4090,6 +4124,7 @@ export type EnsureWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
   made: boolean;
   created: Array<string>;

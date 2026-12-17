@@ -25,6 +25,8 @@ export type TemplateImportDeps = {
   store: Pick<Store, "importedTemplates" | "settings">;
   /** Where GitHub is read (template-source.ts GithubReach): GitHub's hosts and this server's App token when it has one. */
   reach: (signal: AbortSignal) => Promise<GithubReach>;
+  /** The harness ids a package on this server may name (harness-table.ts tableIds); built-in ones when absent. */
+  harnesses?: readonly string[];
   /** The API-only profile: an upload is taken, a GitHub source refused (its backend sends the package). */
   apiOnly?: boolean;
 };
@@ -128,23 +130,23 @@ function uploadFiles(raw: unknown): Map<string, Buffer> {
 }
 
 /** An imported package read from its files, checked whole, with its id and origin: PackageError when it does not check. */
-export function importedPackage(id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>): Package {
-  const read = readPackage(memoryFiles(nameOf(id), `${id}@${origin.sha}`, files));
+export function importedPackage(id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>, { harnesses }: { harnesses?: readonly string[] } = {}): Package {
+  const read = readPackage(memoryFiles(nameOf(id), `${id}@${origin.sha}`, files), harnesses ? { harnesses } : undefined);
   return { ...read, id, origin };
 }
 
 /** importedPackage, a workflow package's workflow checked too (checkWorkflowPackage, which loads the DSL): what every
  *  import, upload and load of a kept package serves. */
-const checkedImport = (id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>): Promise<Package> =>
-  checkWorkflowPackage(importedPackage(id, origin, files), `${id}@${origin.sha}`);
+const checkedImport = (id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>, harnesses?: readonly string[]): Promise<Package> =>
+  checkWorkflowPackage(importedPackage(id, origin, files, harnesses ? { harnesses } : undefined), `${id}@${origin.sha}`);
 
 /** The packages the store keeps, put in the registry beside the bundled ones, each in its workspace; one this build no
  *  longer takes is left out, said through `skipped`, never a stop of the start. */
-export async function loadImported(deps: Pick<TemplateImportDeps, "registry" | "store">, skipped: (id: string, why: string) => void): Promise<void> {
+export async function loadImported(deps: Pick<TemplateImportDeps, "registry" | "store" | "harnesses">, skipped: (id: string, why: string) => void): Promise<void> {
   for (const row of await deps.store.importedTemplates.list()) {
     try {
       const files = new Map(Object.entries(row.files).map(([path, data]) => [path, Buffer.from(data, "base64")]));
-      deps.registry.put(await checkedImport(row.id, { source: row.source, sha: row.sha, publisher: row.publisher }, files), row.workspace);
+      deps.registry.put(await checkedImport(row.id, { source: row.source, sha: row.sha, publisher: row.publisher }, files, deps.harnesses), row.workspace);
     } catch (error) {
       skipped(row.id, error instanceof PackageError ? error.problems.join("; ") : (error as Error).message);
     }
@@ -221,7 +223,7 @@ async function uploadTemplate(deps: TemplateImportDeps, raw: unknown, dryRun: bo
     files = uploadFiles(raw);
     const name = manifestOf(files.get(MANIFEST)?.toString("utf8") ?? "")?.name;
     const id = `${UPLOAD_PREFIX}${typeof name === "string" ? name : ""}`;
-    pkg = await checkedImport(id, { source: id, sha: uploadSha(files), publisher: "" }, files);
+    pkg = await checkedImport(id, { source: id, sha: uploadSha(files), publisher: "" }, files, deps.harnesses);
   } catch (error) {
     refusalOf(error);
   }
@@ -246,7 +248,7 @@ export async function importTemplate(deps: TemplateImportDeps, raw: unknown, sig
     const reach = await deps.reach(read);
     const sha = await resolveSha(source, reach, read);
     files = await fetchPackageFiles(source, sha, reach, read);
-    pkg = await checkedImport(source.id, { source: source.source, sha, publisher: source.owner }, files);
+    pkg = await checkedImport(source.id, { source: source.source, sha, publisher: source.owner }, files, deps.harnesses);
   } catch (error) {
     refusalOf(error);
   }
@@ -287,7 +289,7 @@ async function kept(deps: Pick<TemplateImportDeps, "registry" | "store">, pkg: P
  *  but only while the row is still the one this call kept: an import of the same id meanwhile (POST /v2/templates/import)
  *  stands. It holds the package's name (TemplateNames) from the keep to the registry's change. */
 export async function applyImported<T>(
-  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; apply: (pkg: Package) => Promise<T> },
+  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; harnesses?: readonly string[]; apply: (pkg: Package) => Promise<T> },
   id: string,
   origin: { source: string; sha: string; publisher: string },
   files: ReadonlyMap<string, Buffer>,
@@ -296,12 +298,12 @@ export async function applyImported<T>(
 }
 
 async function keptAndApplied<T>(
-  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; apply: (pkg: Package) => Promise<T> },
+  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; harnesses?: readonly string[]; apply: (pkg: Package) => Promise<T> },
   id: string,
   origin: { source: string; sha: string; publisher: string },
   files: ReadonlyMap<string, Buffer>,
 ): Promise<T> {
-  const pkg = await checkedImport(id, origin, files);
+  const pkg = await checkedImport(id, origin, files, deps.harnesses);
   const templates = deps.store.importedTemplates;
   const workspace = workspaceNow();
   const row = async () => (await templates.list()).find((one) => one.id === pkg.id && one.workspace === (workspace ?? null));

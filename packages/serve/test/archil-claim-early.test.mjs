@@ -33,6 +33,7 @@ const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { agentDiskKey, agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { FAL_PRICING_PATH } = await import("../dist/fal-gateway.js");
 
 const RUN = "run-1";
 const AGENT = "agent-1";
@@ -320,5 +321,8 @@ for (const [model, placement] of [
   assert.equal(row.state, "ended", lines.slice(-30).join("\n"));
   assert.ok(asked);
   assert.ok(readFileSync(join(dir, "fal-openapi-reads"), "utf8").split("\n").includes(model), "fal's schema came from the fixed answer");
-  assert.deepEqual(calls, [["POST", "/fal-submit/" + model], ["GET", result + "/status"], ["GET", result]], JSON.stringify(gw.requests.at(-1)?.body?.messages).slice(-560));
+  // An operator-priced job may read fal's price once before admission; the job itself is the submit, its status and its result.
+  const priced = calls.filter(([, path]) => path === FAL_PRICING_PATH);
+  assert.ok(priced.length <= 1, `fal's price read at most once: ${JSON.stringify(priced)}`);
+  assert.deepEqual(calls.filter(([, path]) => path !== FAL_PRICING_PATH), [["POST", "/fal-submit/" + model], ["GET", result + "/status"], ["GET", result]], JSON.stringify(gw.requests.at(-1)?.body?.messages).slice(-560));
 });

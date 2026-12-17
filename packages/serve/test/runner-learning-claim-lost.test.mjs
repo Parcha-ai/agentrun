@@ -66,6 +66,10 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } });
   const seed = await seedOf(dir, server, "agent-1");
   const body = { input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, learning: { seed: seed.sha, section: "" }, max_cost_usd: capUsd };
+  if (runCap.turnBudget) {
+    body.features = { turn_budget_v1: true };
+    body.host_scope = { source: "example", kind: "session", id: "one", version: "1" };
+  }
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body });
   const launch = readLaunchBody(body);
   assert.equal(launch?.maxCostUsd, capUsd, "the launch carries the cap the learning step reads");
@@ -169,9 +173,22 @@ test("a run whose own model key holds just its cap asks its compile turn past it
   await askedAgainPastCap(t, { modelOf: () => SONNET, modelKeyUsd: () => 0.52 });
 });
 
-/** Run-1 lost mid compile turn under a $0.52 cap with the cap's options `runCap`, then claimed again: its compile turn is
- *  asked again on the next claim, past the cap, and the run ends completed with its answer. */
-async function askedAgainPastCap(t, runCap) {
+test("a protected $400 run sends its learning request under the separate $1200 ceiling", { timeout: 120_000 }, async t => {
+  let reads = 0;
+  const runCap = {
+    modelOf: () => SONNET,
+    turnBudget: async () => {
+      reads++;
+      return { guardUsd: 1000, spentUsd: 0, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 };
+    },
+  };
+  await checkCompile(t, runCap, 400, 0);
+  assert.ok(reads >= 2, "the job and its learning request both read the protected budget");
+});
+
+const askedAgainPastCap = (t, runCap) => checkCompile(t, runCap, 0.52, 1);
+
+async function checkCompile(t, runCap, capUsd, losses) {
   const COMPILE = { mode: "new", reference: "REF", traces: [], tools: [], judges: false };
   const endOfRun = createReflectHook({
     facts: async () => ({ learns: true, costUsd: 0 }),
@@ -181,8 +198,8 @@ async function askedAgainPastCap(t, runCap) {
     checkDraft: async () => ({ errors: ["the scripted answer is no draft"] }),
     commit: async () => assert.fail("nothing is committed: the draft was refused"),
   });
-  const { server, store, row, sent } = await lostRun(t, { capUsd: 0.52, runCap, held: isCompile, losses: 1, endOfRun });
-  assert.equal(sent.filter(isCompile).length, 2, `the compile turn went out at the loss and again on the next claim: ${sent.length} requests`);
+  const { server, store, row, sent } = await lostRun(t, { capUsd, runCap, held: isCompile, losses, endOfRun });
+  assert.equal(sent.filter(isCompile).length, losses + 1, "one compile request per claim");
   const budgets = await rootEntries(store, "agentrun.budget");
   const wrapUps = await rootEntries(store, "agentrun.cap_wrapup");
   assert.deepEqual(budgets, [], `no budget pause for learning spend: ${JSON.stringify(budgets)}`);

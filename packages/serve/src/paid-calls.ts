@@ -18,6 +18,8 @@
 // and narrowed to the tool's own call by `booking`, where the web tools are bound (tools.ts). The client deep inside a
 // tool books without the ledger passed down to it.
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { RunnerLedger } from "./runner/runner-ledger.js";
+import { itemsOf, type Candidate, type ToolDecision } from "./store/tool-admission.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AmendCharge, AwaitingCharge, Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
@@ -96,7 +98,7 @@ export type PaidBooking = {
    *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
-  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
+  admit(request: { id: string; ledgerId?: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<unknown>;
 };
@@ -280,4 +282,51 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   const landed = await (charge === GIVEN_BACK ? paid.settle(id, 0, { givenBack: true }) : paid.settle(id, charge === LEFT_OPEN ? null : charge, awaitingCharge ? { awaitingCharge } : undefined)).then(() => true, () => false);
   if ("thrown" in outcome) throw outcome.thrown;
   return landed ? outcome : { ...outcome, unsettled: true as const };
+}
+
+/** Project one kernel decision into the runner's rated ledger and the run's provider
+ * ledger. Both are local records. Only the admission journal can authorize dispatch. */
+export async function bookToolDecision(runner: RunnerLedger, child: PaidBooking, c: Candidate, decision: ToolDecision) {
+  const items = itemsOf(c);
+  const portions = "items" in decision ? decision.items : [decision];
+  const rated = new Map<string, number>();
+  const paid = runner.over(child, rated);
+  const open = new Map<string, string>();
+  const release = async () => {
+    for (const [call, id] of open) {
+      await paid.settle(id, 0, { givenBack: true });
+      open.delete(call);
+    }
+  };
+  try {
+    for (const [index, item] of items.entries()) {
+      const part = portions[index]!;
+      const id = `${c.decision_id}:${index}`;
+      rated.set(id, part.rated_cost_micros ?? 0);
+      const holdUsd = (part.reserved_provider_micros ?? 0) / 1e6;
+      const answer = await paid.admit({
+        id, call: item.call_id, name: item.operation, chargedBy: item.provider, basis: item.quote_basis,
+        holdUsd, pending: true, ...(item.route === "gateway" ? { onModelKey: true } : {}),
+        ...(item.provider_micros === null ? { pendingEstimate: true } : {}),
+      }) as { fitUsd?: number } | undefined;
+      open.set(item.call_id, id);
+      if (answer?.fitUsd !== undefined && answer.fitUsd < holdUsd) throw new Error("incomplete tool booking");
+    }
+  } catch (error) {
+    await release();
+    throw error;
+  }
+  return {
+    release,
+    async settle(call: string, actualMicros: number, correctedRatedMicros?: number) {
+      const id = open.get(call);
+      if (!id || !Number.isSafeInteger(actualMicros) || actualMicros < 0) throw new Error("invalid tool settlement");
+      if (correctedRatedMicros !== undefined) {
+        if (!Number.isSafeInteger(correctedRatedMicros) || correctedRatedMicros < 0) throw new Error("invalid rated correction");
+        rated.set(id, correctedRatedMicros);
+      }
+      await paid.settle(id, actualMicros / 1e6, { trackOverage: true });
+      open.delete(call);
+    },
+  };
 }
