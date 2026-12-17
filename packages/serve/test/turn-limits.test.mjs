@@ -475,3 +475,35 @@ test("a guard drops earlier charges even when the new journal has no matching bo
   await claim(2).over().admit(job("fresh", 1000));
   assert.equal(read().charges?.old, undefined);
 });
+
+test("a protected turn requires a private rate card even with no cap or public split", async () => {
+  const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  for (const turn_rates of [undefined, null, [], {}, { "": 1 }, { a: -1 }, { a: 0 }, { a: Infinity }, { a: NaN }]) {
+    await assert.rejects(prepare(undefined, { turn_rates }), error =>
+      error.status === 422 && error.extra.fields.some(issue => issue.field === "turn_rates"));
+  }
+  const turn_rates = { small: 0.25, full: 2 };
+  const { launch } = await prepare(undefined, { turn_rates });
+  assert.equal(launch.limits, undefined);
+  const raw = launchBody(launch);
+  assert.deepEqual(raw.turn_rates, turn_rates);
+  const restored = readLaunchBody(raw);
+  const policy = turnAdmission(restored, {}, { runId: "a" });
+  assert.equal(policy.rateOf("small"), 0.25);
+  assert.equal(policy.rateOf("other"), 2);
+  assert.equal(policy.rateOf(undefined), 2);
+  for (const lost of [undefined, {}, { full: 0 }]) {
+    const bad = readLaunchBody({ ...raw, turn_rates: lost });
+    assert.ok(bad);
+    assert.throws(() => turnAdmission(bad, {}, { runId: "a" }), { name: "UsageCutUnavailable" });
+  }
+  await assert.rejects(prepare(undefined, { turn_rates }, {}), { status: 422 });
+});
+
+test("a protected pane cannot read a budget at the public rate when its stamp is missing", async () => {
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const launch = { pane: true, features: { turn_budget_v1: true }, limits: { rates: { example: 1 } } };
+  assert.throws(() => turnAdmission(launch, {}, { runId: "pane" }), { name: "UsageCutUnavailable" });
+  assert.deepEqual(turnAdmission({ ...launch, features: {} }, {}, { runId: "pane" }), {});
+});
