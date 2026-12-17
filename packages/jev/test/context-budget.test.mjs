@@ -32,7 +32,7 @@ function fauxJev() {
     const limit = long ? { perQuestion: JEV_CONTEXT_TOKENS.long, perRequest: JEV_CONTEXT_TOKENS.long } : JEV_CONTEXT_TOKENS;
     if (perQuestion > limit.perQuestion || perRequest > limit.perRequest) return json({ detail: { error_type: 'max_tokens_exceeded' } }, 400);
     const answers = Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: 'noul', noul: 0.9 }]));
-    return json({ model: 'jev-1.14.0', answers, usage: { input_tokens: perRequest, output_tokens: 0 } });
+    return json({ model: 'jev-1.16.0', answers, usage: { input_tokens: perRequest, output_tokens: 0 } });
   };
   return { fetch, sent };
 }
@@ -146,7 +146,7 @@ function fauxImageJev() {
       const uses = Object.keys(request.assets ?? {}).reduce((n, reference) => n + text.split(reference).length - 1, 0);
       const tokens = bytes(request.state) + bytes(request.questions) + uses * 3_278;
       if (tokens > (long ? JEV_CONTEXT_TOKENS.long : JEV_CONTEXT_TOKENS.perQuestion)) throw new Error('HTTP 400 max_tokens_exceeded');
-      return { model: 'jev-1.14.0', answers: Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: 'noul', noul: 0.9 }])), usage: { input_tokens: tokens, output_tokens: 0 } };
+      return { model: 'jev-1.16.0', answers: Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: 'noul', noul: 0.9 }])), usage: { input_tokens: tokens, output_tokens: 0 } };
     },
   };
   return { client, sent };
@@ -231,7 +231,7 @@ test('three short questions, each with its own full-size image, fit the limits a
       const perQuestion = Object.entries(request.questions).map(([id, question]) => bytes(request.state) + bytes({ [id]: question }) + (uses(request.state) + uses(question)) * 12_544);
       const whole = bytes(request.state) + bytes(request.questions) + uses([request.state, request.questions]) * 12_544;
       if (Math.max(...perQuestion) > JEV_CONTEXT_TOKENS.perQuestion || whole > JEV_CONTEXT_TOKENS.perRequest) throw new Error('HTTP 400 max_tokens_exceeded');
-      return { model: 'jev-1.14.0', answers: Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: 'noul', noul: 0.9 }])), usage: { input_tokens: whole, output_tokens: 0 } };
+      return { model: 'jev-1.16.0', answers: Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: 'noul', noul: 0.9 }])), usage: { input_tokens: whole, output_tokens: 0 } };
     },
   };
   const run = createJevRunner({ client, longContext: false });
@@ -255,7 +255,7 @@ test('a question named __proto__ and no images is sent uncut: its name reads no 
   const client = {
     async systemOne(request) {
       sent.push(request);
-      return { model: 'jev-1.14.0', answers: JSON.parse('{"__proto__": {"type": "noul", "noul": 0.9}}'), usage: { input_tokens: 10, output_tokens: 0 } };
+      return { model: 'jev-1.16.0', answers: JSON.parse('{"__proto__": {"type": "noul", "noul": 0.9}}'), usage: { input_tokens: 10, output_tokens: 0 } };
     },
   };
   const run = createJevRunner({ client, longContext: false });
