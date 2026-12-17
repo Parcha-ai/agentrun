@@ -560,6 +560,7 @@
         "Features.messages.learn",
         "Features.messages.expect_mode",
         "Features.timeline.live_workflow_rows",
+        "Capabilities.budgets.pane_ceiling",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
