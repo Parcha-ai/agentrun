@@ -1114,16 +1114,20 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
   assert.ok(!(await f.entries()).some(e => e.data?.type === "job"));
 });
 
-for (const mode of ["sink", "tools", "refusal", "cancel", "intent", "retirement", "rejection", "reject-poll"]) {
+for (const mode of ["sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
+    "rejection", "reject-poll", "cancel-timeout", "cancel-unsent"]) {
   test("protected media recovery after dispatch: " + mode, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
     const posts = [], logs = [], sent = [];
     let lookups = 0, found = false;
     const conflict = mode === "retirement" || mode === "intent";
     const denied = mode === "rejection" || mode === "reject-poll";
+    const timeout = mode.startsWith("cancel-");
+    let loop, stopped;
     const { toolOutcome } = receiptHost(e => {
+      if (mode === "sink-retry" && !found && e.outcome === "metered") return new Response(null, { status: 503 });
       posts.push(e.outcome);
-      if (e.outcome === "unsent") return new Response(null, { status: 409 });
+      if (conflict && e.outcome === "unsent") return new Response(null, { status: 409 });
       if (denied) return new Response(null, { status: 422 });
       return Response.json({ call_id: e.call_id, sequence: e.sequence });
     });
@@ -1145,11 +1149,20 @@ for (const mode of ["sink", "tools", "refusal", "cancel", "intent", "retirement"
             async dispatchTool(c) {
               const event = { ...key, decision_id: c.decision_id, call_id: c.call_id, input_digest: c.input_digest, quote_id: c.quote_id };
               sent.push({ ...event, outcome: "accepted", provider_request_id: "provider-01", record_id: "accept" });
+              if (timeout) {
+                const command = await store.command(claim.runId, { kind: "cancel" });
+                stopped = loop.stop({ kind: "command", commandId: command.id, cancel: true });
+                throw new Error("timeout");
+              }
               return conflict ? [{ ...event, outcome: "unsent", reason: "stale_quote", billable: false, record_id: "fal:" + c.decision_id + ":unsent" }] : sent;
             },
             async lookup() {
-              if (conflict && !found) return [];
-              if (conflict && !lookups++) return [sent[0]];
+              if ((conflict || timeout) && !found) return [];
+              if (mode === "cancel-unsent") {
+                const { provider_request_id, ...event } = sent[0];
+                return [{ ...event, outcome: "unsent", reason: "gateway_refused", billable: false, record_id: "fal:" + event.decision_id + ":unsent" }];
+              }
+              if ((conflict || timeout) && !lookups++) return [sent[0]];
               if (!f.calls.some(s => s.endsWith("/provider-01"))) return [];
               return [{ ...sent[0], outcome: "metered", record_id: "meter", actual_provider_micros: 125000 },
                 { ...sent[0], outcome: "credited", record_id: "credit", credit_provider_micros: 25000 }];
@@ -1158,19 +1171,26 @@ for (const mode of ["sink", "tools", "refusal", "cancel", "intent", "retirement"
         };
       },
     });
-    const first = await f.start();
-    if (conflict) assert.equal(first.wakeAt, f.clock.now + 5000);
+    const first = await f.start(false, value => { loop = value; });
+    if (timeout) {
+      await stopped;
+      assert.equal(first.state, "parked");
+      assert.equal((await f.row()).endedAt, null);
+      assert.ok((await f.store.commands("run-1", 0))[0].takenAt);
+    }
+    if (conflict || timeout) assert.equal(first.wakeAt, f.clock.now + 5000);
     await f.release(first);
-    if (conflict) {
+    if (conflict || timeout) {
       for (const ms of [10000, 20000, 40000, 60000, 60000]) {
         const wait = await f.start();
         assert.equal(wait.wakeAt, f.clock.now + ms);
         await f.release(wait);
       }
-      assert.deepEqual(posts, ["unsent"]);
+      assert.deepEqual(posts, [timeout ? "uncertain" : "unsent"]);
     }
-    if (["tools", "cancel", "intent", "refusal"].includes(mode)) {
-      const mediaTools = mode === "refusal" ? async () => { throw new Error("private configuration"); } : undefined;
+    if (["tools", "cancel", "intent", "refusal", "no-route"].includes(mode)) {
+      const mediaTools = mode === "refusal" ? async () => { throw new Error("private configuration"); }
+        : mode === "no-route" ? async () => undefined : undefined;
       for (const ms of [5000, 10000, 20000, 40000, 60000, 60000]) {
         const wait = await f.start(mode === "cancel" && ms === 5000, undefined, undefined, { mediaOutcomeHost: undefined, mediaTools });
         assert.equal(wait.state, "parked");
@@ -1182,8 +1202,15 @@ for (const mode of ["sink", "tools", "refusal", "cancel", "intent", "retirement"
       assert.ok(!logs.some(s => s.includes("private configuration")));
       if (mode === "cancel") assert.ok((await f.store.commands("run-1", 0))[0].takenAt);
     }
-    if (conflict) {
+    if (conflict || timeout) {
       found = true;
+      if (mode === "cancel-unsent") {
+        assert.equal((await f.start()).state, "stopped");
+        assert.deepEqual(posts, ["uncertain", "unsent"]);
+        assert.equal(sent.length, 1);
+        assert.equal((await f.store.toolAdmissions.lookup(sent[0])).state, "unsent");
+        return;
+      }
       await f.release(await f.start());
     }
     if (mode === "reject-poll") {
@@ -1191,13 +1218,26 @@ for (const mode of ["sink", "tools", "refusal", "cancel", "intent", "retirement"
       await f.release(await f.start());
       f.complete();
     }
+    if (mode === "sink-retry") {
+      const retry = await f.start(false, undefined, undefined, { mediaOutcomeHost: undefined });
+      assert.equal(retry.wakeAt, f.clock.now + 5000);
+      await f.release(retry);
+      const saved = f.calls.slice();
+      const wait = await f.start(false, undefined, undefined, { mediaOutcomeHost: undefined, mediaTools: undefined });
+      assert.equal(wait.wakeAt, f.clock.now + 10000);
+      assert.equal(logs.filter(s => s.includes("run-1") && s.includes("unavailable")).length, 1);
+      assert.deepEqual(f.calls, saved);
+      await f.release(wait);
+      found = true;
+    }
     const end = await f.start(false, undefined, undefined, mode === "sink" ? { mediaOutcomeHost: undefined } : {});
-    assert.equal(end.state, denied ? "failed" : mode === "cancel" ? "stopped" : "ended");
+    assert.equal(end.state, denied ? "failed" : mode === "cancel" || timeout ? "stopped" : "ended");
     if (denied) assert.equal(end.error.cause, "platform");
     assert.equal(sent.length, 1);
     assert.equal(f.calls.filter(s => s.endsWith("/provider-01")).length, 1);
-    assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), "accepted", ...(denied ? [] : ["metered", "credited"])]);
-    assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), ["accepted", "metered", "credited"]);
+    const outcomes = [...(timeout ? ["uncertain"] : []), "accepted", "metered", "credited"];
+    assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), ...(denied ? ["accepted"] : outcomes)]);
+    assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), outcomes);
     assert.deepEqual((await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0]);
   });
 }
