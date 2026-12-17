@@ -18,7 +18,9 @@ import unittest
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 from agentrun_connector.state import State
 
 import pyte
@@ -376,9 +378,10 @@ class DevicePeer(Peer):
             return self.auth_responses[path]
         if path.endswith("/auth/device"):
             return 200, self.device_metadata if self.device_metadata is not None else {
-                "issuer": self.origin + "/project", "client_id": "device-test-client",
+                "issuer": self.origin, "client_id": "device-test-client",
                 "device_authorization_endpoint": self.origin + "/oauth/device",
-                "token_endpoint": self.origin + "/oauth/token", "scope": "runs:read runs:write", "resource": "agentrun",
+                "token_endpoint": self.origin + "/oauth/token", "scope": "runs:read runs:write",
+                "resource": self.origin + "/api/v2",
             }
         if path == "/oauth/device":
             return 200, self.device_response if self.device_response is not None else {
@@ -1022,7 +1025,7 @@ class CliProcessTests(unittest.TestCase):
         peer = self.device_peer()
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         connected = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
-                             "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+                             "--device-auth", "--device-auth-self-hosted", "--select", selected["id"], "--yes", "--no-start")
         self.assertEqual(connected.returncode, 0, connected.stdout + connected.stderr)
         daemon = self.cli("daemon", "start", "--foreground", "--once")
         self.assertEqual(daemon.returncode, 0, daemon.stdout + daemon.stderr)
@@ -1079,7 +1082,7 @@ class CliProcessTests(unittest.TestCase):
                     (403, rb) if path.endswith("/identity") else orig(method, path, body, headers)
                 )
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
-                                  "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+                                  "--device-auth", "--device-auth-self-hosted", "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 lines = [json.loads(line) for line in result.stdout.splitlines()]
                 self.assertEqual(lines[0]["status"], "device_authorization_pending")
@@ -1116,40 +1119,67 @@ class CliProcessTests(unittest.TestCase):
                 self.assertNotIn(b"broad-secret-never-retain", file.read_bytes())
         self.assertNotIn("narrow-connector-test", result.stdout + status.stdout)
 
-    def test_fresh_interactive_enrollment_uses_device_sign_in_or_the_legacy_key_prompt(self):
-        # A fresh CLI already knows its destination. No owner key or device-auth flag should be needed.
-        for flow in ("device", "legacy", "legacy_v2_503", "denied"):
-            with self.subTest(flow=flow):
-                peer = self.device_peer()
-                if flow == "legacy":
-                    peer.auth_responses["/api/v2/control/auth/device"] = (404, {})
-                elif flow == "legacy_v2_503":
-                    peer.auth_responses["/api/v2/control/auth/device"] = (
-                        503, {"error": {"code": "device_authorization_unavailable", "message": "disabled"}},
-                    )
-                elif flow == "denied":
-                    peer.token_responses = [(400, {"error": "access_denied"})]
-                terminal = TerminalProcess([sys.executable, "-I", "-m", "agentrun_connector", "connect",
-                                            "--origin", peer.origin, "--workspace-id", "personal:test",
-                                            "--no-start", "--state-dir", str(self.state_dir)], self.env)
-                self.addCleanup(terminal.close)
-                if flow in ("legacy", "legacy_v2_503"):
-                    terminal.expect("API key for")
-                    terminal.send("fixture-legacy-credential\n")
-                else:
-                    terminal.expect("ABCD-EFGH")
-                if flow == "denied":
-                    terminal.expect("device_authorization_denied")
-                    self.assertEqual(terminal.process.wait(timeout=5), 1)
-                    self.assertFalse(any(path.endswith("/identity") for _, path, *_ in peer.requests))
-                    self.assertNotIn("API key for", terminal.output)
-                else:
-                    terminal.expect("Use this destination workspace?")
-                    terminal.send("n\n")
-                    terminal.expect("cancelled")
-                    self.assertEqual(terminal.process.wait(timeout=5), 0)
-                self.assertFalse(any(path.endswith("/connectors") and method == "POST" for method, path, *_ in peer.requests))
-                self.assertEqual(sum(path.endswith("/auth/device") for _, path, *_ in peer.requests), 1)
+    def test_fresh_interactive_self_hosted_enrollment_uses_the_private_key_prompt(self):
+        # A self-hosted destination does not start device discovery until the caller explicitly opts in.
+        peer = self.device_peer()
+        terminal = TerminalProcess([sys.executable, "-I", "-m", "agentrun_connector", "connect",
+                                    "--origin", peer.origin, "--workspace-id", "personal:test",
+                                    "--no-start", "--state-dir", str(self.state_dir)], self.env)
+        self.addCleanup(terminal.close)
+        terminal.expect("API key for")
+        terminal.send("fixture-legacy-credential\n")
+        terminal.expect("Use this destination workspace?")
+        terminal.send("n\n")
+        terminal.expect("cancelled")
+        self.assertEqual(terminal.process.wait(timeout=5), 0)
+        self.assertFalse(any(path.endswith("/connectors") and method == "POST" for method, path, *_ in peer.requests))
+        self.assertFalse(any(path.endswith("/auth/device") for _, path, *_ in peer.requests))
+
+    def test_fresh_interactive_hosted_enrollment_uses_device_sign_in_and_falls_back_only_when_unavailable(self):
+        # Hosted discovery signs in automatically; an unavailable provider may fall back, but a denial ends the attempt.
+        from agentrun_connector import cli, device_auth
+
+        console = "https://console.example.test"
+
+        def args(origin):
+            return SimpleNamespace(device_auth=False, device_auth_self_hosted=False, credential_file=None,
+                                   credential_env=None, command="connect", origin=origin,
+                                   workspace_id="personal:test", yes=False, telemetry=False)
+
+        peer = self.device_peer()
+        peer.device_metadata = {**peer.respond("GET", "/api/v2/control/auth/device", None)[1],
+                                "verification_uri": console + "/device"}
+        peer.device_response = {**peer.respond("POST", "/oauth/device", {})[1],
+                                "verification_uri": console + "/device"}
+        with patch.dict(device_auth.HOSTED, {peer.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass") as prompt, \
+                patch("builtins.print"):
+            self.assertEqual(cli.enrollment_credential(args(peer.origin), peer.origin), "SECRET-access-token")
+        prompt.assert_not_called()
+
+        unavailable = self.device_peer()
+        unavailable.auth_responses["/api/v2/control/auth/device"] = (404, {})
+        with patch.dict(device_auth.HOSTED, {unavailable.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass", return_value="fixture-legacy-credential") as prompt:
+            self.assertEqual(cli.enrollment_credential(args(unavailable.origin), unavailable.origin),
+                             "fixture-legacy-credential")
+        prompt.assert_called_once_with("API key for " + unavailable.origin + ": ")
+
+        denied = self.device_peer()
+        denied.device_metadata = {**denied.respond("GET", "/api/v2/control/auth/device", None)[1],
+                                  "verification_uri": console + "/device"}
+        denied.device_response = {**denied.respond("POST", "/oauth/device", {})[1],
+                                  "verification_uri": console + "/device"}
+        denied.token_responses = [(400, {"error": "access_denied"})]
+        with patch.dict(device_auth.HOSTED, {denied.origin: console}), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("agentrun_connector.cli.getpass.getpass") as prompt, \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "^device_authorization_denied$"):
+                cli.enrollment_credential(args(denied.origin), denied.origin)
+        prompt.assert_not_called()
 
     def test_device_auth_enrolls_headlessly_and_retains_only_the_connector_credential(self):
         # New auth boundary: a device grant must enroll without a pasted API key or persisted provider token.
@@ -1161,17 +1191,21 @@ class CliProcessTests(unittest.TestCase):
         peer.token_responses = [(200, token)]
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
-                          "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+                          "--device-auth", "--device-auth-self-hosted", "--select", selected["id"], "--yes", "--no-start")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         lines = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(lines[0]["verification_uri"], "https://console.example.test/device")
         self.assertEqual(lines[0]["user_code"], "ABCD-EFGH")
+        self.assertEqual((lines[0]["destination"], lines[0]["self_hosted"]), (peer.origin, True))
+        self.assertIn("approving sends an API key to " + peer.origin, result.stderr)
         self.assertEqual(lines[-1]["status"], "connected")
         self.assertEqual(peer.requests[0][1:], ("/api/v2/control/auth/device", None, None))
-        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": "runs:read runs:write", "audience": "agentrun"}))
+        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": "runs:read runs:write",
+                                                      "audience": peer.origin + "/api/v2"}))
         self.assertTrue(peer.request_headers[0]["User-Agent"].startswith("agentrun-cli/"))
         self.assertEqual(peer.requests[2][2:], (None, {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                                                     "device_code": "SECRET-device-code", "client_id": "device-test-client", "audience": "agentrun"}))
+                                                     "device_code": "SECRET-device-code", "client_id": "device-test-client",
+                                                     "audience": peer.origin + "/api/v2"}))
         self.assertTrue(all(row[2] == "Bearer SECRET-access-token" for row in peer.requests[3:]))
         for value in ["SECRET-device-code", "SECRET-access-token", "SECRET-refresh-token", "SECRET-id-token"]:
             self.assertNotIn(value, result.stdout + result.stderr)
@@ -1186,10 +1220,27 @@ class CliProcessTests(unittest.TestCase):
         peer.device_metadata = {**peer.respond("GET", "/api/v2/control/auth/device", None)[1], "scope": LEGACY_DEVICE_SCOPE}
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
-                          "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+                          "--device-auth", "--device-auth-self-hosted", "--select", selected["id"], "--yes", "--no-start")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])["status"], "connected")
-        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": LEGACY_DEVICE_SCOPE, "audience": "agentrun"}))
+        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": LEGACY_DEVICE_SCOPE,
+                                                      "audience": peer.origin + "/api/v2"}))
+
+    def test_device_auth_self_hosted_origin_requires_explicit_opt_in(self):
+        # A non-hosted origin must not receive a device credential unless the caller names that trust decision.
+        peer = self.device_peer()
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        common = ("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+                  "--select", selected["id"], "--yes", "--no-start")
+        refused = self.cli(*common)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertEqual(json.loads(refused.stdout)["error"], "device_origin_untrusted")
+        self.assertFalse(peer.requests)
+
+        allowed = self.cli(*common, "--device-auth-self-hosted")
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertEqual(json.loads(allowed.stdout.splitlines()[-1])["status"], "connected")
+        self.assertTrue(any(row[1] == "/oauth/token" for row in peer.requests))
 
     def test_device_auth_flushes_code_then_waits_through_pending_and_slow_down(self):
         # Same process/HTTP boundary; the provider gate catches instructions buffered until login has finished.
@@ -1199,7 +1250,7 @@ class CliProcessTests(unittest.TestCase):
         peer.token_responses = [(400, {"error": "authorization_pending"}), (200, {"error": "slow_down"}),
                                 (200, {"error": "authorization_pending"})]
         process = subprocess.Popen([sys.executable, "-m", "agentrun_connector", "connect", "--state-dir", str(self.state_dir),
-                                    "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+                                    "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                                     "--select", selected["id"], "--yes", "--no-start"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, env=self.env)
@@ -1233,6 +1284,8 @@ class CliProcessTests(unittest.TestCase):
                  {**metadata, "device_authorization_endpoint": target.origin + "/steal"},
                  {**metadata, "token_endpoint": target.origin + "/steal"},
                  {**metadata, "issuer": "https://provider.example/project"},
+                 {**metadata, "resource": target.origin + "/api/v2"},
+                 {**metadata, "resource": peer.origin + "/other"},
                  {**metadata, "device_authorization_endpoint": peer.origin + "/oauth/device#fragment"},
                  {**metadata, "token_endpoint": peer.origin.replace("//", "//user:password@") + "/oauth/token"},
                  {**metadata, "issuer": peer.origin + "/project\n"},
@@ -1250,7 +1303,7 @@ class CliProcessTests(unittest.TestCase):
                 peer.requests.clear()
                 peer.stray.clear()
                 peer.device_metadata = metadata_case
-                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["error"], "device_invalid_response")
@@ -1258,6 +1311,45 @@ class CliProcessTests(unittest.TestCase):
                 self.assertEqual(len(peer.requests), 1)
                 self.assertGreaterEqual(len(peer.stray), 2)
                 self.assertFalse(target.requests)
+
+    def test_device_auth_binds_provider_metadata_to_the_requested_origin(self):
+        # Metadata from one origin cannot move the device or token request to another origin.
+        destination, provider = self.device_peer(), self.device_peer()
+        destination.device_metadata = provider.respond("GET", "/api/v2/control/auth/device", None)[1]
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        result = self.cli("connect", "--origin", destination.origin, "--workspace-id", "personal:test",
+                          "--device-auth", "--device-auth-self-hosted", "--select", selected["id"], "--yes", "--no-start")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["error"], "device_invalid_response")
+        self.assertEqual([row[1] for row in destination.requests], ["/api/v2/control/auth/device"])
+        self.assertFalse(provider.requests)
+        self.assertNotIn("SECRET", result.stdout + result.stderr)
+
+    def test_hosted_device_auth_uses_the_pinned_origin_and_console(self):
+        # The hosted path accepts its own API resource and console without the self-hosted flag.
+        from agentrun_connector import device_auth
+
+        for spelling in ["https://api.agentrun.ai", "https://API.AgentRun.ai", "https://api.agentrun.ai:443"]:
+            self.assertEqual(device_auth.hosted(spelling), ("https://api.agentrun.ai", "https://console.agentrun.ai"))
+        self.assertEqual(device_auth.hosted("https://api.agentrun.ai:8443"), (None, None))
+
+        peer = self.device_peer()
+        console = "https://console.example.test"
+        metadata = {**peer.respond("GET", "/api/v2/control/auth/device", None)[1],
+                    "resource": peer.origin + "/api/v2", "verification_uri": console + "/device"}
+        peer.device_metadata = metadata
+        peer.device_response = {**peer.respond("POST", "/oauth/device", {})[1],
+                                "verification_uri": console + "/device"}
+        printed = []
+        with patch.dict(device_auth.HOSTED, {peer.origin: console}), \
+                patch("builtins.print", lambda *line, **options: printed.append((line, options))):
+            self.assertEqual(device_auth.authorize(peer.origin), "SECRET-access-token")
+        self.assertEqual(peer.requests[1][3]["audience"], peer.origin + "/api/v2")
+        [(line, options)] = printed
+        self.assertNotIn("file", options)
+        pending = json.loads(line[0])
+        self.assertEqual({key: pending[key] for key in ["destination", "self_hosted", "verification_uri"]},
+                         {"destination": peer.origin, "self_hosted": False, "verification_uri": console + "/device"})
 
     def test_device_auth_rejects_malformed_grants_and_never_follows_provider_redirects(self):
         peer, target = self.device_peer(), self.peer()
@@ -1289,7 +1381,7 @@ class CliProcessTests(unittest.TestCase):
                 peer.requests.clear()
                 peer.auth_responses = {path: (status, payload)}
                 peer.redirect_to = target.origin + destination
-                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout.splitlines()[-1])["error"], expected)
@@ -1300,7 +1392,7 @@ class CliProcessTests(unittest.TestCase):
     def test_device_auth_denial_expiry_and_cancellation_do_not_enroll(self):
         peer = self.device_peer()
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
-        args = ["connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+        args = ["connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                 "--select", selected["id"], "--yes", "--no-start"]
         cases = [("/oauth/token", 400, {"error": "access_denied", "error_description": "SECRET details"}, "device_authorization_denied"),
                  ("/oauth/token", 400, {"error": "expired_token"}, "device_authorization_expired"),
@@ -1345,7 +1437,7 @@ class CliProcessTests(unittest.TestCase):
         peer = self.device_peer()
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         peer.token_responses = [(0, {}), (503, {"error": "SECRET upstream failure"}), (429, {})]
-        result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+        result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                           "--select", selected["id"], "--yes", "--no-start", timeout=40)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])["status"], "connected")
@@ -1371,7 +1463,7 @@ class CliProcessTests(unittest.TestCase):
             return answer
 
         peer.respond = one_broken_token
-        result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+        result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                           "--select", selected["id"], "--yes", "--no-start")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])["status"], "connected")
@@ -1390,7 +1482,7 @@ class CliProcessTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 peer.requests.clear()
                 peer.auth_responses = {"/oauth/token": (200, payload)}
-                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
+                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth", "--device-auth-self-hosted",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout.splitlines()[-1])["error"], "device_invalid_response")
@@ -1403,7 +1495,7 @@ class CliProcessTests(unittest.TestCase):
         peer = self.device_peer()
         self.enroll(peer)
         peer.token_responses = [(400, {"error": "access_denied"})]
-        denied = self.cli("disconnect", "--device-auth")
+        denied = self.cli("disconnect", "--device-auth", "--device-auth-self-hosted")
         self.assertEqual(denied.returncode, 2, denied.stdout + denied.stderr)
         result = json.loads(denied.stdout.splitlines()[-1])
         self.assertEqual(result["status"], "revocation_pending")
@@ -1413,7 +1505,7 @@ class CliProcessTests(unittest.TestCase):
         status = json.loads(self.cli("status").stdout)
         self.assertTrue(status["revocation_pending"])
         self.assertFalse(status["observing"])
-        approved = self.cli("disconnect", "--device-auth")
+        approved = self.cli("disconnect", "--device-auth", "--device-auth-self-hosted")
         self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
         self.assertEqual(json.loads(approved.stdout.splitlines()[-1])["status"], "disconnected")
         self.assertEqual(len([row for row in peer.requests if row[1].endswith("/auth/device")]), 2)
