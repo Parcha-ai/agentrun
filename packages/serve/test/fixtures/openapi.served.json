@@ -7597,10 +7597,14 @@
                             "type": "boolean",
                             "const": true
                           },
+                          "delivery_key": {
+                            "type": "string",
+                            "description": "Opaque identity shared by all attempt lines for one unexpected GPU delivery."
+                          },
                           "admitted_hold_micros": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Maximum rated charge for this unexpected GPU delivery, in millionths of a dollar."
+                            "description": "Maximum cumulative rated charge per delivery_key across all attempts, in millionths of a dollar."
                           },
                           "on_model_key": {
                             "const": true,

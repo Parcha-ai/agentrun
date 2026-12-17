@@ -850,6 +850,23 @@ function lambdaQuote(request) {
       .map(([name, rate]) => ({ class: name, rated_micros_per_second: rate })) };
 }
 
+function gpuPrices(gpuType, rate) {
+  return [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0 },
+    { resource: "memory", gpuType: null, perSecond: 1, rate: 0 },
+    ...(rate === undefined ? [] : [{ resource: "gpu", gpuType, perSecond: 1, rate: Number(rate) }])];
+}
+
+test("an alias reserves the highest variant in whole micros and refuses at the deadline", () => {
+  const request = { usage_sequence: 7, resources: [{ provider: "lambda", class: "h100", state: "starting" }] };
+  const cut = { now: T0, observedAt: T0, sequence: 7, complete: true, validUntil: T0 + 15000, cap: null };
+  const quote = lambdaQuote(request);
+  // 100 funded seconds at 3000.875 plus sibling burn, including 50 seconds for release.
+  assert.deepEqual(gpuDecision(request, quote, cut), { action: "allow", at: T0 + 50000, holdMicros: 300087, changed: true });
+  const edge = gpuDecision(request, { ...quote, available_rated_micros: 200044 }, cut);
+  assert.equal(edge.at, T0);
+  assert.equal(edge.action, "refuse_step");
+});
+
 for (const missing of ["h100-sxm", "h100-pcie"]) test("no dispatch when the alias lacks " + missing, async t => {
   const { store, claim, host, watch } = await setup(t, { count: 0 });
   host.readRoom = async request => {
@@ -887,7 +904,8 @@ for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"],
     await store.computerIntervals.opened({ provider: "lambda", providerId, runId, startedAt: T0,
       kind: "sandbox", gpuType: type, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
     assert.deepEqual(await commands(), unexpected ? ["resource_release"] : []);
-    await store.computerIntervals.custody(claim, "lambda", providerId, T0);
+    const prices = gpuPrices(type, rate);
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0, undefined, prices);
     clock.now += 2000;
     await observe();
     host.readRoom = async request => ({ ...reading(request, 1000000), rates: [{ class: type, rated_micros_per_second: "1000" }] });
@@ -914,11 +932,18 @@ for (const [type, rate] of [["H100-SXM", "0.003000875"], ["H100-PCIe", "0.002"],
     const line = await read();
     assert.equal(line.provider_micros, rate === undefined ? null : Math.round(Number(rate) * 2000000));
     assert.equal(line.unexpected_variant, unexpected || undefined);
+    assert.equal(typeof line.delivery_key, unexpected ? "string" : "undefined");
     assert.equal(line.admitted_hold_micros, unexpected ? 300087 : undefined);
     assert.ok(!JSON.stringify(line).includes(providerId));
     assert.deepEqual(await read(), line);
     if (rate === undefined) {
-      await store.computerIntervals.custody(claim, "lambda", providerId, T0, clock.now);
+      const { readTurnLimits } = await import("../dist/store/turn-limits.js");
+      await assert.rejects(readTurnLimits(tx, runId), { name: "UsageCutUnavailable" });
+      const provider = { create: t.mock.fn(assert.fail) };
+      const retry = gpuGuard(provider, store, claim, "lambda");
+      assert.equal((await retry.create({ gpu: { type: "h100", count: 1 } }, { requestId: "retry" })).ok, false);
+      assert.equal(provider.create.mock.callCount(), 0);
+      await store.computerIntervals.custody(claim, "lambda", providerId, T0, clock.now, prices);
       await store.release(claim);
       await releasePending(store, async ({ resource }) => ({ resource, billingStoppedAt: clock.now }), timer);
       await store.command(runId, { kind: "cancel" });
@@ -946,10 +971,11 @@ for (const [confirmed, type] of [[false, "H100-other"], [true, "H100-other"], [t
     const providerId = "late-private";
     const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: providerId } }) }, store, claim, "lambda");
     assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" })).ok);
-    await store.computerIntervals.custody(claim, "lambda", providerId, T0);
+    const prices = gpuPrices(type, 0.002);
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0, undefined, prices);
     await timer.advance(50000);
     const stopped = clock.now;
-    await store.computerIntervals.custody(claim, "lambda", providerId, T0, stopped);
+    await store.computerIntervals.custody(claim, "lambda", providerId, T0, stopped, prices);
     await store.release(claim);
     let calls = 0;
     const release = () => releasePending(store, async ({ resource }) => {
@@ -993,6 +1019,7 @@ test("without protected usage the provider receives an alias request unchanged",
   const image = { image: "daytona-gpu" };
   assert.equal(await gpuGuard(provider, store, claim, "daytona").create(image, context), result);
   assert.deepEqual(provider.create.mock.calls.map(call => call.arguments), [[spec, context], [image, context]]);
+  assert.equal(await gpuGuard(provider, store, claim, "daytona").create({ image: "DAYTONA-GPU" }, context), result);
   assert.equal(await store.gpuDeadlines.recovering(), false);
   assert.deepEqual(await store.commands(runId, 0), []);
 });
@@ -1014,13 +1041,14 @@ for (const late of [false, true]) test("a missing alias hold requires review on 
   delete saved.candidate.holdMicros;
   await tx.run("UPDATE settings SET value = ? WHERE key = ?", JSON.stringify(saved), key);
   const errors = t.mock.method(console, "error", () => {});
-  await store.computerIntervals.custody(claim, "lambda", providerId, T0);
   const gpuType = "H100-other";
+  const prices = gpuPrices(gpuType, 0.002);
+  await store.computerIntervals.custody(claim, "lambda", providerId, T0, undefined, prices);
   const open = () => store.computerIntervals.opened({ provider: "lambda", providerId, runId, startedAt: clock.now,
     kind: "sandbox", gpuType, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
   if (!late) await open();
   await timer.advance(50000);
-  await store.computerIntervals.custody(claim, "lambda", providerId, T0, clock.now);
+  await store.computerIntervals.custody(claim, "lambda", providerId, T0, clock.now, prices);
   await store.release(claim);
   let deletes = 0;
   await releasePending(store, async ({ resource }) => {
@@ -1085,12 +1113,94 @@ test("a protected GPU snapshot needs an explicit GPU request before dispatch", a
   const { store, claim } = await setup(t, { count: 0 });
   const provider = { create: t.mock.fn(async () => ({ ok: true, value: { id: "made" } })) };
   const guarded = gpuGuard(provider, store, claim, "daytona");
-  for (const image of ["daytona-gpu", "agentrun-archil-gpu-h100-0123456789ab"]) {
+  for (const image of ["daytona-gpu", "DaYtOnA-GPU", "agentrun-archil-gpu-h100-0123456789ab"]) {
     const answer = await guarded.create({ image }, { requestId: image });
     assert.equal(answer.error?.code, "refused");
+    assert.match(answer.error.message, /model and count/);
   }
   assert.equal(provider.create.mock.callCount(), 0);
   assert.ok((await guarded.create({ image: "default" }, { requestId: "cpu" })).ok);
+  for (const image of ["xdaytona-gpu", "daytona-gpu-2", " daytona-gpu"]) {
+    assert.ok((await guarded.create({ image }, { requestId: image })).ok);
+  }
+});
+
+for (const gpuType of ["H100-other", null, "H100-SXM"]) test(`a closed ${gpuType} retains evidence after failed inspection`, async t => {
+  const { store, claim: first, host, watch, clock, observe } = await setup(t, { count: 0 });
+  host.readRoom = async request => lambdaQuote(request);
+  const watcher = await watch();
+  const provider = "lambda", providerId = "short-lived";
+  const { startRunner } = await import("../dist/runner/runner.js");
+  const { fauxLoops, STEADY_LEASE, until } = await import("./runner-support.mjs");
+  const { createLoop, loops } = fauxLoops({ turns: 1000 });
+  await store.release(first);
+  const opening = (await store.usageSnapshots.head(runId)).sequence;
+  const runner = startRunner({ store, createLoop, name: "next", pollMs: 10, commandPollMs: 10, now: () => clock.now, ...STEADY_LEASE });
+  t.after(() => runner.close());
+  const claim = await until(() => loops[0]?.claim, "claimed");
+  await until(async () => (await store.usageSnapshots.head(runId)).sequence >= opening + 2, "opening time samples");
+  const guarded = gpuGuard({ create: async () => ({ ok: true, value: { id: providerId } }) }, store, claim, provider);
+  assert.ok((await guarded.create({ gpu: { type: "h100", count: 1 } }, { requestId: "alias" })).ok);
+  const inspect = t.mock.method(store.gpuDeadlines, "reconcile", async () => { throw new Error("interrupted"); });
+  await store.computerIntervals.opened({ provider, providerId, runId, startedAt: T0,
+    kind: "sandbox", gpuType, gpuCount: 1, cpus: 2, memoryMb: 1024, diskGb: null });
+  assert.equal(inspect.mock.callCount(), 1);
+  inspect.mock.restore();
+  const prices = gpuPrices(gpuType, 0.002);
+  await store.computerIntervals.custody(claim, provider, providerId, T0, undefined, prices);
+  clock.now += 1000;
+  await store.computerIntervals.custody(claim, provider, providerId, T0, clock.now, prices);
+  await store.computerIntervals.ended(provider, providerId, clock.now);
+  await watcher.refresh(runId);
+  assert.deepEqual(await store.balance.pending(), []);
+  const commands = await store.commands(runId, 0);
+  if (gpuType === "H100-SXM") return assert.deepEqual(commands, []);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].takenAt, clock.now);
+  const [resource] = commands[0].body.resources;
+  assert.equal(resource.closedAt, clock.now);
+  assert.equal(resource.unexpected_variant, true);
+  assert.equal(resource.admitted_hold_micros, 300087);
+  const steer = await store.command(runId, { kind: "steer", body: { text: "Continue." } });
+  await until(async () => (await store.commands(runId, steer.id - 1))[0]?.takenAt != null, "next turn");
+  assert.deepEqual(loops[0].stopCalls, []);
+  assert.equal(loops[0].deps.signal.aborted, false);
+  assert.equal((await store.runs.get(runId)).state, "running");
+  await store.command(runId, { kind: "stop" });
+  await until(async () => (await store.runs.get(runId)).runner === null, "stopped");
+  await observe(["gateway", "tools", "journal"]);
+  const { liveUsageOverStore } = await import("../dist/run-usage.js");
+  const usage = await liveUsageOverStore(store, runId, clock.now, true);
+  assert.equal(usage.final, gpuType !== null);
+  const lines = usage.lines.filter(line => line.unexpected_variant);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0].delivery_key, /^[a-f0-9]{64}$/);
+  const { publishModelCost } = await import("./turn-evidence.mjs");
+  const cut = await publishModelCost(store, runId, null, iso(clock.now));
+  assert.equal(cut.falCostUnknown, true);
+  const delivery = cut.lines.filter(line => line.unexpected_variant);
+  assert.deepEqual(delivery.map(line => [line.delivery_key, line.admitted_hold_micros]), [[lines[0].delivery_key, 300087]]);
+});
+
+test("two attempts share one unexpected GPU delivery limit", async () => {
+  const { computeTime } = await import("../dist/usage-time.js");
+  const provider = "lambda", providerId = "private-machine";
+  const row = { provider, providerId, startedAt: 0, endedAt: 300000, gpuType: "other", gpuCount: 1,
+    cpus: 2, memoryMb: 1024, diskGb: null };
+  const { computePriceEnvOf } = await import("../dist/compute-cost.js");
+  const sample = () => computeTime({ through: 300000, activeEpoch: null,
+    env: { [computePriceEnvOf("gpu", provider, "other")]: "0.002384" },
+    attempts: [1, 2].map(epoch => ({ epoch, claimedAt: (epoch - 1) * 150000, attempt: epoch })),
+    turns: [{ afterEpoch: 0, turnId: "a" }, { afterEpoch: 1, turnId: "b" }],
+    holds: [{ provider, providerId, epoch: 1, from: 0, to: 300000, prices: gpuPrices("other", 0.002384) }],
+    exceptions: [{ provider, id: providerId, startedAt: 0, unexpected_variant: true, admitted_hold_micros: 300087 }],
+  }, [row]).lines.filter(l => l.resource === "gpu");
+  const lines = sample();
+  assert.deepEqual(lines.map(l => l.providerMicros), [357600, 357600]);
+  assert.deepEqual(lines, sample());
+  assert.notEqual(lines[0].sourceLineId, lines[1].sourceLineId);
+  for (const line of lines) assert.match(line.delivery_key, /^[a-f0-9]{64}$/);
+  assert.deepEqual([...new Map(lines.map(l => [l.delivery_key, l.admitted_hold_micros])).values()], [300087]);
 });
 
 test("failed preparation with unconfirmed deletion retains the handle through expiry", async t => {

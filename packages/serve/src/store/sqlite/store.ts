@@ -24,7 +24,7 @@ import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from ".
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { balanceControls, captureFinalReleases, parkBalance, priorGpuRelease, unfinished, type ReleaseRecord } from "../balance-control.js";
-import { gpuDeadlines, gpuClaimGate, unrecordedGpu } from "../gpu-deadlines.js";
+import { closedGpu, gpuDeadlines, gpuClaimGate, unrecordedGpu } from "../gpu-deadlines.js";
 import { gpuAliasesOf } from "../../gpu-room.js";
 import { BalancePauseActive, hasActiveBalanceStop } from "../balance-stop.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
@@ -3325,7 +3325,10 @@ class SqliteStore implements Store, LeaseStore {
             r.provider === provider && r.id === providerId && r.startedAt === Number(row.started_at)))) return;
           const closed = await tx.get<{ run_id: string }>(`UPDATE computer_intervals SET ended_at = ?
             WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id`, at, provider, providerId);
-          if (closed) await requireTimeSample(tx, d, closed.run_id, "compute_time", now());
+          if (closed) {
+            await closedGpu(tx, closed.run_id, provider, providerId);
+            await requireTimeSample(tx, d, closed.run_id, "compute_time", now());
+          }
           return closed;
         }, { full: true });
         if (ended) await this.#sampleReleased(ended.run_id);

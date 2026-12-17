@@ -25,7 +25,7 @@ export function gpuGuard(provider: ComputerProvider, store: Partial<Pick<Store, 
   claim: { runId: string; epoch: number }, entry: string): ComputerProvider {
   const deadlines = store.gpuDeadlines;
   const pattern = PROVIDERS.find(p => p.id === entry)?.gpuSnapshotPattern;
-  const gpuImage = pattern && new RegExp(pattern);
+  const gpuImage = pattern && new RegExp(pattern, "i");
   const create: ComputerProvider["create"] = async (spec, context) => {
     if (!spec.gpu && !(gpuImage && gpuImage.test(spec.image))) return provider.create(spec, context);
     if (deadlines && !await deadlines.protected(claim.runId)) return provider.create(spec, context);

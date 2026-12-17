@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { gpuDecision, gpuVariants, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
-import type { releaseStart } from "../balance-release.js";
+import { gpuAliasesOf, gpuDecision, gpuVariants, type GpuRoomRequest, type GpuRoomReading } from "../gpu-room.js";
+import { releaseStart } from "../balance-release.js";
+import type { ReleaseRecord } from "./balance-control.js";
 import { canonical } from "./agent-body.js";
 import { storeNow, type StoreNow } from "./fence.js";
 import type { Dialect } from "./dialect.js";
@@ -64,6 +65,47 @@ export async function unrecordedGpu(tx: Tx, runId: string) {
     startedAt: created.startedAt ?? Number(row.updated_at) };
 }
 
+// Inspection can fail between dispatch and closure. Keep the evidence in
+// the closure transaction, before a final sample can observe the end.
+export async function closedGpu(tx: Tx, runId: string, provider: string, id: string, saved?: Saved) {
+  if (!saved) {
+    if (!gpuAliasesOf(provider)?.length) return;
+    const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", prefix + runId);
+    if (!row) return;
+    saved = JSON.parse(row.value) as Saved;
+  }
+  const made = saved.candidate;
+  if (!made || made.provider !== provider || made.providerId !== id) return;
+  const closed = await tx.get<{ started_at: number; ended_at: number; gpu_type: string | null; gpu_count: number | null }>(
+    "SELECT started_at, ended_at, gpu_type, gpu_count FROM computer_intervals WHERE run_id = ? AND provider = ? AND provider_id = ? AND ended_at IS NOT NULL",
+    runId, provider, id);
+  if (!closed) return;
+  const variants = gpuVariants(provider, made.type);
+  if (!variants || (Number(closed.gpu_count) === made.count && variants.includes(closed.gpu_type?.trim().toLowerCase() ?? ""))) return true;
+  const evidence = { unexpected_variant: true as const, admitted_hold_micros: made.holdMicros };
+  for (const row of await tx.all<{ id: number; body: string }>(
+    "SELECT id, body FROM commands WHERE run_id = ? AND kind IN ('balance_pause','resource_release') ORDER BY id DESC", runId)) {
+    const record: ReleaseRecord = JSON.parse(row.body);
+    const owned = record.resources?.find(r => r.kind !== "browser" && r.provider === provider && r.id === id);
+    if (!owned) continue;
+    if (!owned.unexpected_variant) {
+      Object.assign(owned, evidence);
+      await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(record), row.id);
+      warnUnexpectedGpu(made.holdMicros);
+    }
+    return true;
+  }
+  // A normal provider close has no stop command. Record it as already
+  // finished so neither a second delete nor a balance wait is requested.
+  const closedAt = Number(closed.ended_at);
+  const record: ReleaseRecord = { ...releaseStart(), release_id: "local:closed:" + made.admissionId, turn_id: saved.turnId,
+    finished: true, resources: [{ provider, id, kind: closed.gpu_type ?? made.type, startedAt: Number(closed.started_at), closedAt, ...evidence }] };
+  await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, 'resource_release', ?, ?, ?)",
+    runId, JSON.stringify(record), closedAt, closedAt);
+  warnUnexpectedGpu(made.holdMicros);
+  return true;
+}
+
 async function active(tx: Tx, runId: string) {
   const rows = await tx.all<{ provider: string; provider_id: string; started_at: number; gpu_type: string | null; gpu_count: number | null }>(
     `SELECT provider, provider_id, started_at, gpu_type, gpu_count FROM computer_intervals
@@ -107,9 +149,7 @@ async function reconcile(tx: Tx, runId: string, now: () => number, start: Start,
   // A short-lived start can open and close between two scans. Only a
   // recorded end for this provider handle proves it is no longer pending.
   const made = saved?.candidate;
-  if (saved && made?.providerId && await tx.get(
-    "SELECT 1 FROM computer_intervals WHERE run_id = ? AND provider = ? AND provider_id = ? AND ended_at IS NOT NULL",
-    runId, made.provider, made.providerId)) {
+  if (saved && made?.providerId && await closedGpu(tx, runId, made.provider, made.providerId, saved)) {
     saved = await write({ ...saved, candidate: undefined });
   }
   const starting = saved?.candidate;

@@ -24,6 +24,7 @@ export interface UsageTimeLine {
   readonly gpuType?: string | null;
   readonly unheldQuantity?: string | null;
   readonly unexpected_variant?: true;
+  readonly delivery_key?: string;
   readonly admitted_hold_micros?: number;
   readonly openComputers?: number;
   readonly absorbed?: "create_race";
@@ -86,6 +87,7 @@ export type UsageCutLine = Readonly<Pick<RunUsageLine,
   readonly quantity: string | null;
   readonly unheldQuantity?: string | null;
   readonly unexpected_variant?: true;
+  readonly delivery_key?: string;
   readonly admitted_hold_micros?: number;
   readonly providerMicros: number | null;
 };

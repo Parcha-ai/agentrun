@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { HostScope } from "../host-scope.js";
 import { storeNow } from "./fence.js";
 import { hasActiveBalanceStop } from "./balance-stop.js";
-import { unrecordedGpu, warnUnexpectedGpu } from "./gpu-deadlines.js";
+import { closedGpu, unrecordedGpu, warnUnexpectedGpu } from "./gpu-deadlines.js";
 import { commitReceipt, reserveReceipt, turnScope, type MutationKey, type MutationResult } from "./mutation-receipt.js";
 import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
@@ -273,6 +273,7 @@ export function balanceControls(db: StoreConnection, now: () => number, wake: (r
         pause.finished = row.taken_at !== null && pause.resources.every(r => r.closedAt !== undefined);
         if (!proof && !pause.finished) return false;
         await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(pause), row.id);
+        if (proof && proof.kind !== "browser") await closedGpu(tx, runId, proof.provider, proof.id);
         return true;
       }, { full: true });
       if (changed) await sample(runId);

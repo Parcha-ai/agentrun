@@ -69,7 +69,8 @@ function groups() {
         const providerMicros = cost === null ? null : Number(round(cost * 1_000_000n, scale * scale));
         if (providerMicros !== null && !Number.isSafeInteger(providerMicros)) throw new Error("Time charge exceeds range.");
         lines.push({ ...group, sourceLineId, quantity: text(quantity), providerMicros,
-          ...(exception && { unexpected_variant: true, admitted_hold_micros: exception.admitted_hold_micros }),
+          ...(exception && { unexpected_variant: true, admitted_hold_micros: exception.admitted_hold_micros,
+            delivery_key: createHash("sha256").update(JSON.stringify([exception.provider, exception.id, exception.startedAt])).digest("hex") }),
           basis: providerMicros === null ? "unpriced" : "estimate",
           ...(group.resource ? { unheldQuantity: text(unheld), openComputers: open } : {}) });
       }
@@ -110,6 +111,7 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
   for (const row of rows) {
     const end = row.endedAt ?? history.through;
     const exception = history.exceptions?.find(r => r.provider === row.provider && r.id === row.providerId);
+    if (exception && (!row.gpuType?.trim() || !row.gpuCount)) sums.gap();
     const lifetime = end - row.startedAt;
     if (lifetime < 0 || end > history.through) { sums.gap(); continue; }
     const holds = history.holds.filter(h => h.provider === row.provider && h.providerId === row.providerId)

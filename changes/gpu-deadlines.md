@@ -20,4 +20,6 @@ For a generic Lambda H100, supply rates for H100, H100-SXM and H100-PCIe. Admiss
 
 If the saved admission amount is missing for an unexpected delivery, the server logs an error and omits `admitted_hold_micros`. The full measured cost counts against the cap. Compute usage stays incomplete pending review.
 
+All attempt lines for one unexpected GPU delivery share an opaque `delivery_key`. The billing host must apply `admitted_hold_micros` once to the cumulative charge for that key, including across turns.
+
 Protected runs require an explicit GPU request for GPU snapshots. Failed preparation keeps the deadline active until cleanup is confirmed. An unexpected delivery without a price appears in live usage and blocks final usage.
