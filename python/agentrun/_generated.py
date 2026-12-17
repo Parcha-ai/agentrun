@@ -15277,12 +15277,13 @@ class GetWrappedResponseSummaryWorkStyleRoleBasis(TypedDict):
     dominant_harness_sessions: int
     dominant_harness_share: float
     total_prompts: float | None
-    total_requests: int
+    total_requests: float | None
     requests_per_prompt: float | None
     long_sessions: float | None
     long_session_share: float | None
     short_prompt_sessions: float | None
     short_prompt_session_share: float | None
+    median_prompts_per_session: float | None
 
 
 class GetWrappedResponseSummaryWorkStyleWindow(TypedDict):

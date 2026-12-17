@@ -23,7 +23,8 @@ test("a session across New Year splits by request: tokens, requests and days to 
   assert.deepEqual([now.sessions, now.requests, now.tokens.input, now.tokens.cacheRead, now.days.map((d) => [d.day, d.requests, d.tokens])], [0, 2, 200, 100, [["2026-01-01", 2, 330]]]);
   assert.equal(now.turns, 0, "the session's prompts count with the session, in 2025");
   assert.equal(was.turns, 1);
-  assert.deepEqual(was.sessionPromptBuckets, { zero: 0, one: 1, twoToThree: 0, fourToNine: 0, tenPlus: 0 });
+  assert.deepEqual([was.qualifyingRequests, now.qualifyingRequests], [3, 0], "the role ratio uses every request from the same qualifying session as its prompts");
+  assert.deepEqual(was.sessionPromptBuckets, { zero: 0, one: 1, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 });
   assert.deepEqual(was.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 0, from240: 0 }, "the qualifying session's whole length counts in the year it began");
   assert.deepEqual(now.sessionActiveMinuteBuckets, { under15: 0, from15To59: 0, from60To239: 0, from240: 0 });
   assert.equal((await wrappedHome(home, 2024, nothing)).requests, 0);
@@ -85,7 +86,7 @@ test("time at work and session-length buckets count the gaps under the idle limi
   ]);
   const wrapped = await wrappedHome(home, 2026, nothing);
   assert.equal(wrapped.activeMs, 60_000 + 30_000 + 60 * 60_000);
-  assert.deepEqual(wrapped.sessionPromptBuckets, { zero: 0, one: 2, twoToThree: 0, fourToNine: 0, tenPlus: 0 });
+  assert.deepEqual(wrapped.sessionPromptBuckets, { zero: 0, one: 2, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 });
   assert.deepEqual(wrapped.sessionActiveMinuteBuckets, { under15: 1, from15To59: 0, from60To239: 1, from240: 0 });
 });
 

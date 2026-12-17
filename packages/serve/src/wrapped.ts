@@ -51,12 +51,16 @@ export function summaryView(wrapped: Wrapped, now = new Date()): WrappedSummary 
     requests_by_local_weekday: wrapped.timedWeekdays,
     untimed_requests: wrapped.timeUnknownRequests,
     total_prompts: wrapped.turns,
+    total_requests: wrapped.qualifyingRequests,
     session_prompt_buckets: {
       zero: wrapped.sessionPromptBuckets.zero,
       one: wrapped.sessionPromptBuckets.one,
-      two_to_three: wrapped.sessionPromptBuckets.twoToThree,
-      four_to_nine: wrapped.sessionPromptBuckets.fourToNine,
-      ten_plus: wrapped.sessionPromptBuckets.tenPlus,
+      two: wrapped.sessionPromptBuckets.two,
+      three: wrapped.sessionPromptBuckets.three,
+      four: wrapped.sessionPromptBuckets.four,
+      five: wrapped.sessionPromptBuckets.five,
+      six: wrapped.sessionPromptBuckets.six,
+      seven_plus: wrapped.sessionPromptBuckets.sevenPlus,
     },
     session_active_minute_buckets: wrapped.sessionActiveMinuteBuckets
       ? {

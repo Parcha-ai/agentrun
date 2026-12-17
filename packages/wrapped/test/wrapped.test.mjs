@@ -16,7 +16,7 @@ const months = (sessions = 0, requests = 0, activeDays = 0) => Array.from({ leng
 }));
 const hours = (...entries) => Object.assign(new Array(24).fill(0), Object.fromEntries(entries));
 const weekdays = (...entries) => Object.assign(new Array(7).fill(0), Object.fromEntries(entries));
-const promptBuckets = (overrides = {}) => ({ zero: 0, one: 0, two_to_three: 0, four_to_nine: 0, ten_plus: 0, ...overrides });
+const promptBuckets = (overrides = {}) => ({ zero: 0, one: 0, two: 0, three: 0, four: 0, five: 0, six: 0, seven_plus: 0, ...overrides });
 const minuteBuckets = (overrides = {}) => ({ under_15: 0, from_15_to_59: 0, from_60_to_239: 0, from_240: 0, ...overrides });
 
 const counts = (overrides = {}) => ({
@@ -36,6 +36,7 @@ const counts = (overrides = {}) => ({
   requests_by_local_weekday: weekdays(),
   untimed_requests: 0,
   total_prompts: 0,
+  total_requests: 0,
   session_prompt_buckets: promptBuckets(),
   session_active_minute_buckets: minuteBuckets(),
   ...overrides,
@@ -55,7 +56,8 @@ const eligible = (overrides = {}) => counts({
   requests_by_local_hour: hours([12, 10]),
   requests_by_local_weekday: weekdays([1, 2], [2, 2], [3, 2], [4, 2], [5, 2]),
   total_prompts: 20,
-  session_prompt_buckets: promptBuckets({ four_to_nine: 10 }),
+  total_requests: 10,
+  session_prompt_buckets: promptBuckets({ four: 10 }),
   session_active_minute_buckets: minuteBuckets({ under_15: 10 }),
   ...overrides,
 });
@@ -117,11 +119,11 @@ test("role rules use their settled first-match order and skip unavailable aggreg
       requests_by_local_weekday: weekdays([1, 20]),
       months: months(20, 20, 5),
     }, "multi_harness"],
-    ["delegator", { requests: 15, total_prompts: 10, requests_by_local_hour: hours([12, 15]), requests_by_local_weekday: weekdays([1, 15]) }, "delegator"],
+    ["delegator", { requests: 15, total_prompts: 10, total_requests: 15, requests_by_local_hour: hours([12, 15]), requests_by_local_weekday: weekdays([1, 15]) }, "delegator"],
     ["long session", { total_prompts: 20, session_active_minute_buckets: minuteBuckets({ under_15: 7, from_60_to_239: 3 }) }, "long_session"],
-    ["short session", { total_prompts: 20, session_prompt_buckets: promptBuckets({ two_to_three: 6, four_to_nine: 4 }) }, "short_session"],
+    ["short session", { total_prompts: 20, session_prompt_buckets: promptBuckets({ two: 5, four: 5 }) }, "short_session"],
     ["single harness", { harnesses: [{ harness: "codex", qualifying_sessions: 9 }, { harness: "pi", qualifying_sessions: 1 }] }, "single_harness"],
-    ["general fallback with unknown prompt and duration inputs", { total_prompts: null, session_prompt_buckets: null, session_active_minute_buckets: null }, "general"],
+    ["general fallback with unknown prompt and duration inputs", { total_prompts: null, total_requests: null, session_prompt_buckets: null, session_active_minute_buckets: null }, "general"],
   ];
   for (const [name, overrides, expected] of cases) await t.test(name, () => {
     assert.equal(deriveWrappedSummary(eligible(overrides)).work_style.role.id, expected);
@@ -158,6 +160,14 @@ test("copy passes card limits and the share payload contains only both ids and a
       role: { id: "multi_harness", basis: { kind: "balanced_harnesses", harnesses: 2, qualifying_sessions: 20 } },
     },
     stats: { active_days: 5, qualifying_sessions: 20 },
+  });
+  const short = deriveWrappedSummary(eligible({
+    harnesses: [{ harness: "codex", qualifying_sessions: 8 }, { harness: "pi", qualifying_sessions: 2 }],
+    session_prompt_buckets: promptBuckets({ two: 5, four: 5 }),
+  }));
+  assert.deepEqual(buildWrappedSharePayload(short, { variant: "type_led" })?.work_style.role, {
+    id: "short_session",
+    basis: { kind: "median_prompts", prompts: 3, sessions: 10 },
   });
   const text = JSON.stringify({ summary, payload });
   for (const secret of ["/private/home", "private prompt", "private title", "private project", "private id", "cost_usd"]) {

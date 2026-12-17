@@ -329,10 +329,11 @@ const WRAPPED_SHIFT_BASIS = closed({
 const WRAPPED_ROLE_BASIS = closed({
   qualifying_sessions: COUNT, active_days: COUNT, qualifying_harnesses: COUNT,
   dominant_harness_sessions: COUNT, dominant_harness_share: { type: "number", minimum: 0, maximum: 1 },
-  total_prompts: WRAPPED_NULLABLE_COUNT, total_requests: COUNT,
+  total_prompts: WRAPPED_NULLABLE_COUNT, total_requests: WRAPPED_NULLABLE_COUNT,
   requests_per_prompt: WRAPPED_NULLABLE_COUNT,
   long_sessions: WRAPPED_NULLABLE_COUNT, long_session_share: WRAPPED_NULLABLE_SHARE,
   short_prompt_sessions: WRAPPED_NULLABLE_COUNT, short_prompt_session_share: WRAPPED_NULLABLE_SHARE,
+  median_prompts_per_session: WRAPPED_NULLABLE_COUNT,
 });
 const WRAPPED_SUMMARY: Json = closed({
   schema: { const: "wrapped-summary/1" }, surface: { enum: ["local", "hosted"] },

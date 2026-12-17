@@ -9620,12 +9620,13 @@ export type GetWrappedResponse = {
           dominant_harness_sessions: number;
           dominant_harness_share: number;
           total_prompts: number | null;
-          total_requests: number;
+          total_requests: number | null;
           requests_per_prompt: number | null;
           long_sessions: number | null;
           long_session_share: number | null;
           short_prompt_sessions: number | null;
           short_prompt_session_share: number | null;
+          median_prompts_per_session: number | null;
         };
       };
       rule_version: "work-style/2";

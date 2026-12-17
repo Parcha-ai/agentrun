@@ -6806,7 +6806,8 @@
                                     "long_sessions",
                                     "long_session_share",
                                     "short_prompt_sessions",
-                                    "short_prompt_session_share"
+                                    "short_prompt_session_share",
+                                    "median_prompts_per_session"
                                   ],
                                   "properties": {
                                     "qualifying_sessions": {
@@ -6838,7 +6839,10 @@
                                       "minimum": 0
                                     },
                                     "total_requests": {
-                                      "type": "integer",
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
                                       "minimum": 0
                                     },
                                     "requests_per_prompt": {
@@ -6877,6 +6881,13 @@
                                       ],
                                       "minimum": 0,
                                       "maximum": 1
+                                    },
+                                    "median_prompts_per_session": {
+                                      "type": [
+                                        "number",
+                                        "null"
+                                      ],
+                                      "minimum": 0
                                     }
                                   }
                                 }

@@ -51,9 +51,12 @@ export type WrappedSourceCounts = Omit<WrappedSourceCoverage, "harness" | "obser
 export type WrappedSessionPromptBuckets = {
   zero: number;
   one: number;
-  two_to_three: number;
-  four_to_nine: number;
-  ten_plus: number;
+  two: number;
+  three: number;
+  four: number;
+  five: number;
+  six: number;
+  seven_plus: number;
 };
 export type WrappedSessionActiveMinuteBuckets = {
   under_15: number;
@@ -78,6 +81,7 @@ export type WrappedSummaryCounts = {
   requests_by_local_weekday: number[] | null;
   untimed_requests: number | null;
   total_prompts: number | null;
+  total_requests: number | null;
   session_prompt_buckets: WrappedSessionPromptBuckets | null;
   session_active_minute_buckets: WrappedSessionActiveMinuteBuckets | null;
 };
@@ -109,12 +113,13 @@ export type WrappedRoleBasis = {
   dominant_harness_sessions: number;
   dominant_harness_share: number;
   total_prompts: number | null;
-  total_requests: number;
+  total_requests: number | null;
   requests_per_prompt: number | null;
   long_sessions: number | null;
   long_session_share: number | null;
   short_prompt_sessions: number | null;
   short_prompt_session_share: number | null;
+  median_prompts_per_session: number | null;
 };
 export type WrappedWorkStylePart<I extends string, B> = {
   id: I | null;
@@ -199,7 +204,7 @@ export type WrappedRoleShareBasis =
   | { kind: "balanced_harnesses"; harnesses: number; qualifying_sessions: number }
   | { kind: "requests_per_prompt"; requests: number; prompts: number }
   | { kind: "long_sessions"; sessions: number; denominator: number }
-  | { kind: "short_sessions"; sessions: number; denominator: number }
+  | { kind: "median_prompts"; prompts: number; sessions: number }
   | { kind: "dominant_harness"; sessions: number; denominator: number }
   | { kind: "activity"; active_days: number; qualifying_sessions: number };
 export type WrappedSharePayload = {
@@ -238,6 +243,20 @@ const totalOf = (values: readonly number[] | null, length: number): number | nul
 const sumAt = (values: readonly number[] | null, indexes: readonly number[], length: number): number | null => totalOf(values, length) === null ? null : indexes.reduce((sum, index) => sum + values![index]!, 0);
 const hourBand = (start: number, end: number): number[] => Array.from({ length: (end - start + 24) % 24 + 1 }, (_, index) => (start + index) % 24);
 const bucketTotal = (buckets: Record<string, number> | null): number | null => buckets ? Object.values(buckets).reduce((sum, value) => sum + value, 0) : null;
+const medianPrompts = (buckets: WrappedSessionPromptBuckets | null, sessions: number): number | null => {
+  if (!buckets || bucketTotal(buckets) !== sessions || sessions === 0) return null;
+  const counts = [buckets.zero, buckets.one, buckets.two, buckets.three, buckets.four, buckets.five, buckets.six, buckets.seven_plus];
+  const at = (index: number): number => {
+    let seen = 0;
+    for (let value = 0; value < counts.length; value++) {
+      seen += counts[value]!;
+      if (index < seen) return value;
+    }
+    return 7;
+  };
+  const upper = Math.floor(sessions / 2);
+  return sessions % 2 ? at(upper) : (at(upper - 1) + at(upper)) / 2;
+};
 
 function workStyleBasisOf(counts: WrappedSummaryCounts, observed: WrappedDayWindow | null): { shift: WrappedShiftBasis; role: WrappedRoleBasis } {
   const active = [...new Map(counts.days.filter((entry) => entry.requests > 0).map((entry) => [entry.day, entry])).values()].sort((a, b) => b.requests - a.requests || a.day.localeCompare(b.day));
@@ -264,8 +283,9 @@ function workStyleBasisOf(counts: WrappedSummaryCounts, observed: WrappedDayWind
     ? counts.session_active_minute_buckets.from_60_to_239 + counts.session_active_minute_buckets.from_240
     : null;
   const shortPromptSessions = counts.session_prompt_buckets
-    ? counts.session_prompt_buckets.zero + counts.session_prompt_buckets.one + counts.session_prompt_buckets.two_to_three
+    ? counts.session_prompt_buckets.zero + counts.session_prompt_buckets.one + counts.session_prompt_buckets.two + counts.session_prompt_buckets.three
     : null;
+  const medianPromptsPerSession = medianPrompts(counts.session_prompt_buckets, counts.qualifying_sessions);
   return {
     shift: {
       qualifying_sessions: counts.qualifying_sessions,
@@ -295,12 +315,13 @@ function workStyleBasisOf(counts: WrappedSummaryCounts, observed: WrappedDayWind
       dominant_harness_sessions: dominantHarnessSessions,
       dominant_harness_share: ratio(dominantHarnessSessions, counts.qualifying_sessions),
       total_prompts: counts.total_prompts,
-      total_requests: counts.requests,
-      requests_per_prompt: nullableRatio(counts.requests, counts.total_prompts),
+      total_requests: counts.total_requests,
+      requests_per_prompt: nullableRatio(counts.total_requests, counts.total_prompts),
       long_sessions: longSessions,
       long_session_share: activeMinuteSessions === counts.qualifying_sessions ? nullableRatio(longSessions, counts.qualifying_sessions) : null,
       short_prompt_sessions: shortPromptSessions,
       short_prompt_session_share: promptSessions === counts.qualifying_sessions ? nullableRatio(shortPromptSessions, counts.qualifying_sessions) : null,
+      median_prompts_per_session: medianPromptsPerSession,
     },
   };
 }
@@ -329,7 +350,7 @@ function workStyleOf(basis: { shift: WrappedShiftBasis; role: WrappedRoleBasis }
   if (basis.role.qualifying_harnesses >= MULTI_HARNESS_MIN_HARNESSES) role = "multi_harness";
   else if ((basis.role.requests_per_prompt ?? 0) >= DELEGATOR_MIN_REQUESTS_PER_PROMPT) role = "delegator";
   else if ((basis.role.long_session_share ?? 0) >= LONG_SESSION_MIN_SHARE) role = "long_session";
-  else if (basis.role.short_prompt_session_share !== null && basis.role.short_prompt_sessions! > basis.role.qualifying_sessions / 2) role = "short_session";
+  else if (basis.role.median_prompts_per_session !== null && basis.role.median_prompts_per_session <= SHORT_SESSION_MAX_MEDIAN_PROMPTS) role = "short_session";
   else if (basis.role.dominant_harness_share >= SINGLE_HARNESS_MIN_SHARE) role = "single_harness";
   else role = "general";
   return {
@@ -523,8 +544,8 @@ export function validateWrappedSummary(value: unknown): string[] {
     };
     const shiftKeys = ["qualifying_sessions", "active_days", "total_requests", "timed_requests", "weekday_timed_requests", "untimed_requests", "untimed_share", "night_requests", "night_share", "early_requests", "early_share", "weekend_requests", "weekend_share", "busiest_fifth_days", "busiest_fifth_requests", "busiest_fifth_share", "calendar_weeks", "active_weeks", "active_week_share"];
     part(value.work_style.shift, ["night", "early", "weekend", "burst", "steady", "day"], "summary.work_style.shift", shiftKeys, ["qualifying_sessions", "active_days", "total_requests", "busiest_fifth_days", "busiest_fifth_requests", "calendar_weeks", "active_weeks"], ["timed_requests", "weekday_timed_requests", "untimed_requests", "night_requests", "early_requests", "weekend_requests"], ["busiest_fifth_share", "active_week_share"], ["untimed_share", "night_share", "early_share", "weekend_share"]);
-    const roleKeys = ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions", "dominant_harness_share", "total_prompts", "total_requests", "requests_per_prompt", "long_sessions", "long_session_share", "short_prompt_sessions", "short_prompt_session_share"];
-    part(value.work_style.role, ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"], "summary.work_style.role", roleKeys, ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions", "total_requests"], ["total_prompts", "requests_per_prompt", "long_sessions", "short_prompt_sessions"], ["dominant_harness_share"], ["long_session_share", "short_prompt_session_share"]);
+    const roleKeys = ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions", "dominant_harness_share", "total_prompts", "total_requests", "requests_per_prompt", "long_sessions", "long_session_share", "short_prompt_sessions", "short_prompt_session_share", "median_prompts_per_session"];
+    part(value.work_style.role, ["multi_harness", "delegator", "long_session", "short_session", "single_harness", "general"], "summary.work_style.role", roleKeys, ["qualifying_sessions", "active_days", "qualifying_harnesses", "dominant_harness_sessions"], ["total_prompts", "total_requests", "requests_per_prompt", "long_sessions", "short_prompt_sessions", "median_prompts_per_session"], ["dominant_harness_share"], ["long_session_share", "short_prompt_session_share"]);
     checkWindow(value.work_style.window, "summary.work_style.window");
   }
   fail("summary.cards", record(value.cards) && ["year", "toolkit", "work_style", "share"].every((key) => record(value.cards) && record(value.cards[key])));
@@ -552,9 +573,9 @@ const shiftShareBasis = (id: WrappedShiftId, basis: WrappedShiftBasis): WrappedS
 
 const roleShareBasis = (id: WrappedRoleId, basis: WrappedRoleBasis): WrappedRoleShareBasis => {
   if (id === "multi_harness") return { kind: "balanced_harnesses", harnesses: basis.qualifying_harnesses, qualifying_sessions: basis.qualifying_sessions };
-  if (id === "delegator") return { kind: "requests_per_prompt", requests: basis.total_requests, prompts: basis.total_prompts ?? 0 };
+  if (id === "delegator") return { kind: "requests_per_prompt", requests: basis.total_requests ?? 0, prompts: basis.total_prompts ?? 0 };
   if (id === "long_session") return { kind: "long_sessions", sessions: basis.long_sessions ?? 0, denominator: basis.qualifying_sessions };
-  if (id === "short_session") return { kind: "short_sessions", sessions: basis.short_prompt_sessions ?? 0, denominator: basis.qualifying_sessions };
+  if (id === "short_session") return { kind: "median_prompts", prompts: basis.median_prompts_per_session ?? 0, sessions: basis.qualifying_sessions };
   if (id === "single_harness") return { kind: "dominant_harness", sessions: basis.dominant_harness_sessions, denominator: basis.qualifying_sessions };
   return { kind: "activity", active_days: basis.active_days, qualifying_sessions: basis.qualifying_sessions };
 };

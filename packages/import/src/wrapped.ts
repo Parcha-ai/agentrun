@@ -13,6 +13,8 @@ export type Wrapped = {
   /** Sessions whose first request is in the year, their prompts (`turns`, the person's own) with them. */
   sessions: number;
   turns: number;
+  /** All agent requests in those qualifying sessions, including requests after the year boundary. */
+  qualifyingRequests: number;
   /** Requests in the year, each once, subagents' with them. */
   requests: number;
   tokens: Tokens;
@@ -37,7 +39,7 @@ export type Wrapped = {
   timedHours: number[];
   timedWeekdays: number[];
   /** Qualifying-session counts in the aggregate buckets the Wrapped persona rules consume. */
-  sessionPromptBuckets: { zero: number; one: number; twoToThree: number; fourToNine: number; tenPlus: number };
+  sessionPromptBuckets: { zero: number; one: number; two: number; three: number; four: number; five: number; six: number; sevenPlus: number };
   /** Null when at least one qualifying session has no request times of its own. */
   sessionActiveMinuteBuckets: { under15: number; from15To59: number; from60To239: number; from240: number } | null;
   /** Time at work: the gaps between a session's requests of the year, each counted when it is under ACTIVE_GAP_MS. */
@@ -59,11 +61,11 @@ const by = <T>(map: Map<string, T>, key: string, make: () => T): T => map.get(ke
 export async function wrappedHome(home: string, year: number, options: Omit<ParseOptions, "state" | "requests"> & { price?: (model: string | undefined, usage: Usage) => Promise<number | undefined> | number | undefined } = {}): Promise<Wrapped> {
   const prices: Catalog | undefined = options.catalog === false ? undefined : (options.catalog ?? (await builtinCatalog()));
   const out: Wrapped = {
-    year, sessions: 0, turns: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0,
+    year, sessions: 0, turns: 0, qualifyingRequests: 0, requests: 0, tokens: noTokens(), cost: 0, unpricedRequests: 0,
     tokensUnknownRequests: 0, timeUnknownRequests: 0, days: [], months: [],
     hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0),
     timedHours: new Array<number>(24).fill(0), timedWeekdays: new Array<number>(7).fill(0),
-    sessionPromptBuckets: { zero: 0, one: 0, twoToThree: 0, fourToNine: 0, tenPlus: 0 },
+    sessionPromptBuckets: { zero: 0, one: 0, two: 0, three: 0, four: 0, five: 0, six: 0, sevenPlus: 0 },
     sessionActiveMinuteBuckets: { under15: 0, from15To59: 0, from60To239: 0, from240: 0 },
     activeMs: 0, harnesses: [], models: [], sources: [], coverage: [],
   };
@@ -89,11 +91,15 @@ export async function wrappedHome(home: string, year: number, options: Omit<Pars
       if (counted) {
         out.sessions += 1;
         out.turns += totals.turns;
+        out.qualifyingRequests += timed.length;
         if (totals.turns === 0) out.sessionPromptBuckets.zero += 1;
         else if (totals.turns === 1) out.sessionPromptBuckets.one += 1;
-        else if (totals.turns <= 3) out.sessionPromptBuckets.twoToThree += 1;
-        else if (totals.turns <= 9) out.sessionPromptBuckets.fourToNine += 1;
-        else out.sessionPromptBuckets.tenPlus += 1;
+        else if (totals.turns === 2) out.sessionPromptBuckets.two += 1;
+        else if (totals.turns === 3) out.sessionPromptBuckets.three += 1;
+        else if (totals.turns === 4) out.sessionPromptBuckets.four += 1;
+        else if (totals.turns === 5) out.sessionPromptBuckets.five += 1;
+        else if (totals.turns === 6) out.sessionPromptBuckets.six += 1;
+        else out.sessionPromptBuckets.sevenPlus += 1;
         by(sources, totals.source, () => ({ sessions: 0, requests: 0 })).sessions += 1;
         by(harnesses, harnessOf(totals.source), () => ({ sessions: 0, requests: 0, tokens: 0, tokensUnknownRequests: 0 })).sessions += 1;
         monthSessions.set(day(new Date(started!)).slice(0, 7), (monthSessions.get(day(new Date(started!)).slice(0, 7)) ?? 0) + 1);
