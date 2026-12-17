@@ -1,0 +1,194 @@
+// A fal job with no price of its own (fal's get_pricing states a rate, but the job's units can't be read from its input) is
+// held at up to $3, or at what the cap has left when that holds a cent, and settled unknown with a receipt. Its later report
+// is booked at its billed units times that rate up to and including the hold it actually had, in provider dollars; above
+// it, nothing is booked: the job stays unknown, is absorbed at its hold, and a line is logged. A cost fal states is booked as
+// stated, $0 and above the hold included. The receipt keeps that hold through a reload, never as a charged ceiling. A
+// receipt written before receipts kept it is booked at fal's word, as before. The built-in fal tool, on fal's own queue and
+// on the model gateway with no cost header; get_pricing, the gateway and fal's queue are fakes, no live fal call.
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookedIn } from "../dist/paid-calls.js";
+import { localWorkspace } from "../dist/workspace/index.js";
+import { FAL_COST_HEADER, FAL_PRICING, FAL_PRICING_PATH, FAL_QUEUE_DIRECT, falJob, forgetGatewayPrices } from "../dist/fal-gateway.js";
+
+const REQ = "5c1e2f3a-4b5c-4d6e-8f7a-9b0c1d2e3f4b";
+const MODEL = "fal-ai/whisper";
+/** fal's rate for one compute second, a unit no input states: the job is unpriced, its hold up to $3 (300 units). */
+const RATE = 0.01;
+const INPUT = { audio_url: "https://media.example/a.mp3" };
+const NO_RULES = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "is not read in this test" }), worstFor: async () => ({ why: "is not read in this test" }) };
+const guard = { lookup: async () => ["93.184.216.34"], fetchImpl: async () => new Response("Not here.", { status: 404 }) };
+const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+/** The payer's rate: fal's steps at twice their provider dollars, applied once by the cap's readers. */
+const TWICE = (provider) => (provider !== undefined && /fal/.test(provider) ? 2 : 1);
+let gateways = 0;
+const json = (body, status = 200, headers = {}) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+/** The fal_unpriced_over_hold lines written during test `t`. */
+const overLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_unpriced_over_hold")) lines.push(String(line)); });
+  return lines;
+};
+
+/** One unpriced job sent on `route` under a cap of `capUsd` (rated by `rateOf`), its first answer naming no units; then
+ *  `collect(units, ledger, result)`: a later collection by its request id, fal's result answering `units` billed. */
+async function sent({ route = "direct", capUsd = 8, rateOf, store = memorySessionStore() } = {}) {
+  forgetGatewayPrices();
+  const base = route === "gateway" ? `https://gw-unpriced-held-${(gateways += 1)}.example` : FAL_QUEUE_DIRECT;
+  const submit = route === "gateway" ? `${base}/fal-submit` : base;
+  const results = `${route === "gateway" ? `${base}/fal-requests` : base}/fal-ai/whisper/requests/${REQ}`;
+  const pricing = `${route === "gateway" ? `${base}${FAL_PRICING_PATH}` : FAL_PRICING}?endpoint_id=${encodeURIComponent(MODEL)}`;
+  const routes = {
+    [`GET ${pricing}`]: json({ prices: [{ endpoint_id: MODEL, unit_price: RATE, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
+    [`POST ${submit}/${MODEL}`]: json({ request_id: REQ }),
+    [`GET ${results}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${results}`]: json({ text: "x" }),
+  };
+  const fetch = async (url, init = {}) => {
+    const answer = routes[`${init.method ?? "GET"} ${url}`];
+    return answer ? answer() : new Response(JSON.stringify({ detail: "no such route" }), { status: 404, headers: { "content-type": "application/json" } });
+  };
+  const ledger = async (on = store) => runCap({ sessions: on, capUsd: () => capUsd, modelOf: () => undefined, ...(rateOf ? { rateOf } : {}) }).tools(await on.open(TOOL_SESSION));
+  const paid = await ledger();
+  const deps = { base, key: () => (route === "gateway" ? "sk-run-key-unpriced-held" : "fal-server-key-unpriced-held"), wait: async () => {}, fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard, ...(route === "direct" ? { route } : {}) };
+  const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  const collect = async (units, on = paid, result = { text: "x" }) => {
+    routes[`GET ${results}`] = json(result, 200, units === undefined ? {} : { "x-fal-billable-units": String(units) });
+    return bookedIn({ call: "collect", paid: on }, () => falJob({ model: MODEL, request_id: REQ }, deps));
+  };
+  const records = async (on = store) => on.read(TOOL_SESSION);
+  const turn = async (on) => (await records(on)).find((r) => r.kind === "runner.turn").data;
+  const charges = async (on) => (await records(on)).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+  return { paid, ledger, collect, records, turn, charges, store };
+}
+
+/** The store `store`'s records with each receipt's hold taken off: one written before receipts kept it. */
+async function withoutHold(store) {
+  const copy = memorySessionStore();
+  const rows = (await store.read(TOOL_SESSION)).map((r) => {
+    if (r.kind !== "runner.turn" || !r.data.awaitingCharge) return r;
+    const { limitUsd: _hold, ...receipt } = r.data.awaitingCharge;
+    return { ...r, data: { ...r.data, awaitingCharge: receipt } };
+  });
+  await (await copy.open(TOOL_SESSION)).append(rows);
+  return copy;
+}
+
+// [units fal bills, what is booked (null: nothing, the job stays unknown at its hold)]. $3 held: 300 units at $0.01.
+const ROWS = [
+  [999999, null],
+  [90, 0.9],
+  [300, 3],
+  [300.0001, null],
+];
+
+for (const route of ["direct", "gateway"]) {
+  for (const [units, booked] of ROWS) {
+    test(`built-in fal (${route === "direct" ? "fal's queue" : "model gateway, no cost header"}), unpriced, held $3: ${units} units later ${booked === null ? "book nothing, absorbed at the hold and logged" : `book $${booked}`}, once, on this claim or after a reload`, async (t) => {
+      const lines = overLines(t);
+      const run = await sent({ route });
+      const held = await run.turn();
+      assert.equal(held.usd, null, "settled unknown: the hold is no charge");
+      assert.deepEqual({ unitUsd: held.awaitingCharge.unitUsd, limitUsd: held.awaitingCharge.limitUsd, unitLimit: held.awaitingCharge.unitLimit, ceilingUsd: held.awaitingCharge.ceilingUsd }, { unitUsd: RATE, limitUsd: 3, unitLimit: undefined, ceilingUsd: undefined }, "its receipt keeps the hold it had, no unit bound, no ceiling");
+      near(run.paid.spentUsd(), 3, "counted at its hold");
+      // This claim, then a replay on it, then a reloaded ledger over the same records, then a replay there.
+      await run.collect(units);
+      await run.collect(units);
+      const again = await run.ledger();
+      await run.collect(units, again);
+      await run.collect(units, again);
+      assert.deepEqual(await run.charges(), booked === null ? [] : [booked], "booked once at most");
+      for (const ledger of [run.paid, again]) near(ledger.spentUsd(), booked ?? 3, "what the run spent");
+      assert.equal((await run.turn()).usd, null, "the turn itself stays unknown; the receipt's hold was never its charge");
+      assert.equal(lines.length, booked === null ? 4 : 0, `one line per report above the hold: ${JSON.stringify(lines)}`);
+      if (booked === null) assert.match(lines[0], new RegExp(`event=fal_unpriced_over_hold .*route=${route === "direct" ? "direct" : "gateway"}`));
+    });
+  }
+}
+
+test("built-in fal, unpriced in a reduced room (the cap has $1 left): its receipt keeps $1, the hold it had; units to $1 book it, one micro-dollar more books nothing", async (t) => {
+  const lines = overLines(t);
+  for (const [units, booked] of [[100, 1], [100.0001, null], [300, null], [50, 0.5]]) {
+    const run = await sent({ capUsd: 1 });
+    assert.equal((await run.turn()).awaitingCharge.limitUsd, 1, "held $1, not the $3 asked");
+    near(run.paid.spentUsd(), 1, "counted at what it held");
+    const later = await run.ledger();
+    await run.collect(units, later);
+    assert.deepEqual(await run.charges(), booked === null ? [] : [booked], `${units} units`);
+    near(later.spentUsd(), booked ?? 1, `${units} units: spent`);
+  }
+  assert.equal(lines.length, 2);
+});
+
+test("built-in fal, unpriced on a run whose payer rate is twice fal's: the hold is kept in provider dollars and the rate applied once, downstream", async (t) => {
+  const lines = overLines(t);
+  // Room for all $3: 90 units book $0.90, read $1.80 by the cap.
+  const wide = await sent({ rateOf: TWICE });
+  assert.equal((await wide.turn()).awaitingCharge.limitUsd, 3, "provider dollars");
+  near(wide.paid.capSpentUsd(), 6, "the cap reads its hold at twice");
+  const later = await wide.ledger();
+  await wide.collect(90, later);
+  assert.deepEqual(await wide.charges(), [0.9]);
+  near(later.spentUsd(), 0.9, "spent in provider dollars");
+  near(later.capSpentUsd(), 1.8, "the cap reads it at twice, once");
+  // A cap of $1 at twice: $0.50 of fal's held. 50 units book it (the cap reads $1); one micro-dollar more books nothing.
+  for (const [units, booked] of [[50, 0.5], [50.0001, null]]) {
+    const thin = await sent({ capUsd: 1, rateOf: TWICE });
+    assert.equal((await thin.turn()).awaitingCharge.limitUsd, 0.5, "$1 of room at twice holds $0.50 of fal's");
+    const next = await thin.ledger();
+    await thin.collect(units, next);
+    assert.deepEqual(await thin.charges(), booked === null ? [] : [booked], `${units} units`);
+    near(next.capSpentUsd(), 1, `${units} units: the cap reads $1 either way`);
+  }
+  assert.equal(lines.length, 1);
+});
+
+test("built-in fal, unpriced: a cost fal states is booked as stated beside any units, $0 and above the hold included", async (t) => {
+  const lines = overLines(t);
+  for (const [cost, booked] of [[0.5, 0.5], [0, 0], [4.2, 4.2]]) {
+    const run = await sent();
+    const later = await run.ledger();
+    await run.collect(999999, later, { text: "x", usage: { cost } });
+    assert.deepEqual(await run.charges(), [booked], `cost ${cost} beside 999999 units`);
+    near(later.spentUsd(), booked, `cost ${cost}: spent`);
+  }
+  assert.deepEqual(lines, [], "a stated cost is never judged against the hold");
+});
+
+test("built-in fal, unpriced: a receipt written before receipts kept the job's hold is booked at fal's word, as before", async (t) => {
+  const lines = overLines(t);
+  const run = await sent();
+  const old = await withoutHold(run.store);
+  const later = await run.ledger(old);
+  await run.collect(999999, later);
+  assert.deepEqual(await run.charges(old), [9999.99], "no hold on its receipt: its units at its rate, unbounded");
+  near(later.spentUsd(), 9999.99);
+  assert.deepEqual(lines, []);
+});
+
+test("built-in fal on the model gateway: a cost its header states is the charge, with no receipt, as before", async () => {
+  forgetGatewayPrices();
+  const base = `https://gw-unpriced-held-${(gateways += 1)}.example`;
+  const results = `${base}/fal-requests/fal-ai/whisper/requests/${REQ}`;
+  const routes = {
+    [`GET ${base}${FAL_PRICING_PATH}?endpoint_id=${encodeURIComponent(MODEL)}`]: json({ prices: [{ endpoint_id: MODEL, unit_price: RATE, unit: "compute seconds", currency: "USD" }], next_cursor: null, has_more: false }),
+    [`POST ${base}/fal-submit/${MODEL}`]: json({ request_id: REQ }, 200, { [FAL_COST_HEADER]: "0.5" }),
+    [`GET ${results}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${results}`]: json({ text: "x" }, 200, { "x-fal-billable-units": "999999" }),
+  };
+  const store = memorySessionStore();
+  const paid = await runCap({ sessions: store, capUsd: () => 8, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+  const deps = { base, key: () => "sk-run-key-unpriced-held", wait: async () => {}, fetch: async (url, init = {}) => (routes[`${init.method ?? "GET"} ${url}`] ?? json({ detail: "no such route" }, 404))(), work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-unpriced-held-"))), models: [MODEL], lengths: NO_RULES, guard };
+  await bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: INPUT }, deps));
+  const turn = (await store.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn").data;
+  assert.equal(turn.usd, 0.5);
+  assert.equal(turn.awaitingCharge, undefined);
+  near(paid.spentUsd(), 0.5);
+});

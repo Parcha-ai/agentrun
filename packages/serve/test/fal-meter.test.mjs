@@ -2707,3 +2707,154 @@ for (const batch of [false, true]) test(`MCP, a claim change: a turbo-v2.5 ${bat
   assert.deepEqual(next.asked.pricing, [], "no price read on the later claim");
   assert.deepEqual(lines, ["event=fal_fractional_units_kept run=jobs route=mcp endpoint=fal-ai/elevenlabs/tts/turbo-v2.5 reason=no_evidence"]);
 });
+
+// ---- A job with no price of its own (no quote, or held at an estimate of its settings) is charged within the hold it
+// actually had, in provider dollars: its billed units at its rate up to and including that hold; above it nothing is
+// booked, the job stays unknown at its hold and a line is logged. A cost fal states is booked as stated. Its receipt keeps
+// that hold through a reload, never as a charged ceiling; one written before receipts kept it is booked at fal's word.
+
+/** fal's whisper at $0.01 a compute second (300 units: its $3 hold); every other endpoint as PRICES. */
+const heldPricing = (args) => {
+  const [price, unit] = args.endpoint_id === unknownJob.endpoint_id ? [0.01, "compute seconds"] : PRICES[args.endpoint_id];
+  return asText({ prices: [{ endpoint_id: args.endpoint_id, unit_price: price, unit, currency: "USD" }], next_cursor: null, has_more: false });
+};
+const overHoldLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => { if (String(line).includes("fal_unpriced_over_hold")) lines.push(String(line).replace(/^at=\S+ /, "")); });
+  return lines;
+};
+const heldEntry = (id, units, extra = {}) => ({ ...completedEntry(id, 0), endpoint_id: unknownJob.endpoint_id, result: { text: "x" }, billable_units: units, ...extra });
+const chargesOf = async (run) => (await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
+const receiptsOf = async (run) => (await run.records()).filter((r) => r.kind === "runner.turn" && r.data.awaitingCharge).map((r) => r.data.awaitingCharge);
+/** A successor process over `run`'s records, each receipt's hold taken off when `old`: one written before receipts kept it. */
+async function reclaimHeld(t, run, ends, { old = false, capUsd = 8 } = {}) {
+  const store = memorySessionStore();
+  const rows = (await run.records()).map((r) => {
+    if (!old || !r.data?.awaitingCharge) return r;
+    const { limitUsd: _hold, ...receipt } = r.data.awaitingCharge;
+    return { ...r, data: { ...r.data, awaitingCharge: receipt } };
+  });
+  await (await store.open(cap.TOOL_SESSION)).append(rows);
+  return setup(t, { store, runId: "jobs", capUsd, pricing: heldPricing, run: () => assert.fail("resubmitted"), ends });
+}
+
+// [units fal bills, what is booked (null: nothing, the job stays unknown at its $3 hold)].
+const HELD_ROWS = [[999999, null], [90, 0.9], [300, 3], [300.0001, null]];
+
+for (const [units, booked] of HELD_ROWS) {
+  test(`MCP, unpriced, held $3, its step open on this claim: ${units} units ${booked === null ? "book nothing, unknown at its hold, logged" : `book $${booked}`}, once`, async (t) => {
+    const lines = overHoldLines(t);
+    const run = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends: () => waitedReply(heldEntry("job-1", units)) });
+    await run.call("submit_job", unknownJob);
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    await run.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await run.turns(), [booked], "the step settled at the units' charge, or unknown");
+    if (booked === null) assert.deepEqual((await receiptsOf(run)).map((r) => [r.unitUsd, r.limitUsd, r.unitLimit, r.ceilingUsd]), [[0.01, 3, undefined, undefined]], "its receipt keeps the hold it had, no unit bound, no ceiling");
+    assert.deepEqual(await chargesOf(run), [], "a later wait on the same claim books nothing more");
+    near(run.spent(), booked ?? 3, "what the run spent");
+    assert.deepEqual(lines, booked === null ? ["event=fal_unpriced_over_hold run=jobs route=mcp", "event=fal_unpriced_over_hold run=jobs route=mcp"] : []);
+  });
+
+  test(`MCP, unpriced, held $3, its claim lost after submit: ${units} units on a later claim ${booked === null ? "book nothing, unknown at its hold" : `book $${booked}`}, once across claims`, async (t) => {
+    const lines = overHoldLines(t);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const ends = () => waitedReply(heldEntry("job-1", units));
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    const third = await reclaimHeld(t, next, ends);
+    await third.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(third)).map((r) => [r.unitUsd, r.limitUsd, r.unitLimit, r.ceilingUsd]), [[0.01, 3, undefined, undefined]], "the receipt keeps its hold through each reload");
+    assert.deepEqual(await third.turns(), [null], "the turn stays unknown: the hold was never its charge");
+    assert.deepEqual(await chargesOf(third), booked === null ? [] : [booked]);
+    for (const run of [next, third]) near(run.spent(), booked ?? 3, "what the run spent");
+    assert.equal(lines.length, booked === null ? 2 : 0);
+  });
+}
+
+test("MCP, unpriced in a reduced room (the cap has $1 left): its receipt keeps $1, the hold it had; units to $1 book it, one micro-dollar more books nothing", async (t) => {
+  const lines = overHoldLines(t);
+  for (const [units, booked] of [[100, 1], [100.0001, null]]) {
+    const ends = () => waitedReply(heldEntry("job-1", units));
+    const open = await setup(t, { runId: "jobs", capUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends });
+    await open.call("submit_job", unknownJob);
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [booked], `${units} units, this claim`);
+    near(open.spent(), 1, `${units} units, this claim: $1 either way`);
+    const first = await setup(t, { runId: "jobs", capUsd: 1, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const next = await reclaimHeld(t, first, ends, { capUsd: 1 });
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [1], "held $1, not the $3 asked");
+    assert.deepEqual(await chargesOf(next), booked === null ? [] : [booked], `${units} units, a later claim`);
+  }
+  assert.equal(lines.length, 2);
+});
+
+test("MCP, a batch's unpriced jobs are each charged within their own share of the room: $3.00 and $0.01, on this claim and a later one", async (t) => {
+  const lines = overHoldLines(t);
+  for (const later of [false, true]) {
+    for (const [units, booked] of [[1, 0.01], [1.0001, null]]) {
+      const ends = ({ request_ids }) => waitedReply(...request_ids.map((id) => ({ ...heldEntry(id, id === "batch-1" ? 999999 : units), index: Number(id.slice(6)) })));
+      const first = await setup(t, { runId: "jobs", capUsd: 3.04, pricing: heldPricing, run: submittedBatch, ends });
+      await first.call("submit_jobs", { requests: [smallJob, unknownJob, unknownJob] });
+      assert.deepEqual(first.admits.filter((a) => !a.hold).map((a) => a.holdUsd), [0.03, 3, 0.01], "the shares sharesOf gave");
+      const run = later ? await reclaimHeld(t, first, ends, { capUsd: 3.04 }) : first;
+      await run.call("wait_for_jobs", { request_ids: ["batch-1", "batch-2"] });
+      // This claim: the two unpriced steps settled by the wait (the priced one stays open); a later one: their reports.
+      const booking = later ? await chargesOf(run) : await run.turns();
+      assert.deepEqual(booking, later ? (booked === null ? [] : [booked]) : [null, booked], `${later ? "later" : "same"} claim, ${units} units on a $0.01 share`);
+      assert.deepEqual((await receiptsOf(run)).map((r) => r.limitUsd).sort(), later || booked === null ? [0.01, 3] : [3], "each receipt keeps its own share");
+    }
+  }
+  assert.equal(lines.length, 2 * 2 + 2, "the $3.00 share's 999999 units on each run, and the $0.01 share's one micro-dollar more on each claim");
+});
+
+test("MCP, a job held at an estimate of its settings ($0.70, its longest 10 s) is charged within it: 10 s book $0.70, one micro-dollar more or 999999 s book nothing", async (t) => {
+  const lines = overHoldLines(t);
+  const worstFor = async () => ({ seconds: { seconds: 10, from: "duration" }, outputs: { n: 4, from: "num_images" } });
+  const job = { endpoint_id: KLING, input: { duration: "long" } };
+  for (const [units, booked] of [[10, 0.7], [10.00002, null], [999999, null], [5, 0.35]]) {
+    const ends = () => waitedReply({ ...heldEntry("job-1", units), endpoint_id: KLING });
+    const open = await setup(t, { runId: "jobs", capUsd: 8, worstFor, run: () => submittedReply("job-1", KLING), ends });
+    await open.call("submit_job", job);
+    near(open.admits[0].holdUsd, 0.7, "held at its estimate");
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [booked], `${units} s, this claim`);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, worstFor, run: () => submittedReply("job-1", KLING) });
+    await first.call("submit_job", job);
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [0.7], "its receipt keeps its estimate as the hold it had");
+    assert.deepEqual(await chargesOf(next), booked === null ? [] : [booked], `${units} s, a later claim`);
+  }
+  assert.equal(lines.length, 4);
+});
+
+test("MCP, unpriced: a cost fal states is booked as stated beside 999999 units, $0 and above the hold included, on this claim and a later one", async (t) => {
+  const lines = overHoldLines(t);
+  for (const cost of [0.5, 0, 4.2]) {
+    const ends = () => waitedReply(heldEntry("job-1", 999999, { result: { text: "x", usage: { cost } } }));
+    const open = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id), ends });
+    await open.call("submit_job", unknownJob);
+    await open.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await open.turns(), [cost], `cost ${cost}, this claim`);
+    const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+    await first.call("submit_job", unknownJob);
+    const next = await reclaimHeld(t, first, ends);
+    await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+    assert.deepEqual(await chargesOf(next), [cost], `cost ${cost}, a later claim`);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("MCP, unpriced: a receipt written before receipts kept the job's hold is booked at fal's word, as before", async (t) => {
+  const lines = overHoldLines(t);
+  const first = await setup(t, { runId: "jobs", capUsd: 8, pricing: heldPricing, run: () => submittedReply("job-1", unknownJob.endpoint_id) });
+  await first.call("submit_job", unknownJob);
+  const next = await reclaimHeld(t, first, () => waitedReply(heldEntry("job-1", 999999)), { old: true });
+  await next.call("wait_for_jobs", { request_ids: ["job-1"] });
+  assert.deepEqual((await receiptsOf(next)).map((r) => r.limitUsd), [undefined]);
+  assert.deepEqual(await chargesOf(next), [9999.99], "no hold on its receipt: its units at its rate, unbounded");
+  assert.deepEqual(lines, []);
+});

@@ -4,7 +4,7 @@ import { GIVEN_BACK, LEFT_OPEN, paidStep, type PaidBooking } from "./paid-calls.
 
 type Row = Record<string, unknown>;
 type Share = { usd: number } | { rejected: Row };
-type Held = { item: FalBatchItem; id: string; request: Row };
+type Held = { item: FalBatchItem; id: string; request: Row; usd: number };
 const object = (value: unknown): value is Row => typeof value === "object" && value !== null && !Array.isArray(value);
 const micros = (usd: number) => Math.round(usd * 1e6);
 
@@ -100,7 +100,8 @@ export async function sendFalBatch(options: {
   fee: { holdUsd: number; basis: string };
   send(args: Row, unknown: number, project: FalProjection): Promise<McpCallResult>;
   sent(): boolean;
-  book(id: string, item: FalBatchItem, reply?: Row): Promise<void>;
+  /** `heldUsd`: the job's share of the call's room (sharesOf), what its step held. */
+  book(id: string, item: FalBatchItem, reply: Row | undefined, heldUsd: number): Promise<void>;
 }): Promise<McpCallResult | { refused: string }> {
   const { items, args, name, by, call, fee } = options;
   const paid = givingBackTwice(options.paid);
@@ -129,7 +130,7 @@ export async function sendFalBatch(options: {
       if ("refused" in step) return step;
       if (!step.open) return { refused: "A job could not be reserved. Nothing was sent." };
       if (item.holdUsd === null || item.estimate) unknown++;
-      held.push({ item, id: step.open, request: requests[at]! });
+      held.push({ item, id: step.open, request: requests[at]!, usd: share.usd });
     }
     if (!held.length) return { refused: "No batch item fits the budget. Nothing was sent." };
     // Avoid a collision between a compacted implicit position and an explicit index.
@@ -144,7 +145,7 @@ export async function sendFalBatch(options: {
     });
   } finally {
     if (options.sent()) {
-      for (const { id, item } of held) await options.book(id, item, replies.get(item.index));
+      for (const { id, item, usd } of held) await options.book(id, item, replies.get(item.index), usd);
     } else {
       // Try every release even when an earlier write failed.
       let failed = false;
