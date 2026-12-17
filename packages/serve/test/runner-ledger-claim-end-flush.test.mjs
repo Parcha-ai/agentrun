@@ -15,10 +15,11 @@ import { mock, test } from "node:test";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
-import { queued, storeOn } from "./store-helpers.mjs";
+import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const host = await import("../dist/runner/run-child-host.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
+const { launchBody } = await import("../dist/run-launch.js");
 
 const RUN = "run-1";
 const A = "source-receipt";
@@ -198,6 +199,59 @@ test("a commit with no final patch staged does not wait for the ledger's writes"
   assert.equal(await side.ledger.flush(5_000), true);
 });
 
+/** A run's process that ends its run itself, through the channel its runner gives it (run-child-host.ts childLoop): it
+ *  asks for its computer, whose start settles a paid step on the runner's ledger, then commits its conversation, stages
+ *  its end (`state`) and commits the entry that lands it. */
+const SELF_ENDING = (state) => `
+  import { Socket } from "node:net";
+  import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+  const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+  const commit = async (write) => {
+    const { result } = await channel.call("journal", "commit", [[[write]]]);
+    if (result.kind !== "stored") throw new Error(JSON.stringify(result));
+  };
+  channel.expose("loop", async (method) => {
+    if (method !== "start") return;
+    await channel.call("held", "computer", [{ hadComputer: async () => false }]);
+    await commit({ type: "conversation", value: { id: 1 } });
+    const end = await channel.call("journal", "mintId", []);
+    await channel.call("journal", "stage", [{ run: { state: ${JSON.stringify(state)} }, effect: end }]);
+    await commit({ type: "entry", value: { id: end, conversationId: 1, kind: "message", end: true } });
+    return { state: ${JSON.stringify(state === "stopped" ? "stopped" : "ended")} };
+  });
+`;
+
+// The same end through a real process of the run's own, as a runner starts it: the end commit it makes waits for the
+// runner's ledger on the channel the claim wires, so the settle its computer's start made is written under the claim.
+test("a run's process that ends its run with a settle in flight has the settle written under its claim before the end commit", { timeout: 60_000 }, async (t) => {
+  const { store, dir: data } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 40 }) });
+  const { gated, gate } = gatedStore(store);
+  const first = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  // The claim's computer: its start settles step A with no figure, its receipt awaiting its report, and answers once the
+  // settle's write is asked (and held), so the process's end commit comes while that write is in flight.
+  const computerForClaim = async (_claim, _store, computerDeps) => {
+    const paid = computerDeps.compute.ledger.paid;
+    await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+    await paid.settle(A, null, { awaitingCharge: { key: A } });
+    await gate.reached;
+    return { release: async () => undefined };
+  };
+  const lines = [];
+  const deps = { store: gated, data, sealKey: randomBytes(32), env: {}, computerForClaim };
+  const argv = [process.execPath, "--input-type=module", "-e", SELF_ENDING("ended")];
+  const loop = host.childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv })({
+    signal: t.signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
+  });
+  assert.deepEqual(await loop.start(first), { state: "ended" });
+  assert.equal((await store.runs.get(RUN)).state, "ended", "the end landed");
+  const row = await store.settings.get(runnerLedgerKey(RUN));
+  assert.equal(row?.epoch, first.epoch, "written under the claim that settled it");
+  assert.deepEqual({ awaiting: row?.awaiting?.[A]?.usd, settled: row?.settled }, { awaiting: HOLD_MICROS, settled: HOLD_MICROS }, "A awaits its report at its hold");
+  assert.deepEqual(lines.filter((line) => /could not write|unflushed/.test(line)), []);
+});
+
 // A hang guard: a release that waited with no bound would never answer.
 test("a claim's release waits no longer than its bound for a write that never answers: said, and the next claim counts the step at its hold", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
@@ -252,6 +306,23 @@ test("a flush with nothing pending arms no timer", async (t) => {
   t.after(() => timers.mock.restore());
   assert.equal(await ledger.flush(60_000), true);
   assert.equal(timers.mock.callCount(), 0, "no bound armed: the release adds no wait");
+});
+
+// Flush waits for every change and write asked so far: a settle not awaited yet, its change still in the ledger's turn and
+// its write not asked, is written when the flush returns.
+test("a flush waits for a settle asked before it whose change is still in its turn", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, RUN);
+  const claim = await store.claim(RUN, "runner-1", { leaseMs: LEASE_MS });
+  const ledger = runnerLedger(store, claim, 40);
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: A, name: "render", basis: "estimate", holdUsd: HOLD, chargedBy: "fal", reported: true });
+  assert.equal(await ledger.flush(5_000), true);
+  const settling = paid.settle(A, null, { awaitingCharge: { key: A } });
+  assert.equal(await ledger.flush(5_000), true);
+  const row = await store.settings.get(runnerLedgerKey(RUN));
+  await settling;
+  assert.equal(row?.awaiting?.[A]?.usd, HOLD_MICROS, "the settle asked before the flush is written when the flush returns");
 });
 
 // A second ledger on the same claim reads what the first settled once the first is flushed: the read right after an
