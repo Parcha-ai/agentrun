@@ -69,7 +69,7 @@ async function setup(t, name = "batch", live = false) {
       { signal, callId: "model-call", ...options });
     return Object.assign(invoke, { settleOpen: () => gateway.settleOpen() });
   }
-  return { open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
+  return { sessions, open, invoke: open(bridge), sent, assessed, resolved, receipts, bridge, clock, restart, reclaim, store, fake, file, warnings };
 }
 
 test("one assessment and one RPC bind the entire ordered group, including identical members", async t => {
@@ -151,7 +151,7 @@ for (const check of ["final", "admission"]) test("MCP settle throws after the du
 
 for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
   test("a committed MCP meter survives a crash before settlement: " + mode, async t => {
-    const { bridge, invoke, store, reclaim, sent } = await setup(t, mode === "unknown" ? "unknown" : "equality");
+    const { bridge, invoke, store, reclaim, sent, sessions } = await setup(t, mode === "unknown" ? "unknown" : "equality");
     const actual = mode === "unsafe" ? Number.MAX_SAFE_INTEGER : mode === "sponsored" ? 180000 : 384000;
     const assess = bridge.host.assessTool;
     if (mode === "sponsored") {
@@ -168,6 +168,9 @@ for (const mode of ["overage", "unknown", "unsafe", "sponsored"]) {
     const restart = async () => runnerLedger(store, { runId: key.run_id, epoch: await reclaim(), runner: "runner" },
       0.8, undefined, () => 3);
     const next = await restart();
+    const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    await next.spentUsd();
+    assert.equal(paid.spentUsd(), mode === "unsafe" ? 0.192 : actual / 1e6);
     const ask = () => next.over(undefined).admit({ id: "next", name: "another", basis: "catalog", holdUsd: 0.02 });
     if (mode === "sponsored") {
       await ask();

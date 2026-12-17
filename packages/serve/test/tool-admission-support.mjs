@@ -30,3 +30,32 @@ export async function scenario(t, enabled = true, live = false) {
   const restart = async () => (await storeOn(t, { file, clock, role: "runner" })).store.toolAdmissions;
   return { store, file, clock, journal: store.toolAdmissions, reclaim, restart };
 }
+
+export async function openToolSession(store, runId, epoch) {
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { journalSessions } = await import("../dist/runner/sessions.js");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = { runId, runner: "runner", epoch };
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  const sessions = journalSessions(harness, ctx, store);
+  const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  return { sessions, paid, close: () => harness.close(ctx) };
+}
+
+export async function finishUsage(store, clock, epoch, costUsd) {
+  const { liveUsageOverStore, usageJournalSample } = await import("../dist/run-usage.js");
+  const { run_id: runId, turn_id: turnId } = call;
+  await store.runs.update({ runId, runner: "runner", epoch }, { state: "ended", costUsd });
+  const usage = store.usageSnapshots;
+  const base = { runId, turnId, claimEpoch: (await store.runs.get(runId)).epoch, complete: true,
+    observedThrough: new Date(clock.now).toISOString() };
+  await usage.recordTimeSample({ ...base, source: "compute_time", revision: 1, lines: [] });
+  await usage.recordTimeSample({ ...base, source: "browser_time", revision: 2, lines: [] });
+  for (const source of ["tools", "gateway"]) {
+    await usage.reportCoverage(source, { ...base, hostScope: call.host_scope, revision: 1, coveredIds: [], unmatched: [] });
+  }
+  await usage.recordSource(await usageJournalSample(store, runId, clock.now));
+  return liveUsageOverStore(store, runId, clock.now, true);
+}
