@@ -84,6 +84,47 @@ async function receipt(tools: MediaTools, c: MediaCandidate) {
   return { request_id: accepted.provider_request_id!, usd: actual == null ? null : (actual - credits) / 1e6 };
 }
 
+/** A rejected receipt stops delivery and new work. Resolve an outstanding
+ * submit by its original identity before deciding whether there is a job. */
+export async function recoverRejectedMedia(tools: MediaTools, model: string, step: string, decisionId: string,
+  paid: PaidBooking, signal: AbortSignal) {
+  const key = { ...tools.key, call_id: "media-" + step, decision_id: decisionId };
+  const pending = await tools.journal.mediaForLookup(key);
+  let absent: MediaCandidate | undefined;
+  if (pending) {
+    const c = pending.candidate;
+    mediaCandidate(c, model);
+    if (pending.noJob) absent = c;
+    else {
+      try {
+        const events = await tools.adapter.lookup(c, signal);
+        if (events.length === 1 && events[0]!.outcome === "not_charged") {
+          const { sequence: _, ...event } = events[0]!;
+          await tools.journal.confirmNoMediaJob(c, key.claim_epoch, event);
+          absent = c;
+        } else {
+          if (events[0]?.outcome !== "accepted") throw unknown();
+          await observe(tools, c, events);
+        }
+      } catch {
+        signal.throwIfAborted();
+        throw unknown();
+      }
+    }
+  }
+  const confirmed = absent ?? await tools.journal.acceptedForCollection(key);
+  mediaCandidate(confirmed, model);
+  try {
+    await recoverToolBooking({ ...tools, paid }, confirmed, key.claim_epoch, false);
+    if (absent) await tools.runner.releaseUnusedTool?.(confirmed.decision_id + ":0");
+  } catch {
+    signal.throwIfAborted();
+    throw new MediaLookupWait("Media booking recovery pending.");
+  }
+  if (absent) throw new Error("Gateway confirmed no media job.");
+  return receipt(tools, confirmed);
+}
+
 export async function lookupMedia(tools: MediaTools, model: string, step: string, signal: AbortSignal, decisionId?: string) {
   const key = { ...tools.key, call_id: "media-" + step };
   let c: Candidate;

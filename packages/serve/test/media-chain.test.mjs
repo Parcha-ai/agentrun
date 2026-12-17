@@ -1135,7 +1135,7 @@ test("protected media refuses setup without a receipt sink before dispatch", asy
 });
 
 for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools", "refusal", "no-route", "cancel", "intent", "retirement",
-    "reject-lost-403", "reject-lost-422", "reject-live", "reject-no-job", "reject-before-settle",
+    "reject-lost-403", "reject-lost-422", "reject-live", "reject-no-job", "reject-before-settle", "reject-live-before-settle",
     "rejection", "reject-poll", "reject-403", "reject-crash-403", "reject-crash-422", "cancel-timeout", "cancel-unsent"]) {
   test("protected media recovery after dispatch: " + mode, async t => {
     const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
@@ -1207,7 +1207,7 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
         };
       },
     });
-    if (mode === "reject-before-settle") {
+    if (mode.endsWith("before-settle")) {
       const journal = f.store.toolAdmissions;
       const record = journal.record.bind(journal);
       t.mock.method(journal, "record", async (...args) => {
@@ -1237,13 +1237,17 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
       f.clock.now += 61000;
     }
     const childCharges = async () => reportedTurns(await f.entries()).filter(e => e.kind === "runner.turn").map(e => e.data.usd);
+    if (mode === "reject-live-before-settle") await f.release(await f.start());
     if (lost) {
       if (mode === "reject-live") await f.release(await f.start());
       for (const ms of [5000, 10000]) {
         const wait = await f.start();
         assert.equal(wait.state, "parked");
         assert.equal(wait.wakeAt, f.clock.now + (mode === "reject-live" ? 2 * ms : ms));
+        assert.equal((await f.row()).endedAt, null);
         assert.equal(await f.store.toolAdmissions.hasUnsettledTools("run-1"), true);
+        const { open } = await f.store.settings.get("runner-ledger.run-1");
+        assert.equal(open[sent[0].decision_id + ":0"]?.usd, 125000);
         assert.deepEqual(await childCharges(), [null]);
         assert.deepEqual(posts, ["uncertain"]);
         assert.equal(sent.length, 1);
@@ -1331,7 +1335,7 @@ for (const mode of ["extra grants", "default web", "sink", "sink-retry", "tools"
     assert.deepEqual(posts, [...(conflict ? ["unsent"] : []), ...(denied ? [outcomes[0]] : outcomes)]);
     if (mode.endsWith("403")) await assert.rejects(f.store.toolAdmissions.lookup(sent[0]), { status: 403 });
     assert.deepEqual((await f.store.toolAdmissions.history(sent[0])).map(e => e.outcome), outcomes);
-    if (lost || mode === "reject-before-settle") {
+    if (lost || mode.endsWith("before-settle")) {
       const history = await f.store.toolAdmissions.history(sent[0]);
       assert.equal(history.reduce((n, r) => n + (r.actual_provider_micros ?? 0) - (r.credit_provider_micros ?? 0), 0), 100000);
       assert.deepEqual(await childCharges(), [0]);

@@ -360,6 +360,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           try {
             outcome = await mediaEffects(program, actions, history);
           } catch (error) {
+            if (error instanceof MediaLookupWait) throw error;
             // A terminal receipt stops the program, but earlier calls can
             // still have a meter or credit waiting for the host.
             if (!failedCall) {
