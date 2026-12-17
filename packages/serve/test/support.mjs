@@ -449,6 +449,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   });
   const store = new Proxy(opened, {
     get(target, prop) {
+      if (prop === "snapshot" && switches.runnerIntervals) return read => target.snapshot(snapshot => {
+        const intervals = snapshot.computerIntervals;
+        const forRun = intervals.forRun.bind(intervals);
+        intervals.forRun = id => switches.runnerIntervals(id, forRun);
+        return read(snapshot);
+      });
       const value = Reflect.get(target, prop, target);
       if (prop === "runs" && failRunsUpdate) return runsOf(value);
       if (prop === "agents" && failAgentsGet) return agentsOf(value);
