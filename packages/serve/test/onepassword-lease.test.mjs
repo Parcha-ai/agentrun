@@ -4,14 +4,41 @@
 // refusing by name, a rate limit keeping it, and a value too short to cut refused. No network, no store: the token is
 // the runner's own (its environment), or none.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { fakeMaker } from "../dist/onepassword/fake.js";
 import { dropLease, LEASE_TTL_MS, leaseFor, NOT_CONNECTED, VaultLease } from "../dist/onepassword/lease.js";
 import { holdsRef, refIn, resolveSlots } from "../dist/onepassword/resolve.js";
+import { putSealedKey } from "../dist/server-keys.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { scratch } from "./support.mjs";
 
 const NO_STORE = { sealedKeys: { get: async () => undefined } };
+
+test("pane commands prefer the runner's connection and open one consistent saved row per lookup without a vault request", async (t) => {
+  const fx = onePasswordFixture(await scratch(t));
+  let reads = 0;
+  let row;
+  const store = { sealedKeys: {
+    get: async () => (reads++, row),
+    put: async (_name, value) => { row = value; },
+  } };
+  const sealKey = randomBytes(32);
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: fx.token };
+  const lease = new VaultLease({ env, store, sealKey, maker: async () => assert.fail("no SDK request") });
+  const saved = randomBytes(24).toString("hex");
+  await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", saved);
+  assert.deepEqual(await lease.paneToken(), { value: fx.token });
+  assert.equal(reads, 0);
+  delete env.OP_SERVICE_ACCOUNT_TOKEN;
+  assert.deepEqual(await lease.paneToken(), { value: saved });
+  assert.equal(reads, 1);
+  await putSealedKey(store, sealKey, "OP_SERVICE_ACCOUNT_TOKEN", fx.token);
+  assert.deepEqual(await lease.paneToken(), { value: fx.token });
+  assert.equal(reads, 2);
+  row = undefined;
+  assert.deepEqual(await lease.paneToken(), { refused: NOT_CONNECTED });
+});
 
 /** A lease over the fixture with the runner's own token, its clock `clock.at`, and a count of the SDK's reads. */
 async function leaseOver(t, { env, edit } = {}) {

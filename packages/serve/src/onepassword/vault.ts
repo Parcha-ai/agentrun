@@ -12,7 +12,8 @@ import type { Client } from "@1password/sdk";
 import { type VaultRef } from "./refs.js";
 
 /** The service account token's name: 1Password's own (its CLI and SDKs read it), so a server started with it uses it, and
- *  the one a token saved in Settings → API Keys is kept as. Server-only: no run is handed it (run-secrets.ts SERVER_ONLY). */
+ *  the one a token saved in Settings → API Keys is kept as. Outside the run environment (run-secrets.ts SERVER_ONLY).
+ *  Only a host-authorized pane's command environment can receive it through the lease. */
 export const TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN";
 /** The variable naming a fake's fixture file (fake.ts): set, every connection is the fake's, never 1Password's. */
 export const FAKE_ENV = "AGENTRUN_1PASSWORD_FAKE";

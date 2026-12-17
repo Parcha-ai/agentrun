@@ -1,5 +1,5 @@
 // Connecting the operator's 1Password: a service account token saved in Settings → API Keys as the `onepassword` row (a
-// `vault`, which unlocks no tool and reaches no run), checked by signing in before it is kept, sealed at rest; or saved
+// `vault`, which unlocks no tool and stays out of RUN_SECRETS), checked by signing in before it is kept, sealed at rest; or saved
 // on the server's host by `agentrun-serve secrets connect 1password` with the token on stdin, the same way. Against the
 // fake at the SDK's boundary (AGENTRUN_1PASSWORD_FAKE): no network, no real token.
 import assert from "node:assert/strict";
@@ -30,7 +30,7 @@ function io(input, { tty = false } = {}) {
   return { said, io: { stdin, out: (line) => said.out.push(line), err: (line) => said.err.push(line), env: process.env } };
 }
 
-test("the token is the server's alone: a name the launcher holds apart, and one no run is ever handed", () => {
+test("the launcher holds the service account token apart from general run secrets", () => {
   assert.ok(SECRET_NAMES.includes("OP_SERVICE_ACCOUNT_TOKEN"), "the launcher takes it out of the server's environment");
   assert.ok(!RUN_SECRETS.includes("OP_SERVICE_ACCOUNT_TOKEN"), "keysFor never lays it on a run (run-secrets.ts SERVER_ONLY)");
 });

@@ -29,7 +29,7 @@ export const TOOL_KEYS = [
   // A model provider's key (model.ts' MODEL_KEYS, which give each its default model): every run gets it, as the
   // launcher's model keys reach every run. Its harnesses are pi and those that talk to the provider's API (MODEL_KEYS).
   ...MODEL_KEYS.map(({ id, label, field, harnesses }) => ({ id, kind: "model" as const, label, fields: [field] as const, unlocks: [] as const, harnesses })),
-  // A vault the server reads other secrets from (onepassword/): its connection, never a key a run or a tool is handed.
+  // A vault's connection (onepassword/). Never a tool key. Only a host-authorized pane command can use it directly.
   { id: "onepassword", kind: "vault" as const, label: "1Password", fields: [ONEPASSWORD_TOKEN_ENV] as const, unlocks: [] as const },
 ] as const;
 /** The fields of the `tool` rows: keys a tool or a decision provider reads, and no harness (the harnesses read their

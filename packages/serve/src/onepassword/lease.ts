@@ -13,7 +13,7 @@
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "../redact/secrets.js";
-import { getSealedKey } from "../server-keys.js";
+import { openSealed } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";
 import { type ClientMaker, failureOf, makerFor, TOKEN_ENV, VaultFailure, type VaultReader, vaultReader } from "./vault.js";
@@ -36,7 +36,7 @@ export interface LeaseDeps {
   readonly maker?: ClientMaker;
 }
 
-/** The connection a lease read with: its token and which version of it (the saved row's time, or the environment's). */
+/** The connection a lease read with: its token and which version of it (the sealed row's digest, or the environment's). */
 type Connection = { token: string; version: string; reader: VaultReader };
 
 /** Why no value is granted while no token is set. */
@@ -71,6 +71,27 @@ export class VaultLease {
       const ref = parseRef(text);
       if (!("error" in ref)) this.asked.set(text, ref);
     }
+  }
+
+  /** Only for a pane the host opted in. Recheck the same connection as grant() at every command, even inside the
+   *  reference TTL. Never forward a storage error or a value that cannot be masked in command output. */
+  async paneToken(): Promise<Granted> {
+    const ended = { refused: "the run's claim has ended" };
+    if (this.dropped) return ended;
+    let connection: Connection | undefined;
+    try {
+      connection = await this.connect();
+    } catch {
+      const refused = "the 1Password connection could not be read";
+      this.purge(undefined, refused);
+      return { refused };
+    }
+    if (this.dropped) return ended;
+    if (!connection || this.connection !== connection) return { refused: NOT_CONNECTED };
+    if (connection.token.length < MIN_SECRET || !/^[\x21-\x7e]+$/.test(connection.token)) {
+      return { refused: "the 1Password connection is not a maskable service account token" };
+    }
+    return { value: connection.token };
   }
 
   /** The answer for each of `refs`, by its text. One that does not parse is refused unread. */
@@ -204,7 +225,9 @@ export class VaultLease {
       version = "env";
     } else {
       const row = await this.deps.store.sealedKeys.get(TOKEN_ENV);
-      token = row && this.deps.sealKey ? await getSealedKey(this.deps.store, this.deps.sealKey, TOKEN_ENV) : undefined;
+      // Open the very row we version. A second lookup could see a different token during rotation.
+      const opened = row && this.deps.sealKey ? openSealed(this.deps.sealKey, TOKEN_ENV, row, undefined) : undefined;
+      token = opened && "value" in opened ? opened.value : undefined;
       // Which saved token: a hash of its sealed bytes, which a save makes new (a fresh IV), so a token saved again or
       // replaced is a new version. The hash is of the ciphertext alone.
       version = row ? createHash("sha256").update(row).digest("hex") : "none";
@@ -217,7 +240,10 @@ export class VaultLease {
     // A token saved since (or the first read): nothing read with another token stays.
     this.held.clear();
     this.refusals.clear();
-    this.connection = { token, version, reader: vaultReader(token, this.deps.maker ?? (await makerFor(this.deps.env))) };
+    const maker = this.deps.maker ?? (await makerFor(this.deps.env));
+    // A sealed row or the reader's factory may have answered after the claim ended.
+    if (this.dropped) return undefined;
+    this.connection = { token, version, reader: vaultReader(token, maker) };
     return this.connection;
   }
 
