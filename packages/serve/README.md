@@ -6146,8 +6146,11 @@ key for it and hands the operator no compute provider key.
    branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
    repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
    token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. A
-   workspace's pane run without `github: "operator"`, or one whose hook gives no token, clones only a public repository,
-   and its pushes and pull requests are refused in words that say why.
+   checkout made without a mirror is partial (`blob:none`): history it lacks is fetched only by a command that holds a
+   credential, which a Codex pane's commands don't. A repository a run clones, with an operator token or otherwise, and
+   its mirror are readable by every pane on that workspace's disk, so put a private repository only in a workspace whose
+   members may read it. A workspace's pane run without `github: "operator"`, or one whose hook gives no token, clones
+   only a public repository, and its pushes and pull requests are refused in words that say why.
 
 **Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
 prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
