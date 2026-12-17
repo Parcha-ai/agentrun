@@ -12,6 +12,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { specFor, toolNames } from "./runner-spec-support.mjs";
 import { agent, answerFlow, builtConsole, call, cookieOf, follow, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+
+// Browserbase, which a server holding a test key for it asks, is answered here, off the network.
+const browserbase = offlineBrowserbase();
 
 const { BY_DEFAULT, defaultTools: allDefaults, runRevision, runTools } = await import("../dist/default-tools.js");
 /** The browser's part of a run's default tools: web_search and web_fetch are on by default too (web-default.test.mjs). */
@@ -210,3 +214,7 @@ for (const [name, given] of Object.entries(HARNESSES)) {
     assert.ok(!off.some((one) => BROWSER_TOOLS.some((tool) => one === tool || one.endsWith(`__${tool}`))), `no browser tool without the default: ${JSON.stringify(off)}`);
   });
 }
+
+test("nothing above reached browserbase.com: its answers to a test key were given here", () => {
+  assert.deepEqual(browserbase.refused, []);
+});
