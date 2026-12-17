@@ -54,6 +54,7 @@ import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
 import { EMAIL_SEND_MS, sendToEmailHost } from "./email-hook.js";
 import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import { until as untilAbort } from "./until.js";
 import type { Settings } from "./store/index.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
@@ -305,17 +306,19 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   }
 }
 
+type AskStore = Pick<Settings, "get" | "putIfAbsent" | "removeIf" | "replaceIf">;
 type AskBase = { readonly v: 1; readonly until: number; readonly ask: HostAsk };
 type AskRow = AskBase & (
   | { readonly state: "asked" }
   | { readonly state: "taken" }
+  | { readonly state: "cancelled" }
   | { readonly state: "answered"; readonly verdict: HostVerdict; readonly answeredAt: number }
 );
 type AskIn<S extends AskRow["state"]> = AskRow & { readonly state: S };
 type TakenAsk = { readonly row: AskIn<"taken">; readonly raw: object };
 
-type AskSnapshot = { readonly raw: object; readonly until: number } & (
-  | { readonly state: "asked"; readonly ask: HostAsk }
+type AskSnapshot = { readonly raw: object; readonly until: number; readonly ask: HostAsk } & (
+  | { readonly state: "asked" | "cancelled" }
   | { readonly state: "taken" | "legacy-taken" }
   | { readonly state: "answered"; readonly verdict: unknown; readonly answeredAt: unknown }
 );
@@ -324,8 +327,8 @@ function askRowOf(value: unknown): AskSnapshot | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const row = value as { v?: unknown; state?: unknown; until?: unknown; ask?: unknown; verdict?: unknown; answeredAt?: unknown };
   if (row.v !== 1 || typeof row.until !== "number" || typeof row.ask !== "object" || row.ask === null) return undefined;
-  const snapshot = { raw: value, until: row.until };
-  if (row.state === "asked") return { ...snapshot, state: "asked", ask: row.ask as HostAsk };
+  const snapshot = { raw: value, until: row.until, ask: row.ask as HostAsk };
+  if (row.state === "asked" || row.state === "cancelled") return { ...snapshot, state: row.state };
   if (row.state === "taken") {
     // Extra answer fields on a legacy take carry no verdict. Its exact value still owns the take until expiry.
     return { ...snapshot, state: "verdict" in row || "answeredAt" in row ? "legacy-taken" : "taken" };
@@ -333,10 +336,15 @@ function askRowOf(value: unknown): AskSnapshot | undefined {
   if (row.state === "answered") return { ...snapshot, state: "answered", verdict: row.verdict, answeredAt: row.answeredAt };
 }
 
+function sameResult(row: AskSnapshot | undefined, expected: AskBase): row is AskSnapshot {
+  return row?.ask.kind === "connector_result" && row.ask.event_id === expected.ask.event_id && row.until === expected.until;
+}
+
 type AskMove =
   | [kind: "reserve", settings: Pick<Settings, "putIfAbsent">, row: AskIn<"asked">]
   | [kind: "take", settings: Pick<Settings, "replaceIf">, was: AskSnapshot]
   | [kind: "answer", settings: Pick<Settings, "replaceIf">, taken: TakenAsk, verdict: HostVerdict, at: number]
+  | [kind: "cancel", settings: AskStore, asked: AskIn<"asked">]
   | [kind: "remove", settings: Pick<Settings, "removeIf">, was: unknown];
 
 /** Use the original stored value for comparisons, including fields outside the canonical phase shapes. */
@@ -356,6 +364,19 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
       const row: AskIn<"answered"> = { ...taken.row, state: "answered", verdict, answeredAt };
       return settings.replaceIf(key, taken.raw, { ...taken.raw, ...row });
     }
+    case "cancel": {
+      const [, settings, asked] = move;
+      // One attempt per possible phase: a take and then an answer may win the comparison.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const row = askRowOf(await settings.get(key));
+        if (!sameResult(row, asked)) return false;
+        if (row.state === "cancelled") return true;
+        if (row.state === "taken" || row.state === "legacy-taken") {
+          if (await settings.replaceIf(key, row.raw, { ...row.raw, state: "cancelled" })) return true;
+        } else if (await settings.removeIf(key, row.raw)) return true;
+      }
+      return false;
+    }
     case "remove":
       return move[1].removeIf(key, move[2]);
   }
@@ -363,10 +384,13 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
 
 /** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
  *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
-export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<HostVerdict> {
+export async function askThroughStore(settings: AskStore, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}, signal?: AbortSignal): Promise<HostVerdict> {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const key = poolFor(ask).prefix + ask.event_id;
+  const stop = ask.kind === "connector_result" ? signal : undefined;
+  const cancelled = { unjudged: "the result check stopped" };
+  if (stop?.aborted) return cancelled;
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
   const asked: AskIn<"asked"> = { v: 1, state: "asked", until, ask };
@@ -375,17 +399,27 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   } catch {
     return { unjudged: "the ask could not be written" };
   }
+  const cancel = async () => {
+    await moveAsk(key, "cancel", settings, asked).catch(() => false);
+    return cancelled;
+  };
   let seen: unknown = asked;
   const answered = async (value: unknown): Promise<HostVerdict | undefined> => {
     const row = askRowOf(value);
+    if (ask.kind === "connector_result" && !sameResult(row, asked)) return { unjudged: "the result ask is no longer present" };
     if (row?.state !== "answered") return undefined;
     await moveAsk(key, "remove", settings, value).catch(() => undefined);
     if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${bound}` };
     return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
   };
   while (now() < until) {
-    await sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    if (stop?.aborted) return cancel();
+    const wait = sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    if (stop) await untilAbort(wait, stop).catch(() => undefined);
+    else await wait;
+    if (stop?.aborted) return cancel();
     const value = await settings.get(key).catch(() => seen);
+    if (stop?.aborted) return cancel();
     if (value === undefined) return { unjudged: "the ask was gone before the host answered" };
     seen = value;
     const verdict = await answered(value);
@@ -393,6 +427,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   }
   // Past the bound: taken back, so a relay still asking the host finds it gone and writes nothing.
   const last = await settings.get(key).catch(() => seen);
+  if (stop?.aborted) return cancel();
   const late = await answered(last);
   if (late) return late;
   if (last !== undefined) await moveAsk(key, "remove", settings, last).catch(() => undefined);
@@ -410,7 +445,7 @@ const hostAnswer = (hooks: { readonly hook?: LaunchHook | undefined; readonly em
  *  and set), asks its host (`hook`, or for a send `emailHook`: hostAnswer), and writes the verdict on its row; an ask its
  *  runner never took back is removed LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the
  *  next poll; close() stops it and cuts the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number; /** The server's seal key: a run's GitHub token is written sealed under it (sealToken). */ readonly sealKey?: Buffer; /** Each GitHub token the host gave, and when it expires: the server's secret stores cut it while it lives. */ readonly seen?: (token: string, expiresAt: number) => void }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "get" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number; /** The server's seal key: a run's GitHub token is written sealed under it (sealToken). */ readonly sealKey?: Buffer; /** Each GitHub token the host gave, and when it expires: the server's secret stores cut it while it lives. */ readonly seen?: (token: string, expiresAt: number) => void }): { close(): Promise<void> } {
   const calls = startPool(deps, LEARNING_ASK_PREFIX, RELAY_IN_FLIGHT_MAX);
   const results = deps.hook && startPool(deps, RESULT_POOL.prefix, RESULT_SLOTS);
   return { close: async () => { await Promise.all([calls.close(), results?.close()]); } };
@@ -420,12 +455,13 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
 function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: string, slots: number) {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
-  const inFlight = new Set<Promise<void>>();
+  const results = prefix === RESULT_POOL.prefix;
+  const inFlight = new Set<{ key: string; row: AskBase; stop: AbortController; done: Promise<void> }>();
   let timer: NodeJS.Timeout | undefined;
   let tick: Promise<void> = Promise.resolve();
   let failing = false;
-  const answer = async (key: string, taken: TakenAsk): Promise<void> => {
-    const answered = await hostAnswer(deps, taken.row.ask, taken.row.until, stopped.signal, now);
+  const answer = async (key: string, taken: TakenAsk, signal: AbortSignal): Promise<void> => {
+    const answered = await hostAnswer(deps, taken.row.ask, taken.row.until, signal, now);
     if ("keep" in answered && answered.token !== undefined) deps.seen?.(answered.token, answered.expires_at ?? now());
     const verdict = sealToken(answered, taken.row.ask.event_id, deps.sealKey);
     // Its runner took it back past its bound: the verdict lands nowhere. One written past it is read as unjudged.
@@ -442,19 +478,48 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
       failing = true;
       return;
     }
-    for (const { key, value } of rows) {
+    // Results can disappear when a caller stops. Drain those requests before admitting more in this poll.
+    const snapshots = rows.map(({ key, value }) => ({ key, value, row: askRowOf(value) }));
+    if (results && inFlight.size) {
+      const live = new Map(snapshots.map(({ key, row }) => [key, row]));
+      const cancelled = [];
+      for (const job of inFlight) {
+        const row = live.get(job.key);
+        if (row?.state === "taken" && sameResult(row, job.row)) continue;
+        job.stop.abort();
+        cancelled.push(job.done);
+      }
+      await Promise.all(cancelled);
+    }
+    for (const { key, value, row } of snapshots) {
       if (stopped.signal.aborted) return;
-      const row = askRowOf(value);
+      if (row && (row.ask.kind === "connector_result") !== results) continue;
+      if (results && row && key !== prefix + row.ask.event_id) continue;
       const at = now();
-      if (!row || at > row.until + LEARNING_ASK_SWEEP_MS) {
+      if (!row || (results && row.state === "cancelled") || at > row.until + LEARNING_ASK_SWEEP_MS) {
         await moveAsk(key, "remove", deps.settings, value).catch(() => false);
         continue;
       }
       if (row.state !== "asked" || at >= row.until || inFlight.size >= slots) continue;
       const taken = await moveAsk(key, "take", deps.settings, row).catch(() => false);
       if (typeof taken !== "object") continue;
-      const one = answer(key, taken).finally(() => inFlight.delete(one));
-      inFlight.add(one);
+      if (results) {
+        // A cancellation can land after the take and before the send.
+        let current: AskSnapshot | undefined;
+        try {
+          current = askRowOf(await deps.settings.get(key));
+        } catch {
+          await moveAsk(key, "answer", deps.settings, taken, { unjudged: "the taken result could not be read" }, now()).catch(() => false);
+          continue;
+        }
+        if (!sameResult(current, taken.row)) continue;
+        if (current.state === "cancelled") await moveAsk(key, "remove", deps.settings, current.raw).catch(() => false);
+        if (current.state !== "taken") continue;
+      }
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stopped.signal, stop.signal]);
+      const job = { key, row: taken.row, stop, done: answer(key, taken, signal).finally(() => inFlight.delete(job)) };
+      inFlight.add(job);
     }
   };
   const arm = () => {
@@ -471,13 +536,13 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
       stopped.abort();
       clearTimeout(timer);
       await tick;
-      await Promise.all([...inFlight]);
+      await Promise.all([...inFlight].map(job => job.done));
     },
   };
 }
 
 /** The host a server answers runners beside it with, in its process, by the data directory they share. */
-const beside = new Map<string, (ask: HostAsk, until: number) => Promise<HostVerdict>>();
+const beside = new Map<string, (ask: HostAsk, until: number, signal?: AbortSignal) => Promise<HostVerdict>>();
 const dataKey = (data: string): string => {
   try {
     return realpathSync(resolve(data));
@@ -490,8 +555,8 @@ const dataKey = (data: string): string => {
  *  send its email hook); answers its removal. */
 export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook, seen?: (token: string, expiresAt: number) => void): () => void {
   const key = dataKey(data);
-  const judge = async (ask: HostAsk, until: number) => {
-    const verdict = await hostAnswer({ hook, emailHook }, ask, until);
+  const judge = async (ask: HostAsk, until: number, signal?: AbortSignal) => {
+    const verdict = await hostAnswer({ hook, emailHook }, ask, until, signal);
     if ("keep" in verdict && verdict.token !== undefined) seen?.(verdict.token, verdict.expires_at ?? Date.now());
     return verdict;
   };
@@ -504,7 +569,7 @@ export function besideLearningJudge(data: string, hook: LaunchHook | undefined, 
 /** The judge a run's learning end on `data` asks, by the server's row read at each ask: none where the server judges
  *  nothing; where it judges, the server's judge in this process when the runner is beside it, else an ask through the
  *  store; unjudged where it judges with no hook to ask, or the row can't be read. */
-export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): LearningJudge {
+export function learningJudgeOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): LearningJudge {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -517,22 +582,22 @@ export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" |
 
 /** `ask` put to the server's host: in this process when the runner is beside it, else through the store (always, with no
  *  `data` to find it by). */
-const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, data: string | undefined, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }): Promise<HostVerdict> => {
+const asked = (settings: AskStore, data: string | undefined, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }, signal?: AbortSignal): Promise<HostVerdict> => {
   const here = data === undefined ? undefined : beside.get(dataKey(data));
-  return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
+  return here ? here(ask, until, signal) : askThroughStore(settings, ask, until, clock, signal);
 };
 
 /** One result check per delivery. Only the launch hook's host sees the question, through the same relay as tool checks. */
 export async function connectorResultCheckOf(
-  settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data?: string,
+  settings: AskStore, data?: string,
   clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {},
 ): Promise<ResultGuardDeps["check"]> {
   const row = await readLearningJudge(settings);
   if (row === "unreadable") return async () => ({ verdict: "unjudged" });
   if (!row?.relay) return undefined;
-  return async (question) => {
+  return async (question, signal) => {
     const until = (clock.now ?? Date.now)() + RESULT_CHECK_MS;
-    const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock);
+    const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock, signal);
     if ("keep" in answer) return { verdict: "allow" };
     if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
     return answer.unjudged === RESULT_BUSY ? { verdict: "unjudged", skipped: "busy" } : { verdict: "unjudged" };
@@ -545,7 +610,7 @@ export type ToolCheck = (question: ToolCheckQuestion) => Promise<HostVerdict>;
 
 /** The check a run's gate on `data` asks, by the server's row read at each ask (its `relay`: whether the server has a
  *  hook): the server's host in this process when the runner is beside it, else an ask through the store. */
-export function toolCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ToolCheck {
+export function toolCheckOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ToolCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -565,7 +630,7 @@ export type ServedCheck = (question: ServedQuestion) => Promise<HostVerdict | un
  *  agents learn as it is kept), the server's host, in this process when the runner is beside it, else an ask through the
  *  store. Any other server asks nothing (undefined): a hook's host on a server not API-only was never told it judges
  *  learning, and would answer an ask it does not know with no verdict, which would withhold everything its agents learned. */
-export function servedCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ServedCheck {
+export function servedCheckOf(settings: AskStore, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ServedCheck {
   const now = clock.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings);
@@ -596,7 +661,7 @@ export async function emailModeOf(settings: Pick<Settings, "get">): Promise<Emai
 /** The send a run's email_send on `data` makes, by the server's row read at each send: the server's email hook's host,
  *  in this process when the runner is beside it, else through the store (always, with no `data`). `eventId`: the call's
  *  own (`<run_id>:<call id>`), its webhook-id, the same on a retry, so the host sends it once. */
-export function emailSendOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): EmailSend {
+export function emailSendOf(settings: AskStore, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): EmailSend {
   const now = clock.now ?? Date.now;
   return async (question, eventId) => {
     const row = await readLearningJudge(settings);
@@ -614,7 +679,7 @@ export type GithubTokenAsk = (question: GithubTokenQuestion) => Promise<{ readon
  *  has no launch hook (`relay` false, or a row from before it); else the server's host, in this process when the runner is
  *  beside it, else through the store, its answer opened with `sealKey` (the runner's: the relay seals it under the
  *  server's). Its event id is a new UUID, its `webhook-id` too; its bound LAUNCH_HOOK_TIMEOUT_MS. */
-export function githubTokenOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string | undefined, options: { readonly sealKey?: Buffer | undefined; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void>; readonly pollMs?: number } = {}): GithubTokenAsk {
+export function githubTokenOf(settings: AskStore, data: string | undefined, options: { readonly sealKey?: Buffer | undefined; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void>; readonly pollMs?: number } = {}): GithubTokenAsk {
   const now = options.now ?? Date.now;
   return async (question) => {
     const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
