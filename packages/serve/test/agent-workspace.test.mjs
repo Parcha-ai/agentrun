@@ -1,6 +1,8 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agent is the project. A pane of an agent mounts the agent's own
-// workspace (workspace/paths.ts agentWorkspaceKey), not its run's folder; an agent has at most one live pane, and a second
-// pane start answers the live one (Runs.create `pane`, race-safe in the store); and an agent may name its own repository
+// workspace (workspace/paths.ts agentWorkspaceKey), not its run's folder; by default an agent has at most one live pane
+// (AGENTRUN_PANES_PER_AGENT unset, and held at 1 while every pane mounts that one folder: pane-names.ts), a second pane
+// start answers the live one (Runs.create `pane`, race-safe in the store), and a start of another name is refused
+// (pane_limit); and an agent may name its own repository
 // (its definition's `repo`), which joins the ones its GitHub triggers bind it to (run-repo.ts bindingOf).
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -107,7 +109,7 @@ test("a pane on an inline agent's run (POST /runs), Codex's or pi's, is refused,
   assert.equal(plain.status, 202, `the same inline agent's run that is no pane starts: ${JSON.stringify(plain.body)}`);
 });
 
-test("one live pane per agent: a second pane start answers the live one (200, existing), a run that is no pane is untouched, and an ended pane makes room", { timeout: 120_000 }, async (t) => {
+test("by default one live pane per agent: a second pane start answers the live one (200, existing), a run that is no pane is untouched, and an ended pane makes room", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", boxed("coder"))).status, 201);
@@ -136,7 +138,7 @@ test("one live pane per agent: a second pane start answers the live one (200, ex
   assert.notEqual(third.body.run_id, first.body.run_id, "a new pane once the old one ended");
 });
 
-test("one live pane per agent, of one CLI: a pane start of the other CLI is refused (409), in words naming the live one's CLI, its run and how to stop it, and nothing is made", { timeout: 120_000 }, async (t) => {
+test("by default one live pane per agent, of one CLI: a pane start of the other CLI is refused (409), in words naming the live one's CLI, its run and how to stop it, and nothing is made", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });
   for (const [agent, live, asked, words] of [
@@ -155,7 +157,7 @@ test("one live pane per agent, of one CLI: a pane start of the other CLI is refu
   }
 });
 
-test("one live pane per agent holds under a race: pane starts sent at once make one run", { timeout: 120_000 }, async (t) => {
+test("by default one live pane per agent holds under a race: pane starts sent at once make one run", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", boxed("coder"))).status, 201);
@@ -166,4 +168,41 @@ test("one live pane per agent holds under a race: pane starts sent at once make 
   assert.equal(answers.filter((a) => a.body.existing === true).length, 5);
   const panes = (await server.store.runs.list({ agentId: "coder" })).filter((row) => row.state !== "ended");
   assert.equal(panes.length, 1, "the store holds one run");
+});
+
+test("a pane start with pane_name joins that live pane (200, existing), one with none joins the newest; GET /agents/{id}/panes lists each with its name, run, CLI, state and folder", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", boxed("coder"))).status, 201);
+  const empty = await server.api("GET", "/agents/coder/panes");
+  assert.deepEqual([empty.status, empty.body], [200, { panes: [], max_panes: 1 }], JSON.stringify(empty.body));
+  const start = (extra = {}) => server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const first = await start({ pane_name: "main" });
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const byName = await start({ pane_name: "main" });
+  assert.deepEqual([byName.status, byName.body.run_id, byName.body.existing], [200, first.body.run_id, true], "a start of its name joins it");
+  const unnamed = await start();
+  assert.deepEqual([unnamed.status, unnamed.body.run_id, unnamed.body.existing], [200, first.body.run_id, true], "a start with no name joins the newest live pane");
+  const listed = await server.api("GET", "/agents/coder/panes");
+  assert.deepEqual(listed.body, { panes: [{ name: "main", run_id: first.body.run_id, cli: "codex", state: "queued", stopping: false, folder: agentWorkspaceKey("coder") }], max_panes: 1 });
+  assert.equal((await server.api("GET", "/agents/nobody/panes")).status, 404);
+  // The name is checked with the body's fields, and only beside pane.
+  for (const [body, reason] of [[{ input: { content: "" }, pane: "codex", pane_name: "Feat X" }, "wrong_type"], [{ input: { content: "Fix it." }, pane_name: "main" }, "not_an_option"]]) {
+    const refused = await server.api("POST", "/agents/coder/runs", body);
+    assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field, refused.body.error?.fields?.[0]?.reason], [422, "pane_name", reason], JSON.stringify(refused.body));
+  }
+});
+
+test("a second pane name past the maximum is 409 pane_limit, naming each live pane, nothing made; AGENTRUN_PANES_PER_AGENT above 1 is held at 1 while every pane mounts the agent's one folder", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  withEnv(t, { AGENTRUN_PANES_PER_AGENT: "4" });
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", boxed("coder"))).status, 201);
+  const first = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex" });
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const refused = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex", pane_name: "feat-x" });
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details], [409, "pane_limit", { max_panes: 1, panes: [{ name: "main", run_id: first.body.run_id }] }], JSON.stringify(refused.body));
+  assert.match(refused.body.error.message, /maximum of 1: main \(run [^)]+\)\. Join one with its pane_name/);
+  assert.equal((await server.store.runs.list({ agentId: "coder" })).filter((row) => row.state !== "ended").length, 1, "the refusal made no run");
+  assert.equal((await server.api("GET", "/agents/coder/panes")).body.max_panes, 1);
 });

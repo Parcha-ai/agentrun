@@ -1364,10 +1364,14 @@ export interface Runs {
    *  workspace) this is refused (PaneStopping, naming it), nothing written; where it holds nothing (queued or parked: its
    *  next claim ends it before it mounts anything) this pane takes its place. Checked and written under the agent's pane
    *  lock in the run's own transaction, so two starts at once make one pane.
+   *  `pane: {name, max}` names the pane (PaneStart): the checks above are of the agent's live pane of that `name`, and
+   *  with none the agent's newest live pane's name (Runs.livePane), else `main`. `max` is how many of the agent's panes may
+   *  be live at once (absent: 1; Infinity: no maximum): a new pane past it is refused (PaneLimit), nothing written. `true`
+   *  is `{}`.
    *  `fetchGroup`: the name its start's AgentRun-Fetch-Group header gave (fetch-group.ts), written only when given, which
    *  its web_fetch reads are counted under with other runs' (Runs.fetchScope); it scopes nothing. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: FiringStart; workspace?: string; pane?: true; fetchGroup?: string },
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: FiringStart; workspace?: string; pane?: true | PaneStart; fetchGroup?: string },
     launch?: RunLaunchInput, initialSetting?: { readonly key: string; readonly value: unknown; readonly unpurgedRuns?: readonly string[] }): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
@@ -1396,10 +1400,14 @@ export interface Runs {
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. */
   launch(runId: string): Promise<RunLaunchRow>;
-  /** EXPERIMENTAL: the id of agent `agentId`'s pane that has not ended and has no stop or cancel asked of it (create's
-   *  `pane`: the one a start joins), else undefined. Read under no lock: the pane may end, or be asked to, before its
-   *  reader acts on it, and create's own check (PaneLive, PaneStopping) decides a start that makes one. */
+  /** EXPERIMENTAL: the id of agent `agentId`'s newest pane that has not ended and has no stop or cancel asked of it
+   *  (create's `pane`: the one a start that names no pane joins), else undefined. Read under no lock: the pane may end, or
+   *  be asked to, before its reader acts on it, and create's own check (PaneLive, PaneStopping, PaneLimit) decides a start
+   *  that makes one. */
   livePane(agentId: string): Promise<string | undefined>;
+  /** EXPERIMENTAL: each of agent `agentId`'s panes that has not ended (create's `pane`), newest first, a pane asked to stop
+   *  or cancel among them (`stopping`). Read under no lock, as livePane is. */
+  livePanes(agentId: string): Promise<LivePane[]>;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
@@ -2906,13 +2914,34 @@ export class PaneStopping extends Error {
   }
 }
 
-/** Runs.create with `pane`: agent `agentId` already has a pane that has not ended, run `runId`. Nothing was written. */
+/** Runs.create with `pane`: agent `agentId` already has a pane of that name that has not ended, run `runId`. Nothing was
+ *  written. */
 export class PaneLive extends Error {
   constructor(readonly agentId: string, readonly runId: string) {
     super(`agent ${agentId} has a pane that has not ended, run ${runId}: no second is started`);
     this.name = "PaneLive";
   }
 }
+
+/** Runs.create with `pane`: agent `agentId` has `max` panes that have not ended (`runIds`), none of the name asked, so a
+ *  new one would pass its maximum. Nothing was written. */
+export class PaneLimit extends Error {
+  constructor(readonly agentId: string, readonly max: number, readonly runIds: readonly string[]) {
+    super(`agent ${agentId} has ${runIds.length} panes that have not ended, its maximum ${max}: no other is started`);
+    this.name = "PaneLimit";
+  }
+}
+
+/** The pane a start makes or joins (Runs.create `pane`): its `name` (absent: the agent's newest live pane's, else
+ *  PANE_MAIN) and how many of the agent's panes may be live at once (`max`; absent: 1; Infinity: no maximum). */
+export type PaneStart = { readonly name?: string; readonly max?: number };
+
+/** The name of a pane started with none while its agent has no live pane, and of a pane made before panes had names. */
+export const PANE_MAIN = "main";
+
+/** One of an agent's panes that has not ended (Runs.livePanes): its name, its run, the run's state, and whether a stop or
+ *  a cancel was asked of it. */
+export type LivePane = { readonly name: string; readonly runId: string; readonly state: string; readonly stopping: boolean };
 
 export class RunPurged extends Error {
   constructor(readonly runId: string, readonly made: string) {

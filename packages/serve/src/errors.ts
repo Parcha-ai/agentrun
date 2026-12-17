@@ -153,6 +153,10 @@ export const ERROR_STATUS = {
   script_jail_off: 503,
   too_many_scripts: 429,
   script_call_unasked: 409,
+  // EXPERIMENTAL: a pane start (POST /agents/{agent_id}/runs with `pane`) while the agent has as many live panes as the
+  // server allows (pane-names.ts AGENTRUN_PANES_PER_AGENT), none of the name it asked: nothing is made. details.panes names
+  // each live pane, which a start with its pane_name joins.
+  pane_limit: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

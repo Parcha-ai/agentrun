@@ -30,7 +30,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name"] as const;
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {

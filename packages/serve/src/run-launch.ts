@@ -193,6 +193,9 @@ export interface RunLaunch {
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
   readonly pane?: AttachCli;
+  /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
+   *  store names it, Runs.create `pane`). Kept as `pane_name`. */
+  readonly paneName?: string;
   /** The region the pane's computer check used when the launch disk does not record it. */
   readonly paneDiskRegion?: string;
 }
@@ -365,6 +368,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
     ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
 }
@@ -477,6 +481,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
