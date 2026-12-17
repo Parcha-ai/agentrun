@@ -683,6 +683,28 @@ for (const reply of [{}, { billed: false, providerUsd: 0.001 }]) {
   });
 }
 
+for (const mode of ["minimum", "unsafe"]) test("web settlement at the " + mode + " rate", async t => {
+  const { direct, paid, booked, store, events, reclaim } = await fixture(t);
+  const unsafe = mode === "unsafe";
+  const rate = unsafe ? 1e14 : 0.1;
+  direct.runner = runnerLedger(store, claim, 1, undefined, () => rate);
+  const web = {};
+  bindDirectWeb(web, direct);
+  const client = keyedClient({ who: "Example", base: "https://example.org", headers: {}, timeoutMs: 1000, refuseOn: [],
+    feeOf: () => unsafe ? { name: "priced", by: "example", usd: 0.05, basis: "catalog" } : undefined,
+    billedOf: () => unsafe ? 0.07 : 0.000001 }, async () => Response.json({}), webPay(web, false));
+  await bookedIn({ call: "search", paid }, () => client.post("/search", {}));
+  assert.deepEqual(events.map(e => [e.outcome, e.actual_provider_micros]), unsafe ? [["uncertain", 70000]] : [["metered", 1]]);
+  assert.deepEqual(booked.filter(b => "amount" in b).map(b => b.amount), unsafe ? [] : [0.000002]);
+  const expected = unsafe ? 0.05 : 0.000001;
+  assert.equal(await direct.runner.spentUsd(), expected);
+  const epoch = await reclaim();
+  const runner = runnerLedger(store, { ...claim, epoch }, 1, undefined, () => 1);
+  assert.equal(await runner.spentUsd(), expected);
+  const row = await store.settings.get(runnerLedgerKey(claim.runId));
+  assert.equal(Object.keys(row.open).length, unsafe ? 1 : 0);
+});
+
 // Settlement can be durable on the host before either local write reaches disk.
 for (const price of ["unpriced", "over quote", "in hold", "floor"]) for (const crash of [false, true]) {
   test(`web charge and runner cap use the same evidence after restart: ${price}, interrupted=${crash}`, async t => {
