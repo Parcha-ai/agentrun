@@ -12,6 +12,8 @@ import { launchBody } from "../dist/run-launch.js";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
+import { heldJev } from "../dist/runner/held-jev.js";
+import { hostedJev } from "../dist/jev-operator.js";
 import { runnerLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { cpu, evidence } from "./turn-evidence.mjs";
 import { JEV_INPUT_USD, DECISION_IMAGE_TOKENS, jevHoldUsd } from "../dist/decision-cap.js";
@@ -34,13 +36,17 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
   const lines = [];
   const env = { AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: "operator-test",
     AGENTRUN_ABSORBED_PROVIDERS: absorbed ? "typesafe" : "", AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling };
-  const start = async (exercise, prepare) => {
+  const firstClaim = async () => {
     const claim = await store.claim("run", "runner", { leaseMs: 180_000 });
     if (turnRoom !== undefined) {
       const cut = await evidence(store, "run", 5);
       await store.usageSnapshots.recordTimeSample({ runId: "run", turnId: "one", source: "compute_time", claimEpoch: claim.epoch,
         revision: 6, complete: true, observedThrough: cut.observedThrough, lines: [cpu("one", 1_000_000_000 - turnRoom)] });
     }
+    return claim;
+  };
+  const start = async (exercise, prepare) => {
+    const claim = await firstClaim();
     await prepare?.(store, claim);
     const child = `
       import { Socket } from "node:net";
@@ -71,7 +77,7 @@ async function fixture(t, { ceiling, turnRoom, live = false, route = "operator_g
     await store.release(claim);
     return end.evidence;
   };
-  return { gw, start, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
+  return { gw, start, firstClaim, lines, store, env, ledger: () => store.settings.get(runnerLedgerKey("run")), operator: () => store.settings.get("runner-jev.run"), customer: async () => (await store.settings.get(runnerLedgerKey("run")))?.settled ?? 0 };
 }
 
 for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw on the turn guard (absorbed=${absorbed})`, async t => {
@@ -95,6 +101,82 @@ for (const absorbed of [false, true]) test(`only unabsorbed Jev decisions draw o
   assert.equal(f.gw.requests.length, absorbed ? 3 : 2);
   assert.equal((await f.operator()).spent, absorbed ? 18 : 12);
 });
+
+function decisionTurn({ store, env }, claim, cap) {
+  const ledger = runnerLedger(store, claim, cap, undefined, undefined, () => store.runs.turnBudget(claim));
+  const held = heldJev(hostedJev(env), store, claim, env, ledger, () => {}, async () => true);
+  return {
+    async decide() {
+      await held.child.provider.decide(ask, { decisionId: "ask", signal: new AbortController().signal, deadlineMs: 5000 });
+      await ledger.flush(5000);
+    },
+    async spent() {
+      // Ask for more than either limit to see exactly what the next admission counts.
+      const probe = { id: "probe", name: "probe", chargedBy: "example", holdUsd: 2000, basis: "test" };
+      const refused = await ledger.over(undefined).admit(probe).catch(error => error);
+      assert.equal(refused.name, "CapRefusal");
+      return Math.round(refused.figures.spentUsd * 1e6);
+    },
+  };
+}
+
+async function sampleDecision(store) {
+  const head = await store.usageSnapshots.head("run");
+  const previous = await store.usageSnapshots.cut("run", head.sequence);
+  const sample = await usageJournalSample(store, "run", Date.parse(previous.observedThrough));
+  assert.equal(await store.usageSnapshots.recordSource(sample), "stored");
+}
+
+for (const cap of [undefined, 0.05]) {
+  test(`sampled operator settlements count once against the ${cap ? "run cap across turns" : "turn guard"}`, async t => {
+    const f = await fixture(t, { live: cap !== undefined, cap, turnRoom: 1_000_000_000, gateway: { cost: 0.01 } });
+    const { store } = f;
+    const claim = await f.firstClaim();
+    const first = decisionTurn(f, claim, cap);
+    const spent = [];
+    for (const expected of [10_000, 20_000, 30_000]) {
+      await first.decide();
+      assert.equal(await f.customer(), expected, "the runner protects the settlement before sampling");
+      await sampleDecision(store);
+      assert.equal(Math.round((await store.runs.turnBudget(claim)).spentUsd * 1e6), expected, "the cut bills it");
+      spent.push(await first.spent());
+    }
+
+    await store.runs.update(claim, { state: "ended", summary: "First answer." });
+    const { epoch, endedAt } = await store.runs.get("run");
+    await sampleDecision(store);
+    const receipt = { scope: "turn.run", key: "next", lifetimeMs: null, fingerprint: "test",
+      answer: { status: 202, body: { message_id: "m", mode: "follow_up" } } };
+    await store.runs.reopen("run", { kind: "steer", body: { message_id: "m", text: "Go on." } }, {
+      epoch, endedAt, receipt,
+      turn: { expectedTurnId: "one", acknowledge: next => ({ status: 202, body: turnBudget(next, cap) }) },
+    });
+    const next = decisionTurn(f, await store.claim("run", "runner"), cap);
+    await sampleDecision(store);
+    assert.deepEqual([...spent, await next.spent()], [10_000, 20_000, 30_000, cap ? 30_000 : 0]);
+    await next.decide();
+    await sampleDecision(store);
+    assert.equal(await next.spent(), cap ? 40_000 : 10_000);
+    if (cap) {
+      await next.decide();
+      await assert.rejects(next.decide(), { code: "payment_required" });
+    }
+    assert.equal(f.gw.requests.length, cap ? 5 : 4);
+  });
+}
+
+for (const live of [false, true]) {
+  test(`a second operator decision fits the ${live ? "run cap" : "turn guard"} after the first is sampled`, async t => {
+    const room = 10_000 + hold + 3_000;
+    const cap = live ? room / 1e6 : undefined;
+    const f = await fixture(t, { live, cap, turnRoom: live ? 1_000_000_000 : room, gateway: { cost: 0.01 } });
+    const turn = decisionTurn(f, await f.firstClaim(), cap);
+    await turn.decide();
+    await sampleDecision(f.store);
+    await turn.decide();
+    assert.equal(f.gw.requests.length, 2);
+  });
+}
 
 test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
   const f = await fixture(t, { ceiling: String(hold / 1e6) });
