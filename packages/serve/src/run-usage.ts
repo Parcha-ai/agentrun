@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isUsageFinal, type LedgerCharge, type UsageCutLine, type UsageSourceSample, type UsageTurnBoundary } from "./store/usage-snapshots.js";
+import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine, type UsageSourceSample, type UsageTurnBoundary } from "./store/usage-snapshots.js";
 // A run's cost, line by line (GET /runs/{run_id}/usage): what one run used and what it cost, by the model its requests
 // went to, by who charged for its paid tool calls, and by the browser provider whose session time it ran up. For the
 // person who runs AgentRun and wants to know what a run cost and whose invoice each part lands on; anyone who accounts
@@ -43,19 +43,20 @@ import { isUsageFinal, type LedgerCharge, type UsageCutLine, type UsageSourceSam
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
+import { bookingNumbersValid, reportedTurns, RUNNER_RECORDS, turnCostOf } from "@parcha/agentrun-kernel";
 import { chargeMismatches, journalBookings, receiptDigest, reportDigest } from "./runner/runner-ledger.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
 import { BROWSER_CHARGED, browserChargeRef, COMPUTE_TOOL, unheldBrowserTag } from "./cap.js";
+import { rateOfLimits } from "./run-limits.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import { pendingToolSteps } from "./paid-calls.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, usageParts } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, keyMeteredOf, sessionConversations, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -380,7 +381,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[] } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -570,9 +571,19 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const computeBooked = new Map<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>();
   for (const group of found.values()) {
     const key = keyOf(group);
-    const part = [...sessionKeys, ...(booking.get(key) ?? [])];
+    const requests = booking.get(key) ?? [];
+    const part = [...sessionKeys, ...requests];
     // A `tools` line's part holds its charger's paid calls and, on Parallel's, the decisions Parallel charged.
     const booked = joined(group.meter === "tokens" ? [bookedSpend(part, "model"), bookedSpend(part, "decisions")] : group.meter === "tools" ? [bookedSpend(part, "paid", { keyMetered }), bookedSpend(part, "decisions")] : [bookedSpend(part, "paid")]);
+    if (options.prefixes && (group.meter === "tools" || group.meter === "tokens")) {
+      // Overlap is proved against the line as booked: a call the close marked key-metered reads $0 on the bill alone, never
+      // as a measured cost, so its line proves none and the prefix stops short of it (its hold stays on the reservation).
+      const proved = keyMetered && group.meter === "tools" ? joined([bookedSpend(part, "paid"), bookedSpend(part, "decisions")]) : booked;
+      const words = costWordsOf(proved.parts);
+      const provider = group.meter === "tools" ? group.name : group.chargedBy?.provider ?? group.provider;
+      const billed = group.at.billable && !group.absorbed && !words.upper_bound ? words.usd : null;
+      options.prefixes.include(requests, provider ?? undefined, billed);
+    }
     if (group.meter === "compute_time") {
       // A hold for a stretch names no resource (no tag) and books nothing: it is given back.
       if (group.tag !== null && group.tag !== undefined) computeBooked.set(computeKey(group.name ?? "", group.tag, group.at), { booked, at: group.at });
@@ -929,7 +940,7 @@ function reportedTools(entries: EntryLike[], mismatches: Awaited<ReturnType<type
 }
 
 /** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
-async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[]): Promise<RunUsage | undefined> {
+async function usageIn(snapshot: Store, runId: string, boundaries?: readonly UsageTurnBoundary[], ledgerCharges?: LedgerCharge[], pending?: string[], journalThrough?: JournalThrough): Promise<RunUsage | undefined> {
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
@@ -956,7 +967,9 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
-  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges });
+  const prefixes = journalThrough && new JournalPrefixes(rateOfLimits(launch?.limits));
+  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), boundaries, ledgerCharges, prefixes });
+  if (prefixes) prefixes.write(entries, journalThrough!);
   const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
@@ -1053,6 +1066,56 @@ function actualMicros(usd: number): number | null {
   return Number.isSafeInteger(micros) ? micros : null;
 }
 
+/** Use the same corrected records and billed groups as the journal observation.
+ * Only a contiguous prefix survives in a cut. Concurrent replies may leave a
+ * hole, in which case later bookings stay unproven until it closes. */
+class JournalPrefixes {
+  private readonly figures = new Map<number, Map<number, number>>();
+  constructor(private readonly rateOf: ReturnType<typeof rateOfLimits>) {}
+
+  include(records: readonly EntryLike[], provider: string | undefined, billed: number | null) {
+    // A line is rounded once. Never grant more overlap than the line proves.
+    const rate = this.rateOf?.(provider) ?? 1;
+    let remaining = Math.floor((billed === null ? 0 : actualMicros(billed) ?? 0) * rate);
+    const requests = new Set<string>();
+    for (const record of records) {
+      const data = record.data as { turn?: number; usd?: number; givenBack?: boolean; unsent?: boolean };
+      const id = record.conversationId, n = data?.turn;
+      if (id === undefined || !n || !Number.isSafeInteger(n) || n < 1) continue;
+      const key = id + ":" + n;
+      if (record.kind === RUNNER_RECORDS.request) requests.add(key);
+      if (record.kind !== RUNNER_RECORDS.turn || !requests.delete(key)) continue;
+      const cost = data.givenBack || data.unsent ? { usd: 0, atMost: false } : turnCostOf(data);
+      if (cost.usd === null || cost.atMost || (billed === null && cost.usd !== 0)) continue;
+      const rated = Math.min(remaining, Math.floor(cost.usd * 1e6 * rate));
+      if (!Number.isSafeInteger(rated) || rated < 0) continue;
+      const figures = this.figures.get(id) ?? new Map<number, number>();
+      if (figures.has(n)) continue;
+      figures.set(n, rated);
+      this.figures.set(id, figures);
+      remaining -= rated;
+    }
+  }
+
+  write(entries: readonly EntryLike[], result: JournalThrough) {
+    const requests = new Map<number, number[]>();
+    for (const e of entries) {
+      if (e.kind !== RUNNER_RECORDS.request || e.conversationId === undefined) continue;
+      const numbers = requests.get(e.conversationId) ?? [];
+      numbers.push((e.data as { turn?: number })?.turn ?? NaN);
+      requests.set(e.conversationId, numbers);
+    }
+    for (const [key, id] of sessionConversations(entries)) {
+      const figures = this.figures.get(id);
+      if (!bookingNumbersValid(requests.get(id) ?? []) || !figures) continue;
+      let through = 0, rated = 0;
+      while (figures.has(through + 1)) rated += figures.get(++through)!;
+      if (through && Number.isSafeInteger(rated)) result[key] = { through, rated };
+      this.figures.delete(id);
+    }
+  }
+}
+
 /** Full journal replacement. Time comes only from the two interval producers. An upper
  * bound is unresolved evidence, never measured cost. A later amendment keeps its original turn. */
 export async function usageJournalSample(store: Store, runId: string, now = Date.now()): Promise<UsageSourceSample | undefined> {
@@ -1062,8 +1125,9 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
     if (!head || !run || run.purgedAt !== null) return undefined;
     const boundaries = await snapshot.usageSnapshots.turns(runId);
     const ledgerCharges: LedgerCharge[] = [];
+    const journalThrough: JournalThrough = Object.create(null);
     const pending: string[] = [];
-    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined);
+    const usage = await usageIn(snapshot, runId, boundaries, ledgerCharges, run.endedAt !== null ? pending : undefined, journalThrough);
     let complete = !!usage?.lines;
     if (run.endedAt !== null && await snapshot.toolAdmissions.hasUnsettledTools(runId, pending)) complete = false;
     const lines: UsageCutLine[] = [];
@@ -1087,7 +1151,7 @@ export async function usageJournalSample(store: Store, runId: string, now = Date
       });
     }
     return { runId, source: "journal", revision: head.sequence + 1, turnId: head.turnId, claimEpoch: run.epoch,
-      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...await journalBookings(snapshot, runId, ledgerCharges) };
+      observedThrough: new Date(now).toISOString(), complete, lines, unmatched: [], ...(Object.keys(journalThrough).length && { journalThrough }), ...await journalBookings(snapshot, runId, ledgerCharges) };
   });
 }
 

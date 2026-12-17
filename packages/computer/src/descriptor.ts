@@ -96,6 +96,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly usdPerHour?: number;
 	/** Fixed GPU configurations priced per instance. A provider declaring these requires an explicit GPU ask. */
 	readonly gpuShapes?: readonly { type: string; count: number; cpus: number; memoryGb: number; usdPerHour: number }[];
+	/** The provider may substitute these models for a generic request. Reserve the highest rate including the requested model. */
+	readonly gpuAliases?: readonly { type: string; variants: readonly string[] }[];
 	readonly billing?: string;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on

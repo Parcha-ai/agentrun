@@ -7,14 +7,14 @@ const scope = { source: "example", kind: "session", id: "cafe\u0301:02", version
 const runId = "run-1";
 const iso = (ms) => new Date(ms).toISOString();
 
-async function started(t) {
+async function started(t, extra = {}) {
   const fixture = await storeOn(t);
   const { store } = fixture;
   await agentWithRevision(store);
   const run = { id: runId, agentId: "agent-1", revisionId: "rev-1" };
   await store.runs.create({ ...run, id: "ordinary" }, { body: {} });
   await store.runs.create(run, { body: { input: {}, title: "Example", place: { mode: "runner" },
-    host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
+    ...extra, host_scope: scope, features: { live_usage_v1: true, turn_budget_v1: true } } });
   const launch = await store.runs.launch(runId);
   assert.ok(launch.body.turn_id);
   return { ...fixture, usage: store.usageSnapshots, turnId: launch.body.turn_id };
@@ -293,6 +293,8 @@ test("only a settled runner booking contributes overlap in the pinned journal, n
     const saved = i < 2 ? await usage.recordSource({ ...base, unmatched: [] }) : await usage.recordTimeSample(base);
     assert.equal(saved, "stored");
   }
+  assert.deepEqual((await store.runs.turnBudget(claim)).journalThrough,
+    { "paid-tools": { through: 2, rated: 400_000_000 } });
   assert.deepEqual((await store.runs.turnBudget(claim)).ledgerCharges,
     { "booked-step": { turnId, micros: 400_000_000 } });
   const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
@@ -345,4 +347,121 @@ test("purge reads usage after acquiring the run lock", sqliteOnly("inject a raci
     { name: "UsageNotFinal", missingSources: ["compute_time"] });
   assert.ok(written);
   assert.ok(await store.runs.launch(runId));
+});
+
+test("journal proof stops at a gap and advances only when the missing booking settles", async t => {
+  const { store, usage } = await started(t, {
+    max_cost_usd: 100, limits: { time_usd: 10, other_usd: 90, rates: { example: 1.25 } },
+  });
+  const { usageJournalSample, liveUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const entry = async (kind, data, conversationId = conversation) =>
+    ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  const request = (turn, model = "example") => entry("runner.request", { turn, model, heldUsd: 10 });
+  const settle = turn => entry("runner.turn", { turn, usd: turn, bookedUsd: turn, rule: "answered" });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    await entry("agentrun.session.key", { key: "example-session", conversation }, 1),
+    await request(1), await settle(1), await request(2, "other"), await request(3), await settle(3),
+  ], BACKGROUND_CONTEXT);
+  for (const [through, rated] of [[1, 1_250_000], [3, 7_500_000]]) {
+    if (through === 3) await commitWrites(journal, [await settle(2)], BACKGROUND_CONTEXT);
+    const sample = await usageJournalSample(store, runId, T0);
+    assert.deepEqual(sample.journalThrough["example-session"], { through, rated });
+    if (through === 1) continue; // an open request can also leave this sample incomplete
+    assert.equal(await usage.recordSource(sample), "stored");
+    const pinned = await usage.cut(runId, sample.revision);
+    assert.deepEqual(pinned.journalThrough, { "example-session": { through, rated } });
+    assert.doesNotMatch(JSON.stringify(await liveUsageOverStore(store, runId, T0)), /journalThrough|example-session/);
+  }
+  await commitWrites(journal, [await request(3, "duplicate")], BACKGROUND_CONTEXT);
+  assert.equal((await usageJournalSample(store, runId, T0)).journalThrough, undefined);
+});
+
+test("a paid meter booking stops overlap credit, including for later tool calls", async t => {
+  const { store, usage, turnId } = await started(t);
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const journal = store.journal(claim);
+  const conversation = await journal.mintId();
+  const sessions = memorySessionStore();
+  const cap = runCap({ sessions, capUsd: () => 100, modelOf: () => undefined,
+    turnBudget: () => store.runs.turnBudget(claim) });
+  // Five minutes at $8/minute. The same computer time appears in two
+  // producers, but the journal has no proof of which stretch was sampled.
+  const records = [
+    { kind: "runner.request", data: { turn: 1, model: "paid:compute", tool: "compute", paid: true, heldUsd: 40,
+      charged_by: "example", tag: "vcpu", ref: "compute:example:one:vcpu@0-300000" } },
+    { kind: "runner.turn", data: { turn: 1, usd: 40, bookedUsd: 40, rule: "answered" } },
+    { kind: "runner.request", data: { turn: 2, model: "paid:tool", tool: "job", paid: true, heldUsd: 5, charged_by: "example" } },
+    { kind: "runner.turn", data: { turn: 2, usd: 5, bookedUsd: 5, rule: "answered" } },
+  ];
+  const writer = await sessions.open(TOOL_SESSION);
+  await writer.append(records);
+  const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: conversation } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.session.key", data: { key: TOOL_SESSION, conversation } } }];
+  for (const record of records) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: conversation, ...record } });
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  const sample = await usageJournalSample(store, runId, T0);
+  assert.equal(sample.journalThrough, undefined);
+  assert.equal(await usage.recordSource(sample), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const lines = source === "compute_time" ? [{ ...time(turnId, 1).lines[0], quantity: "300", providerMicros: 40_000_000 }] : [];
+    const observation = { runId, turnId, claimEpoch: claim.epoch, source, revision: 2 + i, observedThrough: iso(T0), complete: true, lines };
+    assert.equal(i < 2 ? await usage.recordSource({ ...observation, unmatched: [] }) : await usage.recordTimeSample(observation), "stored");
+  }
+  assert.equal((await store.runs.turnBudget(claim)).spentUsd, 45);
+  const tools = await cap.tools(writer);
+  const ask = usd => tools.admit({ id: String(usd), name: "next", tool: "job", holdUsd: usd, basis: "quoted" });
+  // The $100 cap has $55 of actual room. Without a stretch match the
+  // admission check keeps the extra $45, leaving only $10.
+  await assert.rejects(ask(56), CapRefused);
+  await assert.rejects(ask(11), CapRefused);
+  await ask(10);
+});
+
+test("a keyed zero amendment cannot credit another booking against an older prefix", async t => {
+  const { store, usage, turnId } = await started(t, { max_cost_usd: 1 });
+  const { usageJournalSample } = await import("../dist/run-usage.js");
+  const { openToolSession } = await import("./tool-admission-support.mjs");
+  const { runCap, TOOL_SESSION, CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+  const { sessions, paid, close } = await openToolSession(store, runId, claim.epoch);
+  t.after(close);
+  const step = (id, holdUsd) => ({ id, name: id, tool: "job", chargedBy: "example", holdUsd, basis: "quoted" });
+  const key = "tool-booking:first";
+  await paid.admit(step("first", 0.25));
+  await paid.settle("first", 0.25, { awaitingCharge: { key, ceilingUsd: 0.25 } });
+  const first = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(first.journalThrough[TOOL_SESSION], { through: 1, rated: 250000 });
+  assert.equal(await usage.recordSource(first), "stored");
+  for (const [i, source] of ["gateway", "tools", "browser_time", "compute_time"].entries()) {
+    const lines = source === "compute_time" ? [{ ...time(turnId, 1).lines[0], providerMicros: 125000 }] : [];
+    const sample = { runId, turnId, source, claimEpoch: claim.epoch, revision: 2 + i, observedThrough: iso(T0), complete: true, lines };
+    assert.equal(i < 2 ? await usage.recordSource({ ...sample, unmatched: [] }) : await usage.recordTimeSample(sample), "stored");
+  }
+  const budget = () => store.runs.turnBudget(claim);
+  assert.equal((await budget()).spentUsd, 0.375);
+  assert.equal(await paid.amend(key, () => 0), 0);
+  await paid.admit(step("second", 0.5));
+  await paid.settle("second", 0.5);
+  const cap = runCap({ sessions, capUsd: () => 1, modelOf: () => undefined, turnBudget: budget });
+  const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+  assert.equal(tools.spentUsd(), 0.5);
+  // The old cut still counts the first charge. Its proof cannot cancel any of the second.
+  await assert.rejects(tools.admit(step("before", 0.125001)), CapRefused);
+  const corrected = await usageJournalSample(store, runId, T0);
+  assert.deepEqual(corrected.journalThrough[TOOL_SESSION], { through: 2, rated: 500000 });
+  assert.equal(await usage.recordSource(corrected), "stored");
+  assert.equal((await budget()).spentUsd, 0.625);
+  await assert.rejects(tools.admit(step("over", 0.375001)), CapRefused);
+  await tools.admit(step("fits", 0.375));
 });

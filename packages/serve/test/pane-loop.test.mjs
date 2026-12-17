@@ -592,7 +592,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -654,8 +654,8 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
     store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
     // in its runner is a process of its own; else the pane loop alone, in this process.
-    createLoop: ownProcesses
-      ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
+    createLoop: ownProcesses || isolation
+      ? childLoops({ deps: host, isolation: isolation ?? { kind: "process", why: "a test's runner" }, log: host.log })
       : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
@@ -730,6 +730,46 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+// The helper here only records the runner's calls. The real helper changes users in the image.
+test("a Codex pane uses one runner slot through the final mirror and takes a fresh home on wake", { timeout: 60_000, skip: process.platform !== "linux" }, async (t) => {
+  const dir = scratch(t, "pane-helper");
+  const helper = join(dir, "runas");
+  const events = join(dir, "events");
+  writeFileSync(helper, `#!/bin/sh
+set -eu
+printf '%s %s %s\\n' "$1" "$2" "$3" >> "${events}"
+if [ "$1" = run ]; then
+  shift 3
+  exec "$@"
+fi
+`, { mode: 0o755 });
+  const calls = () => readFileSync(events, "utf8").trim().split("\n").map((line) => line.split(" "));
+  const homes = () => calls().filter(([op]) => op === "own").map(([, , path]) => path);
+  t.after(() => {
+    if (!existsSync(events)) return;
+    for (const home of homes()) {
+      assert.match(home, /^\/tmp\/agentrun-pane-[a-zA-Z0-9]+$/);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  const isolation = { kind: "uid", helper, first: 7, slots: 1 };
+  const { server, entries, logged } = await paneRun(t, { isolation, idleMs: 1_500, turnSettleMs: 100 });
+  const seen = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).seen).filter((n) => n !== undefined);
+  await until(async () => (await server.runs.get(RUN)).state === "parked", "the pane parks");
+  assert.deepEqual(await seen(), [0]);
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 15_000 }));
+  await until(async () => (await seen()).length === 2, "the restored thread grows again");
+  assert.deepEqual(await seen(), [0, 2]);
+  assert.equal(new Set(homes()).size, 2);
+  assert.equal(JSON.parse(readFileSync(join(homes()[1], "private", "jail-args.json"), "utf8")).uid, 1008);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).runner === null, "the stopped claim releases its account");
+  assert.ok(logged.some((line) => line.includes("pane_isolation: A")));
+  const claim = ["reap", "own", "run", "run", "reap"];
+  assert.deepEqual(calls().map(([op]) => op), [...claim, ...claim]);
+  assert.ok(calls().every(([, slot]) => slot === "7"));
 });
 
 test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
@@ -2221,6 +2261,34 @@ function flaggedAppServer(t) {
   writeFileSync(file, `#!/usr/bin/env node\nimport { existsSync } from "node:fs";\nawait import(${JSON.stringify(APP_SERVER)});\nsetInterval(() => existsSync(${JSON.stringify(flag)}) && process.exit(0), 20);\n`, { mode: 0o755 });
   return { file, flag };
 }
+
+test("a dedicated Codex session stops waiting when its CLI ignores EOF and the account cleanup cannot signal it", { timeout: 25_000, skip: process.platform !== "linux" }, async (t) => {
+  const root = scratch(t, "codex-stop");
+  const helper = join(root, "helper");
+  writeFileSync(helper, '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
+  const app = flaggedAppServer(t);
+  const logged = [];
+  let kills = 0;
+  const session = await startCodexAttach({
+    runId: RUN, home: join(root, "home"), dir: join(root, "private"), path: process.env.PATH,
+    claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
+    binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL,
+    codexSlot: { root, prepare: async () => ({ helper, slot: 0, uid: 1001, kill: async () => { kills++; } }), release: async () => {} },
+    makeBox: async () => { throw new Error("no sandbox needed"); },
+    model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async () => true, drop: async () => {} },
+    log: (line) => logged.push(line),
+  });
+  try {
+    await session.stop();
+    assert.equal(kills, 1);
+    assert.ok(logged.some((line) => line.includes("handing off to slot cleanup")));
+  } finally {
+    writeFileSync(app.flag, "");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+});
 
 test("a pane whose CLI ends as its runner closes (a stop's signal to the whole process group, heard first) is handed back, not failed", { timeout: 120_000 }, async (t) => {
   const app = flaggedAppServer(t);

@@ -1861,6 +1861,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const { text, figures } = paidRefusal(cap, spent, 0, step.name, step.holdUsd, step.basis);
           return { ...pending, refuse: text, figures };
         };
+        // The proxy can ask a client to retry before a ticket exists. Stop
+        // retrying on the third consecutive stale read, even for clients
+        // willing to retry a 503 forever. A fresh admission resets the count.
+        let staleReads = 0;
+        const staleUsage = "Usage is stale. Send a message after usage refreshes to continue.";
+        const checkUsage: BeforeRequest = async request => {
+          if (staleReads >= 3) throw new Error(staleUsage);
+          try {
+            const answer = await theCap().before(request);
+            staleReads = 0;
+            return answer;
+          } catch (error) {
+            if (spec.runCap.turnBudget && error instanceof Error && error.name === "UsageCutUnavailable" && ++staleReads >= 3) {
+              throw new Error(staleUsage);
+            }
+            throw error;
+          }
+        };
         const beforeRequest: BeforeRequest = async (request) => {
           // A learning child past its deadline (LoopDeps.pastDeadline) sends nothing more on its run's key: the request
           // waits here, unsent, for the cancel its runner hands the loop at that deadline, and leaves refused at that stop.
@@ -1878,7 +1896,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // Fits now: dropped for good, on the root too, so a later claim never revives the old refusal.
             if (pendingPause === undefined) await keepPending(null);
           }
-          let answer = over ? { refuse: over, forGood: true } : (pendingPause ?? (await theCap().before(request)));
+          let answer = over ? { refuse: over, forGood: true } : (pendingPause ?? (await checkUsage(request)));
           // A request that waited for room while the run parked (the cap let it leave the line): refused in the pause's
           // words, as any request after the pause is.
           if (!over && answer && "refuse" in answer && pendingPause !== undefined) answer = pendingPause;
@@ -3404,6 +3422,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
           else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: stoppedBy.ends === "platform" ? "platform" : "refused" };
+          else if (outcome.status !== "completed" && staleReads && !refused) {
+            // A client can also give up before the retry limit. This pause
+            // needs fresh usage, so it must not ask for a cap raise.
+            closeParkAdmission(gate);
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { state: "parked", summary: staleUsage } });
+            parked.catch(() => undefined);
+            await harness.commit(tx => tx.appendEntry(ROOT_CONVERSATION_ID, {
+              kind: HOST_PHASE, data: { summary: staleUsage, at: now() },
+            }), context);
+            await parked;
+            return await parkClaim(harness, gate, "refusal");
+          }
           else if (outcome.status !== "completed" && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a
             // raise could fix parks the run on a raise; one no raise could fix (or a check with no cap) fails it, in the

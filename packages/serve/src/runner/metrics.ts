@@ -111,7 +111,7 @@ export function storedBasisOf(metrics: unknown, usd: number | null | undefined):
 }
 
 /** The conversation each of the run's sessions books in, by its key: the first `agentrun.session.key` entry naming it. */
-function sessionConversations(entries: readonly EntryLike[]): Map<string, number> {
+export function sessionConversations(entries: readonly EntryLike[]): Map<string, number> {
   const out = new Map<string, number>();
   for (const e of entries) {
     if (e.kind !== KINDS.sessionKey) continue;
