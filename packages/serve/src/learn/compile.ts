@@ -142,7 +142,13 @@ export type CompileAttempt = { readonly ok: boolean; readonly errors: readonly s
  *  learning is read (promotedOf), never kept. `stopped`: `learning_bound`, a request of the turn was refused at learning's
  *  runaway bound (runner/reflect-hook.ts; its last attempt's error says it in the refusal's words), never at the run's
  *  cap, which bounds its agent's work and not its learning. */
-export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean; readonly stopped?: "learning_bound" };
+export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean; readonly stopped?: "learning_bound"; readonly repick?: DraftRepick };
+
+/** What learning.repick made of a kept draft's answer re-pick (runner/learning-end.ts checkDraftOf): `rewritten`, it is
+ *  committed with the pass marker (learn/repick.ts); `unreached`, the rewrite does not reach that loop; `refused`, the
+ *  checks refused the rewrite, by `rules`. Both of the last two commit the draft as compiled. Absent with the setting
+ *  off, and for a draft with no answer re-pick. */
+export type DraftRepick = { readonly outcome: "rewritten" | "unreached" } | { readonly outcome: "refused"; readonly rules: readonly string[] };
 
 /** Whether the draft a compile kept at `digest` serves (learn/promote.ts records, newest wins): true once promoted, false
  *  while held; undefined while its check runs, or before its first claim decides it. */
@@ -703,7 +709,7 @@ export function readCompile(answer: string, ask: CompileAsk): CompileRead {
  *  (runner/workflow-first.ts workflowDigest's, so a run serving it records the same). */
 /** One draft through the checks: its errors (and the problems behind them), else what they kept and its digest. `final`:
  *  a refusal no attempt answers (the host's, learning-judge.ts), so the turn asks the model no more. */
-export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string; readonly final?: true };
+export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string; readonly final?: true; readonly repick?: DraftRepick };
 
 /** The errors one attempt keeps: at most ERRORS_MAX, each cut to ERROR_MAX characters. */
 const keptErrors = (errors: readonly string[]): string[] => errors.slice(0, ERRORS_MAX).map((error) => error.slice(0, ERROR_MAX));
@@ -761,7 +767,7 @@ export async function compileTurn<K>(input: {
       errors = checked ? keptErrors(checked.errors) : ["the checks could not run"];
       if (checked && !checked.errors.length && checked.kept !== undefined) {
         attempts.push({ ok: true, errors: [] });
-        return { record: { workflow: read.name, attempts, ...(checked.digest ? { digest: checked.digest } : {}), ...held }, kept: checked.kept, draftErrors: [] };
+        return { record: { workflow: read.name, attempts, ...(checked.digest ? { digest: checked.digest } : {}), ...held, ...(checked.repick ? { repick: checked.repick } : {}) }, kept: checked.kept, draftErrors: [] };
       }
       if (checked && !errors.length) errors = ["the draft is the very text the folder holds already"];
       else if (checked?.problems?.length) problemsOf.set(attempts.length, keptProblems(checked.problems));

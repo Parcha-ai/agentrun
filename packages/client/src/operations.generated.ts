@@ -6810,6 +6810,10 @@ export type GetRunLearningResponse = {
     digest: string | null;
     promoted: boolean | null;
     stopped?: "learning_bound";
+    repick?: {
+      outcome: "rewritten" | "unreached" | "refused";
+      rules?: Array<string>;
+    };
   } | null;
   draft_errors: Array<string>;
   compile: {

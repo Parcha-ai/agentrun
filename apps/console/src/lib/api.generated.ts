@@ -4498,6 +4498,10 @@ export interface operations {
         digest: string | null;
         promoted: boolean | null;
         stopped?: "learning_bound";
+        repick?: {
+          outcome: "rewritten" | "unreached" | "refused";
+          rules?: string[];
+        };
       } | null;
       draft_errors: string[];
       compile: {
