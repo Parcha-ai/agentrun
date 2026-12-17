@@ -4,7 +4,7 @@
 // which no input states. Its quote's words start "estimated:", as an unread audio's do (fal-estimated-length.test.mjs).
 // The estimate counts against the run's cap and is lowered once to fal's bill: the cost fal states ($0 included); else, on
 // the MCP route, a length the model picked and its output states; else the units fal billed, only where its endpoint's
-// unit basis is verified (fal-price.ts FAL_VERIFIED_UNITS, empty) and they are at most its bound's, priced at the
+// unit basis is verified (fal-price.ts FAL_VERIFIED_UNITS) and they are at most its bound's, priced at the
 // matching rate. A bill above the estimate is never booked: the charge is lowered, never raised. On the model gateway it
 // is the charge the gateway states, else a known $0: the gateway bills the run's key for it. A duration an LTX job names,
 // the longest too, is exact: held at the same figure and booked at it, as before. get_pricing, the gateway and fal's
@@ -69,9 +69,29 @@ const meterQuote = (tool, endpoint, input, unit, unitPrice, verifiedUnits) => fa
 const entry = (body) => ({ request_id: REQ, ...body });
 const completed = (result, extra = {}) => text(entry({ status: "completed", result, ...extra }));
 
-test("no endpoint's unit basis is verified: fal's billed units alone price no estimated job", () => {
-  assert.equal(FAL_VERIFIED_UNITS.size, 0);
+test("only the two base Seedance 2.5 video endpoints have verified token units", () => {
+  assert.deepEqual(FAL_VERIFIED_UNITS, new Set([
+    "bytedance/seedance-2.5/image-to-video",
+    "bytedance/seedance-2.5/reference-to-video",
+  ]));
 });
+
+for (const [path, billed, dollars] of [
+  ["image-to-video", "87.086", 1.86364],
+  ["reference-to-video", "216.9", 4.64166],
+]) {
+  for (const duration of ["auto", 10]) {
+    test(`Seedance 2.5 ${path}, duration ${duration} books verified token units once on the direct route`, async () => {
+      const endpoint = "bytedance/seedance-2.5/" + path;
+      const direct = await builtIn(endpoint, { ...seedanceInput(endpoint), duration }, "1000 tokens", 0.0214, { route: "direct", billed });
+      assert.equal(direct.answer.ok, true, JSON.stringify(direct.answer));
+      assert.equal(micro(direct.paid.spentUsd()), dollars);
+      await direct.collect("10");
+      assert.equal(micro(direct.paid.spentUsd()), dollars);
+      assert.equal((await direct.reports()).length, 1);
+    });
+  }
+}
 
 // ---- The fal MCP meter.
 

@@ -34,12 +34,12 @@ test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MOD
   const fetchGiven = async () => new Response("{}");
   const got = web.jevWebDecider({ key: "fake-test-key", jevProvider: jev.jevProvider, price: PRICE, fetch: fetchGiven });
   assert.deepEqual(Object.keys(got).sort(), ["decider", "model"]);
-  assert.equal(got.model, "jev-1.14.0", "the model pin lives in the construction");
+  assert.equal(got.model, "jev-1.16.0", "the model pin lives in the construction");
   assert.equal(got.model, web.JEV_MODEL);
   assert.deepEqual(jev.built, [{ apiKey: "fake-test-key", fetch: fetchGiven }], "jevProvider was given the handed key and fetch, nothing else");
   const w = decideWeb({ decider: got.decider });
   const { answer } = await w.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
-  assert.deepEqual(jev.asked.map(({ request }) => request.model), ["jev-1.14.0"], "the sift went out on jev-1.14.0");
+  assert.deepEqual(jev.asked.map(({ request }) => request.model), ["jev-1.16.0"], "the sift went out on jev-1.16.0");
   assert.deepEqual(answer.results.map((r) => r.relevance), [0.9, 0.21, 0.2, 0.05], "the results were reranked by relevance, every one kept");
   assert.match(answer.sift, /^jev ordered 4 results by relevance/);
   const bare = web.jevWebDecider({ key: "fake-test-key", jevProvider: jev.jevProvider, price: PRICE });

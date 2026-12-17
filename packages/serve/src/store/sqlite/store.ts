@@ -22,6 +22,7 @@ import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, 
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
@@ -1064,6 +1065,8 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
+  await dropTimeEvidence(tx, runId);
+  await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
@@ -1859,6 +1862,15 @@ class SqliteStore implements Store, LeaseStore {
 
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
+      timeSources: async () => {
+        const at = clock();
+        return (await db.all<{ id: string; epoch: string | number }>(
+          `SELECT r.id, r.epoch FROM runs r JOIN run_launch l ON l.run_id = r.id
+            WHERE (r.runner IS NULL OR r.claimed_until < ${at.sql}) AND r.purged_at IS NULL AND r.id IN (
+              SELECT run_id FROM computer_intervals WHERE ended_at IS NULL
+              UNION SELECT ${d.jsonText("value", ["runId"])} FROM settings WHERE key LIKE 'usage-browser.%' OR key LIKE 'usage-release.%'
+            ) AND ${d.jsonText(readableJson(d, "l.body"), ["features", "live_usage_v1"])} IS NOT NULL`, ...at.params)).map(r => ({ runId: r.id, epoch: Number(r.epoch) }));
+      },
       turnBudget: async (claim) => {
         // Rating loads the model catalog, which itself uses the store.
         const { readClaimBudget } = await import("../turn-limits.js");
@@ -1971,15 +1983,17 @@ class SqliteStore implements Store, LeaseStore {
       livePane: async (agentId) => (await db.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL_SQL}) AND NOT ${PANE_STOPPING}`, agentId))?.run_id,
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
-      learningDeadlines: async (runIds) => {
+      learningDeadlines: async (runIds, liveUsage) => {
         const out = new Map<string, number>();
         if (runIds.length === 0) return out;
         const body = readableJson(d, "body");
-        const rows = await db.all<{ run_id: string; replay: string | null; audit: string | null }>(
-          `SELECT run_id, ${d.jsonText(body, ["replay", "deadline_at"])} AS replay, ${d.jsonText(body, ["audit", "deadline_at"])} AS audit FROM run_launch WHERE run_id IN (${runIds.map(() => "?").join(", ")})`,
+        const rows = await db.all<{ run_id: string; replay: string | null; audit: string | null; live: number | string | null }>(
+          `SELECT run_id, ${d.jsonText(body, ["replay", "deadline_at"])} AS replay, ${d.jsonText(body, ["audit", "deadline_at"])} AS audit,
+             ${d.jsonText(body, ["features", "live_usage_v1"])} AS live FROM run_launch WHERE run_id IN (${runIds.map(() => "?").join(", ")})`,
           ...runIds,
         );
         for (const row of rows) {
+          if (row.live === 1 || row.live === "true") liveUsage?.add(row.run_id);
           const at = Date.parse(row.replay ?? row.audit ?? "");
           if (Number.isFinite(at)) out.set(row.run_id, at);
         }
@@ -3186,6 +3200,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.computerIntervals = {
+      custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
         await db.write([{
           sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, provider_id) DO NOTHING",
@@ -3196,7 +3211,14 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
       },
       ended: async (provider, providerId, at) => {
-        await db.write([{ sql: "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL", params: [at, provider, providerId] }]);
+        const ended = await db.transaction(async tx => {
+          const row = await tx.get<{ run_id: string }>(
+            "UPDATE computer_intervals SET ended_at = ? WHERE provider = ? AND provider_id = ? AND ended_at IS NULL RETURNING run_id",
+            at, provider, providerId);
+          if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
+          return row;
+        }, { full: true });
+        if (ended) await this.#sampleReleased(ended.run_id);
       },
       booked: async (provider, providerId, ms) => {
         if (!Number.isSafeInteger(ms) || ms <= 0) return;
@@ -3880,6 +3902,28 @@ class SqliteStore implements Store, LeaseStore {
     if (this.#released.size > RELEASED_KEPT) this.#released.delete(this.#released.keys().next().value!);
   }
 
+  // The underlying commit has succeeded. A missed observation must not
+  // make the caller retry a release that already happened.
+  async #sampleReleased(runId: string): Promise<void> {
+    const observe = async () => {
+      if (!await this.usageSnapshots.head(runId)) return;
+      const { sampleReleased } = await import("../../usage-sampler.js");
+      await sampleReleased(this, runId, this.#now, process.env);
+    };
+    // Even the first lookup can wait for a connection. A late observation
+    // still has to match the pending token or leave it for the watcher.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([observe(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Release observation timed out")), 1000);
+      })]);
+    } catch {
+      console.warn("A release time observation could not be saved.");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** The claim's one journal (pi assumes one Storage per owner): asked again for the same claim while it is open, the same
    *  journal, so two callers never mint the same ids. The store keeps it only while it is open and its claim held: its
    *  close, or its claim's release, drops it, so a long-lived runner keeps no journal of a finished claim. */
@@ -3896,7 +3940,7 @@ class SqliteStore implements Store, LeaseStore {
     const journal: RunStorage = new RunStorage(this.#db, claim, this.#now, () => {
       if (this.#journals.get(key) === journal) this.#journals.delete(key);
       this.#keepLanding(key);
-    }, this.where, landing);
+    }, this.where, landing, { browserEnded: () => this.#sampleReleased(claim.runId) });
     this.#journals.set(key, journal);
     return journal;
   }

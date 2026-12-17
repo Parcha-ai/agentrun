@@ -203,6 +203,7 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   // The proxy refuses the key from any process but the terminals' CLIs, as in the test below.
   enforcePeers(t);
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-routed",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "claude-home"),
@@ -291,6 +292,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // pinned CLI makes is still answered.
   const enforced = enforcePeers(t);
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
     home,
@@ -462,6 +464,7 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
   const base = scratch(t, "claude-pane-fresh");
   const dir = join(base, "private");
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-fresh",
     makeBox: async () => {
       throw new Error("no sandbox in this test");

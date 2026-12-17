@@ -974,3 +974,52 @@ test("the usage scan recovers a lost last MCP flush after restart, even after a 
   assert.deepEqual(await restarted.toolAdmissions.pending(key), before.filter(e => e.call_id === call.call_id));
   assert.equal(sent.length, 1);
 });
+
+for (const status of [403, 422]) test("claim recovery amends only the MCP meter beside denied receipts: " + status, async t => {
+  const { bridge, invoke, store, reclaim, sent, sessions, fake, assessed } = await setup(t, "equality");
+  const { journal } = bridge;
+  const { candidate: group } = await journal.begin(request("batch"), read);
+  await journal.decide(group, { ...response("batch"), decision_id: group.decision_id });
+
+  // A matching prefix and amount do not make a different carrier's receipt an MCP meter.
+  const { candidate: web } = await journal.begin({ ...call, carrier: "web", operation: "search",
+    provider: "example", route: "direct", call_id: "mcp-prefixed-web" }, read);
+  const decision = { ...response("equality"), decision_id: web.decision_id, call_id: web.call_id };
+  await journal.decide(web, decision);
+  assert.ok((await journal.claim(web, read, () => decision.room_revision)).won);
+  const denied = await journal.record({ ...web, record_id: "web", outcome: "metered", actual_provider_micros: 384000 });
+  await journal.parkOutcome(denied, status);
+
+  bridge.observe = async ({ call_id }) => [{ call_id, record_id: "meter", outcome: "metered", actual_provider_micros: 384000 }];
+  bridge.journal = { ...journal, async record(event) {
+    await journal.record(event);
+    throw new Error("lost after receipt commit");
+  } };
+  await invoke({ a: 4, b: 3 });
+  const epoch = await reclaim();
+  const [refused, sibling] = await journal.retire(group, epoch, "unused");
+  await journal.parkOutcome(refused, status);
+  await journal.ack(sibling);
+  const runner = runnerLedger(store, { runId: key.run_id, epoch, runner: "runner" }, 0.8, undefined, () => 3);
+  const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const { pendingToolSteps, toolReceiptKey } = await import("../dist/paid-calls.js");
+  const amendments = [];
+  const { child } = await claimBridge(t, store, fake, { ...bridge, runner, paid: { ...paid, amend(key, charge) {
+    amendments.push(key);
+    return paid.amend(key, charge);
+  } } }, epoch);
+
+  const step = assessed[0].decision_id + ":0";
+  for (const expected of [[step], []]) {
+    const pending = pendingToolSteps(reportedTurns(await sessions.read(TOOL_SESSION)));
+    assert.deepEqual(pending, expected);
+    await child.recoverCuts([...pending, web.decision_id + ":0", group.decision_id + ":0"]);
+    assert.deepEqual(amendments, [toolReceiptKey(step)]);
+    assert.equal((await sessions.read(TOOL_SESSION)).filter(r => r.kind === "runner.charge").length, 1);
+    assert.deepEqual([sent.length, paid.spentUsd(), await runner.spentUsd()], [1, 0.384, 0.768]);
+    assert.deepEqual(await journal.rejectedCalls(key), [web.call_id, refused.call_id].sort());
+    assert.deepEqual(await journal.history(web), [denied]);
+    assert.deepEqual(await journal.history({ ...key, call_id: refused.call_id }), [refused]);
+    await assert.rejects(journal.ack(refused), /denied/);
+  }
+});
