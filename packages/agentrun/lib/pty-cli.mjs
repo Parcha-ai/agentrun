@@ -17,7 +17,7 @@
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { againCommand, attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The first attach's ask (pty-host.ts's hello): with `resume ID` that conversation; with `resume` alone the CLI's
@@ -50,9 +50,10 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const fallback = env[spec.agentEnv] || spec.defaultAgent;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
-  const body = { input: { content: values.task ?? paneTitle(spec.label, env) }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+  const body = { input: { content: values.task ?? paneTitle(spec.label, env) }, pane: spec.pane, ...paneNamed(values), ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, say, agent, body });
-  io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}\n` : `${say}: run ${runId}\n`);
+  const named = values.pane !== undefined ? `, pane ${values.pane}` : "";
+  io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}${named}\n` : `${say}: run ${runId}${named}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
   return { runId, hello: ptyHello(values, args, existing), ...(capLine ? { capLine } : {}) };
 }
@@ -71,6 +72,7 @@ export function ptyCommand(spec) {
     help: [
       ["--agent AGENT_ID", `the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere ${spec.agentEnv}, else the agent ${spec.defaultAgent})`],
       ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its last terminal as it was left"],
+      ["--pane NAME", "the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one"],
       ["-c, --continue", "go on with the last conversation: its terminal when it still runs, else the conversation resumed (the default when joining the agent's live pane, or with --run)"],
       ["--new", "a new conversation, beside the others the pane has (the default only for a pane this starts)"],
       ["--task TEXT", `the run's input, as its record names it (default: "${label} · " and the checkout's GitHub repo, else this folder's name)`],
@@ -79,7 +81,7 @@ export function ptyCommand(spec) {
       ["--stats", "at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way"],
       ["resume [ID]", spec.resumeHelp],
     ],
-    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, stats: { type: "boolean" } },
+    options: { agent: { type: "string" }, run: { type: "string" }, pane: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, stats: { type: "boolean" } },
     restArgs: true,
     async run({ values, args, env, io, cli }) {
       if (args.length > 2 || (args.length >= 1 && args[0] !== "resume")) throw cli.fail(REFUSED, `${say} takes no argument but resume [ID], given ${args.join(" ")}.`);
@@ -89,6 +91,8 @@ export function ptyCommand(spec) {
       if (alone) throw cli.fail(REFUSED, alone);
       if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, `${say} takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.`);
       for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+      const named = paneFlagRefusal(say, values);
+      if (named) throw cli.fail(REFUSED, named);
       const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
       if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
       if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
@@ -127,7 +131,7 @@ export function ptyCommand(spec) {
       }
       if (result.failed) io.stderr.write(`${say}: ${result.failed.message}\n`);
       if (result.exited) io.stderr.write(`${say}: ${label} ended in this terminal; the pane goes on.\n`);
-      io.stderr.write(`${say}: run ${runId}'s session goes on. To attach again: ${say} --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
+      io.stderr.write(`${say}: run ${runId}'s session goes on. To attach again: ${againCommand(say, values, runId)}\n  To end it: agentrun runs stop ${runId}\n`);
       return leaveWith(io, result.failed ? 1 : 0);
     },
   };

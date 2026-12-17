@@ -10,9 +10,10 @@ import { runLocal } from "../lib/cli.mjs";
 /** A server on `token` with `agents` (one page), their creation, a pane's start (answered `existing: true` when
  *  `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message, ...more of the error }) the
  *  refusal every other start gets), and, when `run` is given, a run's read: `run.cap` its cap (null for
- *  none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. `seen.requests` in order; the bodies of
- *  `seen.agents` and `seen.runs`. */
-export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run } = {}) {
+ *  none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. With `panes`, an
+ *  agent's panes read (GET /agents/{id}/panes) answers that body; without it, a bare 404 as a server with no such route.
+ *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
+export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run, panes } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -34,6 +35,7 @@ export async function projectServer(t, token, { agents = [], existing = false, m
       listed.unshift({ agent_id: made.definition.id, definition: made.definition });
       return json(201, { agent_id: made.definition.id });
     }
+    if (req.method === "GET" && panes && /^\/v2\/agents\/[^/]+\/panes$/.test(req.url)) return json(200, panes);
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(req.url);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
@@ -59,7 +61,7 @@ export async function paneOf(choose, token, base, argv, env, gitDir) {
   let pane;
   const command = {
     command: ["pane"], pathParams: [], help: [], summary: "", route: "", restArgs: true,
-    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
+    options: { agent: { type: "string" }, run: { type: "string" }, pane: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
     run: async ({ values, args, env: given, io: out, cli: c }) => ((pane = await choose({ values, args, env: given, io: out, cli: c, target: c.targetOf(values, given) })), 0),
   };
   const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: token, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);

@@ -16,14 +16,15 @@
 // conversation left: joining the live pane, or `--run`, with no arguments for Codex opens its latest conversation (Codex's
 // `resume --last`, which starts a new one when the session has none). A pane this starts opens a new one, as `codex` on
 // this machine does; `--new` opens one beside the others, several at once, in the agent's one workspace and sandbox;
-// `agentrun codex resume` picks an earlier one.
+// `agentrun codex resume` picks an earlier one. `--pane NAME` starts or joins the agent's pane of that name, one of several
+// a server with named panes runs side by side, each on a box and a checkout of its own.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { againCommand, attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneFlagRefusal, paneNamed, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -361,6 +362,7 @@ export const CODEX = {
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
+    ["--pane NAME", "the agent's pane of this name: joined when it is live, else started (1 to 32 lowercase letters, digits and dashes; `agentrun panes ls` lists them). On a server with named panes off, only main. Without it, the agent's newest live pane, else a new one"],
     ["--new", "with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex · \" and the checkout's GitHub repo, else this folder's name)"],
     ["--max-cost-usd USD", "the run's cap"],
@@ -368,11 +370,13 @@ export const CODEX = {
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
     ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: on a pane this starts a new conversation; joining the agent's live pane, or with --run, its latest (`resume --last`). `resume` picks an earlier one"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, pane: { type: "string" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    const named = paneFlagRefusal("agentrun codex", values);
+    if (named) throw cli.fail(REFUSED, named);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
@@ -395,14 +399,15 @@ export const CODEX = {
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
       const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
       if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
-      const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...paneNamed(values), ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
       const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
       joined = started.existing;
-      // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
-      io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session, at its latest conversation (--new opens a new one, \`agentrun codex resume\` an earlier one)\n` : `agentrun codex: run ${runId}\n`);
+      // The agent's pane already live (of the name asked; none, its newest): this TUI joins its session, as --run does.
+      const which = values.pane !== undefined ? `pane ${values.pane}` : "session";
+      io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live ${which}, at its latest conversation (--new opens a new one, \`agentrun codex resume\` an earlier one)\n` : `agentrun codex: run ${runId}${values.pane !== undefined ? `, pane ${values.pane}` : ""}\n`);
     }
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
     const capLine = joined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
@@ -476,7 +481,8 @@ export const CODEX = {
     const thread = tap.thread();
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
-    const again = thread ? `To reopen this conversation: agentrun codex --run ${runId} resume ${thread}\n  A new one: agentrun codex --run ${runId} --new` : `To attach again: agentrun codex --run ${runId}`;
+    const back = againCommand("agentrun codex", values, runId);
+    const again = thread ? `To reopen this conversation: ${back} resume ${thread}\n  A new one: ${back} --new` : `To attach again: ${back}`;
     io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;
   },

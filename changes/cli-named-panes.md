@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun
+kind: feature
+---
+EXPERIMENTAL: `agentrun codex`, `pi`, `claude` and `agy` take `--pane NAME`, which starts or joins the agent's pane of that name: the start sends it as `pane_name` (1 to 32 lowercase letters, digits and dashes, checked before any request; not with `--run`). The line printed on leaving attaches again with `--pane NAME`. Before a start of a name other than `main`, the CLI reads `GET /agents/{agent_id}/panes`: a server that has no such route, or holds an agent to one live pane (`max_panes` 1), refuses it in words and starts nothing. Without `--pane` nothing changes. `agentrun panes ls` prints the agent's panes as a table (name, run, CLI, state, folder) from `GET /agents/{agent_id}/panes`. `agentrun panes rm NAME` calls `DELETE /agents/{agent_id}/panes/{name}` and prints the server's refusal of a live pane (with how to stop it), of `main` and of an unknown name. A server without that route exits 5 with "this server doesn't support deleting panes yet". Both take `--agent`, else the agent bound to the checkout's GitHub repo, and never make an agent.

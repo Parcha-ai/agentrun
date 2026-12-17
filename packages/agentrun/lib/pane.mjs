@@ -168,15 +168,68 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
 }
 
+/** The agent bound to `repo` here (the first made of those bound to it), or undefined: none is made. */
+export async function boundAgent({ cli, target, io, repo }) {
+  return boundTo(await agentsOf(cli, target, io), repo)[0]?.agent_id;
+}
+
+/** A pane's name as the server takes it (serve's pane-names.ts PANE_NAME): 1 to 32 lowercase letters, digits and dashes,
+ *  starting with a letter or a digit. `main` names a pane started with none while no other was live. */
+export const PANE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const PANE_MAIN = "main";
+
+/** `flag NAME` refused, in words, when NAME is no pane name the server takes; else undefined. */
+export const paneNameRefusal = (flag, name) =>
+  PANE_NAME.test(name) ? undefined : `${flag} ${name}: a pane's name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit.`;
+
+/** A pane command's --pane checked with its other flags, before any request: the refusal's words, or undefined. */
+export const paneFlagRefusal = (say, values) =>
+  values.pane === undefined ? undefined : values.run !== undefined ? `${say} takes --pane NAME (a pane by its name) or --run RUN_ID (one already started), not both.` : paneNameRefusal("--pane", values.pane);
+
+/** What a start's body adds for --pane: the pane's name, which the server joins or makes. */
+export const paneNamed = (values) => (values.pane !== undefined ? { pane_name: values.pane } : {});
+
+/** The command a pane command's exit line gives to attach again: by the pane's name when it was given one (--pane, with
+ *  the --agent given), else by its run. */
+export const againCommand = (say, values, runId) =>
+  values.pane !== undefined ? `${say}${values.agent !== undefined ? ` --agent ${values.agent}` : ""} --pane ${values.pane}` : `${say} --run ${runId}`;
+
+/** Whether a refusal (call's `refused`) is the server having no such route at all, an older server's: 405, 501, or a 404
+ *  that is no JSON error of the server's (a proxy's) or is its router's "no route". Not a 404 for an agent or a pane it
+ *  does not have. */
+export const noRoute = (refused) =>
+  refused.status === 405 || refused.status === 501 || (refused.status === 404 && (refused.code === "http_404" || /^no route /.test(refused.message)));
+
+/** The panes of `agent` (GET /agents/{agent_id}/panes): `{ panes, max }` (`max` null for no maximum), `{ unsupported }`
+ *  when the server has no such route (noRoute), or `{ refused }`. */
+export async function panesOf({ cli, target, io, agent }) {
+  const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}/panes`);
+  if (read.refused) return noRoute(read.refused) ? { unsupported: true } : { refused: read.refused };
+  const panes = Array.isArray(read.answer?.panes) ? read.answer.panes.filter((one) => one !== null && typeof one === "object") : [];
+  return { panes, max: Number.isInteger(read.answer?.max_panes) ? read.answer.max_panes : null };
+}
+
+/** Before a start of the pane named `name` of `agent`: a name other than main is refused when the server has named panes
+ *  off, said by `say`. Off: it lists no panes (an older server), or holds an agent to one live pane (`max_panes` 1), where
+ *  every pane mounts the agent's one folder. Any other refusal of the read is left to the start, which says its own. */
+async function namedPaneCheck({ cli, target, io, say, agent, name }) {
+  if (name === undefined || name === PANE_MAIN) return;
+  const read = await panesOf({ cli, target, io, agent });
+  const off = read.unsupported ? "this server lists no panes, so it has no named panes" : read.max === 1 ? "named panes are off on this server: it holds an agent to one live pane (max_panes 1)" : undefined;
+  if (off) throw cli.fail(1, `${say}: --pane ${name}: ${off}. Start without --pane (or with --pane main) for the agent's one pane.`);
+}
+
 /** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
  *  checkout): where the agent comes from instead. */
 export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
 
 /** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
- *  with the agent's live pane (one pane an agent), which this CLI joins. A refused start fails the command with the
- *  server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the command:
- *  "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+ *  with the agent's live pane (of the name `body.pane_name` asks; none, its newest), which this CLI joins. A name other
+ *  than main is checked first against a server with named panes off (namedPaneCheck). A refused start fails the command
+ *  with the server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the
+ *  command: "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
 export async function startPane({ cli, target, io, say, agent, body, missing }) {
+  await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;

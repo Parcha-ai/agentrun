@@ -1,0 +1,199 @@
+// Named panes from the CLI (EXPERIMENTAL): `--pane NAME` on the pane commands (pty-cli.mjs and pi.mjs here; codex's in
+// codex.test.mjs), and `agentrun panes ls` / `agentrun panes rm NAME` (panes.mjs), against stand-in servers: one with
+// named panes on, one that holds an agent to one live pane, and one that has no panes routes at all.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { claudePane } from "../lib/claude.mjs";
+import { CLAUDE } from "../lib/claude.mjs";
+import { PANE_NAME } from "../lib/pane.mjs";
+import { piPane } from "../lib/pi.mjs";
+import { checkout, paneOf, projectServer } from "./pane-support.mjs";
+import { cli, scratch } from "./support.mjs";
+
+const TOKEN = "panes-test-token-0123456789";
+const WIDGET = { agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } };
+const ON = { panes: [], max_panes: 4 };
+
+test("a pane's name is checked here as the server checks it (serve's pane-names.ts)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const served = await readFile(new URL("../../serve/src/pane-names.ts", import.meta.url), "utf8");
+  assert.equal(/export const PANE_NAME = \/(.+)\/;/.exec(served)?.[1], PANE_NAME.source, "the CLI's PANE_NAME is the server's");
+  for (const name of ["main", "feat-x", "0", "a".repeat(32)]) assert.ok(PANE_NAME.test(name), name);
+  for (const name of ["", "-x", "Feat", "feat_x", "a".repeat(33), "a/b"]) assert.ok(!PANE_NAME.test(name), name);
+});
+
+test("--pane NAME: the start names the pane, after the server is asked whether it has named panes; without it the start is as before", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("panes-start");
+  delete env.AGENTRUN_CLAUDE_AGENT;
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+  for (const [choose, label, pane] of [[claudePane, "Claude Code", "claude"], [piPane, "pi", "pi"]]) {
+    const named = await projectServer(t, TOKEN, { agents: [WIDGET], panes: ON });
+    const one = await paneOf(choose, TOKEN, named.base, ["--pane", "feat-x"], env, git);
+    assert.equal(one.code, 0, one.said);
+    assert.equal(one.pane.runId, "run-7");
+    assert.deepEqual(named.seen.requests, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes", "POST /v2/agents/widget/runs"]);
+    assert.deepEqual(named.seen.runs, [{ agent: "widget", body: { input: { content: `${label} · acme/widget` }, pane, pane_name: "feat-x" } }]);
+    assert.match(one.said, /: run run-7, pane feat-x\n/);
+
+    // Joined: said by its name.
+    const live = await projectServer(t, TOKEN, { agents: [WIDGET], panes: ON, existing: true });
+    const joined = await paneOf(choose, TOKEN, live.base, ["--pane", "feat-x"], env, git);
+    assert.equal(joined.code, 0, joined.said);
+    assert.match(joined.said, /: joining run run-7, the agent's live [^\n]*, pane feat-x\n/);
+
+    // No --pane: no panes read, no name sent, words as before.
+    const plain = await projectServer(t, TOKEN, { agents: [WIDGET], panes: ON });
+    const none = await paneOf(choose, TOKEN, plain.base, [], env, git);
+    assert.equal(none.code, 0, none.said);
+    assert.deepEqual(plain.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
+    assert.deepEqual(plain.seen.runs, [{ agent: "widget", body: { input: { content: `${label} · acme/widget` }, pane } }]);
+    assert.match(none.said, /: run run-7\n/);
+  }
+});
+
+test("--pane on a server with named panes off: a name other than main is refused before any start; main goes on as the agent's one pane", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("panes-off");
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+  const one = await projectServer(t, TOKEN, { agents: [WIDGET], panes: { panes: [], max_panes: 1 } });
+  const refused = await paneOf(claudePane, TOKEN, one.base, ["--pane", "feat-x"], env, git);
+  assert.equal(refused.code, 1);
+  assert.match(refused.said, /agentrun claude: --pane feat-x: named panes are off on this server: it holds an agent to one live pane \(max_panes 1\)\. Start without --pane \(or with --pane main\) for the agent's one pane\.\n/);
+  assert.deepEqual(one.seen.runs, [], "nothing started");
+
+  // A server with no panes route at all (an older one): the same.
+  const older = await projectServer(t, TOKEN, { agents: [WIDGET] });
+  const old = await paneOf(piPane, TOKEN, older.base, ["--pane", "feat-x"], env, git);
+  assert.equal(old.code, 1);
+  assert.match(old.said, /agentrun pi: --pane feat-x: this server lists no panes, so it has no named panes\./);
+  assert.deepEqual(older.seen.runs, []);
+
+  // main: no read, the name sent.
+  const main = await paneOf(claudePane, TOKEN, one.base, ["--pane", "main"], env, git);
+  assert.equal(main.code, 0, main.said);
+  assert.deepEqual(one.seen.runs.map((run) => run.body.pane_name), ["main"]);
+});
+
+test("--pane is checked before any request: a name the server would refuse, or beside --run", { timeout: 60_000 }, async () => {
+  const { env } = scratch("panes-flags");
+  for (const [argv, said] of [
+    [["--pane", "Feat_X"], /--pane Feat_X: a pane's name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or a digit\./],
+    [["--pane", "feat-x", "--run", "run-7"], /agentrun claude takes --pane NAME \(a pane by its name\) or --run RUN_ID \(one already started\), not both\./],
+  ]) {
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["claude", ...argv, "--base-url", "http://127.0.0.1:9/v2"]);
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.err, said);
+  }
+  assert.ok(CLAUDE.help.some(([flag]) => flag === "--pane NAME"), "the help names --pane");
+});
+
+/** A server with the agent widget, its panes (`panes`, a body; undefined: no such route, a bare 404) and the removal of
+ *  one: `removals[name]` its [status, body]; `route` "missing" answers every removal as serve's router does when it has no
+ *  such route (404 `no route`), "method" with 405. `seen` every request. */
+async function panesServer(t, { panes, removals = {}, route } = {}) {
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    for await (const chunk of req) void chunk;
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    seen.push(`${req.method} ${req.url}`);
+    const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: [WIDGET], next_cursor: null });
+    if (req.method === "GET" && req.url === "/v2/agents/widget/panes" && panes) return json(200, panes);
+    const gone = /^\/v2\/agents\/widget\/panes\/([^/]+)$/.exec(req.url);
+    if (req.method === "DELETE" && gone) {
+      if (route === "missing") return json(404, { error: { code: "not_found", message: `no route ${req.url.slice(3)}` } });
+      if (route === "method") return json(405, { error: { code: "method_not_allowed", message: `DELETE is not a method of ${req.url.slice(3)}` } });
+      const [status, body] = removals[decodeURIComponent(gone[1])] ?? [404, { error: { code: "not_found", message: `agent widget has no pane ${decodeURIComponent(gone[1])}` } }];
+      return json(status, body);
+    }
+    res.writeHead(404).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+}
+
+test("agentrun panes ls: the agent's panes as a table (name, run, CLI, state, folder), the checkout's agent or --agent's", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("panes-ls");
+  const git = checkout(dir, "https://github.com/acme/widget");
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
+  const { seen, base } = await panesServer(t, {
+    panes: {
+      panes: [
+        { name: "feat-x", run_id: "run-9", cli: "codex", state: "running", stopping: false, folder: "wt/widget/feat-x" },
+        { name: "main", run_id: "run-7", cli: null, state: "parked", stopping: true, folder: "agents/widget/workspace" },
+      ],
+      max_panes: 4,
+    },
+  });
+  const out = await cli({ ...env, GIT_DIR: git }, ["panes", "ls", "--base-url", base]);
+  assert.equal(out.code, 0, out.err);
+  assert.equal(out.out, [
+    "Agent widget: 2 panes, at most 4 live at once.",
+    "NAME    RUN    CLI    STATE              FOLDER",
+    "feat-x  run-9  codex  running            wt/widget/feat-x",
+    "main    run-7  ?      parked (stopping)  agents/widget/workspace",
+    "",
+  ].join("\n"));
+  assert.deepEqual(seen, ["GET /v2/agents?limit=100", "GET /v2/agents/widget/panes"]);
+
+  const named = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", base]);
+  assert.equal(named.code, 0, named.err);
+  assert.deepEqual(seen.slice(2), ["GET /v2/agents/widget/panes"], "--agent: no list of agents");
+
+  const empty = await panesServer(t, { panes: { panes: [], max_panes: null } });
+  const none = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", empty.base]);
+  assert.equal(none.out, "Agent widget has no live panes (no maximum of live panes).\n");
+
+  const older = await panesServer(t);
+  const old = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", older.base]);
+  assert.equal(old.code, 5);
+  assert.match(old.err, /agentrun panes ls: this server doesn't list panes yet\./);
+
+  const lost = await cli({ ...env, GIT_DIR: "/nonexistent-git-dir" }, ["panes", "ls", "--base-url", base], { cwd: dir });
+  assert.equal(lost.code, 2);
+  assert.match(lost.err, /agentrun panes ls: name the agent with --agent AGENT_ID, or run it in a checkout whose origin is on GitHub\./);
+});
+
+test("agentrun panes rm NAME: removed; the server's refusals said plainly (live, unknown, main); an older server's missing route said so", { timeout: 60_000 }, async (t) => {
+  const { env: base0 } = scratch("panes-rm");
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
+  const { seen, base } = await panesServer(t, {
+    removals: {
+      "feat-x": [200, { name: "feat-x", folder: "wt/widget/feat-x" }],
+      live: [409, { error: { code: "pane_live", message: "Pane live is live (run run-9): stop it first.", details: { run_id: "run-9" } } }],
+      main: [409, { error: { code: "pane_main", message: "main is the agent's own workspace folder: it is never removed." } }],
+    },
+  });
+  const rm = (name, at = base) => cli(env, ["panes", "rm", name, "--agent", "widget", "--base-url", at]);
+
+  const done = await rm("feat-x");
+  assert.equal(done.code, 0, done.err);
+  assert.equal(done.out, "Removed pane feat-x and its folder wt/widget/feat-x of agent widget.\n");
+  assert.deepEqual(seen, ["DELETE /v2/agents/widget/panes/feat-x"]);
+
+  const live = await rm("live");
+  assert.equal(live.code, 1);
+  assert.equal(live.err, "agentrun panes rm: pane live of agent widget was not removed: pane_live: Pane live is live (run run-9): stop it first. To end it: agentrun runs stop run-9\n");
+
+  const unknown = await rm("gone");
+  assert.equal(unknown.code, 1);
+  assert.equal(unknown.err, "agentrun panes rm: agent widget has no pane gone to remove (not_found: agent widget has no pane gone). `agentrun panes ls` lists its panes.\n");
+
+  const main = await rm("main");
+  assert.equal(main.code, 1);
+  assert.equal(main.err, "agentrun panes rm: pane main of agent widget was not removed: pane_main: main is the agent's own workspace folder: it is never removed.\n");
+
+  for (const route of ["missing", "method"]) {
+    const older = await panesServer(t, { route });
+    const old = await rm("feat-x", older.base);
+    assert.equal(old.code, 5, route);
+    assert.equal(old.err, "agentrun panes rm: this server doesn't support deleting panes yet.\n", route);
+  }
+
+  const bad = await rm("Feat_X");
+  assert.equal(bad.code, 2);
+  assert.match(bad.err, /agentrun panes rm Feat_X: a pane's name is 1 to 32 lowercase letters/);
+});

@@ -210,6 +210,15 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 `runs list` and every other that takes `--cursor`) prints one page; `--all` follows `next_cursor` and prints every page
 as one list.
 
+`agentrun codex`, `pi`, `claude` and `agy` (EXPERIMENTAL) put your own terminal on a pane, a run of the agent bound to
+the checkout's GitHub repo that is a live session of that CLI. Each joins the agent's newest live pane, or starts one.
+`--pane NAME` starts or joins the agent's pane of that name instead (1 to 32 lowercase letters, digits and dashes), and
+the line printed when you leave attaches again by that name. On a server that runs named panes, each name is a pane of
+its own beside the others. On a server that holds an agent to one live pane, the CLI refuses every name but `main`.
+`agentrun panes ls` lists the agent's panes (name, run, CLI, state, folder), and `agentrun panes rm NAME` removes an
+ended pane and its folder. The server refuses that while the pane is live, for `main`, and for a name it doesn't have.
+Both commands take `--agent AGENT_ID` to name another agent.
+
 Any other word runs `agentrun-NAME` from an absolute folder of your `PATH`, as git does, when it comes first:
 `agentrun NAME [args]` passes the rest as given, with no shell, on this terminal, and exits with its code. A tool adds a
 command to the CLI by installing `agentrun-NAME`. The server's and the CLI's own commands come first; NAME is letters,
